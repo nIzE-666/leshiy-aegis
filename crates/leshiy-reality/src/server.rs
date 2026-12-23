@@ -255,7 +255,171 @@ impl<R: FrameRead + Send> FrameRead for PrependFrameReader<R> {
     }
 }
 
+/// Polling interval for `UserStore::still_allowed` re-checks when a user is disabled, expired,
+/// or crosses their data cap without an explicit `SessionRegistry::revoke_user` call.
+const REVOCATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Resolves once `revoked_rx` observes `true`. If all senders drop while still `false`, pends
+/// forever so `tokio::select!` loops never busy-spin on `watch::error::RecvError`.
+async fn wait_for_revoked(revoked_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if revoked_rx.wait_for(|r| *r).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// `FrameRead` wrapper that terminates immediately with `Error::Closed` when the session's
+/// revocation watch channel flips to `true`, ensuring direct L2 `Mux` sessions drop their TCP
+/// carrier promptly without waiting for a peer frame or keepalive idle timeout (H2).
+struct RevocableFrameRead<R> {
+    inner: R,
+    revoked: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<R: FrameRead + Send> FrameRead for RevocableFrameRead<R> {
+    async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+        if *self.revoked.borrow_and_update() {
+            return Err(leshiy_core::Error::Closed);
+        }
+        tokio::select! {
+            biased;
+            res = self.revoked.wait_for(|r| *r) => {
+                let _ = res;
+                Err(leshiy_core::Error::Closed)
+            }
+            frame = self.inner.read_frame() => frame,
+        }
+    }
+}
+
+/// `FrameWrite` wrapper paired with [`RevocableFrameRead`] so outbound writes also abort
+/// immediately on session revocation instead of blocking on TCP backpressure (H2).
+struct RevocableFrameWrite<W> {
+    inner: W,
+    revoked: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<W: FrameWrite + Send> FrameWrite for RevocableFrameWrite<W> {
+    async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+        if *self.revoked.borrow_and_update() {
+            return Err(leshiy_core::Error::Closed);
+        }
+        tokio::select! {
+            biased;
+            res = self.revoked.wait_for(|r| *r) => {
+                let _ = res;
+                Err(leshiy_core::Error::Closed)
+            }
+            res = self.inner.write_frame(frame) => res,
+        }
+    }
+}
+
+/// Never-completing `FrameRead` backing the zero-buffer lifecycle sentinel registered in
+/// [`SessionRegistry`] for direct L2 (`FrameType::Hello`) sessions.
+struct PendingFrameRead;
+
+impl FrameRead for PendingFrameRead {
+    async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+        std::future::pending().await
+    }
+}
+
+/// Never-completing `FrameWrite` paired with [`PendingFrameRead`].
+struct PendingFrameWrite;
+
+impl FrameWrite for PendingFrameWrite {
+    async fn write_frame(&mut self, _frame: &Frame) -> leshiy_core::Result<()> {
+        std::future::pending().await
+    }
+}
+
+/// Aborts a helper background task on drop so session teardown / cancellation never leaks tasks.
+struct AbortTaskGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// RAII registration of a direct L2 (`FrameType::Hello`) session inside [`SessionRegistry`].
+///
+/// Gives direct L2 sessions two invariants shared with Continuity L2 sessions:
+/// 1. Instant notification when [`SessionRegistry::revoke_user`] evicts the user (H2).
+/// 2. Bounded global (`max_sessions`) and per-user (`max_sessions_per_user`) admission enforced
+///    by the configured [`leshiy_core::ResourceProfile`] (H3), with deterministic synchronous slot
+///    release on disconnect, error, or task cancellation.
+struct DirectSessionGuard {
+    sessions: Arc<SessionRegistry>,
+    session_id: leshiy_core::continuity::SessionId,
+    controller: leshiy_core::continuity::ContinuityController,
+    _reader: leshiy_core::continuity::ContinuityReader,
+    _writer: leshiy_core::continuity::ContinuityWriter,
+}
+
+impl DirectSessionGuard {
+    fn try_register(
+        sessions: Arc<SessionRegistry>,
+        short_id: [u8; 8],
+    ) -> std::result::Result<Self, crate::session_registry::RegisterError> {
+        use rand::RngCore;
+        let session_id = leshiy_core::continuity::SessionId::generate();
+        let mut unexposed_key = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *unexposed_key);
+        let mut cont_cfg = ContinuityConfig::new(session_id, *unexposed_key, Role::Server);
+        cont_cfg.ring_capacity = 0;
+        cont_cfg.migrate_timeout = std::time::Duration::ZERO;
+        let (reader, writer, controller) =
+            ContinuityTransport::new(PendingFrameRead, PendingFrameWrite, cont_cfg).into_parts();
+        // Reserve 0 retransmit-ring bytes (direct L2 has no continuity ring) while still counting
+        // against `max_sessions` and `max_sessions_per_user`.
+        if let Err(err) =
+            sessions.try_register_with_budget(session_id, short_id, controller.clone(), 0)
+        {
+            // Dropping `reader`/`writer` closes the sentinel channels so its tasks exit at once.
+            drop((reader, writer));
+            return Err(err);
+        }
+        Ok(Self {
+            sessions,
+            session_id,
+            controller,
+            _reader: reader,
+            _writer: writer,
+        })
+    }
+}
+
+impl Drop for DirectSessionGuard {
+    fn drop(&mut self) {
+        self.sessions.remove(&self.session_id);
+    }
+}
+
+/// Bridge a [`leshiy_core::continuity::ContinuityController`]'s `Closed` state into a session's
+/// revocation watch channel so [`SessionRegistry::revoke_user`] terminates live streams and direct
+/// L2 mux loops immediately.
+fn spawn_controller_revocation_bridge(
+    controller: leshiy_core::continuity::ContinuityController,
+    revoked_tx: tokio::sync::watch::Sender<bool>,
+) -> AbortTaskGuard {
+    AbortTaskGuard(tokio::spawn(async move {
+        let mut st_rx = controller.state_receiver();
+        if *st_rx.borrow_and_update() == ContinuityState::Closed {
+            let _ = revoked_tx.send(true);
+            return;
+        }
+        while st_rx.changed().await.is_ok() {
+            if *st_rx.borrow() == ContinuityState::Closed {
+                let _ = revoked_tx.send(true);
+                break;
+            }
+        }
+    }))
+}
+
 /// Drive the per-session stream accept loop on an established server [`Mux`].
+#[allow(clippy::too_many_arguments)]
 async fn serve_mux_streams(
     mut mux: Mux,
     short_id: [u8; 8],
@@ -264,51 +428,136 @@ async fn serve_mux_streams(
     egress: Arc<dyn Egress>,
     download_chunk: usize,
     metrics: Option<Arc<dyn MetricsSink>>,
+    revoked_tx: tokio::sync::watch::Sender<bool>,
+    mut revoked_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
+    let mut revoke_tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
+    revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    revoke_tick.tick().await; // consume immediate first tick
+
     loop {
-        let mut stream = mux
-            .accept()
-            .await
-            .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+        if *revoked_rx.borrow_and_update() || !store.still_allowed(&short_id, now_secs()) {
+            let _ = revoked_tx.send(true);
+            return Ok(());
+        }
+
+        let accepted = tokio::select! {
+            biased;
+            () = wait_for_revoked(&mut revoked_rx) => return Ok(()),
+            _ = revoke_tick.tick() => {
+                if !store.still_allowed(&short_id, now_secs()) {
+                    let _ = revoked_tx.send(true);
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted = mux.accept() => accepted,
+        };
+        let mut stream = match accepted {
+            Ok(s) => s,
+            Err(e) => {
+                if *revoked_rx.borrow_and_update() {
+                    return Ok(());
+                }
+                return Err(crate::RealityError::Malformed(e.to_string()));
+            }
+        };
+
+        // H2: reject newly opened streams BEFORE spawning or opening any egress socket if the
+        // user was revoked/disabled, then tear down the live MUX session promptly.
+        if *revoked_rx.borrow_and_update() || !store.still_allowed(&short_id, now_secs()) {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(50), stream.reset()).await;
+            let _ = revoked_tx.send(true);
+            return Ok(());
+        }
+
         let sid = short_id;
         let lim = limits.clone();
         let st = store.clone();
         let eg = egress.clone();
         let stream_guard = StreamMetricsGuard::open(metrics.clone());
         let stream_metrics = metrics.clone();
+        let stream_revoked_tx = revoked_tx.clone();
+        let stream_revoked_rx = revoked_rx.clone();
         tokio::spawn(async move {
             let _stream_guard = stream_guard;
             let sink: &dyn MetricsSink = stream_metrics.as_deref().unwrap_or(&NOOP_METRICS);
-            let clean = match stream.kind {
-                leshiy_core::mux::StreamKind::Udp => {
-                    relay_datagram(&mut stream, sid, lim, st, eg, sink)
-                        .await
-                        .is_ok()
-                }
-                leshiy_core::mux::StreamKind::Tcp => {
-                    match relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk, sink)
-                        .await
-                    {
-                        Ok(RelayTermination::CleanEof) => true,
-                        Ok(
-                            RelayTermination::PolicyDenied
-                            | RelayTermination::DrainTimeout
-                            | RelayTermination::TransportError
-                            | RelayTermination::EgressError,
-                        )
-                        | Err(_) => false,
-                    }
-                }
-                leshiy_core::mux::StreamKind::Icmp => {
-                    relay_icmp(&mut stream, sid, lim, st, eg, sink)
-                        .await
-                        .is_ok()
-                }
+            let (clean, policy_denied) = match stream.kind {
+                leshiy_core::mux::StreamKind::Udp => match relay_datagram_with_revocation(
+                    &mut stream,
+                    sid,
+                    lim,
+                    st,
+                    eg,
+                    sink,
+                    &stream_revoked_tx,
+                    stream_revoked_rx,
+                )
+                .await
+                {
+                    Ok(RelayTermination::CleanEof) => (true, false),
+                    Ok(RelayTermination::PolicyDenied) => (false, true),
+                    Ok(
+                        RelayTermination::DrainTimeout
+                        | RelayTermination::TransportError
+                        | RelayTermination::EgressError,
+                    )
+                    | Err(_) => (false, false),
+                },
+                leshiy_core::mux::StreamKind::Tcp => match relay_stream_chunked_with_revocation(
+                    &mut stream,
+                    sid,
+                    lim,
+                    st,
+                    eg,
+                    download_chunk,
+                    sink,
+                    SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                    SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                    &stream_revoked_tx,
+                    stream_revoked_rx,
+                )
+                .await
+                {
+                    Ok(RelayTermination::CleanEof) => (true, false),
+                    Ok(RelayTermination::PolicyDenied) => (false, true),
+                    Ok(
+                        RelayTermination::DrainTimeout
+                        | RelayTermination::TransportError
+                        | RelayTermination::EgressError,
+                    )
+                    | Err(_) => (false, false),
+                },
+                leshiy_core::mux::StreamKind::Icmp => match relay_icmp_with_revocation(
+                    &mut stream,
+                    sid,
+                    lim,
+                    st,
+                    eg,
+                    sink,
+                    &stream_revoked_tx,
+                    stream_revoked_rx,
+                )
+                .await
+                {
+                    Ok(RelayTermination::CleanEof) => (true, false),
+                    Ok(RelayTermination::PolicyDenied) => (false, true),
+                    Ok(
+                        RelayTermination::DrainTimeout
+                        | RelayTermination::TransportError
+                        | RelayTermination::EgressError,
+                    )
+                    | Err(_) => (false, false),
+                },
             };
             if clean {
                 let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.close()).await;
             } else {
                 let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.reset()).await;
+            }
+            if policy_denied {
+                let _ = stream_revoked_tx.send(true);
             }
         });
     }
@@ -637,6 +886,7 @@ where
                             } else {
                                 leshiy_core::frame::MAX_FRAME_PAYLOAD
                             };
+                            let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
                             // Watch carrier drops in real time to drive Qeli Active -> Detached
                             // transitions through OrphanLimiter and arm generation-guarded reap.
                             let orphan_watcher = {
@@ -644,9 +894,14 @@ where
                                 let controller = controller.clone();
                                 let sid = token.session_id;
                                 let orphan_ttl = sessions.limits().orphan_ttl;
+                                let orphan_revoked_tx = revoked_tx.clone();
                                 tokio::spawn(async move {
                                     let mut rx = controller.state_receiver();
                                     let mut reap_handle: Option<tokio::task::JoinHandle<()>> = None;
+                                    if *rx.borrow_and_update() == ContinuityState::Closed {
+                                        let _ = orphan_revoked_tx.send(true);
+                                        return;
+                                    }
                                     loop {
                                         if rx.changed().await.is_err() {
                                             break;
@@ -678,6 +933,7 @@ where
                                                     ) => {
                                                         sessions.remove(&sid);
                                                         controller.close().await;
+                                                        let _ = orphan_revoked_tx.send(true);
                                                         break;
                                                     }
                                                     Err(_) => {}
@@ -688,7 +944,10 @@ where
                                                     h.abort();
                                                 }
                                             }
-                                            ContinuityState::Closed => break,
+                                            ContinuityState::Closed => {
+                                                let _ = orphan_revoked_tx.send(true);
+                                                break;
+                                            }
                                         }
                                     }
                                     if let Some(h) = reap_handle.take() {
@@ -704,8 +963,11 @@ where
                                 egress,
                                 download_chunk,
                                 metrics.clone(),
+                                revoked_tx.clone(),
+                                revoked_rx,
                             )
                             .await;
+                            let _ = revoked_tx.send(true);
                             orphan_watcher.abort();
                             serve_res
                         }
@@ -782,13 +1044,32 @@ where
                     }
                 }
             } else if bt == FrameType::Hello as u8 {
-                let reader = PrependFrameReader {
-                    first: Some(first_frame),
-                    inner: tr,
+                if !store.still_allowed(&short_id, now64) {
+                    return Err(crate::RealityError::Malformed("user policy denied".into()));
+                }
+                let direct_guard = DirectSessionGuard::try_register(sessions.clone(), short_id)
+                    .map_err(|e| {
+                        crate::RealityError::Malformed(format!("direct session rejected: {e}"))
+                    })?;
+                let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+                let _revoke_bridge = spawn_controller_revocation_bridge(
+                    direct_guard.controller.clone(),
+                    revoked_tx.clone(),
+                );
+                let reader = RevocableFrameRead {
+                    inner: PrependFrameReader {
+                        first: Some(first_frame),
+                        inner: tr,
+                    },
+                    revoked: revoked_rx.clone(),
+                };
+                let writer = RevocableFrameWrite {
+                    inner: tw,
+                    revoked: revoked_rx.clone(),
                 };
                 let mux = Mux::start_with_options(
                     reader,
-                    tw,
+                    writer,
                     server_hello(),
                     Role::Server,
                     sessions.limits().mux_options(),
@@ -796,7 +1077,7 @@ where
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
                 outcome.mark_success();
-                serve_mux_streams(
+                let res = serve_mux_streams(
                     mux,
                     short_id,
                     limits,
@@ -804,8 +1085,14 @@ where
                     egress,
                     leshiy_core::frame::MAX_FRAME_PAYLOAD,
                     metrics.clone(),
+                    revoked_tx.clone(),
+                    revoked_rx,
                 )
-                .await
+                .await;
+                let _ = revoked_tx.send(true);
+                drop(_revoke_bridge);
+                drop(direct_guard);
+                res
             } else {
                 Err(crate::RealityError::Malformed(format!(
                     "unexpected first tunnel frame type {bt}"
@@ -918,6 +1205,49 @@ where
     }
 }
 
+/// Check authorization BEFORE dialing egress, race the egress open future against instant
+/// revocation and periodic `UserStore::still_allowed` ticks, and re-check authorization
+/// immediately AFTER egress open returns (dropping the opened handle if revoked mid-connect).
+async fn open_egress_with_revocation<F, T>(
+    make_open: impl FnOnce() -> F,
+    short_id: &[u8; 8],
+    store: &dyn UserStore,
+    revoked_tx: &tokio::sync::watch::Sender<bool>,
+    revoked_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> std::result::Result<crate::Result<T>, ()>
+where
+    F: std::future::Future<Output = crate::Result<T>>,
+{
+    if *revoked_rx.borrow_and_update() || !store.still_allowed(short_id, now_secs()) {
+        let _ = revoked_tx.send(true);
+        return Err(());
+    }
+    let open_fut = make_open();
+    tokio::pin!(open_fut);
+    let mut revoke_tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
+    revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    revoke_tick.tick().await;
+    let opened = loop {
+        tokio::select! {
+            biased;
+            () = wait_for_revoked(revoked_rx) => return Err(()),
+            _ = revoke_tick.tick() => {
+                if !store.still_allowed(short_id, now_secs()) {
+                    let _ = revoked_tx.send(true);
+                    return Err(());
+                }
+            }
+            r = &mut open_fut => break r,
+        }
+    };
+    if *revoked_rx.borrow_and_update() || !store.still_allowed(short_id, now_secs()) {
+        let _ = revoked_tx.send(true);
+        drop(opened);
+        return Err(());
+    }
+    Ok(opened)
+}
+
 /// Open an egress connection to the stream's target and relay bytes both ways.
 /// Throttles via per-user TokenBuckets (None = unlimited, skips consume entirely).
 /// Reports usage every ~64 KB (atomic-only, ADR-0019 hot-path discipline).
@@ -929,7 +1259,8 @@ async fn relay_stream(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
 ) -> crate::Result<()> {
-    relay_stream_chunked(
+    let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    relay_stream_chunked_with_revocation(
         stream,
         short_id,
         limits,
@@ -937,34 +1268,16 @@ async fn relay_stream(
         egress,
         leshiy_core::frame::MAX_FRAME_PAYLOAD,
         &NOOP_METRICS,
+        SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+        SERVER_HALF_CLOSE_TOTAL_LIMIT,
+        &revoked_tx,
+        revoked_rx,
     )
     .await
     .map(|_| ())
 }
 
-async fn relay_stream_chunked(
-    stream: &mut leshiy_core::mux::Stream,
-    short_id: [u8; 8],
-    limits: UserLimits,
-    store: Arc<dyn UserStore>,
-    egress: Arc<dyn Egress>,
-    max_download_chunk: usize,
-    metrics: &dyn MetricsSink,
-) -> crate::Result<RelayTermination> {
-    relay_stream_chunked_with_limits(
-        stream,
-        short_id,
-        limits,
-        store,
-        egress,
-        max_download_chunk,
-        metrics,
-        SERVER_HALF_CLOSE_IDLE_TIMEOUT,
-        SERVER_HALF_CLOSE_TOTAL_LIMIT,
-    )
-    .await
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn relay_stream_chunked_with_limits(
     stream: &mut leshiy_core::mux::Stream,
@@ -977,21 +1290,83 @@ async fn relay_stream_chunked_with_limits(
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
 ) -> crate::Result<RelayTermination> {
+    let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    relay_stream_chunked_with_revocation(
+        stream,
+        short_id,
+        limits,
+        store,
+        egress,
+        max_download_chunk,
+        metrics,
+        idle_limit,
+        total_limit,
+        &revoked_tx,
+        revoked_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_stream_chunked_with_revocation(
+    stream: &mut leshiy_core::mux::Stream,
+    short_id: [u8; 8],
+    limits: UserLimits,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    max_download_chunk: usize,
+    metrics: &dyn MetricsSink,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+    revoked_tx: &tokio::sync::watch::Sender<bool>,
+    mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<RelayTermination> {
     let download_chunk = max_download_chunk.clamp(1, leshiy_core::frame::MAX_FRAME_PAYLOAD);
-    let (mut ur, mut uw) = egress
-        .open(&stream.target)
-        .await
-        .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+    let (mut ur, mut uw) = match open_egress_with_revocation(
+        || egress.open(&stream.target),
+        &short_id,
+        &*store,
+        revoked_tx,
+        &mut revoked_rx,
+    )
+    .await
+    {
+        Ok(Ok(halves)) => halves,
+        Ok(Err(e)) => return Err(crate::RealityError::Malformed(e.to_string())),
+        Err(()) => return Ok(RelayTermination::PolicyDenied),
+    };
     let mut acc_up: u64 = 0;
     let mut acc_down: u64 = 0;
     const FLUSH: u64 = 64 * 1024; // report usage every ~64 KB (ADR-0019: atomic-only)
-    // M4: re-check authorization on a timer too, so revocation / expiry / data-cap
-    // bounds a *live* session within ~2s instead of waiting for the next 64 KB flush
-    // (which a trickle of small streams may never reach).
-    let mut revoke_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    // M4 / H2: watch both instant session revocation and periodic UserStore re-checks so
+    // revocation / expiry / data-cap cuts a live relay promptly without waiting for 64 KB.
+    let mut revoke_tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
+    revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revoke_tick.tick().await; // consume the immediate first tick
     let stream = &*stream;
     let half_close = stream.supports_half_close();
+    let store_rev = store.clone();
+    let revoked_tx_rev = revoked_tx.clone();
+    let mut relay_revoked_rx = revoked_rx.clone();
+    let revoked = async move {
+        if *relay_revoked_rx.borrow_and_update() || !store_rev.still_allowed(&short_id, now_secs())
+        {
+            let _ = revoked_tx_rev.send(true);
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_for_revoked(&mut relay_revoked_rx) => return,
+                _ = revoke_tick.tick() => {
+                    if !store_rev.still_allowed(&short_id, now_secs()) {
+                        let _ = revoked_tx_rev.send(true);
+                        return;
+                    }
+                }
+            }
+        }
+    };
 
     let outcome: crate::Result<RelayTermination> = if half_close {
         let (peer_done_tx, peer_done_rx) =
@@ -1129,14 +1504,6 @@ async fn relay_stream_chunked_with_limits(
                 }
             }
         };
-        let revoked = async {
-            loop {
-                revoke_tick.tick().await;
-                if !store.still_allowed(&short_id, now_secs()) {
-                    break;
-                }
-            }
-        };
         tokio::select! {
             biased;
             () = revoked => Ok(RelayTermination::PolicyDenied),
@@ -1204,14 +1571,6 @@ async fn relay_stream_chunked_with_limits(
                 }
             }
         };
-        let revoked = async {
-            loop {
-                revoke_tick.tick().await;
-                if !store.still_allowed(&short_id, now_secs()) {
-                    break;
-                }
-            }
-        };
         let term = tokio::select! {
             biased;
             () = revoked => RelayTermination::PolicyDenied,
@@ -1225,10 +1584,19 @@ async fn relay_stream_chunked_with_limits(
     outcome
 }
 
+/// Reason why a UDP/ICMP datagram relay watchdog fired (H2: distinguish idle expiry from policy
+/// revocation so revoked associations abort via `stream.reset()` rather than clean `close()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DatagramExpiry {
+    Idle,
+    PolicyDenied,
+}
+
 /// Relay UDP datagrams between a mux datagram stream and a UDP egress socket.
 /// Each `stream.recv()` is one datagram out; each `udp.recv()` is one datagram back.
 /// A per-iteration idle timer expires the association (UDP has no teardown signal);
 /// the client closing the flow (CLOSE frame) also ends it via a `stream.recv()` error.
+#[cfg(test)]
 async fn relay_datagram(
     stream: &mut leshiy_core::mux::Stream,
     short_id: [u8; 8],
@@ -1237,7 +1605,53 @@ async fn relay_datagram(
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
 ) -> crate::Result<()> {
-    let udp = egress.open_udp(&stream.target).await?;
+    let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    match relay_datagram_with_revocation(
+        stream,
+        short_id,
+        limits,
+        store,
+        egress,
+        metrics,
+        &revoked_tx,
+        revoked_rx,
+    )
+    .await?
+    {
+        RelayTermination::CleanEof => Ok(()),
+        RelayTermination::PolicyDenied => {
+            Err(crate::RealityError::Malformed("user policy denied".into()))
+        }
+        other => Err(crate::RealityError::Malformed(format!(
+            "udp relay terminated abnormally: {other:?}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_datagram_with_revocation(
+    stream: &mut leshiy_core::mux::Stream,
+    short_id: [u8; 8],
+    limits: UserLimits,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    metrics: &dyn MetricsSink,
+    revoked_tx: &tokio::sync::watch::Sender<bool>,
+    mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<RelayTermination> {
+    let udp = match open_egress_with_revocation(
+        || egress.open_udp(&stream.target),
+        &short_id,
+        &*store,
+        revoked_tx,
+        &mut revoked_rx,
+    )
+    .await
+    {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => return Err(e),
+        Err(()) => return Ok(RelayTermination::PolicyDenied),
+    };
     let stream = &*stream;
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let upload = async {
@@ -1249,9 +1663,13 @@ async fn relay_datagram(
             if let Ok(n) = udp.send(&b).await {
                 store.add_usage(&short_id, n as u64, 0);
                 metrics.on_bytes_transferred(n as u64, 0);
+                if !store.still_allowed(&short_id, now_secs()) {
+                    let _ = revoked_tx.send(true);
+                    return Ok(RelayTermination::PolicyDenied);
+                }
             }
         }
-        Ok(())
+        Ok(RelayTermination::CleanEof)
     };
     let download = async {
         let mut buf = vec![0; 65535];
@@ -1266,20 +1684,37 @@ async fn relay_datagram(
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
             store.add_usage(&short_id, 0, n as u64);
             metrics.on_bytes_transferred(0, n as u64);
+            if !store.still_allowed(&short_id, now_secs()) {
+                let _ = revoked_tx.send(true);
+                return Ok(RelayTermination::PolicyDenied);
+            }
         }
-        Ok(())
+        Ok(RelayTermination::CleanEof)
     };
     // Cancellation ends this association; never retry a partially sent mux payload.
     tokio::select! {
+        biased;
+        expiry = datagram_expired_with_revocation(
+            &activity,
+            std::time::Duration::from_secs(60),
+            &*store,
+            &short_id,
+            &mut revoked_rx,
+        ) => match expiry {
+            DatagramExpiry::Idle => Ok(RelayTermination::CleanEof),
+            DatagramExpiry::PolicyDenied => {
+                let _ = revoked_tx.send(true);
+                Ok(RelayTermination::PolicyDenied)
+            }
+        },
         r = upload => r,
         r = download => r,
-        () = datagram_expired(&activity, std::time::Duration::from_secs(60), &*store, &short_id) => Ok(()),
     }
 }
 
 /// Relay ICMP **echo** between a mux `icmp:` association and an unprivileged ping socket
-/// (ADR-0030). Mirrors [`relay_datagram`] — same idle expiry, same re-auth tick, same token
-/// buckets — with two ICMP-specific jobs.
+/// (ADR-0030). Mirrors [`relay_datagram_with_revocation`] — same idle expiry, same re-auth tick,
+/// same token buckets — with two ICMP-specific jobs.
 ///
 /// First, only echo *requests* go out. Anything else the client managed to put on the wire is
 /// dropped here rather than trusted, so this relay can never be used to emit a Redirect or a
@@ -1290,20 +1725,35 @@ async fn relay_datagram(
 /// `ping` would discard it as unrelated. Restore the id we last forwarded, then re-checksum: v4
 /// here, v6 by the client, which is the only side that knows the addresses its pseudo-header
 /// covers.
-async fn relay_icmp(
+#[allow(clippy::too_many_arguments)]
+async fn relay_icmp_with_revocation(
     stream: &mut leshiy_core::mux::Stream,
     short_id: [u8; 8],
     limits: UserLimits,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
-) -> crate::Result<()> {
+    revoked_tx: &tokio::sync::watch::Sender<bool>,
+    mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<RelayTermination> {
     let v6 = stream
         .target
         .parse::<std::net::IpAddr>()
         .map(|ip| ip.is_ipv6())
         .unwrap_or(false);
-    let icmp = egress.open_icmp(&stream.target).await?;
+    let icmp = match open_egress_with_revocation(
+        || egress.open_icmp(&stream.target),
+        &short_id,
+        &*store,
+        revoked_tx,
+        &mut revoked_rx,
+    )
+    .await
+    {
+        Ok(Ok(sock)) => sock,
+        Ok(Err(e)) => return Err(e),
+        Err(()) => return Ok(RelayTermination::PolicyDenied),
+    };
     let stream = &*stream;
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let last_id = std::sync::Mutex::new(None);
@@ -1320,9 +1770,13 @@ async fn relay_icmp(
             if let Ok(n) = icmp.send(&b).await {
                 store.add_usage(&short_id, n as u64, 0);
                 metrics.on_bytes_transferred(n as u64, 0);
+                if !store.still_allowed(&short_id, now_secs()) {
+                    let _ = revoked_tx.send(true);
+                    return Ok(RelayTermination::PolicyDenied);
+                }
             }
         }
-        Ok(())
+        Ok(RelayTermination::CleanEof)
     };
     let download = async {
         let mut buf = vec![0; 65535];
@@ -1344,30 +1798,72 @@ async fn relay_icmp(
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
             store.add_usage(&short_id, 0, n as u64);
             metrics.on_bytes_transferred(0, n as u64);
+            if !store.still_allowed(&short_id, now_secs()) {
+                let _ = revoked_tx.send(true);
+                return Ok(RelayTermination::PolicyDenied);
+            }
         }
-        Ok(())
+        Ok(RelayTermination::CleanEof)
     };
     tokio::select! {
+        biased;
+        expiry = datagram_expired_with_revocation(
+            &activity,
+            std::time::Duration::from_secs(30),
+            &*store,
+            &short_id,
+            &mut revoked_rx,
+        ) => match expiry {
+            DatagramExpiry::Idle => Ok(RelayTermination::CleanEof),
+            DatagramExpiry::PolicyDenied => {
+                let _ = revoked_tx.send(true);
+                Ok(RelayTermination::PolicyDenied)
+            }
+        },
         r = upload => r,
         r = download => r,
-        () = datagram_expired(&activity, std::time::Duration::from_secs(30), &*store, &short_id) => Ok(()),
     }
 }
 
+#[cfg(test)]
 async fn datagram_expired(
     activity: &std::sync::Mutex<tokio::time::Instant>,
     idle: std::time::Duration,
     store: &dyn UserStore,
     sid: &[u8; 8],
-) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+) -> DatagramExpiry {
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    datagram_expired_with_revocation(activity, idle, store, sid, &mut rx).await
+}
+
+async fn datagram_expired_with_revocation(
+    activity: &std::sync::Mutex<tokio::time::Instant>,
+    idle: std::time::Duration,
+    store: &dyn UserStore,
+    sid: &[u8; 8],
+    revoked_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> DatagramExpiry {
+    if *revoked_rx.borrow_and_update() || !store.still_allowed(sid, now_secs()) {
+        return DatagramExpiry::PolicyDenied;
+    }
+    let mut tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
     loop {
         let deadline = *activity.lock().unwrap() + idle;
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                if activity.lock().unwrap().elapsed() >= idle { return; }
+            biased;
+            () = wait_for_revoked(revoked_rx) => return DatagramExpiry::PolicyDenied,
+            _ = tick.tick() => {
+                if !store.still_allowed(sid, now_secs()) {
+                    return DatagramExpiry::PolicyDenied;
+                }
             }
-            _ = tick.tick() => if !store.still_allowed(sid, now_secs()) { return; },
+            _ = tokio::time::sleep_until(deadline) => {
+                if activity.lock().unwrap().elapsed() >= idle {
+                    return DatagramExpiry::Idle;
+                }
+            }
         }
     }
 }
@@ -2440,5 +2936,492 @@ mod tests {
 
         let term = relay.await.unwrap().unwrap();
         assert_eq!(term, RelayTermination::CleanEof);
+    }
+
+    async fn spawn_test_rustls_dest(sni: &str) -> (String, tokio::task::JoinHandle<()>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec![sni.to_string()]).unwrap();
+        let cert_der: CertificateDer<'static> = cert.into();
+        let key_der: PrivateKeyDer<'static> =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let server_cfg = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acc.accept(sock).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn direct_l2_revoke_blocks_new_stream_and_terminates_live_session_and_blocked_relay() {
+        use crate::client::{ClientDialOptions, connect_reality_with_options};
+        use crate::user::UserAdmin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BlockingRead;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for BlockingRead {
+            async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        struct BlockingWrite;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for BlockingWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                std::future::pending().await
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CountingBlockingEgress {
+            opens: Arc<AtomicUsize>,
+            opened_notify: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl Egress for CountingBlockingEgress {
+            async fn open(
+                &self,
+                _target: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                self.opened_notify.notify_waiters();
+                Ok((Box::new(BlockingRead), Box::new(BlockingWrite)))
+            }
+        }
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let server_secret = [0x44u8; 32];
+        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let user_a = [0xA1u8; 8];
+        let user_b = [0xB2u8; 8];
+
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(server_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_a, user_b]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([user_a, user_b]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opened_notify = Arc::new(tokio::sync::Notify::new());
+        let egress: Arc<dyn Egress> = Arc::new(CountingBlockingEgress {
+            opens: opens.clone(),
+            opened_notify: opened_notify.clone(),
+        });
+        let sessions = Arc::new(SessionRegistry::from_resource_profile(
+            leshiy_core::ResourceProfile::SmallVps,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr = listener.local_addr().unwrap().to_string();
+
+        let srv_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let store = store.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new().with_sessions(sessions),
+                )
+                .await;
+            }
+        });
+
+        // --- Subcase A: UserStore disable on a live direct L2 session ---
+        let conn_a = connect_reality_with_options(
+            &saddr,
+            ClientAuthConfig {
+                server_public,
+                short_id: user_a,
+                sni: sni.into(),
+            },
+            ClientDialOptions::default(),
+        )
+        .await
+        .expect("direct L2 connect for user A");
+
+        let s1 = conn_a.open("blocked-target:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while opens.load(Ordering::SeqCst) < 1 {
+                opened_notify.notified().await;
+            }
+        })
+        .await
+        .expect("first stream must open egress");
+        // Push data so server relay enters blocked `uw.write_all()`.
+        s1.send(bytes::Bytes::from_static(b"in-flight-data"))
+            .await
+            .unwrap();
+
+        // Disable user A in UserStore WITHOUT dropping TCP!
+        assert!(store.set_enabled(&user_a, false));
+
+        // Immediately try opening a second stream on the live direct L2 session:
+        // server MUST NOT invoke `egress.open()` for it!
+        let _s2 = conn_a.open("forbidden-after-revoke:443").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "revoked user must NEVER open a new egress stream on an existing direct L2 session"
+        );
+
+        // Both the blocked active relay AND the live direct L2 MUX session must terminate promptly!
+        let s1_res = tokio::time::timeout(Duration::from_secs(2), s1.recv_chunk())
+            .await
+            .expect("blocked active stream must terminate within bounded time on revocation");
+        assert!(
+            s1_res.is_err(),
+            "revoked stream must abort with error, not clean EOF: {s1_res:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), conn_a.closed())
+            .await
+            .expect("direct L2 MUX session must terminate promptly without waiting for TCP drop");
+
+        // --- Subcase B: SessionRegistry::revoke_user on a live direct L2 session ---
+        let conn_b = connect_reality_with_options(
+            &saddr,
+            ClientAuthConfig {
+                server_public,
+                short_id: user_b,
+                sni: sni.into(),
+            },
+            ClientDialOptions::default(),
+        )
+        .await
+        .expect("direct L2 connect for user B");
+        let sb1 = conn_b.open("blocked-b:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while opens.load(Ordering::SeqCst) < 2 {
+                opened_notify.notified().await;
+            }
+        })
+        .await
+        .expect("user B stream must open egress");
+
+        let evicted = sessions.revoke_user(user_b);
+        assert!(
+            evicted >= 1,
+            "SessionRegistry::revoke_user must evict live direct L2 sessions (evicted={evicted})"
+        );
+        let sb1_res = tokio::time::timeout(Duration::from_secs(1), sb1.recv_chunk())
+            .await
+            .expect("SessionRegistry::revoke_user must abort active direct L2 relay immediately");
+        assert!(sb1_res.is_err());
+        tokio::time::timeout(Duration::from_secs(1), conn_b.closed())
+            .await
+            .expect("SessionRegistry::revoke_user must tear down direct L2 MUX immediately");
+
+        srv_task.abort();
+        dest_task.abort();
+    }
+
+    #[tokio::test]
+    async fn revocation_cancels_slow_egress_open_and_rechecks_after_open() {
+        use crate::user::UserAdmin;
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        // Case 1: slow `egress.open()` is cancelled promptly when user is revoked mid-connect.
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct HangingOpenEgress {
+            entered: Arc<tokio::sync::Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl Egress for HangingOpenEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                let _flag = DropFlag(self.cancelled.clone());
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        {
+            let sid = [0xC1u8; 8];
+            let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let egress: Arc<dyn Egress> = Arc::new(HangingOpenEgress {
+                entered: entered.clone(),
+                cancelled: cancelled.clone(),
+            });
+
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let _cli = a.open("slow-target:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+
+            let st = store.clone();
+            let relay = tokio::spawn(async move {
+                relay_stream_chunked_with_limits(
+                    &mut srv,
+                    sid,
+                    UserLimits {
+                        up: None,
+                        down: None,
+                    },
+                    st,
+                    egress,
+                    leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                    &NOOP_METRICS,
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(1), entered.notified())
+                .await
+                .expect("egress.open must be entered");
+            assert!(store.set_enabled(&sid, false));
+
+            let term = tokio::time::timeout(Duration::from_secs(2), relay)
+                .await
+                .expect("revocation must cancel in-flight egress.open() promptly")
+                .unwrap()
+                .unwrap();
+            assert_eq!(term, RelayTermination::PolicyDenied);
+            assert!(
+                cancelled.load(Ordering::Acquire),
+                "in-flight egress.open() future must be dropped on revocation"
+            );
+        }
+
+        // Case 2: user revoked right as `egress.open()` returns -> re-check prevents any relay I/O.
+        struct PanicIfUsedRead;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for PanicIfUsedRead {
+            async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("must not read from egress after post-open revocation check fails")
+            }
+        }
+        struct PanicIfUsedWrite;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for PanicIfUsedWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                panic!("must not write to egress after post-open revocation check fails")
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct RevokeDuringOpenEgress {
+            store: Arc<InMemoryUserStore>,
+            sid: [u8; 8],
+        }
+        #[async_trait::async_trait]
+        impl Egress for RevokeDuringOpenEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                // Simulate admin revoking the user just as connect completes.
+                self.store.set_enabled(&self.sid, false);
+                Ok((Box::new(PanicIfUsedRead), Box::new(PanicIfUsedWrite)))
+            }
+        }
+
+        {
+            let sid = [0xC2u8; 8];
+            let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+            let egress: Arc<dyn Egress> = Arc::new(RevokeDuringOpenEgress {
+                store: store.clone(),
+                sid,
+            });
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let _cli = a.open("race-target:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+
+            let term = relay_stream_chunked_with_limits(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: None,
+                    down: None,
+                },
+                store,
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            assert_eq!(term, RelayTermination::PolicyDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_relay_policy_revocation_returns_error_for_abortive_reset() {
+        use crate::user::UserAdmin;
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_DATAGRAM, CAP_FLOWCONTROL, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+        struct PendingUdp;
+        #[async_trait::async_trait]
+        impl crate::egress::UdpEgress for PendingUdp {
+            async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            async fn recv(&self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        struct PendingUdpEgress;
+        #[async_trait::async_trait]
+        impl Egress for PendingUdpEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                unreachable!()
+            }
+            async fn open_udp(&self, _: &str) -> crate::Result<Box<dyn crate::egress::UdpEgress>> {
+                Ok(Box::new(PendingUdp))
+            }
+        }
+
+        let sid = [0xD1u8; 8];
+        let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_DATAGRAM);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let _cli = a.open_datagram("1.1.1.1:53").await.unwrap();
+        let mut srv = b.accept().await.unwrap();
+
+        let st = store.clone();
+        let task = tokio::spawn(async move {
+            relay_datagram(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: None,
+                    down: None,
+                },
+                st,
+                Arc::new(PendingUdpEgress),
+                &NOOP_METRICS,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(store.set_enabled(&sid, false));
+
+        let res = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("UDP relay must terminate promptly on policy revocation")
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "UDP relay policy revocation must return Err (so serve_mux_streams calls stream.reset()), not Ok(())"
+        );
     }
 }
