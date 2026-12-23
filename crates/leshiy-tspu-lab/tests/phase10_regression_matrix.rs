@@ -32,7 +32,7 @@ use leshiy_quic::endpoint::{
 };
 use leshiy_quic::masquerade::Masquerade;
 use leshiy_quic::server::serve_quic_on_endpoint_with_telemetry;
-use leshiy_quic::stats::QuicServerTelemetry;
+use leshiy_quic::stats::{QuicServerTelemetry, QuicStatsSnapshot};
 use leshiy_reality::DirectEgress;
 use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
 use leshiy_reality::config::{ClientAuthConfig, RealityUri, ServerAuthConfig};
@@ -1109,10 +1109,66 @@ struct QuicTransferSpec {
     budget: Duration,
 }
 
+fn cli_lost_packets_from_snapshots(
+    before: &QuicStatsSnapshot,
+    after: &QuicStatsSnapshot,
+) -> Option<u64> {
+    after.delta_since(before).map(|d| d.lost_packets)
+}
+
+fn is_budget_or_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    (lower.contains("transfer budget") && lower.contains("exceeded"))
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+}
+
+#[test]
+fn phase10_low19_client_quic_delta_preserves_none_on_missing_delta() {
+    let before = QuicStatsSnapshot {
+        stable_id: 1,
+        lost_packets: 2,
+        ..QuicStatsSnapshot::default()
+    };
+    let same_conn = QuicStatsSnapshot {
+        stable_id: 1,
+        lost_packets: 7,
+        ..QuicStatsSnapshot::default()
+    };
+    let reconnected = QuicStatsSnapshot {
+        stable_id: 2,
+        lost_packets: 1,
+        ..QuicStatsSnapshot::default()
+    };
+    assert_eq!(
+        cli_lost_packets_from_snapshots(&before, &same_conn),
+        Some(5)
+    );
+    assert_eq!(
+        cli_lost_packets_from_snapshots(&before, &reconnected),
+        None,
+        "missing QUIC delta on mismatched stable_id must stay None, never coerced to 0"
+    );
+
+    assert!(is_budget_or_timeout_error("transfer budget 25ms exceeded"));
+    assert!(is_budget_or_timeout_error("quic connect timed out"));
+    assert!(is_budget_or_timeout_error(
+        "dl recv: connection timed out while reading"
+    ));
+    assert!(is_budget_or_timeout_error("idle timeout reached"));
+    assert!(!is_budget_or_timeout_error("udp proxy: address in use"));
+    assert!(!is_budget_or_timeout_error("server endpoint: invalid cert"));
+    assert!(!is_budget_or_timeout_error(
+        "upload verification trailer mismatch: []"
+    ));
+    assert!(!is_budget_or_timeout_error("open stream: broken pipe"));
+}
+
+#[derive(Debug)]
 struct QuicTransferOutcome {
     mbps: f64,
     proxy_dropped: u64,
-    cli_lost_packets: u64,
+    cli_lost_packets: Option<u64>,
     srv_lost_packets: Option<u64>,
 }
 
@@ -1284,9 +1340,7 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
 
     let dur = t0.elapsed();
     let cli_after = tunnel.conn().stats_snapshot();
-    let cli_lost_packets = cli_after
-        .delta_since(&cli_before)
-        .map_or(0, |d| d.lost_packets);
+    let cli_lost_packets = cli_lost_packets_from_snapshots(&cli_before, &cli_after);
     let proxy_dropped = proxy.dropped_packets.load(Ordering::Relaxed);
 
     // Wait briefly for server-side stream telemetry flush before tearing down the endpoint so
@@ -1984,8 +2038,13 @@ async fn phase10_mixed_version_compatibility_matrix() {
         .await
         .unwrap_or_else(|e| panic!("{label}: bidirectional QUIC transfer failed: {e}"));
         assert_eq!(out.proxy_dropped, 0);
+        assert_eq!(
+            out.cli_lost_packets,
+            Some(0),
+            "{label}: expected client QUIC loss delta Some(0)"
+        );
         println!(
-            "[Phase 10 mixed {label}] bidi={len}B agg={:.2} Mbps cli_lost={} srv_lost={:?}",
+            "[Phase 10 mixed {label}] bidi={len}B agg={:.2} Mbps cli_lost={:?} srv_lost={:?}",
             out.mbps, out.cli_lost_packets, out.srv_lost_packets
         );
     }
@@ -2021,12 +2080,16 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
 
         if loss_permille == 0 {
             assert_eq!(out.proxy_dropped, 0);
-            assert_eq!(out.cli_lost_packets, 0);
+            assert_eq!(out.cli_lost_packets, Some(0));
             assert_eq!(out.srv_lost_packets, Some(0));
         } else {
             assert!(
                 out.proxy_dropped > 0,
                 "loss_permille={loss_permille} must inject at least 1 real UDP drop"
+            );
+            assert!(
+                out.cli_lost_packets.is_some(),
+                "loss_permille={loss_permille} download must capture client QUIC loss delta (never None)"
             );
             assert!(
                 out.srv_lost_packets.is_some(),
@@ -2035,7 +2098,7 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
             if loss_permille >= 5 {
                 assert!(
                     out.srv_lost_packets.unwrap_or(0) > 0,
-                    "loss_permille={loss_permille} download must observe server-sent QUIC packet loss (proxy_dropped={}, cli_lost={}, srv_lost={:?})",
+                    "loss_permille={loss_permille} download must observe server-sent QUIC packet loss (proxy_dropped={}, cli_lost={:?}, srv_lost={:?})",
                     out.proxy_dropped,
                     out.cli_lost_packets,
                     out.srv_lost_packets
@@ -2043,7 +2106,7 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
             }
         }
         println!(
-            "[Phase 10 UDP loss={:.1}%] DL={loss_len}B {:.2} Mbps | proxy_dropped={} | cli_lost={} | srv_lost={:?} | corruption=0",
+            "[Phase 10 UDP loss={:.1}%] DL={loss_len}B {:.2} Mbps | proxy_dropped={} | cli_lost={:?} | srv_lost={:?} | corruption=0",
             f64::from(loss_permille) / 10.0,
             out.mbps,
             out.proxy_dropped,
@@ -2052,7 +2115,8 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
         );
     }
 
-    // Explicit error when transfer budget is exceeded under loss + high RTT (never silent corruption).
+    // Explicit budget/timeout error when transfer budget is exceeded under loss + high RTT
+    // (never silent corruption or arbitrary unrelated failure).
     let exhausted = run_quic_transfer(QuicTransferSpec {
         rtt: Duration::from_millis(120),
         loss_permille: 50,
@@ -2065,9 +2129,11 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
         budget: Duration::from_millis(25),
     })
     .await;
+    let err = exhausted
+        .expect_err("exceeded timeout budget must return explicit Err, never silent success");
     assert!(
-        exhausted.is_err(),
-        "exceeded timeout budget must return explicit Err, never silent success"
+        is_budget_or_timeout_error(&err),
+        "exceeded 25ms budget under 5% loss must report budget/timeout error, got unrelated error: {err}"
     );
     target_task.abort();
 
