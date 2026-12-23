@@ -12,7 +12,7 @@ use crate::version::{
     CAP_QOS_VIP, Hello, Negotiated, negotiate,
 };
 use bytes::Bytes;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 /// Maximum consecutive VIP frames sent before yielding one slot to a pending bulk frame
 /// (prevents bulk TCP starvation under heavy VIP/UDP/DNS load).
 const VIP_BURST_LIMIT: u8 = 8;
+
+/// Bounded side-queue capacity for urgent `CLOSE` frames (capacity-rejected `OPEN`s, evicted
+/// slow streams, and unclosed `Stream` drops) when the VIP command channel is transiently full.
+const PENDING_CLOSE_QUEUE_CAP: usize = 256;
 
 /// Upper bound on concurrently-open peer-initiated streams. Incoming `OPEN` frames beyond this
 /// cap are rejected individually with a bounded `CLOSE` without tearing down active streams.
@@ -1182,25 +1186,126 @@ impl Stream {
     }
 }
 
-/// Enqueue a `CLOSE` frame onto the bounded VIP control channel without allowing unbounded memory
-/// growth or indefinite reader head-of-line blocking under flood. Returns `false` iff the writer
-/// channel is closed.
-async fn send_bounded_vip_close(vip: &mpsc::Sender<Command>, stream_id: u32) -> bool {
+struct PendingCloseState {
+    queue: VecDeque<u32>,
+    queued_ids: HashSet<u32>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushCloseOutcome {
+    Queued,
+    Deduplicated,
+    OverflowDropped,
+    Closed,
+}
+
+/// Bounded, deduplicating pending-`CLOSE` queue shared between the reader task, `StreamDropGuard`,
+/// and the writer task so urgent `CLOSE` frames are never silently dropped when the VIP channel
+/// is transiently saturated, while remaining strictly bounded in memory under sustained flood.
+#[derive(Clone)]
+struct PendingCloses {
+    state: Arc<Mutex<PendingCloseState>>,
+    notify: Arc<Notify>,
+}
+
+impl PendingCloses {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PendingCloseState {
+                queue: VecDeque::new(),
+                queued_ids: HashSet::new(),
+                closed: false,
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push(&self, stream_id: u32) -> PushCloseOutcome {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return PushCloseOutcome::Closed;
+        }
+        if st.queued_ids.contains(&stream_id) {
+            return PushCloseOutcome::Deduplicated;
+        }
+        if st.queue.len() >= PENDING_CLOSE_QUEUE_CAP {
+            return PushCloseOutcome::OverflowDropped;
+        }
+        st.queued_ids.insert(stream_id);
+        st.queue.push_back(stream_id);
+        drop(st);
+        self.notify.notify_one();
+        PushCloseOutcome::Queued
+    }
+
+    fn pop(&self) -> Option<u32> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.queue.pop_front()?;
+        st.queued_ids.remove(&id);
+        Some(id)
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    fn close_and_clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.queue.clear();
+        st.queued_ids.clear();
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .len()
+    }
+}
+
+/// Enqueue a `CLOSE` frame onto the bounded VIP control channel, falling back to `pending_closes`
+/// when VIP is transiently full so reject/eviction/drop `CLOSE` notifications are delivered
+/// reliably without blocking the reader loop or allowing unbounded memory growth.
+///
+/// Returns `false` iff the writer task is closed.
+fn enqueue_bounded_close(
+    vip: &mpsc::Sender<Command>,
+    pending_closes: &PendingCloses,
+    stream_id: u32,
+    diag: &MuxDiagnostics,
+) -> bool {
     let cmd = Command::Write(Frame {
         stream_id,
         ftype: FrameType::Close as u8,
         payload: Bytes::new(),
     });
     match vip.try_send(cmd) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-        Err(mpsc::error::TrySendError::Full(cmd)) => {
-            // Yield once so a healthy writer on a single-threaded scheduler can drain queued
-            // control frames; if still full (e.g. a peer flooding OPENs without reading), drop
-            // this reject rather than stalling active streams or growing memory without bound.
-            tokio::task::yield_now().await;
-            !matches!(vip.try_send(cmd), Err(mpsc::error::TrySendError::Closed(_)))
+        Ok(()) => {
+            diag.note_close_queued(stream_id, 0);
+            true
         }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(_)) => match pending_closes.push(stream_id) {
+            PushCloseOutcome::Queued => {
+                diag.note_close_queued(stream_id, 0);
+                true
+            }
+            PushCloseOutcome::Deduplicated => true,
+            PushCloseOutcome::OverflowDropped => {
+                diag.note_reject_close_overflow_dropped(stream_id);
+                true
+            }
+            PushCloseOutcome::Closed => false,
+        },
     }
 }
 
@@ -1339,55 +1444,113 @@ fn close_all_streams(streams: &Streams) {
     }
 }
 
-/// Pick the next command for the writer task with strict VIP priority and anti-starvation.
+/// Pick the next command for the writer task with strict pending-`CLOSE` + VIP priority and
+/// anti-starvation.
 ///
-/// When two-tier QoS is active (`bulk_rx.is_some()`), `vip_rx` is always polled first via
-/// `tokio::select! { biased; ... }`, except after [`VIP_BURST_LIMIT`] consecutive VIP frames
-/// when a pending bulk frame is given one turn so bulk TCP streams can never starve.
+/// Pending `CLOSE` notifications (from transiently saturated VIP fallback) drain ahead of bulk
+/// frames alongside VIP. When two-tier QoS is active (`bulk_rx.is_some()`), `pending_closes` and
+/// `vip_rx` are polled first via `tokio::select! { biased; ... }`, except after
+/// [`VIP_BURST_LIMIT`] consecutive high-priority frames when a pending bulk frame is given one
+/// turn so bulk TCP streams can never starve.
 async fn recv_next_command(
-    vip_rx: &mut mpsc::Receiver<Command>,
+    pending_closes: &PendingCloses,
+    vip_rx: &mut Option<mpsc::Receiver<Command>>,
     bulk_rx: &mut Option<mpsc::Receiver<Command>>,
     vip_streak: &mut u8,
 ) -> Option<Command> {
     loop {
-        if let Some(brx) = bulk_rx.as_mut() {
-            if *vip_streak >= VIP_BURST_LIMIT {
-                *vip_streak = 0;
-                match brx.try_recv() {
-                    Ok(cmd) => return Some(cmd),
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        *bulk_rx = None;
-                        continue;
+        if let Some(brx) = bulk_rx.as_mut()
+            && *vip_streak >= VIP_BURST_LIMIT
+        {
+            *vip_streak = 0;
+            match brx.try_recv() {
+                Ok(cmd) => return Some(cmd),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    *bulk_rx = None;
+                    continue;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+        let pc_notified = pending_closes.notify.notified();
+        tokio::pin!(pc_notified);
+        pc_notified.as_mut().enable();
+        if let Some(stream_id) = pending_closes.pop() {
+            *vip_streak = vip_streak.saturating_add(1);
+            return Some(Command::Write(Frame {
+                stream_id,
+                ftype: FrameType::Close as u8,
+                payload: Bytes::new(),
+            }));
+        }
+        match (vip_rx.as_mut(), bulk_rx.as_mut()) {
+            (Some(vrx), Some(brx)) => {
+                tokio::select! {
+                    biased;
+                    () = &mut pc_notified => continue,
+                    opt = vrx.recv() => {
+                        match opt {
+                            Some(cmd) => {
+                                *vip_streak = vip_streak.saturating_add(1);
+                                return Some(cmd);
+                            }
+                            None => {
+                                *vip_rx = None;
+                                continue;
+                            }
+                        }
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => {}
+                    opt = brx.recv() => {
+                        match opt {
+                            Some(cmd) => {
+                                *vip_streak = 0;
+                                return Some(cmd);
+                            }
+                            None => {
+                                *bulk_rx = None;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
-            tokio::select! {
-                biased;
-                opt = vip_rx.recv() => {
-                    match opt {
-                        Some(cmd) => {
-                            *vip_streak = vip_streak.saturating_add(1);
-                            return Some(cmd);
-                        }
-                        None => return brx.recv().await,
-                    }
-                }
-                opt = brx.recv() => {
-                    match opt {
-                        Some(cmd) => {
-                            *vip_streak = 0;
-                            return Some(cmd);
-                        }
-                        None => {
-                            *bulk_rx = None;
-                            continue;
+            (Some(vrx), None) => {
+                tokio::select! {
+                    biased;
+                    () = &mut pc_notified => continue,
+                    opt = vrx.recv() => {
+                        match opt {
+                            Some(cmd) => {
+                                *vip_streak = vip_streak.saturating_add(1);
+                                return Some(cmd);
+                            }
+                            None => {
+                                *vip_rx = None;
+                                continue;
+                            }
                         }
                     }
                 }
             }
-        } else {
-            return vip_rx.recv().await;
+            (None, Some(brx)) => {
+                tokio::select! {
+                    biased;
+                    () = &mut pc_notified => continue,
+                    opt = brx.recv() => {
+                        match opt {
+                            Some(cmd) => {
+                                *vip_streak = 0;
+                                return Some(cmd);
+                            }
+                            None => {
+                                *bulk_rx = None;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            (None, None) => return None,
         }
     }
 }
@@ -1416,6 +1579,8 @@ pub struct Mux {
     streams: Streams,
     /// Signals background tasks to shut down cleanly when this public [`Mux`] handle drops.
     _owner_drop: MuxOwnerDrop,
+    #[cfg(test)]
+    pending_closes: PendingCloses,
     #[cfg(test)]
     bg_tasks_alive: Arc<AtomicUsize>,
 }
@@ -1526,7 +1691,9 @@ impl Mux {
         let diag = Arc::new(MuxDiagnostics::new(options.enable_diag_events));
         let session_buffered = Arc::new(AtomicUsize::new(0));
         let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
-        let (vip_tx, mut vip_rx) = mpsc::channel::<Command>(256);
+        let pending_closes = PendingCloses::new();
+        let (vip_tx, vip_rx) = mpsc::channel::<Command>(256);
+        let mut vip_rx = Some(vip_rx);
         let (bulk_tx, mut bulk_rx) = if qos_vip_on {
             let (tx, rx) = mpsc::channel::<Command>(256);
             (tx, Some(rx))
@@ -1548,9 +1715,10 @@ impl Mux {
         let last_real_tx = Arc::new(AtomicU64::new(0));
         let last_real_rx = Arc::new(AtomicU64::new(0));
 
-        // --- writer task: drains VIP + bulk queues, registers streams, emits early padding ---
+        // --- writer task: drains pending_closes + VIP + bulk queues, registers streams, emits early padding ---
         {
             let w_streams = streams.clone();
+            let w_pending_closes = pending_closes.clone();
             let w_closed = closed_tx.clone();
             let w_last_real_tx = last_real_tx.clone();
             let w_diag = diag.clone();
@@ -1570,18 +1738,27 @@ impl Mux {
                     let mut draining = false;
                     loop {
                         let cmd = if draining {
-                            recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak).await
+                            recv_next_command(
+                                &w_pending_closes,
+                                &mut vip_rx,
+                                &mut bulk_rx,
+                                &mut vip_streak,
+                            )
+                            .await
                         } else {
                             let selected = tokio::select! {
                                 biased;
-                                cmd = recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak) => Some(cmd),
+                                cmd = recv_next_command(&w_pending_closes, &mut vip_rx, &mut bulk_rx, &mut vip_streak) => Some(cmd),
                                 () = wait_watch_true(&mut writer_owner_dropped) => None,
                             };
                             match selected {
                                 Some(cmd) => cmd,
                                 None => {
                                     draining = true;
-                                    vip_rx.close();
+                                    w_pending_closes.close();
+                                    if let Some(vrx) = vip_rx.as_mut() {
+                                        vrx.close();
+                                    }
                                     if let Some(brx) = bulk_rx.as_mut() {
                                         brx.close();
                                     }
@@ -1706,11 +1883,15 @@ impl Mux {
                 };
                 // Queued opens have not entered the registry yet, but already expose a
                 // send window to their caller. Close those windows too across both queues.
-                vip_rx.close();
-                while let Some(command) = vip_rx.recv().await {
-                    if let Command::Open(_, _, sink) = command {
-                        sink.close();
+                w_pending_closes.close_and_clear();
+                if let Some(mut vrx) = vip_rx.take() {
+                    vrx.close();
+                    while let Some(command) = vrx.recv().await {
+                        if let Command::Open(_, _, sink) = command {
+                            sink.close();
+                        }
                     }
+                    drop(vrx);
                 }
                 if let Some(mut brx) = bulk_rx.take() {
                     brx.close();
@@ -1722,7 +1903,6 @@ impl Mux {
                     drop(brx);
                 }
                 // Release queue waiters as well as send-credit waiters.
-                drop(vip_rx);
                 drop(writer);
                 close_all_streams(&w_streams);
                 if !owner_dropped_exit {
@@ -1759,6 +1939,7 @@ impl Mux {
         // --- reader task: dispatches inbound frames to per-stream senders ---
         {
             let r_streams = streams.clone();
+            let r_pending_closes = pending_closes.clone();
             let r_rtt = rtt.clone();
             let r_cmd_tx = cmd_tx.clone();
             let r_closed = closed_tx.clone();
@@ -1835,7 +2016,12 @@ impl Mux {
                                 Err(()) => break,
                                 Ok(true) => {
                                     r_diag.note_open_rejected_capacity(f.stream_id);
-                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                    if !enqueue_bounded_close(
+                                        &r_cmd_tx.vip,
+                                        &r_pending_closes,
+                                        f.stream_id,
+                                        &r_diag,
+                                    ) {
                                         break;
                                     }
                                     continue;
@@ -1873,7 +2059,12 @@ impl Mux {
                                 Ok(false) => {
                                     drop(stream);
                                     r_diag.note_open_rejected_capacity(f.stream_id);
-                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                    if !enqueue_bounded_close(
+                                        &r_cmd_tx.vip,
+                                        &r_pending_closes,
+                                        f.stream_id,
+                                        &r_diag,
+                                    ) {
                                         break;
                                     }
                                     continue;
@@ -1943,7 +2134,12 @@ impl Mux {
                                             sess_buffered,
                                         );
                                         r_diag.note_stream_removed(vid);
-                                        if !send_bounded_vip_close(&r_cmd_tx.vip, vid).await {
+                                        if !enqueue_bounded_close(
+                                            &r_cmd_tx.vip,
+                                            &r_pending_closes,
+                                            vid,
+                                            &r_diag,
+                                        ) {
                                             writer_dead = true;
                                             break;
                                         }
@@ -1984,7 +2180,12 @@ impl Mux {
                                         sink.close_abort();
                                         r_diag.note_stream_removed(f.stream_id);
                                     }
-                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                    if !enqueue_bounded_close(
+                                        &r_cmd_tx.vip,
+                                        &r_pending_closes,
+                                        f.stream_id,
+                                        &r_diag,
+                                    ) {
                                         break;
                                     }
                                 } else if push_outcome == PushOutcome::Closed {
@@ -2217,6 +2418,8 @@ impl Mux {
             streams,
             _owner_drop: MuxOwnerDrop(owner_dropped_tx),
             #[cfg(test)]
+            pending_closes,
+            #[cfg(test)]
             bg_tasks_alive,
         })
     }
@@ -2237,6 +2440,11 @@ impl Mux {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&id)
+    }
+
+    #[cfg(test)]
+    fn pending_close_len(&self) -> usize {
+        self.pending_closes.len()
     }
 
     /// Effective per-stream flow-control configuration used by this mux.
@@ -5734,5 +5942,321 @@ mod tests {
         .expect("dropping Mux must promptly shut down reader, writer, keepalive, and watchdog");
         assert_eq!(bg_tasks.load(Ordering::Acquire), 0);
         drop(in_tx);
+    }
+
+    #[tokio::test]
+    async fn saturated_vip_still_delivers_capacity_reject_close_reliably_preserving_siblings() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | crate::version::CAP_DATAGRAM;
+        let h = Hello::new(1, 1, caps);
+        let (in_tx, in_rx) = mpsc::channel::<Frame>(512);
+        in_tx.send(hello_frame(h)).await.unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut mux = Mux::start_with_options(
+            ChannelReader { rx: in_rx },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Server,
+            MuxOptions::default().with_max_concurrent_peer_streams(2),
+        )
+        .await
+        .unwrap();
+        let closed = mux.closed_receiver();
+
+        // Open 2 streams up to max_concurrent_peer_streams=2: one VIP UDP stream to saturate the
+        // 256-slot VIP channel, and one regular TCP sibling stream that must remain healthy.
+        in_tx
+            .send(Frame {
+                stream_id: 1,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"udp:198.51.100.1:53"),
+            })
+            .await
+            .unwrap();
+        in_tx
+            .send(Frame {
+                stream_id: 3,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"sibling.test:443"),
+            })
+            .await
+            .unwrap();
+
+        let s_vip_filler = mux.accept().await.unwrap();
+        let s_sibling = mux.accept().await.unwrap();
+        assert_eq!(mux.active_stream_count(), 2);
+
+        // Pause the writer on the first filler datagram, then fill all 256 slots of VIP.
+        arm_pause.store(true, Ordering::Release);
+        s_vip_filler.send(Bytes::from_static(b"p")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), paused.notified())
+            .await
+            .expect("writer must pause on first VIP datagram");
+        for _ in 0..256 {
+            s_vip_filler.send(Bytes::from_static(b"f")).await.unwrap();
+        }
+
+        // Send 3 incoming OPEN frames over max_streams while VIP is 100% saturated.
+        let rejected_ids = [5u32, 7, 9];
+        for id in rejected_ids {
+            in_tx
+                .send(Frame {
+                    stream_id: id,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from(format!("excess-{id}.test:443")),
+                })
+                .await
+                .unwrap();
+        }
+        // Also send a DATA frame for the sibling stream to prove the reader loop never stalls.
+        in_tx
+            .send(Frame {
+                stream_id: 3,
+                ftype: FrameType::Data as u8,
+                payload: Bytes::from_static(b"sibling-alive"),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while mux.diagnostics().snapshot().open_rejected_capacity < 3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("reader must process all 3 excess OPENs without blocking");
+
+        let got = tokio::time::timeout(Duration::from_secs(1), s_sibling.recv_chunk())
+            .await
+            .expect("sibling stream must remain readable while VIP is full")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), b"sibling-alive");
+
+        // Unpause the writer so the 257 filler datagrams and pending reject CLOSEs drain.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent.lock().unwrap().len() >= 258 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("VIP queue must drain after releasing writer");
+
+        // Wait briefly and assert ALL 3 rejected OPENs reliably transmitted their CLOSE frames.
+        let got_all_closes = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                let closes: Vec<u32> = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| base_type(f.ftype) == FrameType::Close as u8)
+                    .map(|f| f.stream_id)
+                    .collect();
+                if rejected_ids.iter().all(|id| closes.contains(id)) {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            got_all_closes,
+            "all rejected OPEN streams {rejected_ids:?} must reliably deliver CLOSE even when VIP was transiently full"
+        );
+        assert_eq!(
+            mux.diagnostics().snapshot().reject_close_overflow_dropped,
+            0
+        );
+        assert!(!*closed.borrow(), "session must remain open");
+        assert!(mux.contains_stream(3), "sibling stream must remain intact");
+
+        // Verify sibling stream can still write outbound data cleanly.
+        s_sibling
+            .send(Bytes::from_static(b"sibling-reply"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.stream_id == 3 && f.payload.as_ref() == b"sibling-reply")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("sibling stream outbound write must succeed");
+    }
+
+    #[tokio::test]
+    async fn pending_close_overflow_flood_stays_bounded_deduplicates_and_counts_drops() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        // Direct unit check for deduplication + hard cap on PendingCloses.
+        {
+            let pc = PendingCloses::new();
+            assert_eq!(pc.push(42), PushCloseOutcome::Queued);
+            assert_eq!(pc.push(42), PushCloseOutcome::Deduplicated);
+            assert_eq!(pc.len(), 1);
+            assert_eq!(pc.pop(), Some(42));
+            assert_eq!(pc.len(), 0);
+        }
+
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | crate::version::CAP_DATAGRAM;
+        let h = Hello::new(1, 1, caps);
+        let excess_total = PENDING_CLOSE_QUEUE_CAP + 40;
+        let (in_tx, in_rx) = mpsc::channel::<Frame>(excess_total + 32);
+        in_tx.send(hello_frame(h)).await.unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut mux = Mux::start_with_options(
+            ChannelReader { rx: in_rx },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Server,
+            MuxOptions::default().with_max_concurrent_peer_streams(1),
+        )
+        .await
+        .unwrap();
+        let closed = mux.closed_receiver();
+
+        in_tx
+            .send(Frame {
+                stream_id: 1,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"udp:198.51.100.1:53"),
+            })
+            .await
+            .unwrap();
+        let s_vip_filler = mux.accept().await.unwrap();
+
+        // Pause writer and saturate all 256 VIP slots.
+        arm_pause.store(true, Ordering::Release);
+        s_vip_filler.send(Bytes::from_static(b"p")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), paused.notified())
+            .await
+            .expect("writer must pause on first VIP datagram");
+        for _ in 0..256 {
+            s_vip_filler.send(Bytes::from_static(b"f")).await.unwrap();
+        }
+
+        // Flood PENDING_CLOSE_QUEUE_CAP + 40 distinct excess OPENs plus 10 duplicate retries
+        // of already-queued rejected stream IDs.
+        for i in 0..excess_total {
+            let sid = 3 + (i as u32) * 2;
+            in_tx
+                .send(Frame {
+                    stream_id: sid,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"flood.test:443"),
+                })
+                .await
+                .unwrap();
+        }
+        // Re-send OPEN for the first 10 rejected stream IDs: deduplication must keep them from
+        // consuming extra slots or inflating overflow drops.
+        for i in 0..10u32 {
+            let sid = 3 + i * 2;
+            in_tx
+                .send(Frame {
+                    stream_id: sid,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"flood-dup.test:443"),
+                })
+                .await
+                .unwrap();
+        }
+
+        let expected_rejects = (excess_total + 10) as u64;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while mux.diagnostics().snapshot().open_rejected_capacity < expected_rejects {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("reader must process entire OPEN flood without stalling");
+
+        // While writer is still paused, queue length MUST be strictly bounded at 256 and
+        // exactly 40 overflow drops recorded (the 10 duplicates were deduplicated).
+        assert_eq!(mux.pending_close_len(), PENDING_CLOSE_QUEUE_CAP);
+        assert_eq!(
+            mux.diagnostics().snapshot().reject_close_overflow_dropped,
+            40
+        );
+        assert!(!*closed.borrow());
+
+        // Release writer and verify all 256 queued reject CLOSEs plus 257 filler frames drain.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let close_count = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| base_type(f.ftype) == FrameType::Close as u8)
+                    .count();
+                if close_count >= PENDING_CLOSE_QUEUE_CAP && mux.pending_close_len() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("all 256 bounded pending_closes must drain once writer resumes");
+
+        let close_ids: Vec<u32> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| base_type(f.ftype) == FrameType::Close as u8)
+            .map(|f| f.stream_id)
+            .collect();
+        assert_eq!(close_ids.len(), PENDING_CLOSE_QUEUE_CAP);
+        assert_eq!(mux.pending_close_len(), 0);
+        assert!(!*closed.borrow());
+        drop(s_vip_filler);
     }
 }
