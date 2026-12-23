@@ -10,6 +10,7 @@ pub mod hopping;
 pub mod masquerade;
 mod quicv2;
 pub mod server;
+pub mod stats;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QuicError {

@@ -1,0 +1,353 @@
+#![forbid(unsafe_code)]
+//! Lightweight QUIC connection statistics snapshots, interval deltas, tunnel wait instrumentation,
+//! and OS UDP socket buffer readback (`AEGIS-FIX-PLAN-RU.md` §7.2 & §8).
+
+use std::net::UdpSocket;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Point-in-time snapshot of [`quinn::Connection::stats()`] plus `stable_id` so deltas across
+/// reconnections are rejected rather than producing bogus wrap-around numbers (§7.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicStatsSnapshot {
+    pub stable_id: usize,
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub cwnd: u64,
+    pub congestion_events: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub current_mtu: u16,
+    pub tx_stream_data_blocked: u64,
+    pub rx_stream_data_blocked: u64,
+    pub tx_data_blocked: u64,
+    pub rx_data_blocked: u64,
+    pub tx_max_stream_data: u64,
+    pub rx_max_stream_data: u64,
+    pub tx_max_data: u64,
+    pub rx_max_data: u64,
+    pub udp_tx_datagrams: u64,
+    pub udp_tx_bytes: u64,
+    pub udp_tx_ios: u64,
+    pub udp_rx_datagrams: u64,
+    pub udp_rx_bytes: u64,
+    pub udp_rx_ios: u64,
+}
+
+/// Counter delta between two [`QuicStatsSnapshot`]s taken on the **same** QUIC connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicStatsDelta {
+    pub stable_id: usize,
+    /// Path RTT at the end of the measurement interval (microseconds).
+    pub end_rtt_us: u64,
+    /// Minimum observed path RTT at the end of the interval (microseconds).
+    pub end_min_rtt_us: u64,
+    /// Congestion window at the end of the interval (bytes).
+    pub end_cwnd: u64,
+    /// External QUIC path MTU at the end of the interval (bytes, distinct from TUN MTU).
+    pub end_current_mtu: u16,
+    pub congestion_events: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub tx_stream_data_blocked: u64,
+    pub rx_stream_data_blocked: u64,
+    pub tx_data_blocked: u64,
+    pub rx_data_blocked: u64,
+    pub tx_max_stream_data: u64,
+    pub rx_max_stream_data: u64,
+    pub tx_max_data: u64,
+    pub rx_max_data: u64,
+    pub udp_tx_datagrams: u64,
+    pub udp_tx_bytes: u64,
+    pub udp_tx_ios: u64,
+    pub udp_rx_datagrams: u64,
+    pub udp_rx_bytes: u64,
+    pub udp_rx_ios: u64,
+}
+
+impl QuicStatsSnapshot {
+    /// Capture every §7.2 path, flow-control frame, and UDP counter from a live Quinn connection.
+    pub fn from_connection(conn: &quinn::Connection) -> Self {
+        let s = conn.stats();
+        Self {
+            stable_id: conn.stable_id(),
+            rtt_us: s.path.rtt.as_micros().min(u64::MAX as u128) as u64,
+            min_rtt_us: s.path.min_rtt.as_micros().min(u64::MAX as u128) as u64,
+            cwnd: s.path.cwnd,
+            congestion_events: s.path.congestion_events,
+            sent_packets: s.path.sent_packets,
+            lost_packets: s.path.lost_packets,
+            lost_bytes: s.path.lost_bytes,
+            current_mtu: s.path.current_mtu,
+            tx_stream_data_blocked: s.frame_tx.stream_data_blocked,
+            rx_stream_data_blocked: s.frame_rx.stream_data_blocked,
+            tx_data_blocked: s.frame_tx.data_blocked,
+            rx_data_blocked: s.frame_rx.data_blocked,
+            tx_max_stream_data: s.frame_tx.max_stream_data,
+            rx_max_stream_data: s.frame_rx.max_stream_data,
+            tx_max_data: s.frame_tx.max_data,
+            rx_max_data: s.frame_rx.max_data,
+            udp_tx_datagrams: s.udp_tx.datagrams,
+            udp_tx_bytes: s.udp_tx.bytes,
+            udp_tx_ios: s.udp_tx.ios,
+            udp_rx_datagrams: s.udp_rx.datagrams,
+            udp_rx_bytes: s.udp_rx.bytes,
+            udp_rx_ios: s.udp_rx.ios,
+        }
+    }
+
+    /// Compute monotonic counter deltas since `earlier`. Returns `None` if `stable_id` changed
+    /// (reconnected), enforcing §7.2's rule to start a new interval on connection change.
+    pub fn delta_since(&self, earlier: &Self) -> Option<QuicStatsDelta> {
+        if self.stable_id != earlier.stable_id {
+            return None;
+        }
+        Some(QuicStatsDelta {
+            stable_id: self.stable_id,
+            end_rtt_us: self.rtt_us,
+            end_min_rtt_us: self.min_rtt_us,
+            end_cwnd: self.cwnd,
+            end_current_mtu: self.current_mtu,
+            congestion_events: self
+                .congestion_events
+                .saturating_sub(earlier.congestion_events),
+            sent_packets: self.sent_packets.saturating_sub(earlier.sent_packets),
+            lost_packets: self.lost_packets.saturating_sub(earlier.lost_packets),
+            lost_bytes: self.lost_bytes.saturating_sub(earlier.lost_bytes),
+            tx_stream_data_blocked: self
+                .tx_stream_data_blocked
+                .saturating_sub(earlier.tx_stream_data_blocked),
+            rx_stream_data_blocked: self
+                .rx_stream_data_blocked
+                .saturating_sub(earlier.rx_stream_data_blocked),
+            tx_data_blocked: self.tx_data_blocked.saturating_sub(earlier.tx_data_blocked),
+            rx_data_blocked: self.rx_data_blocked.saturating_sub(earlier.rx_data_blocked),
+            tx_max_stream_data: self
+                .tx_max_stream_data
+                .saturating_sub(earlier.tx_max_stream_data),
+            rx_max_stream_data: self
+                .rx_max_stream_data
+                .saturating_sub(earlier.rx_max_stream_data),
+            tx_max_data: self.tx_max_data.saturating_sub(earlier.tx_max_data),
+            rx_max_data: self.rx_max_data.saturating_sub(earlier.rx_max_data),
+            udp_tx_datagrams: self
+                .udp_tx_datagrams
+                .saturating_sub(earlier.udp_tx_datagrams),
+            udp_tx_bytes: self.udp_tx_bytes.saturating_sub(earlier.udp_tx_bytes),
+            udp_tx_ios: self.udp_tx_ios.saturating_sub(earlier.udp_tx_ios),
+            udp_rx_datagrams: self
+                .udp_rx_datagrams
+                .saturating_sub(earlier.udp_rx_datagrams),
+            udp_rx_bytes: self.udp_rx_bytes.saturating_sub(earlier.udp_rx_bytes),
+            udp_rx_ios: self.udp_rx_ios.saturating_sub(earlier.udp_rx_ios),
+        })
+    }
+}
+
+/// Snapshot of H3 CONNECT tunnel wait durations and bytes transferred (§7.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicTunnelWaitSnapshot {
+    /// Time spent awaiting `h3` `send_data()` on server->client download path (microseconds).
+    pub send_data_wait_us: u64,
+    /// Time spent awaiting `h3` `recv_data()` on client->server upload path (microseconds).
+    pub recv_data_wait_us: u64,
+    /// Time spent awaiting outbound TCP egress `read()` (microseconds).
+    pub egress_read_wait_us: u64,
+    /// Time spent awaiting outbound TCP egress `write_all()` (microseconds).
+    pub egress_write_wait_us: u64,
+    /// Total download bytes relayed from egress to QUIC stream.
+    pub down_bytes: u64,
+    /// Total upload bytes relayed from QUIC stream to egress.
+    pub up_bytes: u64,
+    /// Completed CONNECT stream count.
+    pub completed_streams: u64,
+}
+
+/// Lock-free server-side QUIC tunnel wait + connection-delta telemetry collector.
+#[derive(Default)]
+pub struct QuicServerTelemetry {
+    send_data_wait_us: AtomicU64,
+    recv_data_wait_us: AtomicU64,
+    egress_read_wait_us: AtomicU64,
+    egress_write_wait_us: AtomicU64,
+    down_bytes: AtomicU64,
+    up_bytes: AtomicU64,
+    completed_streams: AtomicU64,
+    last_stream_delta: Mutex<Option<QuicStatsDelta>>,
+    last_conn_snapshot: Mutex<Option<QuicStatsSnapshot>>,
+}
+
+impl QuicServerTelemetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_send_data_wait(&self, us: u64) {
+        self.send_data_wait_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn record_recv_data_wait(&self, us: u64) {
+        self.recv_data_wait_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn record_egress_read_wait(&self, us: u64) {
+        self.egress_read_wait_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn record_egress_write_wait(&self, us: u64) {
+        self.egress_write_wait_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn record_stream_finished(
+        &self,
+        down_bytes: u64,
+        up_bytes: u64,
+        before: QuicStatsSnapshot,
+        after: QuicStatsSnapshot,
+    ) {
+        self.down_bytes.fetch_add(down_bytes, Ordering::Relaxed);
+        self.up_bytes.fetch_add(up_bytes, Ordering::Relaxed);
+        self.completed_streams.fetch_add(1, Ordering::Relaxed);
+        *self
+            .last_conn_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(after);
+        if let Some(delta) = after.delta_since(&before) {
+            *self
+                .last_stream_delta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(delta);
+        }
+    }
+
+    pub fn wait_snapshot(&self) -> QuicTunnelWaitSnapshot {
+        QuicTunnelWaitSnapshot {
+            send_data_wait_us: self.send_data_wait_us.load(Ordering::Relaxed),
+            recv_data_wait_us: self.recv_data_wait_us.load(Ordering::Relaxed),
+            egress_read_wait_us: self.egress_read_wait_us.load(Ordering::Relaxed),
+            egress_write_wait_us: self.egress_write_wait_us.load(Ordering::Relaxed),
+            down_bytes: self.down_bytes.load(Ordering::Relaxed),
+            up_bytes: self.up_bytes.load(Ordering::Relaxed),
+            completed_streams: self.completed_streams.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn last_stream_delta(&self) -> Option<QuicStatsDelta> {
+        *self
+            .last_stream_delta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn last_conn_snapshot(&self) -> Option<QuicStatsSnapshot> {
+        *self
+            .last_conn_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Effective OS `SO_RCVBUF` / `SO_SNDBUF` readback for a QUIC UDP socket before and after
+/// passing it to Quinn's async runtime (§8 step 4).
+///
+/// Note: on Linux, `getsockopt(SO_RCVBUF/SO_SNDBUF)` returns double the requested size to account
+/// for kernel `sk_buff` bookkeeping overhead (`socket(7)`), capped at `2 * rmem_max` / `2 * wmem_max`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UdpSocketBuffers {
+    pub is_ipv6: bool,
+    pub requested_recv: Option<usize>,
+    pub effective_recv_before_wrap: Option<usize>,
+    pub effective_recv_after_wrap: Option<usize>,
+    pub requested_send: Option<usize>,
+    pub effective_send_before_wrap: Option<usize>,
+    pub effective_send_after_wrap: Option<usize>,
+    pub recv_set_err: Option<String>,
+    pub send_set_err: Option<String>,
+}
+
+/// Apply optional `SO_RCVBUF` / `SO_SNDBUF` requests on a `socket2::Socket` and record any OS
+/// error without failing endpoint creation.
+pub fn configure_and_read_before_wrap(
+    sock: &socket2::Socket,
+    is_ipv6: bool,
+    req_recv: Option<usize>,
+    req_send: Option<usize>,
+) -> UdpSocketBuffers {
+    let recv_set_err =
+        req_recv.and_then(|sz| sock.set_recv_buffer_size(sz).err().map(|e| e.to_string()));
+    let send_set_err =
+        req_send.and_then(|sz| sock.set_send_buffer_size(sz).err().map(|e| e.to_string()));
+    UdpSocketBuffers {
+        is_ipv6,
+        requested_recv: req_recv,
+        effective_recv_before_wrap: sock.recv_buffer_size().ok(),
+        effective_recv_after_wrap: None,
+        requested_send: req_send,
+        effective_send_before_wrap: sock.send_buffer_size().ok(),
+        effective_send_after_wrap: None,
+        recv_set_err,
+        send_set_err,
+    }
+}
+
+/// Read effective `SO_RCVBUF` / `SO_SNDBUF` from a cloned descriptor AFTER `runtime.wrap_udp_socket`
+/// to confirm whether the runtime or OS altered socket buffer sizes (§8 step 4).
+pub fn read_after_wrap(probe: &UdpSocket, mut audit: UdpSocketBuffers) -> UdpSocketBuffers {
+    let sref = socket2::SockRef::from(probe);
+    audit.effective_recv_after_wrap = sref.recv_buffer_size().ok();
+    audit.effective_send_after_wrap = sref.send_buffer_size().ok();
+    audit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_rejects_connection_change_and_computes_saturating_diffs() {
+        let a = QuicStatsSnapshot {
+            stable_id: 7,
+            rtt_us: 210_000,
+            min_rtt_us: 205_000,
+            cwnd: 120_000,
+            congestion_events: 1,
+            sent_packets: 100,
+            lost_packets: 2,
+            lost_bytes: 2400,
+            current_mtu: 1200,
+            tx_stream_data_blocked: 1,
+            rx_stream_data_blocked: 0,
+            tx_data_blocked: 0,
+            rx_data_blocked: 0,
+            tx_max_stream_data: 3,
+            rx_max_stream_data: 4,
+            tx_max_data: 2,
+            rx_max_data: 2,
+            udp_tx_datagrams: 100,
+            udp_tx_bytes: 120_000,
+            udp_tx_ios: 90,
+            udp_rx_datagrams: 80,
+            udp_rx_bytes: 60_000,
+            udp_rx_ios: 80,
+        };
+        let mut b = a;
+        b.sent_packets = 250;
+        b.lost_packets = 3;
+        b.tx_stream_data_blocked = 9;
+        b.cwnd = 350_000;
+        let d = b.delta_since(&a).expect("same stable_id must yield delta");
+        assert_eq!(d.sent_packets, 150);
+        assert_eq!(d.lost_packets, 1);
+        assert_eq!(d.tx_stream_data_blocked, 8);
+        assert_eq!(d.end_cwnd, 350_000);
+
+        let mut c = b;
+        c.stable_id = 8;
+        assert!(
+            c.delta_since(&a).is_none(),
+            "different stable_id must return None to start a fresh interval"
+        );
+    }
+}

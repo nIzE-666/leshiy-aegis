@@ -39,6 +39,19 @@ pub async fn serve_quic_on_endpoint(
     masquerade: Masquerade,
     egress: Arc<dyn Egress>,
 ) -> Result<()> {
+    serve_quic_on_endpoint_with_telemetry(endpoint, store, masquerade, egress, None).await
+}
+
+/// Run the accept loop on an already-built [`quinn::Endpoint`], optionally recording per-stream
+/// `send_data`/`recv_data`/egress wait timings and before/after [`crate::stats::QuicStatsDelta`]
+/// into `telemetry` (§7.2).
+pub async fn serve_quic_on_endpoint_with_telemetry(
+    endpoint: quinn::Endpoint,
+    store: Arc<dyn UserStore>,
+    masquerade: Masquerade,
+    egress: Arc<dyn Egress>,
+    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
+) -> Result<()> {
     // Pre-auth admission control, mirroring the REALITY/TCP server: no client cert is required, so
     // without this an unauthenticated peer could open unbounded concurrent QUIC connections — each
     // spawning an h3 driver + demux task with per-stream flow-control buffers — before any auth
@@ -51,11 +64,16 @@ pub async fn serve_quic_on_endpoint(
             incoming.ignore();
             continue;
         };
-        let (store, masq, egress) = (store.clone(), masquerade.clone(), egress.clone());
+        let (store, masq, egress, telemetry) = (
+            store.clone(),
+            masquerade.clone(),
+            egress.clone(),
+            telemetry.clone(),
+        );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection handler returns
             if let Ok(conn) = incoming.await {
-                let _ = serve_h3_conn(conn, store, masq, egress).await;
+                let _ = serve_h3_conn(conn, store, masq, egress, telemetry).await;
             }
         });
     }
@@ -74,6 +92,7 @@ async fn serve_h3_conn(
     store: Arc<dyn UserStore>,
     masq: Masquerade,
     egress: Arc<dyn Egress>,
+    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
 ) -> Result<()> {
     // Keep a clone of the raw QUIC connection for connection-level datagram I/O (CONNECT-UDP);
     // the h3 driver owns the wrapped one. Enable extended CONNECT (so `:protocol=connect-udp` is
@@ -101,10 +120,18 @@ async fn serve_h3_conn(
             Ok(x) => x,
             Err(_) => continue,
         };
-        let (store, masq, egress) = (store.clone(), masq.clone(), egress.clone());
+        let (store, masq, egress, telemetry) = (
+            store.clone(),
+            masq.clone(),
+            egress.clone(),
+            telemetry.clone(),
+        );
         let (dgram_conn, registry) = (dgram_conn.clone(), registry.clone());
         tokio::spawn(async move {
-            let _ = handle_request(req, stream, store, masq, egress, dgram_conn, registry).await;
+            let _ = handle_request(
+                req, stream, store, masq, egress, dgram_conn, registry, telemetry,
+            )
+            .await;
         });
     }
     Ok(())
@@ -119,6 +146,7 @@ async fn handle_request(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
+    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
 ) -> Result<()> {
     if *req.method() == Method::CONNECT
         && let Some(sid) = auth_short_id(&req)
@@ -135,7 +163,10 @@ async fn handle_request(
             )
             .await;
         }
-        return tunnel(stream, &target, sid, limits, store, egress).await;
+        return tunnel(
+            stream, &target, sid, limits, store, egress, dgram_conn, telemetry,
+        )
+        .await;
     }
     serve_masquerade(req, stream, masq).await
 }
@@ -293,6 +324,7 @@ async fn serve_masquerade_reverse(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tunnel(
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     target: &str,
@@ -300,8 +332,13 @@ async fn tunnel(
     limits: UserLimits,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
+    dgram_conn: quinn::Connection,
+    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
 ) -> Result<()> {
     let mut stream = stream;
+    let before_stats = telemetry
+        .as_ref()
+        .map(|_| crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn));
 
     // Open egress connection. Netguard is enforced inside DirectEgress / the egress impl.
     // On failure send 502 so the legitimate client gets a clean proxy error.
@@ -327,23 +364,38 @@ async fn tunnel(
 
     const FLUSH: u64 = 64 * 1024;
 
-    let mut acc_down = 0;
-    let mut acc_up = 0;
+    let mut acc_down = 0u64;
+    let mut acc_up = 0u64;
+    let mut total_down = 0u64;
+    let mut total_up = 0u64;
+    let tel_down = telemetry.clone();
+    let tel_up = telemetry.clone();
     let result = {
         let down = async {
             let mut buf = vec![0u8; 16384];
             loop {
+                let er_t0 = tel_down.as_ref().map(|_| std::time::Instant::now());
                 let n = er.read(&mut buf).await?;
+                if let (Some(tel), Some(t0)) = (&tel_down, er_t0) {
+                    tel.record_egress_read_wait(
+                        t0.elapsed().as_micros().min(u64::MAX as u128) as u64
+                    );
+                }
                 if n == 0 {
                     break;
                 }
                 if let Some(tb) = &limits.down {
                     tb.consume(n as u64).await;
                 }
+                let sd_t0 = tel_down.as_ref().map(|_| std::time::Instant::now());
                 send.send_data(Bytes::copy_from_slice(&buf[..n]))
                     .await
                     .map_err(|e| QuicError::Conn(e.to_string()))?;
+                if let (Some(tel), Some(t0)) = (&tel_down, sd_t0) {
+                    tel.record_send_data_wait(t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                }
                 acc_down += n as u64;
+                total_down += n as u64;
                 if acc_down >= FLUSH {
                     store.add_usage(&sid, 0, acc_down);
                     acc_down = 0;
@@ -358,20 +410,34 @@ async fn tunnel(
             Ok::<(), QuicError>(())
         };
         let up = async {
-            while let Some(mut chunk) = recv
-                .recv_data()
-                .await
-                .map_err(|e| QuicError::Conn(e.to_string()))?
-            {
+            loop {
+                let rd_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
+                let maybe_chunk = recv
+                    .recv_data()
+                    .await
+                    .map_err(|e| QuicError::Conn(e.to_string()))?;
+                if let (Some(tel), Some(t0)) = (&tel_up, rd_t0) {
+                    tel.record_recv_data_wait(t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                }
+                let Some(mut chunk) = maybe_chunk else {
+                    break;
+                };
                 while chunk.has_remaining() {
                     let c = chunk.chunk();
                     let n = c.len();
                     if let Some(tb) = &limits.up {
                         tb.consume(n as u64).await;
                     }
+                    let ew_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
                     ew.write_all(c).await?;
+                    if let (Some(tel), Some(t0)) = (&tel_up, ew_t0) {
+                        tel.record_egress_write_wait(
+                            t0.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                        );
+                    }
                     chunk.advance(n);
                     acc_up += n as u64;
+                    total_up += n as u64;
                     if acc_up >= FLUSH {
                         store.add_usage(&sid, acc_up, 0);
                         acc_up = 0;
@@ -400,6 +466,10 @@ async fn tunnel(
         }
     };
     store.add_usage(&sid, acc_up, acc_down);
+    if let (Some(tel), Some(before)) = (telemetry, before_stats) {
+        let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
+        tel.record_stream_finished(total_down, total_up, before, after);
+    }
     result
 }
 

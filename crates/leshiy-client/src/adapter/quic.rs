@@ -60,6 +60,18 @@ pub struct QuicTunnel {
     pub(crate) conn: QuicConn,
 }
 
+impl QuicTunnel {
+    /// Wrap an established [`QuicConn`] as a [`Tunnel`].
+    pub fn from_conn(conn: QuicConn) -> Self {
+        Self { conn }
+    }
+
+    /// Borrow the underlying [`QuicConn`] (for live Quinn stats snapshots and socket audits).
+    pub fn conn(&self) -> &QuicConn {
+        &self.conn
+    }
+}
+
 #[async_trait]
 impl Tunnel for QuicTunnel {
     async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {

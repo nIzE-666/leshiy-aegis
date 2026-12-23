@@ -47,7 +47,29 @@ impl QuicTransportProfile {
     }
 }
 
-fn bbr_transport_for(profile: QuicTransportProfile) -> Arc<TransportConfig> {
+/// Optional experimental QUIC flow-control and UDP socket buffer tuning (`AEGIS-FIX-PLAN-RU.md`
+/// §7.3 & §8). Every field defaults to `None` (exact Q0 Quinn + OS defaults) so production
+/// behavior is unchanged unless explicitly opted in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicTuningConfig {
+    /// Optional per-stream QUIC receive window in bytes (`TransportConfig::stream_receive_window`).
+    pub stream_receive_window: Option<u32>,
+    /// Optional connection-level QUIC receive window in bytes (`TransportConfig::receive_window`).
+    /// Strongly recommended whenever raising `stream_receive_window` so 100 concurrent streams
+    /// cannot multiply memory unboundedly on a 2 GiB VPS.
+    pub receive_window: Option<u32>,
+    /// Optional per-connection QUIC send window in bytes (`TransportConfig::send_window`).
+    pub send_window: Option<u64>,
+    /// Optional `SO_RCVBUF` request (bytes) on the underlying UDP socket.
+    pub udp_recv_buffer_size: Option<usize>,
+    /// Optional `SO_SNDBUF` request (bytes) on the underlying UDP socket.
+    pub udp_send_buffer_size: Option<usize>,
+}
+
+fn bbr_transport_for(
+    profile: QuicTransportProfile,
+    tuning: QuicTuningConfig,
+) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     // `try_from` only fails for a duration exceeding quinn's varint ceiling — impossible for our
@@ -57,6 +79,15 @@ fn bbr_transport_for(profile: QuicTransportProfile) -> Arc<TransportConfig> {
             .expect("profile idle timeout is a valid QUIC idle timeout"),
     ));
     transport.keep_alive_interval(profile.keep_alive_interval());
+    if let Some(stream_win) = tuning.stream_receive_window {
+        transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
+    }
+    if let Some(conn_win) = tuning.receive_window {
+        transport.receive_window(quinn::VarInt::from_u32(conn_win));
+    }
+    if let Some(send_win) = tuning.send_window {
+        transport.send_window(send_win);
+    }
     Arc::new(transport)
 }
 
@@ -100,6 +131,20 @@ pub fn server_endpoint_with_profile(
     key: PrivateKeyDer<'static>,
     profile: QuicTransportProfile,
 ) -> Result<Endpoint> {
+    let (ep, _audit) =
+        server_endpoint_with_tuning(listen, certs, key, profile, QuicTuningConfig::default())?;
+    Ok(ep)
+}
+
+/// Server endpoint with explicit [`QuicTuningConfig`] and pre/post-wrap [`crate::stats::UdpSocketBuffers`]
+/// readback for Phase 07/08 diagnostics and experiments.
+pub fn server_endpoint_with_tuning(
+    listen: std::net::SocketAddr,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    profile: QuicTransportProfile,
+    tuning: QuicTuningConfig,
+) -> Result<(Endpoint, crate::stats::UdpSocketBuffers)> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
@@ -121,23 +166,32 @@ pub fn server_endpoint_with_profile(
     tls.max_early_data_size = 0;
     let quic_crypto = QuicV2ServerConfig::try_from_rustls(tls)?;
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    cfg.transport_config(bbr_transport_for(profile));
+    cfg.transport_config(bbr_transport_for(profile, tuning));
     // Build the UDP socket ourselves so a v6 wildcard is dual-stack (accepts
     // IPv4 clients as v4-mapped), wrap it for RFC 9369 QUICv2 inbound type translation,
     // then hand it to quinn via Endpoint::new_with_abstract_socket.
-    let socket = server_udp_socket(listen)?;
+    let (socket, pre_audit) = server_udp_socket(listen, tuning)?;
+    let probe_sock = socket.try_clone().ok();
     let runtime = quinn::default_runtime()
         .ok_or_else(|| crate::QuicError::Conn("no async runtime".into()))?;
     let async_socket = runtime.wrap_udp_socket(socket)?;
+    let audit = match probe_sock {
+        Some(ref p) => crate::stats::read_after_wrap(p, pre_audit),
+        None => pre_audit,
+    };
     let v2_socket = Arc::new(QuicV2UdpSocket::new(async_socket));
-    Endpoint::new_with_abstract_socket(quic_endpoint_config(), Some(cfg), v2_socket, runtime)
-        .map_err(Into::into)
+    let ep =
+        Endpoint::new_with_abstract_socket(quic_endpoint_config(), Some(cfg), v2_socket, runtime)?;
+    Ok((ep, audit))
 }
 
 /// Bind the QUIC/UDP server socket. For a v6 wildcard/literal (`[::]`), enable
 /// dual-stack (`IPV6_V6ONLY=false`) so the one socket also serves IPv4 clients as
 /// v4-mapped; a v4 literal binds v4-only.
-fn server_udp_socket(listen: SocketAddr) -> Result<std::net::UdpSocket> {
+fn server_udp_socket(
+    listen: SocketAddr,
+    tuning: QuicTuningConfig,
+) -> Result<(std::net::UdpSocket, crate::stats::UdpSocketBuffers)> {
     let domain = if listen.is_ipv6() {
         socket2::Domain::IPV6
     } else {
@@ -150,9 +204,15 @@ fn server_udp_socket(listen: SocketAddr) -> Result<std::net::UdpSocket> {
             .map_err(|e| crate::QuicError::Conn(format!("IPV6_V6ONLY(false): {e}")))?;
     }
     sock.set_reuse_address(true).ok();
+    let audit = crate::stats::configure_and_read_before_wrap(
+        &sock,
+        listen.is_ipv6(),
+        tuning.udp_recv_buffer_size,
+        tuning.udp_send_buffer_size,
+    );
     sock.bind(&listen.into())
         .map_err(|e| crate::QuicError::Conn(format!("bind {listen}: {e}")))?;
-    Ok(sock.into())
+    Ok((sock.into(), audit))
 }
 
 /// Wildcard client bind matching the family of the QUIC server target: a v4 UDP
@@ -166,7 +226,10 @@ fn client_bind_wildcard(target: SocketAddr) -> SocketAddr {
     }
 }
 
-fn client_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
+fn client_udp_socket(
+    bind_addr: SocketAddr,
+    tuning: QuicTuningConfig,
+) -> Result<(std::net::UdpSocket, crate::stats::UdpSocketBuffers)> {
     let domain = if bind_addr.is_ipv6() {
         socket2::Domain::IPV6
     } else {
@@ -177,9 +240,15 @@ fn client_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
     if bind_addr.is_ipv6() {
         sock.set_only_v6(false).ok();
     }
+    let audit = crate::stats::configure_and_read_before_wrap(
+        &sock,
+        bind_addr.is_ipv6(),
+        tuning.udp_recv_buffer_size,
+        tuning.udp_send_buffer_size,
+    );
     sock.bind(&bind_addr.into())
         .map_err(|e| crate::QuicError::Conn(format!("client bind {bind_addr}: {e}")))?;
-    Ok(sock.into())
+    Ok((sock.into(), audit))
 }
 
 /// Build a [`quinn::ClientConfig`] targeting an explicit QUIC protocol `version`
@@ -191,6 +260,21 @@ pub fn client_config_with_version(
     verification: CertVerification,
     profile: QuicTransportProfile,
     version: u32,
+) -> Result<quinn::ClientConfig> {
+    client_config_with_version_and_tuning(
+        verification,
+        profile,
+        version,
+        QuicTuningConfig::default(),
+    )
+}
+
+/// Build a [`quinn::ClientConfig`] with explicit [`QuicTuningConfig`].
+pub fn client_config_with_version_and_tuning(
+    verification: CertVerification,
+    profile: QuicTransportProfile,
+    version: u32,
+    tuning: QuicTuningConfig,
 ) -> Result<quinn::ClientConfig> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -214,7 +298,7 @@ pub fn client_config_with_version(
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     let quic_crypto = QuicV2ClientConfig::try_from_rustls(crypto)?;
     let mut ccfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    ccfg.transport_config(bbr_transport_for(profile));
+    ccfg.transport_config(bbr_transport_for(profile, tuning));
     ccfg.version(version);
     Ok(ccfg)
 }
@@ -227,16 +311,35 @@ pub fn client_endpoint_with_profile(
     target: SocketAddr,
     profile: QuicTransportProfile,
 ) -> Result<Endpoint> {
-    let socket = client_udp_socket(client_bind_wildcard(target))?;
+    let (ep, _audit) =
+        client_endpoint_with_tuning(verification, target, profile, QuicTuningConfig::default())?;
+    Ok(ep)
+}
+
+/// Client endpoint with explicit [`QuicTuningConfig`] and pre/post-wrap [`crate::stats::UdpSocketBuffers`]
+/// readback for Phase 07/08 diagnostics and experiments.
+pub fn client_endpoint_with_tuning(
+    verification: CertVerification,
+    target: SocketAddr,
+    profile: QuicTransportProfile,
+    tuning: QuicTuningConfig,
+) -> Result<(Endpoint, crate::stats::UdpSocketBuffers)> {
+    let (socket, pre_audit) = client_udp_socket(client_bind_wildcard(target), tuning)?;
+    let probe_sock = socket.try_clone().ok();
     let runtime = quinn::default_runtime()
         .ok_or_else(|| crate::QuicError::Conn("no async runtime".into()))?;
     let async_socket = runtime.wrap_udp_socket(socket)?;
+    let audit = match probe_sock {
+        Some(ref p) => crate::stats::read_after_wrap(p, pre_audit),
+        None => pre_audit,
+    };
     let v2_socket = Arc::new(QuicV2UdpSocket::new(async_socket));
     let mut ep =
         Endpoint::new_with_abstract_socket(quic_endpoint_config(), None, v2_socket, runtime)?;
-    let ccfg = client_config_with_version(verification, profile, QUIC_VERSION_V2)?;
+    let ccfg =
+        client_config_with_version_and_tuning(verification, profile, QUIC_VERSION_V2, tuning)?;
     ep.set_default_client_config(ccfg);
-    Ok(ep)
+    Ok((ep, audit))
 }
 
 /// Client endpoint using the specified certificate verification strategy and default
@@ -439,9 +542,11 @@ mod tests {
 
     #[test]
     fn server_udp_socket_matches_family() {
-        let v6 = server_udp_socket("[::]:0".parse().unwrap()).unwrap();
+        let (v6, _) =
+            server_udp_socket("[::]:0".parse().unwrap(), QuicTuningConfig::default()).unwrap();
         assert!(v6.local_addr().unwrap().is_ipv6());
-        let v4 = server_udp_socket("0.0.0.0:0".parse().unwrap()).unwrap();
+        let (v4, _) =
+            server_udp_socket("0.0.0.0:0".parse().unwrap(), QuicTuningConfig::default()).unwrap();
         assert!(v4.local_addr().unwrap().is_ipv4());
     }
 

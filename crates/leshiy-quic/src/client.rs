@@ -21,6 +21,8 @@ pub struct QuicConn {
     pub(crate) registry: crate::dgram::DatagramRegistry,
     /// Negotiated QUIC protocol version (`QUIC_VERSION_V2` or `QUIC_VERSION_V1`).
     pub(crate) quic_version: u32,
+    /// Effective pre/post-wrap UDP socket buffer audit captured when the client endpoint bound.
+    pub(crate) socket_buffers: crate::stats::UdpSocketBuffers,
 }
 
 fn bearer_auth(short_id: [u8; 8]) -> String {
@@ -41,6 +43,21 @@ impl QuicConn {
             return None;
         }
         u64::try_from(self.dgram_conn.rtt().as_micros()).ok()
+    }
+
+    /// Process-unique Quinn connection identifier for detecting reconnects across stat intervals.
+    pub fn stable_id(&self) -> usize {
+        self.dgram_conn.stable_id()
+    }
+
+    /// Point-in-time snapshot of [`quinn::Connection::stats()`] (§7.2).
+    pub fn stats_snapshot(&self) -> crate::stats::QuicStatsSnapshot {
+        crate::stats::QuicStatsSnapshot::from_connection(&self.dgram_conn)
+    }
+
+    /// Pre/post-wrap `SO_RCVBUF`/`SO_SNDBUF` audit for this connection's UDP socket (§8).
+    pub fn socket_buffers(&self) -> &crate::stats::UdpSocketBuffers {
+        &self.socket_buffers
     }
 
     /// The QUIC protocol version negotiated for this connection
@@ -190,8 +207,33 @@ pub async fn connect_quic_with_profile(
     verification: crate::endpoint::CertVerification,
     profile: crate::endpoint::QuicTransportProfile,
 ) -> Result<QuicConn> {
-    let ep =
-        crate::endpoint::client_endpoint_with_profile(verification.clone(), server_addr, profile)?;
+    connect_quic_with_tuning(
+        server_addr,
+        server_name,
+        short_id,
+        verification,
+        profile,
+        crate::endpoint::QuicTuningConfig::default(),
+    )
+    .await
+}
+
+/// Establish a QUIC connection with explicit [`crate::endpoint::QuicTuningConfig`] (used by
+/// Phase 07/08 controlled single-variable experiments).
+pub async fn connect_quic_with_tuning(
+    server_addr: SocketAddr,
+    server_name: &str,
+    short_id: [u8; 8],
+    verification: crate::endpoint::CertVerification,
+    profile: crate::endpoint::QuicTransportProfile,
+    tuning: crate::endpoint::QuicTuningConfig,
+) -> Result<QuicConn> {
+    let (ep, socket_buffers) = crate::endpoint::client_endpoint_with_tuning(
+        verification.clone(),
+        server_addr,
+        profile,
+        tuning,
+    )?;
     let (conn, quic_version) = match ep
         .connect(server_addr, server_name)
         .map_err(|e| QuicError::Conn(e.to_string()))?
@@ -199,10 +241,11 @@ pub async fn connect_quic_with_profile(
     {
         Ok(conn) => (conn, crate::endpoint::QUIC_VERSION_V2),
         Err(quinn::ConnectionError::VersionMismatch) => {
-            let v1_cfg = crate::endpoint::client_config_with_version(
+            let v1_cfg = crate::endpoint::client_config_with_version_and_tuning(
                 verification,
                 profile,
                 crate::endpoint::QUIC_VERSION_V1,
+                tuning,
             )?;
             let conn = ep
                 .connect_with(v1_cfg, server_addr, server_name)
@@ -242,6 +285,7 @@ pub async fn connect_quic_with_profile(
         dgram_conn,
         registry,
         quic_version,
+        socket_buffers,
     })
 }
 
