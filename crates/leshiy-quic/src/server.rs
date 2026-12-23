@@ -709,6 +709,9 @@ async fn tunnel(
                     }
                 }
             }
+            // Mark half-close BEFORE potentially blocking `send.finish()` so an unbounded first
+            // FIN/shutdown cannot stall forever when the opposite half stays silent (High #1).
+            mark_done();
             await_half_close_step(
                 send.finish(),
                 &peer_done_rx,
@@ -718,7 +721,6 @@ async fn tunnel(
             .await?
             .map_err(|e| QuicError::Conn(e.to_string()))?;
             down_finished = true;
-            mark_done();
             Ok::<(), QuicError>(())
         };
         let up = async {
@@ -775,6 +777,9 @@ async fn tunnel(
                     }
                 }
             }
+            // Mark half-close BEFORE potentially blocking `ew.shutdown()` so an unbounded first
+            // FIN/shutdown cannot stall forever when the opposite half stays silent (High #1).
+            mark_done();
             await_half_close_step(
                 ew.shutdown(),
                 &peer_done_rx,
@@ -783,7 +788,6 @@ async fn tunnel(
             )
             .await??;
             up_finished = true;
-            mark_done();
             Ok::<(), QuicError>(())
         };
         let revoked = async {
@@ -985,5 +989,46 @@ mod tests {
             .body(())
             .unwrap();
         assert_eq!(auth_short_id(&req_nonhex), None);
+    }
+
+    #[tokio::test]
+    async fn await_half_close_step_bounds_first_pending_shutdown_but_allows_live_idle() {
+        let (tx, rx) = tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+        let idle = Duration::from_millis(60);
+        let total = Duration::from_secs(2);
+
+        // Before first EOF (`None`), live bidirectional idle longer than `idle` must NOT time out.
+        let live = await_half_close_step(
+            async {
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                42usize
+            },
+            &rx,
+            idle,
+            total,
+        )
+        .await
+        .expect("live step before first EOF must not time out");
+        assert_eq!(live, 42);
+
+        // Once first EOF marks half-close BEFORE awaiting shutdown/finish, a Pending future times
+        // out within `idle` instead of hanging forever (High #1).
+        tx.send_if_modified(|slot| {
+            *slot = Some(tokio::time::Instant::now());
+            true
+        });
+        let t0 = std::time::Instant::now();
+        let err = await_half_close_step(std::future::pending::<()>(), &rx, idle, total)
+            .await
+            .expect_err("first pending shutdown after mark_done must time out");
+        assert!(
+            matches!(err, QuicError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(40) && t0.elapsed() < Duration::from_secs(1),
+            "expected timeout near {idle:?}, elapsed {:?}",
+            t0.elapsed()
+        );
     }
 }

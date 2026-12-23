@@ -2523,3 +2523,227 @@ async fn quic_server_enforces_bounded_connection_limits_and_releases_on_close() 
     srv.abort();
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn quic_half_close_bounds_hanging_first_egress_shutdown_and_keeps_sibling_healthy() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct RoutingHangShutdownEgress {
+        direct: DirectEgress,
+    }
+    struct PendingRead;
+    struct PendingShutdownWrite;
+
+    #[async_trait::async_trait]
+    impl EgressRead for PendingRead {
+        async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for PendingShutdownWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for RoutingHangShutdownEgress {
+        async fn open(
+            &self,
+            target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            if target == "hang-shutdown:443" {
+                Ok((Box::new(PendingRead), Box::new(PendingShutdownWrite)))
+            } else {
+                self.direct.open(target).await
+            }
+        }
+    }
+
+    let sid = [104; 8];
+    let echo = spawn_echo().await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(RoutingHangShutdownEgress {
+            direct: DirectEgress::allowing_private(),
+        }),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(telemetry.clone())
+            .with_half_close_timeouts(Duration::from_millis(120), Duration::from_secs(2)),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+
+    // Open a healthy sibling stream on the same QUIC connection first.
+    let (mut sib_send, mut sib_recv) = leshiy_quic::client::open_connect(&conn, &echo)
+        .await
+        .unwrap();
+    sib_send
+        .send_data(Bytes::from_static(b"sibling-before"))
+        .await
+        .unwrap();
+    let mut c = tokio::time::timeout(Duration::from_secs(2), sib_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.copy_to_bytes(c.remaining()).as_ref(), b"sibling-before");
+
+    // Open a second stream whose egress `shutdown()` stays Pending forever and `read()` is silent.
+    let (mut hang_send, mut hang_recv) =
+        leshiy_quic::client::open_connect(&conn, "hang-shutdown:443")
+            .await
+            .unwrap();
+    hang_send
+        .send_data(Bytes::from_static(b"first-fin-payload"))
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    hang_send.finish().await.unwrap();
+
+    // High #1: first client FIN must mark half-close BEFORE `ew.shutdown().await` so an
+    // infinitely pending first shutdown times out within `half_close_idle_timeout`.
+    let recv_res = tokio::time::timeout(Duration::from_secs(1), hang_recv.recv_data())
+        .await
+        .expect("infinitely pending first egress shutdown must time out within half_close_idle");
+    assert!(!matches!(recv_res, Ok(Some(_))));
+    assert!(
+        t0.elapsed() >= Duration::from_millis(80),
+        "should enforce half_close_idle_timeout (~120ms), took {:?}",
+        t0.elapsed()
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while telemetry.wait_snapshot().errored_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed-out first shutdown must increment errored_streams");
+    let snap_mid = telemetry.wait_snapshot();
+    assert_eq!(snap_mid.completed_streams, 0);
+    assert_eq!(snap_mid.errored_streams, 1);
+
+    // Sibling stream on the same QUIC connection must remain unaffected and finish cleanly.
+    sib_send
+        .send_data(Bytes::from_static(b"sibling-after"))
+        .await
+        .unwrap();
+    let mut c2 = tokio::time::timeout(Duration::from_secs(2), sib_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c2.copy_to_bytes(c2.remaining()).as_ref(), b"sibling-after");
+    sib_send.finish().await.unwrap();
+    let eof = tokio::time::timeout(Duration::from_secs(2), sib_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(eof.is_none());
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while telemetry.wait_snapshot().completed_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("healthy sibling stream must record completed_streams == 1");
+    let snap_end = telemetry.wait_snapshot();
+    assert_eq!(snap_end.completed_streams, 1);
+    assert_eq!(snap_end.errored_streams, 1);
+
+    drop(conn);
+    ep.close(0u32.into(), b"done");
+    srv.abort();
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn quic_live_bidirectional_idle_exceeding_half_close_timeout_succeeds() {
+    let sid = [105; 8];
+    let echo = spawn_echo().await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(telemetry.clone())
+            .with_half_close_timeouts(Duration::from_millis(100), Duration::from_millis(500)),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, &echo)
+        .await
+        .unwrap();
+
+    send.send_data(Bytes::from_static(b"before-idle"))
+        .await
+        .unwrap();
+    let mut c1 = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c1.copy_to_bytes(c1.remaining()).as_ref(), b"before-idle");
+
+    // Stay completely idle for > 2.5x half_close_idle_timeout BEFORE either side sends FIN.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    send.send_data(Bytes::from_static(b"after-idle"))
+        .await
+        .unwrap();
+    let mut c2 = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c2.copy_to_bytes(c2.remaining()).as_ref(), b"after-idle");
+
+    // Cleanly close both halves.
+    send.finish().await.unwrap();
+    let eof = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(eof.is_none());
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while telemetry.wait_snapshot().completed_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snap = telemetry.wait_snapshot();
+    assert_eq!(snap.completed_streams, 1);
+    assert_eq!(snap.errored_streams, 0);
+
+    drop(conn);
+    ep.close(0u32.into(), b"done");
+    srv.abort();
+    let _ = srv.await;
+}
