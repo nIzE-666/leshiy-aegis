@@ -1,0 +1,462 @@
+{
+  "schema_version": "2.0-synthetic-lab",
+  "anonymized": true,
+  "anonymization_policy": "Strict synthetic/anonymized lab fixture: zero real IP addresses, cryptographic keys, URIs, user/profile IDs, or external domains; symbolic labels (vps-eu-lab, vps-eu-primary, vps-eu-secondary, isp-a-lab, isp-a-wan) and localhost loopback only.",
+  "generated_phase": "phase10",
+  "units": {
+    "throughput": "Mbps",
+    "latency": "ms",
+    "cpu": "ms",
+    "memory": "KiB",
+    "size": "bytes"
+  },
+  "environment": {
+    "source": "linux_loopback_release_lab",
+    "host_os": "linux",
+    "arch": "x86_64",
+    "sandbox_type": "isolated_linux_vm_loopback",
+    "node_label": "vps-eu-lab",
+    "network_label": "isp-a-lab",
+    "endpoint_placeholder": "198.51.100.10",
+    "link_emulation": [
+      "PipelinedTcpProxy (127.0.0.1:0)",
+      "PipelinedUdpProxy (127.0.0.1:0)"
+    ],
+    "kernel_udp_sysctl_bytes": {
+      "rmem_default": 212992,
+      "rmem_max": 4194304,
+      "wmem_default": 212992,
+      "wmem_max": 4194304
+    },
+    "build_profile": "cargo --release --locked",
+    "tun_mtu_reference_bytes": 1340,
+    "server_resource_profile": "SmallVps",
+    "small_vps_constraints": {
+      "ram_gib_range": "1-2",
+      "max_session_buffered_bytes": 4194304,
+      "quic_connection_receive_window_bytes": 16777216
+    }
+  },
+  "owner_wan_baseline_ref": {
+    "source": "historical_owner_wan_baseline_not_reproduced_in_lab",
+    "note": "Historical pre-fix owner WAN observations over residential broadband to EU VPS; provided strictly as reference context and NOT reproduced inside the isolated Linux loopback lab.",
+    "primary_node_label": "vps-eu-primary",
+    "secondary_node_label": "vps-eu-secondary",
+    "network_label": "isp-a-wan",
+    "l1_quic": {
+      "download_mbps": 159.43,
+      "upload_mbps": 79.82,
+      "single_stream_approx_mbps": 39.76,
+      "mid_file_approx_mbps": 47.34,
+      "release_gate_minus_5pct_dl_mbps": 151.46,
+      "release_gate_minus_5pct_ul_mbps": 75.83
+    },
+    "l2_reality_tcp": {
+      "download_mbps": 5.79,
+      "failure_mode": "tail_loss_and_hang_at_4MiB_minus_128KiB",
+      "missing_tail_bytes": 131072
+    },
+    "secondary_node_post_413_note": "External 8 MiB POST against secondary test target returned HTTP 413 Payload Too Large; classified as upstream payload limit rather than transport stall."
+  },
+  "analytical_models": {
+    "source": "analytical_model",
+    "l2_mux_256kib_at_200ms_rtt": {
+      "window_bytes": 262144,
+      "rtt_ms": 200,
+      "frame_payload_16378b": {
+        "threshold_128kib_mbps": 5.926,
+        "threshold_64kib_mbps": 9.876
+      },
+      "frame_payload_1400b": {
+        "threshold_128kib_mbps": 5.29,
+        "threshold_64kib_mbps": 7.936
+      }
+    },
+    "l1_quic_single_stream_at_210ms_rtt": {
+      "rtt_ms": 210,
+      "stream_window_1_25mb_mbps": 47.62,
+      "stream_window_2mib_mbps": 79.9
+    }
+  },
+  "lab_measured": {
+    "source": "linux_loopback_release_lab",
+    "phase02_l2_tail_loss_repro": {
+      "before_fix": {
+        "bytes_lost": 131072,
+        "data_frames_overtaken_by_close": 9,
+        "root_cause": "Graceful TCP CLOSE routed via VIP control queue overtook queued bulk DATA frames"
+      },
+      "after_fix": {
+        "bytes_lost": 0,
+        "data_frames_overtaken_by_close": 0,
+        "resolution": "Graceful TCP FIN/CLOSE routed through ordered per-stream FIFO queue; urgent reset() retains VIP queue"
+      }
+    },
+    "phase05_l2_threshold_abba_200ms": {
+      "design": {
+        "fixed_window_bytes": 262144,
+        "rtt_ms": 200,
+        "blocks": 2,
+        "runs_per_block": 5,
+        "schedule": "interleaved_A_B_C_C_B_A",
+        "payload_bytes": 2097152
+      },
+      "uniform_16378b_2mib": {
+        "threshold_128kib": {
+          "median_mbps": 5.88,
+          "credit_wait_pct": 92.8,
+          "avg_window_updates": 14.0,
+          "cpu_ms": 220,
+          "rss_kib": 3048,
+          "decision": "baseline"
+        },
+        "threshold_64kib": {
+          "median_mbps": 9.122,
+          "gain_vs_128kib_pct": 55.1,
+          "credit_wait_pct": 88.7,
+          "avg_window_updates": 25.0,
+          "cpu_ms": 200,
+          "rss_kib": 3048,
+          "decision": "adopted"
+        },
+        "threshold_32kib": {
+          "median_mbps": 9.124,
+          "gain_vs_128kib_pct": 55.2,
+          "avg_window_updates": 43.0,
+          "decision": "rejected_extra_control_frames_zero_gain"
+        }
+      },
+      "variable_1400_4096_16378b_2mib_with_vip_probe": {
+        "threshold_128kib": {
+          "median_mbps": 5.482,
+          "max_probe_ms": 205.9,
+          "decision": "baseline"
+        },
+        "threshold_64kib": {
+          "median_mbps": 8.209,
+          "gain_vs_128kib_pct": 49.7,
+          "max_probe_ms": 205.4,
+          "cpu_ms": 270,
+          "rss_kib": 3068,
+          "decision": "adopted"
+        },
+        "threshold_32kib": {
+          "median_mbps": 8.207,
+          "gain_vs_128kib_pct": 49.7,
+          "max_probe_ms": 205.1,
+          "decision": "rejected_extra_control_frames_zero_gain"
+        }
+      }
+    },
+    "phase06_l2_window_abba_200ms": {
+      "design": {
+        "fixed_threshold_bytes": 65536,
+        "rtt_ms": 200,
+        "blocks": 2,
+        "runs_per_block": 5,
+        "schedule": "interleaved_A_B_C_D_D_C_B_A"
+      },
+      "direction_check_4mib_download": {
+        "cli256K_srv256K_mbps": 9.131,
+        "cli1M_srv256K_mbps": 9.125,
+        "cli256K_srv1M_mbps": 32.189
+      },
+      "one_stream_uniform_4mib": {
+        "win_256kib": {
+          "median_mbps": 9.131,
+          "decision": "baseline"
+        },
+        "win_512kib": {
+          "median_mbps": 18.151,
+          "gain_vs_256kib_pct": 98.8,
+          "decision": "evaluated"
+        },
+        "win_1024kib": {
+          "median_mbps": 32.495,
+          "gain_vs_256kib_pct": 255.9,
+          "credit_wait_pct": 79.4,
+          "cpu_ms": 290,
+          "rss_kib": 3948,
+          "decision": "adopted"
+        },
+        "win_2048kib": {
+          "median_mbps": 54.792,
+          "gain_vs_256kib_pct": 500.1,
+          "decision": "rejected_small_vps_memory_budget"
+        }
+      },
+      "two_stream_variable_8mib_with_vip_probe": {
+        "win_256kib": {
+          "median_mbps": 15.563,
+          "max_probe_ms": 206.3,
+          "rss_kib": 5096,
+          "decision": "baseline"
+        },
+        "win_512kib": {
+          "median_mbps": 36.109,
+          "gain_vs_256kib_pct": 132.0,
+          "decision": "evaluated"
+        },
+        "win_1024kib": {
+          "median_mbps": 65.108,
+          "gain_vs_256kib_pct": 318.3,
+          "max_probe_ms": 207.7,
+          "cpu_ms": 650,
+          "rss_kib": 5096,
+          "decision": "adopted"
+        },
+        "win_2048kib": {
+          "median_mbps": 109.002,
+          "gain_vs_256kib_pct": 600.4,
+          "rss_kib": 6860,
+          "decision": "rejected_rss_growth_and_small_vps_budget"
+        }
+      }
+    },
+    "phase07_udp_snmp_audit": {
+      "orders_verified": [
+        "forward (idle1 -> l2 -> idle2 -> l1)",
+        "reverse (l1 -> idle1 -> l2 -> idle2)"
+      ],
+      "idle_rcvbuf_err": 0,
+      "l2_rcvbuf_err": 0,
+      "l1_untuned_212kib_rcvbuf_err": 2,
+      "sndbuf_err": 0,
+      "quinn_udp_wrap_preserves_socket_buffers": true,
+      "kernel_accounting_note": "Linux doubles requested SO_RCVBUF/SO_SNDBUF for sk_buff bookkeeping; pre/post-wrap getsockopt readback confirmed quinn-udp preserves configured buffer sizes."
+    },
+    "phase08_quic_q0_q5_abba_210ms": {
+      "design": {
+        "rtt_ms": 210,
+        "blocks": 2,
+        "runs_per_block": 5,
+        "adopted_defaults": {
+          "stream_receive_window_bytes": 2097152,
+          "receive_window_bytes": 16777216,
+          "udp_recv_buffer_size_bytes": 2097152,
+          "udp_send_buffer_size_bytes": null
+        }
+      },
+      "dl_1s_8mib": {
+        "Q0": {
+          "median_mbps": 23.01,
+          "avg_stream_data_blocked": 43.0,
+          "cpu_ms": 2130,
+          "rss_kib": 28844,
+          "decision": "baseline"
+        },
+        "Q1_cli2M": {
+          "median_mbps": 26.83,
+          "gain_vs_q0_pct": 16.6,
+          "avg_stream_data_blocked": 23.5,
+          "cpu_ms": 1950,
+          "rss_kib": 28844,
+          "decision": "adopted_client_window"
+        },
+        "Q2_cli4M": {
+          "median_mbps": 28.57,
+          "gain_vs_q0_pct": 24.2,
+          "avg_stream_data_blocked": 8.0,
+          "cpu_ms": 1880,
+          "rss_kib": 28844,
+          "decision": "evaluated_rejected_in_q4_probe_check"
+        }
+      },
+      "ul_1s_8mib": {
+        "Q0": {
+          "median_mbps": 22.93,
+          "avg_stream_data_blocked": 42.9,
+          "cpu_ms": 2260,
+          "rss_kib": 28724,
+          "decision": "baseline"
+        },
+        "Q3a_srv2M": {
+          "median_mbps": 26.49,
+          "gain_vs_q0_pct": 15.5,
+          "avg_stream_data_blocked": 23.8,
+          "cpu_ms": 2100,
+          "rss_kib": 27968,
+          "decision": "adopted_server_window"
+        },
+        "Q3b_srv4M": {
+          "median_mbps": 28.5,
+          "gain_vs_q0_pct": 24.3,
+          "avg_stream_data_blocked": 8.0,
+          "cpu_ms": 2020,
+          "rss_kib": 27968,
+          "decision": "evaluated_rejected_in_q4_probe_check"
+        }
+      },
+      "dl_4s_16mib_with_probe": {
+        "Q0": {
+          "median_mbps": 45.37,
+          "max_probe_ms": 307.9,
+          "cpu_ms": 1780,
+          "rss_kib": 35408,
+          "decision": "baseline"
+        },
+        "Q4_pair2M": {
+          "median_mbps": 48.32,
+          "gain_vs_q0_pct": 6.5,
+          "max_probe_ms": 298.1,
+          "cpu_ms": 1680,
+          "rss_kib": 35408,
+          "decision": "adopted"
+        },
+        "Q4_pair4M": {
+          "median_mbps": 48.23,
+          "gain_vs_q0_pct": 6.3,
+          "max_probe_ms": 406.7,
+          "decision": "rejected_due_to_probe_spike"
+        }
+      },
+      "q5_udp_buffers": {
+        "os_default": {
+          "direct_4mib_median_mbps": 888.6,
+          "direct_5run_rcvbuf_err": 13,
+          "direct_5run_sndbuf_err": 0,
+          "rtt_210ms_4s_median_mbps": 48.83,
+          "decision": "baseline"
+        },
+        "rcv_1MiB": {
+          "direct_4mib_median_mbps": 919.0,
+          "direct_5run_rcvbuf_err": 0,
+          "rtt_210ms_4s_median_mbps": 51.04,
+          "decision": "evaluated"
+        },
+        "rcv_2MiB": {
+          "direct_4mib_median_mbps": 941.9,
+          "direct_5run_rcvbuf_err": 0,
+          "rtt_210ms_4s_median_mbps": 50.79,
+          "rss_kib": 42664,
+          "decision": "adopted"
+        },
+        "rcv_4MiB": {
+          "direct_4mib_median_mbps": 925.3,
+          "direct_5run_rcvbuf_err": 0,
+          "rtt_210ms_4s_median_mbps": 49.91,
+          "decision": "rejected_no_gain_over_2mib"
+        },
+        "snd_2MiB": {
+          "direct_4mib_median_mbps": 931.5,
+          "direct_5run_rcvbuf_err": 10,
+          "rtt_210ms_4s_median_mbps": 48.35,
+          "decision": "rejected_leaves_rcvbuf_err_and_no_gain"
+        }
+      }
+    },
+    "phase10_regression_and_20x_repeat": {
+      "status": "completed_pass",
+      "fast_matrix_command": "cargo test --locked -p leshiy-tspu-lab --test phase10_regression_matrix",
+      "fast_matrix_passed": "5/5",
+      "release_20x_command": "cargo test --release --locked -p leshiy-tspu-lab --test phase10_regression_matrix phase10_release_20x_l2_200ms_and_64mib_and_stability_soak -- --ignored --nocapture",
+      "l2_200ms_20x_repeats": {
+        "get_4mib": {
+          "passed": "20/20",
+          "lost_bytes": 0,
+          "dup_bytes": 0,
+          "median_mbps": 32.593,
+          "min_mbps": 32.469,
+          "max_mbps": 32.753,
+          "runs_mbps": [32.52, 32.58, 32.6, 32.6, 32.56, 32.48, 32.52, 32.74, 32.58, 32.61, 32.47, 32.75, 32.52, 32.59, 32.58, 32.61, 32.59, 32.61, 32.72, 32.6]
+        },
+        "post_4mib": {
+          "passed": "20/20",
+          "lost_bytes": 0,
+          "dup_bytes": 0,
+          "median_mbps": 32.679,
+          "min_mbps": 32.504,
+          "max_mbps": 32.79,
+          "runs_mbps": [32.69, 32.69, 32.72, 32.68, 32.67, 32.68, 32.62, 32.72, 32.66, 32.79, 32.68, 32.73, 32.63, 32.65, 32.67, 32.61, 32.72, 32.79, 32.71, 32.5]
+        },
+        "get_12mib": {
+          "passed": "20/20",
+          "lost_bytes": 0,
+          "dup_bytes": 0,
+          "median_mbps": 37.486,
+          "min_mbps": 37.307,
+          "max_mbps": 37.663,
+          "runs_mbps": [37.48, 37.53, 37.48, 37.6, 37.66, 37.55, 37.47, 37.51, 37.47, 37.49, 37.52, 37.48, 37.31, 37.53, 37.46, 37.46, 37.51, 37.4, 37.31, 37.49]
+        },
+        "post_12mib": {
+          "passed": "20/20",
+          "lost_bytes": 0,
+          "dup_bytes": 0,
+          "median_mbps": 37.708,
+          "min_mbps": 37.646,
+          "max_mbps": 37.868,
+          "runs_mbps": [37.72, 37.75, 37.66, 37.75, 37.69, 37.7, 37.71, 37.72, 37.68, 37.87, 37.74, 37.67, 37.75, 37.7, 37.7, 37.74, 37.68, 37.65, 37.67, 37.8]
+        }
+      },
+      "rtt_sweep_debug_2mib_plus_19": {
+        "rtt_20ms_mbps": 20.71,
+        "rtt_100ms_mbps": 18.84,
+        "rtt_200ms_mbps": 16.09,
+        "rtt_300ms_mbps": 12.08,
+        "corruption_bytes": 0
+      },
+      "synthetic_udp_loss_debug_2mib_plus_37": {
+        "loss_0_0_pct": { "mbps": 30.21, "proxy_dropped": 0, "quic_lost": 0, "corruption_bytes": 0 },
+        "loss_0_1_pct": { "mbps": 28.43, "proxy_dropped": 1, "quic_lost": 0, "corruption_bytes": 0 },
+        "loss_0_5_pct": { "mbps": 25.59, "proxy_dropped": 7, "quic_lost": 0, "corruption_bytes": 0 },
+        "loss_1_0_pct": { "mbps": 24.94, "proxy_dropped": 16, "quic_lost": 1, "corruption_bytes": 0 }
+      },
+      "mixed_version_matrix": {
+        "l2_mux_pairs_passed": ["old/old", "old/new", "new/old", "new/new"],
+        "quic_pairs_passed": ["old/old", "old/new", "new/old", "new/new"],
+        "corruption_bytes": 0
+      },
+      "long_transfers_bidi": {
+        "16mib_plus_137": { "bytes_per_dir": 16777353, "duration_ms": 190, "agg_mbps": 1410.44, "per_dir_mbps": 705.22, "corruption_bytes": 0 },
+        "32mib_plus_251": { "bytes_per_dir": 33554683, "duration_ms": 368, "agg_mbps": 1458.87, "per_dir_mbps": 729.43, "corruption_bytes": 0 },
+        "64mib_plus_509": { "bytes_per_dir": 67109373, "duration_ms": 738, "agg_mbps": 1455.01, "per_dir_mbps": 727.5, "corruption_bytes": 0 }
+      },
+      "bounded_stability_loop": {
+        "cycles": 20,
+        "warmup_cycles": 3,
+        "note": "Bounded 20-cycle lab burst/pause loop; explicitly NOT a 30-60 minute real-clock soak.",
+        "rss_baseline_kib": 10192,
+        "rss_end_kib": 10196,
+        "rss_max_kib": 10196,
+        "fd_baseline": 18,
+        "fd_end": 18,
+        "fd_max": 18,
+        "active_streams_end": 0,
+        "total_opens": 92,
+        "total_closes": 92
+      }
+    }
+  },
+  "not_run_in_sandbox": [
+    {
+      "item": "windows_11_live_tun_and_gui",
+      "label": "win11-client-tun",
+      "reason": "Sandbox host is headless Linux x86_64; Windows 11 Wintun driver, WFP/firewall, sleep/wake recovery, and Windows desktop bundle must be verified on target Windows hardware."
+    },
+    {
+      "item": "live_residential_isp_wan",
+      "label": "isp-a-wan",
+      "reason": "Isolated sandbox has no access to the owner's residential broadband WAN route or live ISP traffic shaping."
+    },
+    {
+      "item": "production_vps_nodes",
+      "label": "vps-eu-primary / vps-eu-secondary",
+      "reason": "No access to production VPS hosts; server deployment and rollback are left to the owner's controlled rollout."
+    },
+    {
+      "item": "unprivileged_icmp_ping_sockets",
+      "label": "kernel-icmp-ping",
+      "reason": "Host kernel net.ipv4.ping_group_range is '1 0' (empty range) and unprivileged user cannot modify host sysctl; ICMP echo tests auto-skip in sandbox (enabled in GitHub Actions ci.yml)."
+    },
+    {
+      "item": "privileged_root_tun_helper_smoke",
+      "label": "linux-root-tun-smoke",
+      "reason": "leshiy-helper root_smoke test is ignored without CAP_NET_ADMIN/root network namespace privileges."
+    },
+    {
+      "item": "real_clock_30_to_60_min_soak",
+      "label": "long-soak-30-60m",
+      "reason": "Sandbox time budget ran a bounded 20-cycle stability loop (+4 KiB VmRSS, 0 FD leaks, 92/92 streams closed); full 30-60 min real-clock soak with mixed traffic and sleep/wake must run on the owner's test bench."
+    }
+  ]
+}
