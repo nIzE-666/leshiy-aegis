@@ -570,6 +570,40 @@ impl RxBuffer {
     }
 }
 
+/// Unified lifecycle flags shared between [`Stream`], [`StreamDropGuard`], and [`StreamSink`]
+/// (including queued `Command::Open`), synchronized with the `streams` map mutex so early
+/// `Stream` drop can never race with `OPEN` registration and abandoned streams notify the peer
+/// without overtaking ordered `DATA` + `FIN`/`CLOSE`.
+struct StreamLifecycle {
+    /// Set immediately by urgent [`Stream::reset`] to forbid further `DATA` sends without waiting
+    /// on `send_gate` (separated from [`Self::terminal_close_enqueued`] for cancel safety).
+    aborted: AtomicBool,
+    /// Set under the `streams` mutex when [`StreamDropGuard::drop`] runs.
+    dropped: AtomicBool,
+    /// Set once graceful `FIN` (`shutdown_write`) has been committed to the writer queue.
+    local_fin_queued: AtomicBool,
+    /// Set once graceful `close()` or `shutdown_write()` has committed outbound wire frames,
+    /// so an early drop immediately after `open() -> send() -> close()` still emits `OPEN`
+    /// ahead of already-queued `DATA` + `CLOSE`/`FIN` (without inserting a dead sink).
+    graceful_tx_committed: AtomicBool,
+    /// Set atomically ONLY after reserving a writer slot and immediately before enqueuing the
+    /// single terminal `CLOSE` frame (or after clean dual-FIN completion), ensuring cancelled
+    /// `reset()` futures can be retried cleanly and `StreamDropGuard` never duplicates `CLOSE`.
+    terminal_close_enqueued: AtomicBool,
+}
+
+impl StreamLifecycle {
+    fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            local_fin_queued: AtomicBool::new(false),
+            graceful_tx_committed: AtomicBool::new(false),
+            terminal_close_enqueued: AtomicBool::new(false),
+        }
+    }
+}
+
 /// The receiver-side handle to a stream, stored in the shared [`Streams`] map. The reader pushes
 /// inbound payloads into `rx` without waiting (overflow resets only the offending/heaviest stream),
 /// tracks queued bytes in `buffered` + `session_buffered`, and credits `send_window` when a
@@ -592,6 +626,8 @@ struct StreamSink {
     /// Set when the peer closed/reset the stream or the session terminated, so any still-open
     /// write half (`send` / `shutdown_write`) observes `Error::Closed` even without flow control.
     remote_reset: Arc<AtomicBool>,
+    /// Unified lifecycle state shared with [`Stream`] and [`StreamDropGuard`].
+    lifecycle: Arc<StreamLifecycle>,
 }
 
 impl StreamSink {
@@ -657,6 +693,7 @@ fn new_stream(
     half_close: bool,
     session_buffered: Arc<AtomicUsize>,
     streams: Option<Streams>,
+    pending_closes: PendingCloses,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
     let rx = Arc::new(RxBuffer::new(fc.rx_channel_slots));
@@ -666,6 +703,7 @@ fn new_stream(
     let local_fin_sent = Arc::new(AtomicBool::new(false));
     let remote_fin_received = Arc::new(AtomicBool::new(false));
     let remote_reset = Arc::new(AtomicBool::new(false));
+    let lifecycle = Arc::new(StreamLifecycle::new());
     let sink = StreamSink {
         kind,
         rx: rx.clone(),
@@ -676,13 +714,14 @@ fn new_stream(
         local_fin_sent,
         remote_fin_received: remote_fin_received.clone(),
         remote_reset: remote_reset.clone(),
+        lifecycle: lifecycle.clone(),
     };
     let is_vip = kind != StreamKind::Tcp || is_dns_target(&target);
     let stream = Stream {
         target,
         kind,
         id,
-        tx: cmd_tx,
+        tx: cmd_tx.clone(),
         is_vip,
         half_close,
         fc,
@@ -691,8 +730,7 @@ fn new_stream(
             fin_sent: false,
             close_sent: false,
         }),
-        aborted: AtomicBool::new(false),
-        terminal_close_enqueued: AtomicBool::new(false),
+        lifecycle: lifecycle.clone(),
         receive: tokio::sync::Mutex::new(ReceiveState {
             consumed: 0,
             pending: None,
@@ -702,15 +740,20 @@ fn new_stream(
         buffered,
         send_window: send_window.clone(),
         send_in_flight,
-        remote_fin_received,
+        remote_fin_received: remote_fin_received.clone(),
         remote_reset,
         streams: streams.clone(),
         diag: diag.clone(),
         _drop_guard: StreamDropGuard {
             id,
+            is_vip,
+            tx: cmd_tx,
             rx,
             send_window,
+            remote_fin_received,
+            lifecycle,
             streams,
+            pending_closes,
             diag,
         },
     };
@@ -746,13 +789,9 @@ pub struct Stream {
     /// of `receive`, so upload and download remain full-duplex concurrent and the shared stream map
     /// mutex is never held across I/O).
     send_gate: tokio::sync::Mutex<SendState>,
-    /// Set immediately by urgent [`Stream::reset`] to forbid further DATA sends without waiting on
-    /// `send_gate` (separated from [`Self::terminal_close_enqueued`] for cancel safety).
-    aborted: AtomicBool,
-    /// Set atomically ONLY after reserving a writer slot and immediately before enqueuing the
-    /// single terminal `CLOSE` frame (or after clean dual-FIN completion), ensuring cancelled
-    /// `reset()` futures can be retried cleanly without ever losing or duplicating `CLOSE`.
-    terminal_close_enqueued: AtomicBool,
+    /// Shared lifecycle flags coordinating `close()`, `shutdown_write()`, `reset()`,
+    /// [`StreamDropGuard`], and `Command::Open`.
+    lifecycle: Arc<StreamLifecycle>,
     receive: tokio::sync::Mutex<ReceiveState>,
     rx: Arc<RxBuffer>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
@@ -773,12 +812,20 @@ pub struct Stream {
 
 /// Reclaims 100% of unread inbound buffered bytes synchronously when a [`Stream`] is dropped,
 /// closes the inbound queue so the reader will not buffer further frames for an abandoned stream,
-/// and releases the `streams` map slot.
+/// marks the stream dropped under the `streams` lock (preventing a racing `Command::Open` from
+/// registering a dead sink or transmitting `OPEN`), removes the `streams` map slot, and notifies
+/// the remote peer with a bounded `CLOSE` when an already-registered stream is dropped without
+/// explicit `close()`/`reset()` or completed dual-FIN.
 struct StreamDropGuard {
     id: u32,
+    is_vip: bool,
+    tx: CommandTx,
     rx: Arc<RxBuffer>,
     send_window: Option<Arc<Semaphore>>,
+    remote_fin_received: Arc<AtomicBool>,
+    lifecycle: Arc<StreamLifecycle>,
     streams: Option<Streams>,
+    pending_closes: PendingCloses,
     diag: Arc<MuxDiagnostics>,
 }
 
@@ -788,14 +835,68 @@ impl Drop for StreamDropGuard {
         if let Some(sem) = &self.send_window {
             sem.close();
         }
-        if let Some(streams) = &self.streams
-            && let Some(sink) = streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.id)
-        {
+        let removed = if let Some(streams) = &self.streams {
+            let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
+            self.lifecycle.dropped.store(true, Ordering::Release);
+            map.remove(&self.id)
+        } else {
+            self.lifecycle.dropped.store(true, Ordering::Release);
+            None
+        };
+        if let Some(sink) = removed {
             sink.close_abort();
             self.diag.note_stream_removed(self.id);
+            let fin_queued = self.lifecycle.local_fin_queued.load(Ordering::Acquire);
+            let remote_fin = self.remote_fin_received.load(Ordering::Acquire);
+            if fin_queued && remote_fin {
+                // Clean dual-FIN is already committed; preserve ordered DATA + FIN delivery.
+                self.lifecycle
+                    .terminal_close_enqueued
+                    .store(true, Ordering::Release);
+            } else if !self
+                .lifecycle
+                .terminal_close_enqueued
+                .swap(true, Ordering::AcqRel)
+            {
+                let urgent_abort = self.lifecycle.aborted.load(Ordering::Acquire);
+                if !urgent_abort && !self.is_vip {
+                    // Preserve FIFO ordering behind any previously accepted `DATA` / `FIN`
+                    // frames on `bulk` when a non-aborted TCP stream drops without `close()`.
+                    // Fall back to VIP / `pending_closes` if `bulk` is full so the peer still
+                    // observes closure and frees its stream slot promptly.
+                    let close_cmd = Command::Write(Frame {
+                        stream_id: self.id,
+                        ftype: FrameType::Close as u8,
+                        payload: Bytes::new(),
+                    });
+                    match self.tx.bulk.try_send(close_cmd) {
+                        Ok(()) => {
+                            let queued_approx = self
+                                .tx
+                                .bulk
+                                .max_capacity()
+                                .saturating_sub(self.tx.bulk.capacity());
+                            self.diag.note_close_queued(self.id, queued_approx);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = enqueue_bounded_close(
+                                &self.tx.vip,
+                                &self.pending_closes,
+                                self.id,
+                                &self.diag,
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
+                } else {
+                    let _ = enqueue_bounded_close(
+                        &self.tx.vip,
+                        &self.pending_closes,
+                        self.id,
+                        &self.diag,
+                    );
+                }
+            }
         }
     }
 }
@@ -857,7 +958,7 @@ impl Stream {
     /// writable but unreadable there, deadlocking the stream.
     #[inline]
     fn write_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire) || self.remote_reset.load(Ordering::Acquire)
+        self.lifecycle.aborted.load(Ordering::Acquire) || self.remote_reset.load(Ordering::Acquire)
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {
@@ -964,11 +1065,11 @@ impl Stream {
     /// Receive the next payload chunk, explicitly distinguishing clean remote EOF (`Ok(None)`)
     /// from abnormal stream reset or underlying transport loss (`Err(Error::Closed)`).
     pub async fn recv_chunk(&self) -> Result<Option<Bytes>> {
-        if self.aborted.load(Ordering::Acquire) {
+        if self.lifecycle.aborted.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
         let mut receive = self.receive.lock().await;
-        if self.aborted.load(Ordering::Acquire) {
+        if self.lifecycle.aborted.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
         if receive.eof_seen {
@@ -982,7 +1083,7 @@ impl Stream {
                 notified.as_mut().enable();
                 let next = {
                     let mut q = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.aborted.load(Ordering::Acquire) {
+                    if self.lifecycle.aborted.load(Ordering::Acquire) {
                         RxPop::Reset
                     } else if let Some(chunk) = q.items.pop_front() {
                         RxPop::Chunk(chunk)
@@ -1070,6 +1171,12 @@ impl Stream {
             return Err(Error::Closed);
         }
         self.diag.note_fin_queued(self.id);
+        self.lifecycle
+            .local_fin_queued
+            .store(true, Ordering::Release);
+        self.lifecycle
+            .graceful_tx_committed
+            .store(true, Ordering::Release);
         slot.send(Command::Write(Frame {
             stream_id: self.id,
             ftype: FrameType::Fin as u8,
@@ -1091,36 +1198,61 @@ impl Stream {
     pub async fn close(&self) -> Result<()> {
         let mut state = self.send_gate.lock().await;
         state.closing = true;
-        if self.aborted.load(Ordering::Acquire) {
+        if self.lifecycle.aborted.load(Ordering::Acquire) {
             drop(state);
-            if self.terminal_close_enqueued.load(Ordering::Acquire) {
+            if self
+                .lifecycle
+                .terminal_close_enqueued
+                .load(Ordering::Acquire)
+            {
                 return Ok(());
             }
             return self.reset().await;
         }
-        if state.close_sent || self.terminal_close_enqueued.load(Ordering::Acquire) {
+        if state.close_sent
+            || self
+                .lifecycle
+                .terminal_close_enqueued
+                .load(Ordering::Acquire)
+        {
             return Ok(());
         }
         if state.fin_sent && self.remote_fin_received.load(Ordering::Acquire) {
             state.close_sent = true;
-            self.terminal_close_enqueued.store(true, Ordering::Release);
+            self.lifecycle
+                .graceful_tx_committed
+                .store(true, Ordering::Release);
+            self.lifecycle
+                .terminal_close_enqueued
+                .store(true, Ordering::Release);
             return Ok(());
         }
         let tx = self.ordered_tx();
         let queued_approx = tx.max_capacity().saturating_sub(tx.capacity());
         let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
-        if self.aborted.load(Ordering::Acquire) {
+        if self.lifecycle.aborted.load(Ordering::Acquire) {
             drop(slot);
             drop(state);
-            if self.terminal_close_enqueued.load(Ordering::Acquire) {
+            if self
+                .lifecycle
+                .terminal_close_enqueued
+                .load(Ordering::Acquire)
+            {
                 return Ok(());
             }
             return self.reset().await;
         }
-        if self.terminal_close_enqueued.swap(true, Ordering::AcqRel) {
+        if self
+            .lifecycle
+            .terminal_close_enqueued
+            .swap(true, Ordering::AcqRel)
+        {
             state.close_sent = true;
             return Ok(());
         }
+        self.lifecycle
+            .graceful_tx_committed
+            .store(true, Ordering::Release);
         self.diag.note_close_queued(self.id, queued_approx);
         slot.send(Command::Write(Frame {
             stream_id: self.id,
@@ -1142,7 +1274,7 @@ impl Stream {
     ///
     /// Use for revocation, quota exhaustion, explicit reset, cancellation, or transport errors.
     pub async fn reset(&self) -> Result<()> {
-        let first_abort = !self.aborted.swap(true, Ordering::AcqRel);
+        let first_abort = !self.lifecycle.aborted.swap(true, Ordering::AcqRel);
         if let Some(sem) = &self.send_window {
             sem.close();
         }
@@ -1150,7 +1282,11 @@ impl Stream {
         if first_abort {
             self.diag.note_cancel_or_abort(self.id);
         }
-        if self.terminal_close_enqueued.load(Ordering::Acquire) {
+        if self
+            .lifecycle
+            .terminal_close_enqueued
+            .load(Ordering::Acquire)
+        {
             return Ok(());
         }
         let permit = match self.tx.vip.reserve().await {
@@ -1168,7 +1304,11 @@ impl Stream {
                 return Err(Error::Closed);
             }
         };
-        if self.terminal_close_enqueued.swap(true, Ordering::AcqRel) {
+        if self
+            .lifecycle
+            .terminal_close_enqueued
+            .swap(true, Ordering::AcqRel)
+        {
             return Ok(());
         }
         let queued_approx = self
@@ -1577,10 +1717,10 @@ pub struct Mux {
     diag: Arc<MuxDiagnostics>,
     /// Shared active-stream map handle (passed to streams for closed-session reset cleanup).
     streams: Streams,
+    /// Bounded pending-`CLOSE` fallback queue shared with writer, reader, and `StreamDropGuard`.
+    pending_closes: PendingCloses,
     /// Signals background tasks to shut down cleanly when this public [`Mux`] handle drops.
     _owner_drop: MuxOwnerDrop,
-    #[cfg(test)]
-    pending_closes: PendingCloses,
     #[cfg(test)]
     bg_tasks_alive: Arc<AtomicUsize>,
 }
@@ -1771,13 +1911,30 @@ impl Mux {
                         };
                         let wrote_real_frame = match cmd {
                             Command::Open(id, target, sink) => {
-                                if !draining {
+                                let skip_open = {
                                     let mut map =
                                         w_streams.lock().unwrap_or_else(|e| e.into_inner());
-                                    map.insert(id, sink);
-                                    w_diag.note_active_streams(map.len());
-                                } else {
-                                    sink.close();
+                                    if sink.lifecycle.dropped.load(Ordering::Acquire) {
+                                        // Caller dropped `Stream` before the writer processed
+                                        // `Command::Open`. Never insert a dead sink into `streams`;
+                                        // skip transmitting `OPEN` completely unless graceful
+                                        // outbound frames (`close()`/`shutdown_write()`) were
+                                        // already committed before drop.
+                                        !sink
+                                            .lifecycle
+                                            .graceful_tx_committed
+                                            .load(Ordering::Acquire)
+                                    } else if !draining {
+                                        map.insert(id, sink);
+                                        w_diag.note_active_streams(map.len());
+                                        false
+                                    } else {
+                                        sink.close();
+                                        false
+                                    }
+                                };
+                                if skip_open {
+                                    continue;
                                 }
                                 if writer
                                     .write_frame(&Frame {
@@ -2040,6 +2197,7 @@ impl Mux {
                                 half_close_on,
                                 r_session_buffered.clone(),
                                 Some(r_streams.clone()),
+                                r_pending_closes.clone(),
                                 r_diag.clone(),
                             );
                             let insert_outcome = {
@@ -2416,9 +2574,8 @@ impl Mux {
             rtt: rtt_handle,
             diag,
             streams,
-            _owner_drop: MuxOwnerDrop(owner_dropped_tx),
-            #[cfg(test)]
             pending_closes,
+            _owner_drop: MuxOwnerDrop(owner_dropped_tx),
             #[cfg(test)]
             bg_tasks_alive,
         })
@@ -2487,6 +2644,7 @@ impl Mux {
             self.half_close,
             self.session_buffered.clone(),
             Some(self.streams.clone()),
+            self.pending_closes.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2517,6 +2675,7 @@ impl Mux {
             self.half_close,
             self.session_buffered.clone(),
             Some(self.streams.clone()),
+            self.pending_closes.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2547,6 +2706,7 @@ impl Mux {
             self.half_close,
             self.session_buffered.clone(),
             Some(self.streams.clone()),
+            self.pending_closes.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2889,6 +3049,7 @@ mod tests {
             true,
             session_buf.clone(),
             None,
+            PendingCloses::new(),
             Arc::new(MuxDiagnostics::new(false)),
         );
         tx.send(Command::Write(window_update_frame(99, 1)))
@@ -4617,6 +4778,7 @@ mod tests {
             true,
             Arc::new(AtomicUsize::new(0)),
             None,
+            PendingCloses::new(),
             Arc::new(MuxDiagnostics::new(false)),
         );
         // Fill the 1-slot bulk queue with 1000 bytes.
@@ -5352,6 +5514,7 @@ mod tests {
             true,
             Arc::new(AtomicUsize::new(0)),
             None,
+            PendingCloses::new(),
             Arc::new(MuxDiagnostics::new(false)),
         );
         // Fill the 1-slot VIP queue.
@@ -5403,6 +5566,7 @@ mod tests {
             true,
             Arc::new(AtomicUsize::new(0)),
             Some(streams2.clone()),
+            PendingCloses::new(),
             Arc::new(MuxDiagnostics::new(false)),
         );
         streams2.lock().unwrap().insert(43, sink2);
@@ -5693,6 +5857,7 @@ mod tests {
                 true,
                 sess_buf.clone(),
                 None,
+                PendingCloses::new(),
                 Arc::new(MuxDiagnostics::new(false)),
             );
             // Fill all 16 RX slots completely.
@@ -6258,5 +6423,502 @@ mod tests {
         assert_eq!(mux.pending_close_len(), 0);
         assert!(!*closed.borrow());
         drop(s_vip_filler);
+    }
+
+    #[tokio::test]
+    async fn early_stream_drop_before_writer_processes_open_skips_wire_open_and_leaves_zero_streams()
+     {
+        struct GatedForwardWriter<W> {
+            inner: W,
+            sent: Arc<Mutex<Vec<Frame>>>,
+            arm_pause: Arc<AtomicBool>,
+            paused: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl<W: FrameWrite + Send> FrameWrite for GatedForwardWriter<W> {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if self
+                    .arm_pause
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.paused.notify_one();
+                    self.release.notified().await;
+                }
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(frame.clone());
+                self.inner.write_frame(frame).await
+            }
+        }
+
+        let caps = CAP_QOS_VIP
+            | CAP_FLOWCONTROL
+            | CAP_HALF_CLOSE
+            | CAP_EXTENDED_WINDOW
+            | crate::version::CAP_DATAGRAM;
+        let h = Hello::new(1, 1, caps);
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            Mux::start(r, w, h, Role::Server).await.unwrap()
+        });
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (c_r, c_w) = sess.into_halves();
+        let mut client_mux = Mux::start(
+            c_r,
+            GatedForwardWriter {
+                inner: c_w,
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+        let mut server_mux = srv.await.unwrap();
+
+        // Pause the client writer on a blocker stream's OPEN frame so subsequent OPEN commands
+        // queue in VIP without being processed yet.
+        arm_pause.store(true, Ordering::Release);
+        let s_blocker = client_mux.open("blocker.test:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), paused.notified())
+            .await
+            .expect("client writer must pause on blocker OPEN");
+
+        // Open both a TCP stream and a UDP stream and drop BOTH BEFORE the writer ever runs them.
+        let s_early_tcp = client_mux.open("early-drop-tcp.test:443").await.unwrap();
+        let early_tcp_id = s_early_tcp.id();
+        drop(s_early_tcp);
+
+        let s_early_udp = client_mux.open_datagram("198.51.100.1:53").await.unwrap();
+        let early_udp_id = s_early_udp.id();
+        drop(s_early_udp);
+
+        // Enqueue a marker DATA + CLOSE on s_blocker so we know for certain the writer has passed
+        // the queued early OPENs once the server observes s_blocker's DATA + CLOSE.
+        s_blocker
+            .send(Bytes::from_static(b"after-early-drops"))
+            .await
+            .unwrap();
+        s_blocker.close().await.unwrap();
+        drop(s_blocker);
+
+        // Unpause the writer and let all queued commands flush.
+        release.notify_one();
+
+        let srv_blocker = tokio::time::timeout(Duration::from_secs(2), server_mux.accept())
+            .await
+            .expect("server must accept blocker stream")
+            .unwrap();
+        assert_eq!(srv_blocker.target, "blocker.test:443");
+        let got = srv_blocker.recv_chunk().await.unwrap().unwrap();
+        assert_eq!(got.as_ref(), b"after-early-drops");
+        assert!(srv_blocker.recv_chunk().await.is_err());
+        drop(srv_blocker);
+
+        // Wait briefly to ensure no extra OPEN frames arrive on the server.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), server_mux.accept())
+                .await
+                .is_err(),
+            "dropped early streams must NEVER be accepted by the server"
+        );
+
+        let frames = sent.lock().unwrap();
+        assert!(
+            !frames.iter().any(|f| {
+                (f.stream_id == early_tcp_id || f.stream_id == early_udp_id)
+                    && base_type(f.ftype) == FrameType::Open as u8
+            }),
+            "OPEN must NEVER be sent on the wire for streams dropped before writer processed Command::Open"
+        );
+        assert_eq!(
+            client_mux.active_stream_count(),
+            0,
+            "client streams map must have 0 entries (no leaked dead sink)"
+        );
+        assert_eq!(
+            server_mux.active_stream_count(),
+            0,
+            "server streams map must have 0 entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_after_insert_without_close_or_reset_notifies_peer_and_frees_slot_preserving_sibling()
+     {
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW;
+        let h = Hello::new(1, 1, caps);
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            Mux::start(r, w, h, Role::Server).await.unwrap()
+        });
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (c_r, c_w) = sess.into_halves();
+        let mut client_mux = Mux::start(c_r, c_w, h, Role::Client).await.unwrap();
+        let mut server_mux = srv.await.unwrap();
+
+        let s_abandoned = client_mux.open("abandoned.test:443").await.unwrap();
+        let s_sibling = client_mux.open("sibling.test:443").await.unwrap();
+        let abandoned_id = s_abandoned.id();
+        let sibling_id = s_sibling.id();
+
+        let srv_abandoned = server_mux.accept().await.unwrap();
+        let srv_sibling = server_mux.accept().await.unwrap();
+
+        // Exchange 1 frame on both streams so both are registered on client and server.
+        s_abandoned
+            .send(Bytes::from_static(b"ping-a"))
+            .await
+            .unwrap();
+        assert_eq!(
+            srv_abandoned.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"ping-a"
+        );
+        srv_abandoned
+            .send(Bytes::from_static(b"pong-a"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s_abandoned.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"pong-a"
+        );
+
+        s_sibling.send(Bytes::from_static(b"ping-s")).await.unwrap();
+        assert_eq!(
+            srv_sibling.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"ping-s"
+        );
+        assert_eq!(client_mux.active_stream_count(), 2);
+        assert_eq!(server_mux.active_stream_count(), 2);
+
+        // Drop `s_abandoned` WITHOUT calling close() or reset().
+        drop(s_abandoned);
+        assert!(
+            !client_mux.contains_stream(abandoned_id),
+            "dropping stream must remove local map entry synchronously"
+        );
+
+        // Remote peer MUST observe closure promptly and free its stream slot!
+        let peer_res = tokio::time::timeout(Duration::from_secs(1), srv_abandoned.recv_chunk())
+            .await
+            .expect("remote peer must observe closure promptly when stream is dropped unclosed");
+        assert!(
+            peer_res.is_err(),
+            "unclosed stream drop must abort remote peer stream with Closed, got {peer_res:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while server_mux.contains_stream(abandoned_id) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("remote peer must free its stream slot promptly");
+        assert_eq!(server_mux.active_stream_count(), 1);
+        drop(srv_abandoned);
+
+        // Also verify reverse direction: server drops an accepted stream without close()/reset().
+        let s_rev = client_mux.open("rev-abandoned.test:443").await.unwrap();
+        let rev_id = s_rev.id();
+        let srv_rev = server_mux.accept().await.unwrap();
+        s_rev.send(Bytes::from_static(b"hi-rev")).await.unwrap();
+        assert_eq!(
+            srv_rev.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"hi-rev"
+        );
+        drop(srv_rev);
+        let rev_res = tokio::time::timeout(Duration::from_secs(1), s_rev.recv_chunk())
+            .await
+            .expect("client must observe closure promptly when server drops accepted stream");
+        assert!(rev_res.is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while client_mux.contains_stream(rev_id) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("client must free its stream slot promptly");
+        drop(s_rev);
+
+        // Sibling stream must stay completely healthy throughout!
+        assert!(client_mux.contains_stream(sibling_id));
+        assert!(server_mux.contains_stream(sibling_id));
+        srv_sibling
+            .send(Bytes::from_static(b"sibling-ok"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s_sibling.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"sibling-ok"
+        );
+        s_sibling.shutdown_write().await.unwrap();
+        assert!(srv_sibling.recv_chunk().await.unwrap().is_none());
+        srv_sibling.shutdown_write().await.unwrap();
+        assert!(s_sibling.recv_chunk().await.unwrap().is_none());
+        s_sibling.close().await.unwrap();
+        srv_sibling.close().await.unwrap();
+        drop(s_sibling);
+        drop(srv_sibling);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while client_mux.active_stream_count() > 0 || server_mux.active_stream_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("both stream maps must drain to 0 after sibling closes");
+    }
+
+    #[tokio::test]
+    async fn drop_after_graceful_close_or_dual_fin_preserves_ordered_data_without_abortive_vip_close()
+     {
+        struct GatedForwardWriter<W> {
+            inner: W,
+            sent: Arc<Mutex<Vec<Frame>>>,
+            arm_pause: Arc<AtomicBool>,
+            paused: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl<W: FrameWrite + Send> FrameWrite for GatedForwardWriter<W> {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if self
+                    .arm_pause
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.paused.notify_one();
+                    self.release.notified().await;
+                }
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(frame.clone());
+                self.inner.write_frame(frame).await
+            }
+        }
+
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW;
+        let h = Hello::new(1, 1, caps);
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+
+        let srv_sent = Arc::new(Mutex::new(Vec::new()));
+        let srv_arm_pause = Arc::new(AtomicBool::new(false));
+        let srv_paused = Arc::new(Notify::new());
+        let srv_release = Arc::new(Notify::new());
+
+        let srv_sent_c = srv_sent.clone();
+        let srv_arm_c = srv_arm_pause.clone();
+        let srv_paused_c = srv_paused.clone();
+        let srv_release_c = srv_release.clone();
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            Mux::start(
+                r,
+                GatedForwardWriter {
+                    inner: w,
+                    sent: srv_sent_c,
+                    arm_pause: srv_arm_c,
+                    paused: srv_paused_c,
+                    release: srv_release_c,
+                },
+                h,
+                Role::Server,
+            )
+            .await
+            .unwrap()
+        });
+
+        let cli_sent = Arc::new(Mutex::new(Vec::new()));
+        let cli_arm_pause = Arc::new(AtomicBool::new(false));
+        let cli_paused = Arc::new(Notify::new());
+        let cli_release = Arc::new(Notify::new());
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (c_r, c_w) = sess.into_halves();
+        let mut client_mux = Mux::start(
+            c_r,
+            GatedForwardWriter {
+                inner: c_w,
+                sent: cli_sent.clone(),
+                arm_pause: cli_arm_pause.clone(),
+                paused: cli_paused.clone(),
+                release: cli_release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+        let mut server_mux = srv.await.unwrap();
+
+        // Part 1: Drop immediately after graceful `send() + close()` while writer is paused.
+        // Ordered DATA + CLOSE on `bulk` must NOT be overtaken by an abortive VIP CLOSE.
+        let s1 = client_mux.open("graceful-drop.test:443").await.unwrap();
+        let s1_id = s1.id();
+        let srv_s1 = server_mux.accept().await.unwrap();
+        let payload1: Vec<u8> = (0..64 * 1024 + 17)
+            .map(|i| ((i * 31 + 5) & 0xff) as u8)
+            .collect();
+
+        cli_arm_pause.store(true, Ordering::Release);
+        s1.send(Bytes::from_static(b"head")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cli_paused.notified())
+            .await
+            .expect("client writer must pause on s1 head");
+        s1.send(Bytes::from(payload1.clone())).await.unwrap();
+        s1.close().await.unwrap();
+        drop(s1); // Drop while 64 KiB + CLOSE are still queued in `bulk`!
+
+        cli_release.notify_one();
+        let mut got1 = Vec::new();
+        while let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_secs(2), srv_s1.recv_chunk())
+                .await
+                .expect("server must receive all s1 chunks")
+        {
+            got1.extend_from_slice(&chunk);
+        }
+        let mut expected1 = b"head".to_vec();
+        expected1.extend_from_slice(&payload1);
+        assert_eq!(
+            got1, expected1,
+            "dropping s1 after close() must not overtake bulk DATA"
+        );
+        let s1_closes = cli_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.stream_id == s1_id && base_type(f.ftype) == FrameType::Close as u8)
+            .count();
+        assert_eq!(s1_closes, 1, "must emit exactly ONE CLOSE for s1");
+        drop(srv_s1);
+
+        // Part 2: Dual-FIN drop without calling close(): server reads client FIN
+        // (`remote_fin_received == true`), pauses server writer, queues 64 KiB + `shutdown_write()`
+        // (`local_fin_queued == true`), and drops `srv_s2` without calling `close()`.
+        // ZERO CLOSE frames may overtake DATA + FIN; client must observe full payload + Ok(None).
+        let s2 = client_mux.open("dualfin-drop.test:443").await.unwrap();
+        let s2_id = s2.id();
+        let srv_s2 = server_mux.accept().await.unwrap();
+        s2.send(Bytes::from_static(b"req")).await.unwrap();
+        s2.shutdown_write().await.unwrap();
+        assert_eq!(srv_s2.recv_chunk().await.unwrap().unwrap().as_ref(), b"req");
+        assert!(srv_s2.recv_chunk().await.unwrap().is_none());
+
+        let payload2: Vec<u8> = (0..64 * 1024 + 29)
+            .map(|i| ((i * 19 + 3) & 0xff) as u8)
+            .collect();
+        srv_arm_pause.store(true, Ordering::Release);
+        srv_s2.send(Bytes::from_static(b"r0")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), srv_paused.notified())
+            .await
+            .expect("server writer must pause on s2 head");
+        srv_s2.send(Bytes::from(payload2.clone())).await.unwrap();
+        srv_s2.shutdown_write().await.unwrap();
+        drop(srv_s2); // Drop without calling close() while DATA + FIN are queued in `bulk`!
+
+        srv_release.notify_one();
+        let mut got2 = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), s2.recv_chunk())
+            .await
+            .expect("client must receive full dual-FIN response")
+            .expect("dual-FIN drop must NOT send abortive CLOSE")
+        {
+            got2.extend_from_slice(&chunk);
+        }
+        let mut expected2 = b"r0".to_vec();
+        expected2.extend_from_slice(&payload2);
+        assert_eq!(got2, expected2);
+        let s2_closes = srv_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.stream_id == s2_id && base_type(f.ftype) == FrameType::Close as u8)
+            .count();
+        assert_eq!(
+            s2_closes, 0,
+            "clean dual-FIN drop must emit ZERO CLOSE frames"
+        );
+        drop(s2);
+
+        // Part 3: Early drop right after `open() -> send() -> close()` BEFORE writer runs OPEN:
+        // OPEN + DATA + CLOSE must still flush to peer cleanly while client map stays clean.
+        cli_arm_pause.store(true, Ordering::Release);
+        let s_gate = client_mux.open("gate.test:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cli_paused.notified())
+            .await
+            .expect("client writer must pause on gate OPEN");
+        let s3 = client_mux.open("fast-graceful.test:443").await.unwrap();
+        s3.send(Bytes::from_static(b"fast-payload")).await.unwrap();
+        s3.close().await.unwrap();
+        drop(s3);
+        s_gate.close().await.unwrap();
+        drop(s_gate);
+
+        cli_release.notify_one();
+        let srv_gate = server_mux.accept().await.unwrap();
+        assert_eq!(srv_gate.target, "gate.test:443");
+        drop(srv_gate);
+        let srv_s3 = tokio::time::timeout(Duration::from_secs(2), server_mux.accept())
+            .await
+            .expect("gracefully closed early-dropped stream must still open and deliver")
+            .unwrap();
+        assert_eq!(srv_s3.target, "fast-graceful.test:443");
+        assert_eq!(
+            srv_s3.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"fast-payload"
+        );
+        assert!(srv_s3.recv_chunk().await.is_err());
+        drop(srv_s3);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while client_mux.active_stream_count() > 0 || server_mux.active_stream_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("both stream maps must drain cleanly to 0");
     }
 }
