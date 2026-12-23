@@ -31,7 +31,9 @@ const PHASE_COLOR: Partial<Record<HelperPhase, string>> = {
 };
 
 const BACKUP_STATE_COLOR: Record<string, string> = {
+  verified: "text-wisp-bright",
   ready: "text-wisp-bright",
+  configured: "text-dim",
   active: "text-warn-bright",
   manual: "text-dim",
   unavailable: "text-warn",
@@ -42,14 +44,33 @@ const UDP_MARK_COLOR: Record<string, string> = {
   uncertain: "text-warn-bright",
 };
 
+type ExtendedStatusTelemetry = StatusTelemetry & {
+  active_transport_tier?: string | null;
+  dial_generation?: number | null;
+  transport_history_samples?: number | null;
+  transport_history_age_secs?: number | null;
+};
+
 function normalizeTransportKey(raw: string): string {
   const lower = raw.trim().toLowerCase();
-  if (lower === "l1_quic_v2" || lower === "quic-v2") return "quic";
-  if (lower === "l2_reality" || lower === "reality") return "tcp";
-  if (lower === "l3_micro_pool" || lower === "micro_pool" || lower === "micro-pool") {
+  if (lower === "l1" || lower === "l1_quic_v2" || lower === "quic-v2" || lower === "quic") {
+    return "quic";
+  }
+  if (lower === "l2" || lower === "l2_reality" || lower === "reality") {
+    return "tcp";
+  }
+  if (
+    lower === "l3" ||
+    lower === "l3_micro_pool" ||
+    lower === "micro_pool" ||
+    lower === "micro-pool" ||
+    lower === "micropool"
+  ) {
     return "micropool";
   }
-  if (lower === "l4_dns_emergency") return "dns";
+  if (lower === "l4" || lower === "l4_dns_emergency" || lower === "dns") {
+    return "dns";
+  }
   return lower;
 }
 
@@ -74,7 +95,9 @@ export function StatusReadout({
   activeServerLabel,
   decisionLogTail,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const extTelemetry = telemetry as ExtendedStatusTelemetry;
+  const isRu = (i18n.language ?? "").toLowerCase().startsWith("ru");
   const [open, setOpen] = useState(false);
   const [decisionsOpen, setDecisionsOpen] = useState(false);
   const live = state === "Connected";
@@ -141,7 +164,8 @@ export function StatusReadout({
   };
 
   const requestedTransport = telemetry.requested_transport?.trim() || null;
-  const activeTransport = telemetry.active_transport?.trim() || null;
+  const activeTransportTier = extTelemetry.active_transport_tier?.trim() || null;
+  const activeTransport = activeTransportTier ?? (telemetry.active_transport?.trim() || null);
   const transportLabel = formatTransportLabel(activeTransport);
   const requestedTransportLabel = requestedTransport
     ? formatTransportLabel(requestedTransport)
@@ -159,12 +183,37 @@ export function StatusReadout({
 
   const backupStateRaw = telemetry.backup_state?.trim() || null;
   const backupStateKey = backupStateRaw ? backupStateRaw.toLowerCase() : null;
-  const backupStateLabel = backupStateRaw
-    ? t(`vpnStatus.backup_${backupStateKey}`, { defaultValue: backupStateRaw })
-    : null;
+  const backupFallbackLabel = (key: string, raw: string): string => {
+    if (key === "configured") return isRu ? "Настроен" : "Configured";
+    if (key === "verified") return isRu ? "Проверен" : "Verified";
+    return raw;
+  };
+  const backupStateLabel =
+    backupStateRaw && backupStateKey
+      ? t(`vpnStatus.backup_${backupStateKey}`, {
+          defaultValue: backupFallbackLabel(backupStateKey, backupStateRaw),
+        })
+      : null;
   const backupStateColor = backupStateKey
     ? (BACKUP_STATE_COLOR[backupStateKey] ?? "text-foreground")
     : "text-foreground";
+
+  const dialGeneration = extTelemetry.dial_generation ?? null;
+  const historySamples = extTelemetry.transport_history_samples ?? null;
+  const historyAgeSecs = extTelemetry.transport_history_age_secs ?? null;
+  const historyDebugSummary = (() => {
+    const parts: string[] = [];
+    if (dialGeneration != null) {
+      parts.push(`#${dialGeneration}`);
+    }
+    if (historySamples != null) {
+      parts.push(isRu ? `${historySamples} изм.` : `${historySamples} samples`);
+    }
+    if (historyAgeSecs != null) {
+      parts.push(t("vpnStatus.secondsShort", { secs: historyAgeSecs }));
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  })();
 
   const udpMarkKindRaw = telemetry.udp_mark_kind?.trim() || null;
   const udpMarkKey = udpMarkKindRaw ? udpMarkKindRaw.toLowerCase() : null;
@@ -357,6 +406,22 @@ export function StatusReadout({
                   <dt className="text-dim/70">{t("vpnStatus.udpMark")}</dt>
                   <dd className={cn("truncate text-right", udpMarkColor)} title={udpMarkSummary}>
                     {udpMarkSummary}
+                  </dd>
+                </>
+              )}
+
+              {historyDebugSummary && (
+                <>
+                  <dt className="text-dim/70">
+                    {t("vpnStatus.transportHistory", {
+                      defaultValue: isRu ? "История" : "History",
+                    })}
+                  </dt>
+                  <dd
+                    className="truncate text-right text-foreground"
+                    title={historyDebugSummary}
+                  >
+                    {historyDebugSummary}
                   </dd>
                 </>
               )}

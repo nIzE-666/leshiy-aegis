@@ -126,7 +126,9 @@ pub struct StatusTelemetry {
     /// Short human-readable summary explaining why the active transport was selected.
     #[serde(default)]
     pub transport_decision_reason: Option<String>,
-    /// Automatic backup readiness state (`"ready"`, `"active"`, `"manual"`, `"unavailable"`).
+    /// Automatic backup readiness state (`"configured"`, `"verified"`, `"active"`, `"manual"`,
+    /// `"unavailable"`). Distinguishes a backup that is merely configured in the profile
+    /// (`"configured"`) from one verified live on the current network (`"verified"`).
     #[serde(default)]
     pub backup_state: Option<String>,
     /// Active per-route UDP impairment mark (`"dead"` or `"uncertain"`), if any.
@@ -135,6 +137,20 @@ pub struct StatusTelemetry {
     /// Seconds remaining until the active UDP mark expires, if any.
     #[serde(default)]
     pub udp_mark_expires_in_secs: Option<u64>,
+    /// Exact active AEGIS transport tier (`"quic"`, `"reality"`, `"micropool"`, `"dns"`),
+    /// disambiguating L1 vs L4 (both UDP) and L2 vs L3 (both TCP) alongside `active_transport`.
+    #[serde(default)]
+    pub active_transport_tier: Option<String>,
+    /// Monotonic dial generation identifier for the active connection (scoping transport decision
+    /// reasons strictly to the current connection).
+    #[serde(default)]
+    pub dial_generation: Option<u64>,
+    /// Count of active passive goodput samples (`>= 256 KiB` each) recorded for the active route/tier.
+    #[serde(default)]
+    pub transport_history_samples: Option<u32>,
+    /// Age in seconds since the last passive transport history update for the active route/tier.
+    #[serde(default)]
+    pub transport_history_age_secs: Option<u64>,
 }
 
 /// A request from the caller to the helper. One JSON object per line.
@@ -388,6 +404,10 @@ mod tests {
             backup_state: Some("active".into()),
             udp_mark_kind: Some("uncertain".into()),
             udp_mark_expires_in_secs: Some(38),
+            active_transport_tier: Some("reality".into()),
+            dial_generation: Some(2),
+            transport_history_samples: Some(4),
+            transport_history_age_secs: Some(12),
         };
         let status = Response::Status {
             status: Status {
@@ -477,8 +497,12 @@ mod tests {
         assert_eq!(parsed.backup_state, None);
         assert_eq!(parsed.udp_mark_kind, None);
         assert_eq!(parsed.udp_mark_expires_in_secs, None);
+        assert_eq!(parsed.active_transport_tier, None);
+        assert_eq!(parsed.dial_generation, None);
+        assert_eq!(parsed.transport_history_samples, None);
+        assert_eq!(parsed.transport_history_age_secs, None);
 
-        // Full roundtrip verifying exact wire names for all 5 fields.
+        // Full roundtrip verifying exact wire names for Phase 09 + M13/Low 02 fields.
         let populated = StatusTelemetry {
             phase: HelperPhase::Connected,
             active_transport: Some("tcp".into()),
@@ -487,6 +511,10 @@ mod tests {
             backup_state: Some("active".into()),
             udp_mark_kind: Some("dead".into()),
             udp_mark_expires_in_secs: Some(590),
+            active_transport_tier: Some("micropool".into()),
+            dial_generation: Some(7),
+            transport_history_samples: Some(5),
+            transport_history_age_secs: Some(18),
             ..StatusTelemetry::default()
         };
         let wire = serde_json::to_string(&populated).unwrap();
@@ -495,6 +523,10 @@ mod tests {
         assert!(wire.contains("\"backup_state\":\"active\""));
         assert!(wire.contains("\"udp_mark_kind\":\"dead\""));
         assert!(wire.contains("\"udp_mark_expires_in_secs\":590"));
+        assert!(wire.contains("\"active_transport_tier\":\"micropool\""));
+        assert!(wire.contains("\"dial_generation\":7"));
+        assert!(wire.contains("\"transport_history_samples\":5"));
+        assert!(wire.contains("\"transport_history_age_secs\":18"));
         let round_tripped: StatusTelemetry = serde_json::from_str(&wire).unwrap();
         assert_eq!(round_tripped, populated);
     }

@@ -9,7 +9,7 @@
 //!    Continuity defeating TSPU's 16 KiB mid-stream TCP freeze.
 //! 4. [`AegisTier::L4DnsEmergency`] — Multipath UDP/53 + RFC 7766 TCP/53 emergency tunnel.
 
-use crate::health::NetworkFingerprint;
+use crate::health::{NetworkFingerprint, TransportKind};
 use leshiy_reality::config::RealityUri;
 use leshiy_tls::desync::DesyncMode;
 use leshiy_tls::fingerprint::Profile;
@@ -105,6 +105,16 @@ impl AegisTier {
             Self::L2Reality => "l2_reality",
             Self::L3MicroPool => "l3_micro_pool",
             Self::L4DnsEmergency => "l4_dns_emergency",
+        }
+    }
+
+    /// Canonical compact wire identifier for telemetry (`"quic"`, `"reality"`, `"micropool"`, `"dns"`).
+    pub const fn short_tier_str(self) -> &'static str {
+        match self {
+            Self::L1QuicV2 => "quic",
+            Self::L2Reality => "reality",
+            Self::L3MicroPool => "micropool",
+            Self::L4DnsEmergency => "dns",
         }
     }
 }
@@ -701,6 +711,24 @@ fn beats_with_hysteresis(challenger_score: f64, incumbent_score: f64) -> bool {
 /// (`DEFAULT_NETWORK_SCOPE` initially, or the fingerprint/generation set via
 /// [`Self::set_network`], [`Self::set_network_fingerprint`], or [`Self::on_network_changed`])
 /// so mobile and Wi-Fi observations never contaminate each other.
+/// Snapshot of the most recently established dial on a [`NetworkProfileCache`].
+///
+/// Carries the exact active [`AegisTier`] (`L1QuicV2`, `L2Reality`, `L3MicroPool`,
+/// `L4DnsEmergency`), monotonic `dial_generation`, secret-free route key / server address,
+/// active network scope, and the decision reason emitted specifically for this dial generation
+/// so telemetry never displays stale explanations from previous connections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveDialInfo {
+    pub dial_generation: u64,
+    pub tier: AegisTier,
+    pub transport_kind: TransportKind,
+    pub route_key: String,
+    pub server_addr: String,
+    pub network_scope: String,
+    pub decision_reason: Option<String>,
+    pub established_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub struct NetworkProfileCache {
     entries: Arc<Mutex<HashMap<String, RouteHealthRecord>>>,
@@ -710,6 +738,7 @@ pub struct NetworkProfileCache {
     network_epoch: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     active_route_generations: Arc<Mutex<HashMap<String, u64>>>,
+    active_dial: Arc<Mutex<Option<ActiveDialInfo>>>,
 }
 
 impl Default for NetworkProfileCache {
@@ -728,7 +757,26 @@ impl NetworkProfileCache {
             network_epoch: Arc::new(AtomicU64::new(0)),
             connection_generation: Arc::new(AtomicU64::new(0)),
             active_route_generations: Arc::new(Mutex::new(HashMap::new())),
+            active_dial: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Record the latest established dial snapshot (exact tier, generation, route, and reason).
+    pub fn set_active_dial(&self, info: ActiveDialInfo) {
+        *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    /// Return the latest established dial snapshot, if any.
+    pub fn active_dial_info(&self) -> Option<ActiveDialInfo> {
+        self.active_dial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear the active dial snapshot (e.g. on disconnect).
+    pub fn clear_active_dial(&self) {
+        *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Return the current monotonic network scope change epoch (incremented on every scope switch).
@@ -1193,6 +1241,12 @@ impl NetworkProfileCache {
                 .unwrap_or_else(|e| e.into_inner());
             gens.retain(|k, _| !matches(k));
         }
+        {
+            let mut active = self.active_dial.lock().unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|info| matches(&info.route_key)) {
+                *active = None;
+            }
+        }
     }
 
     /// Clear every entry from the cache (e.g. on OS network interface change).
@@ -1209,6 +1263,7 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.clear_active_dial();
     }
 
     fn evict_history_if_needed(
@@ -1422,6 +1477,47 @@ impl NetworkProfileCache {
             .unwrap_or_else(|e| e.into_inner());
         hist.get(&(resolved, tier))
             .and_then(|entry| entry.summarize(tier, now))
+    }
+
+    /// Return elapsed age since the most recent passive history update for `(route_key, tier)`,
+    /// or `None` if absent or expired.
+    pub fn transport_history_age(&self, route_key: &str, tier: AegisTier) -> Option<Duration> {
+        self.transport_history_age_at(route_key, tier, Instant::now())
+    }
+
+    pub fn transport_history_age_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) -> Option<Duration> {
+        let resolved = self.resolve_key(route_key);
+        let hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = hist.get(&(resolved, tier))?;
+        if entry.is_expired(now) {
+            return None;
+        }
+        Some(now.saturating_duration_since(entry.last_updated))
+    }
+
+    /// Returns `true` iff `tier` has at least one live non-expired successful connection on
+    /// `route_key` within the current network scope (proving the tier was verified live, not
+    /// merely configured in a profile URI).
+    pub fn has_verified_live_tier(&self, route_key: &str, tier: AegisTier) -> bool {
+        self.has_verified_live_tier_at(route_key, tier, Instant::now())
+    }
+
+    pub fn has_verified_live_tier_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) -> bool {
+        self.transport_history_summary_at(route_key, tier, now)
+            .is_some_and(|s| s.connect_successes > 0)
     }
 
     /// Rank `base_tiers` for the next `Auto` connection using bounded per-`(network, server, tier)`

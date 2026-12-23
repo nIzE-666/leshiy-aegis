@@ -16,9 +16,10 @@ use crate::error::{ClientError, Result};
 use crate::failure::{ConnectionFailure, classify_client_error, classify_error, classify_message};
 use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
 use crate::ladder::{
-    AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES, DEFAULT_FREEZE_STALL_TIMEOUT,
-    DirectionalGoodputWindow, FreezeCooldownGuard, HandshakePacer, NetworkProfileCache,
-    PassiveGoodputTracker, RouteKey, SilentFreezeDetector, TransferDirection, UDP_UNCERTAIN_TTL,
+    ActiveDialInfo, AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES,
+    DEFAULT_FREEZE_STALL_TIMEOUT, DirectionalGoodputWindow, FreezeCooldownGuard, HandshakePacer,
+    NetworkProfileCache, PassiveGoodputTracker, RouteKey, SilentFreezeDetector, TransferDirection,
+    UDP_UNCERTAIN_TTL,
 };
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
@@ -1055,32 +1056,72 @@ impl RealTransport {
                 .await
             }
             TransportPref::Quic => {
-                tokio::select! {
+                let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
                     res = dial_quic_classified(&parsed, QUIC_EXPLICIT_TIMEOUT) => res,
+                };
+                if let Ok(ref tunnel) = res {
+                    record_manual_active_dial(
+                        &cache,
+                        &route_key,
+                        &parsed.server_addr,
+                        AegisTier::L1QuicV2,
+                        tunnel.transport_kind().unwrap_or(TransportKind::Udp),
+                    );
                 }
+                res
             }
             TransportPref::Tcp => {
-                tokio::select! {
+                let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
                     res = dial_reality_direct_classified(&parsed, &route_key, &cache, &pacer) => res,
+                };
+                if let Ok(ref tunnel) = res {
+                    record_manual_active_dial(
+                        &cache,
+                        &route_key,
+                        &parsed.server_addr,
+                        AegisTier::L2Reality,
+                        tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
+                    );
                 }
+                res
             }
             TransportPref::MicroPool => {
-                tokio::select! {
+                let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
                     res = dial_micro_pool_classified(&parsed, &route_key, &cache, &pacer) => res,
+                };
+                if let Ok(ref tunnel) = res {
+                    record_manual_active_dial(
+                        &cache,
+                        &route_key,
+                        &parsed.server_addr,
+                        AegisTier::L3MicroPool,
+                        tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
+                    );
                 }
+                res
             }
             TransportPref::Dns => {
-                tokio::select! {
+                let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
                     res = dial_dns_classified(&parsed) => res,
+                };
+                if let Ok(ref tunnel) = res {
+                    record_manual_active_dial(
+                        &cache,
+                        &route_key,
+                        &parsed.server_addr,
+                        AegisTier::L4DnsEmergency,
+                        tunnel.transport_kind().unwrap_or(TransportKind::Udp),
+                    );
                 }
+                res
             }
         }
     }
@@ -1704,6 +1745,39 @@ fn push_decision(
 /// - If UDP dwelled for `< min_udp_dead_dwell`: mark short 45s `udp_uncertain` instead of 10m
 ///   `udp_dead` so a short race budget cannot poison QUIC for 10 minutes.
 /// - Otherwise (`dwell >= min_udp_dead_dwell`): mark confirmed 10m `udp_dead`.
+fn extract_server_addr_from_route_key(route_key: &str) -> String {
+    let without_net = route_key
+        .split_once("::")
+        .map_or(route_key, |(_, rest)| rest);
+    without_net
+        .split_once("|q=")
+        .map_or(without_net, |(tcp, _)| tcp)
+        .to_string()
+}
+
+fn record_manual_active_dial(
+    cache: &NetworkProfileCache,
+    route_key: &str,
+    server_addr: &str,
+    tier: AegisTier,
+    transport_kind: TransportKind,
+) {
+    let dial_generation = cache.next_connection_generation();
+    cache.set_active_dial(ActiveDialInfo {
+        dial_generation,
+        tier,
+        transport_kind,
+        route_key: route_key.to_string(),
+        server_addr: server_addr.to_string(),
+        network_scope: cache.current_network(),
+        decision_reason: Some(format!(
+            "Ручной выбор транспорта: {}",
+            tier.short_tier_str()
+        )),
+        established_at: Instant::now(),
+    });
+}
+
 fn handle_l1_budget_timeout(
     route_key: &str,
     cache: &NetworkProfileCache,
@@ -1712,20 +1786,23 @@ fn handle_l1_budget_timeout(
     udp_dwell: Option<Duration>,
     min_udp_dead_dwell: Duration,
     winner_name: Option<&str>,
-) {
+) -> String {
     if !udp_started {
         tracing::debug!(
             route = route_key,
             "overall race budget expired before L1 QUIC started UDP (e.g. DNS); leaving UDP cache unchanged"
         );
+        let summary =
+            "Бюджет подключения истёк до отправки UDP-пакетов L1 QUICv2; кэш UDP не изменён"
+                .to_string();
         push_decision(
             decision_log,
             "udp_failure_non_blackhole",
-            "Бюджет подключения истёк до отправки UDP-пакетов L1 QUICv2; кэш UDP не изменён".into(),
+            summary.clone(),
             Some(AegisTier::L1QuicV2.as_str().to_string()),
             None,
         );
-        return;
+        return summary;
     }
 
     let dwell = udp_dwell.unwrap_or(Duration::ZERO);
@@ -1737,20 +1814,21 @@ fn handle_l1_budget_timeout(
             "overall race budget expired before L1 QUIC reached full UDP dwell; marking udp_uncertain instead of udp_dead"
         );
         cache.mark_udp_uncertain(route_key);
+        let summary = format!(
+            "Бюджет подключения истёк до полного таймаута L1 QUICv2 ({} мс); UDP помечен неопределённым на {} с",
+            dwell.as_millis(),
+            UDP_UNCERTAIN_TTL.as_secs()
+        );
         push_decision(
             decision_log,
             "udp_marked_uncertain",
-            format!(
-                "Бюджет подключения истёк до полного таймаута L1 QUICv2 ({} мс); UDP помечен неопределённым на {} с",
-                dwell.as_millis(),
-                UDP_UNCERTAIN_TTL.as_secs()
-            ),
+            summary.clone(),
             winner_name
                 .map(ToOwned::to_owned)
                 .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
             winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
         );
-        return;
+        return summary;
     }
 
     tracing::debug!(
@@ -1771,12 +1849,13 @@ fn handle_l1_budget_timeout(
     push_decision(
         decision_log,
         "udp_marked_dead",
-        summary,
+        summary.clone(),
         winner_name
             .map(ToOwned::to_owned)
             .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
         winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
     );
+    summary
 }
 
 /// Core staggered transport racing driver invoked by [`dial_auto`].
@@ -1846,6 +1925,8 @@ where
                 }
             }
 
+            let mut dial_decision_reason: Option<String> = None;
+
             if winner_tier == Some(AegisTier::L1QuicV2) {
                 cache.clear_udp_marks(route_key);
             } else if had_quic {
@@ -1865,22 +1946,24 @@ where
                                 UDP_UNCERTAIN_TTL.as_secs()
                             );
                             cache.mark_udp_uncertain(route_key);
+                            let summary = format!(
+                                "L1 QUICv2 отменён после победы {} ({} мс); UDP помечен неопределённым на {} с",
+                                outcome.winner_name,
+                                outcome.elapsed.as_millis(),
+                                UDP_UNCERTAIN_TTL.as_secs()
+                            );
                             push_decision(
                                 decision_log,
                                 "udp_marked_uncertain",
-                                format!(
-                                    "L1 QUICv2 отменён после победы {} ({} мс); UDP помечен неопределённым на {} с",
-                                    outcome.winner_name,
-                                    outcome.elapsed.as_millis(),
-                                    UDP_UNCERTAIN_TTL.as_secs()
-                                ),
+                                summary.clone(),
                                 Some(outcome.winner_name.clone()),
                                 Some(AegisTier::L1QuicV2.as_str().to_string()),
                             );
+                            dial_decision_reason = Some(summary);
                         }
                     }
                     Some(CandidateStatus::TimedOut) => {
-                        handle_l1_budget_timeout(
+                        let summary = handle_l1_budget_timeout(
                             route_key,
                             cache,
                             decision_log,
@@ -1889,6 +1972,7 @@ where
                             min_udp_dead_dwell,
                             Some(&outcome.winner_name),
                         );
+                        dial_decision_reason = Some(summary);
                     }
                     Some(CandidateStatus::ExplicitError(failure)) => {
                         if failure.should_mark_udp_dead() && udp_started {
@@ -1899,16 +1983,18 @@ where
                                 "L1 QUICv2 failed with confirmed UDP blackout signature; caching udp_dead for 10m"
                             );
                             cache.mark_udp_dead(route_key);
+                            let summary = format!(
+                                "L1 QUICv2 не отвечает по UDP ({}); UDP помечен недоступным на 10 мин",
+                                failure.as_str()
+                            );
                             push_decision(
                                 decision_log,
                                 "udp_marked_dead",
-                                format!(
-                                    "L1 QUICv2 не отвечает по UDP ({}); UDP помечен недоступным на 10 мин",
-                                    failure.as_str()
-                                ),
+                                summary.clone(),
                                 Some(outcome.winner_name.clone()),
                                 Some(AegisTier::L1QuicV2.as_str().to_string()),
                             );
+                            dial_decision_reason = Some(summary);
                         } else {
                             tracing::debug!(
                                 route = route_key,
@@ -1916,16 +2002,18 @@ where
                                 udp_started,
                                 "L1 QUICv2 failed without confirmed UDP blackout; leaving UDP cache unchanged"
                             );
+                            let summary = format!(
+                                "Сбой L1 QUICv2 ({}); кэш UDP не изменён",
+                                failure.as_str()
+                            );
                             push_decision(
                                 decision_log,
                                 "udp_failure_non_blackhole",
-                                format!(
-                                    "Сбой L1 QUICv2 ({}); кэш UDP не изменён",
-                                    failure.as_str()
-                                ),
+                                summary.clone(),
                                 Some(AegisTier::L1QuicV2.as_str().to_string()),
                                 None,
                             );
+                            dial_decision_reason = Some(summary);
                         }
                     }
                     Some(
@@ -1938,8 +2026,29 @@ where
             }
             let wrapped = if let Some(tier) = winner_tier {
                 let conn_gen = cache.next_connection_generation();
+                let transport_kind = outcome.value.transport_kind().unwrap_or(match tier {
+                    AegisTier::L1QuicV2 | AegisTier::L4DnsEmergency => TransportKind::Udp,
+                    AegisTier::L2Reality | AegisTier::L3MicroPool => TransportKind::Tcp,
+                });
+                let reason = dial_decision_reason.unwrap_or_else(|| {
+                    format!(
+                        "Транспорт {} подключён за {} мс",
+                        tier.as_str(),
+                        winner_elapsed.unwrap_or(outcome.elapsed).as_millis()
+                    )
+                });
                 let tracker =
                     PassiveGoodputTracker::bind(Arc::clone(cache), route_key, tier, conn_gen);
+                cache.set_active_dial(ActiveDialInfo {
+                    dial_generation: conn_gen,
+                    tier,
+                    transport_kind,
+                    route_key: tracker.binding().route_key.clone(),
+                    server_addr: extract_server_addr_from_route_key(route_key),
+                    network_scope: tracker.binding().network_scope.clone(),
+                    decision_reason: Some(reason),
+                    established_at: Instant::now(),
+                });
                 Box::new(GoodputObservingTunnel::new(outcome.value, tracker)) as Box<dyn Tunnel>
             } else {
                 outcome.value
@@ -1979,7 +2088,7 @@ where
                         resolve_udp_state(l1_attempt.and_then(|a| a.dwell_elapsed));
                     match l1_attempt.map(|a| a.status) {
                         Some(CandidateStatus::TimedOut) => {
-                            handle_l1_budget_timeout(
+                            let _ = handle_l1_budget_timeout(
                                 route_key,
                                 cache,
                                 decision_log,
@@ -4328,6 +4437,108 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![AegisTier::L3MicroPool],
             "genuine zero-RX/zero-TX stall must still promote Auto to L3MicroPool"
+        );
+    }
+
+    #[tokio::test]
+    async fn m13_auto_race_populates_active_dial_info_tier_generation_and_reason() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.95:443", "198.51.100.95:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let udp_addr: SocketAddr = "198.51.100.95:8443".parse().unwrap();
+        let tcp_addr: SocketAddr = "198.51.100.95:443".parse().unwrap();
+        let budget = DialBudget {
+            total: Duration::from_secs(2),
+            stagger_delay: Duration::from_millis(20),
+            max_concurrent: 2,
+        };
+
+        // Dial 1: L1 QUIC wins -> active_dial_info records L1QuicV2 + generation 1.
+        let cands1 = build_auto_candidates(&cache, &route_key, &parsed);
+        let udp_started1 = Arc::new(AtomicBool::new(false));
+        let u1 = Arc::clone(&udp_started1);
+        let _t1 = race_auto_candidates(
+            cands1,
+            &route_key,
+            &cache,
+            &log,
+            budget,
+            CancelToken::new(),
+            udp_started1,
+            move |cand| {
+                let u = Arc::clone(&u1);
+                async move {
+                    match cand.tier {
+                        Some(AegisTier::L1QuicV2) => {
+                            u.store(true, Ordering::Release);
+                            Ok(Box::new(AddrTunnel {
+                                addr: udp_addr,
+                                kind: TransportKind::Udp,
+                            }) as Box<dyn Tunnel>)
+                        }
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            Ok(Box::new(AddrTunnel {
+                                addr: tcp_addr,
+                                kind: TransportKind::Tcp,
+                            }) as Box<dyn Tunnel>)
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .expect("L1 should win dial 1");
+        let info1 = cache
+            .active_dial_info()
+            .expect("ActiveDialInfo must be populated after Auto dial");
+        assert_eq!(info1.tier, AegisTier::L1QuicV2);
+        assert_eq!(info1.transport_kind, TransportKind::Udp);
+        assert_eq!(info1.route_key, route_key);
+        assert_eq!(info1.server_addr, "198.51.100.95:443");
+        assert!(info1.decision_reason.is_some());
+
+        // Dial 2: mark 16 KiB freeze + UDP dead -> L3 MicroPool wins with bumped generation!
+        cache.mark_udp_dead(&route_key);
+        cache.mark_16kb_freeze(&route_key);
+        let cands2 = build_auto_candidates(&cache, &route_key, &parsed);
+        let _t2 = race_auto_candidates(
+            cands2,
+            &route_key,
+            &cache,
+            &log,
+            budget,
+            CancelToken::new(),
+            Arc::new(AtomicBool::new(false)),
+            move |cand| async move {
+                assert_eq!(cand.tier, Some(AegisTier::L3MicroPool));
+                Ok(Box::new(AddrTunnel {
+                    addr: tcp_addr,
+                    kind: TransportKind::Tcp,
+                }) as Box<dyn Tunnel>)
+            },
+        )
+        .await
+        .expect("L3 should win dial 2");
+        let info2 = cache
+            .active_dial_info()
+            .expect("ActiveDialInfo must be updated on dial 2");
+        assert_eq!(info2.tier, AegisTier::L3MicroPool);
+        assert_eq!(info2.transport_kind, TransportKind::Tcp);
+        assert!(
+            info2.dial_generation > info1.dial_generation,
+            "dial_generation must strictly increase across dials ({} vs {})",
+            info2.dial_generation,
+            info1.dial_generation
+        );
+        assert!(
+            info2
+                .decision_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("l3_micro_pool")),
+            "dial 2 decision_reason must reflect L3 MicroPool: {:?}",
+            info2.decision_reason
         );
     }
 }

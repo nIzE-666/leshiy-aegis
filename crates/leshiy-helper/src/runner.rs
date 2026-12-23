@@ -4,6 +4,7 @@
 //! server-IP route/kill-switch sync and 1 Hz telemetry sampling in a managed task).
 use crate::error::HelperError;
 use crate::proto::{HelperPhase, StartParams, StatusTelemetry};
+use leshiy_client::ladder::AegisTier;
 use leshiy_client::settings::TransportPref;
 use leshiy_client::{
     ByteCounters, ConnectionFailure, FailoverCandidate, FailoverPool, HandshakePacer, IpFamily,
@@ -501,10 +502,14 @@ impl Drop for ClearActiveRuntimeOnDrop {
 
 struct TransportTelemetrySnapshot {
     requested_transport: Option<String>,
+    active_transport_tier: Option<String>,
+    dial_generation: Option<u64>,
     transport_decision_reason: Option<String>,
     backup_state: Option<String>,
     udp_mark_kind: Option<String>,
     udp_mark_expires_in_secs: Option<u64>,
+    transport_history_samples: Option<u32>,
+    transport_history_age_secs: Option<u64>,
 }
 
 fn active_route_key(
@@ -515,7 +520,7 @@ fn active_route_key(
     if let Some(uri) = active_uri
         && let Ok(parsed) = RealityUri::parse(uri.trim())
     {
-        return Some(cache.scoped_route_key(&parsed.server_addr));
+        return Some(cache.scoped_route_key_for_uri(&parsed).as_key());
     }
     fallback_id.map(|id| cache.scoped_route_key(id))
 }
@@ -535,11 +540,141 @@ fn is_transport_decision_reason_code(code: &str) -> bool {
     )
 }
 
+fn tier_from_decision_token(token: &str) -> Option<AegisTier> {
+    match token.trim() {
+        "l1_quic_v2" | "quic" => Some(AegisTier::L1QuicV2),
+        "l2_reality" | "reality" => Some(AegisTier::L2Reality),
+        "l3_micro_pool" | "micropool" => Some(AegisTier::L3MicroPool),
+        "l4_dns_emergency" | "dns" => Some(AegisTier::L4DnsEmergency),
+        _ => None,
+    }
+}
+
+fn sanitize_decision_reason_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains("leshiy://") {
+        return trimmed.to_string();
+    }
+    // Never leak URI credentials/keys/short_ids/SNIs in telemetry or debug logs.
+    trimmed
+        .split_whitespace()
+        .map(|tok| {
+            if let Some(start) = tok.find("leshiy://") {
+                let prefix = &tok[..start];
+                let rest = &tok[start..];
+                let end = rest
+                    .find([')', ']', '}', ',', ';', '"', '\''])
+                    .unwrap_or(rest.len());
+                let (uri_part, suffix) = rest.split_at(end);
+                let redacted = redact_uri(uri_part);
+                // Strip query/fragment parameters (such as sni/sid/qcert/dnsk) so neither
+                // destination/SNI domains nor URI secrets can ever leak into telemetry/debug logs.
+                let stripped = redacted
+                    .split_once('?')
+                    .map_or(redacted.as_str(), |(base, _)| base);
+                format!("{prefix}{stripped}{suffix}")
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn infer_active_tier(
+    pref: TransportPref,
+    parsed_uri: Option<&RealityUri>,
+    actual_kind: Option<TransportKind>,
+    cache: &NetworkProfileCache,
+    route_key: Option<&str>,
+) -> Option<AegisTier> {
+    match pref {
+        TransportPref::Quic => Some(AegisTier::L1QuicV2),
+        TransportPref::Tcp => Some(AegisTier::L2Reality),
+        TransportPref::MicroPool => Some(AegisTier::L3MicroPool),
+        TransportPref::Dns => Some(AegisTier::L4DnsEmergency),
+        TransportPref::Auto => match actual_kind {
+            Some(TransportKind::Udp) => {
+                let has_pinned_quic = parsed_uri
+                    .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
+                let has_dns = parsed_uri.is_some_and(|u| u.dns.is_some());
+                if !has_pinned_quic && has_dns {
+                    Some(AegisTier::L4DnsEmergency)
+                } else {
+                    Some(AegisTier::L1QuicV2)
+                }
+            }
+            Some(TransportKind::Tcp) => {
+                if route_key.is_some_and(|rk| cache.is_16kb_cut(rk)) {
+                    Some(AegisTier::L3MicroPool)
+                } else {
+                    Some(AegisTier::L2Reality)
+                }
+            }
+            None => None,
+        },
+    }
+}
+
+fn event_matches_active_connection(
+    ev: &leshiy_client::DecisionEvent,
+    active_tier: Option<AegisTier>,
+    active_server_addr: Option<&str>,
+    active_server_id: Option<&str>,
+    min_event_unix_secs: Option<u64>,
+) -> bool {
+    if !is_transport_decision_reason_code(&ev.reason_code) {
+        return false;
+    }
+    if let Some(min_ts) = min_event_unix_secs
+        && ev.timestamp_unix < min_ts
+    {
+        return false;
+    }
+    if let Some(ref srv) = ev.server_id {
+        if let Some(ev_tier) = tier_from_decision_token(srv) {
+            if let Some(cur_tier) = active_tier {
+                // Reject stale explanations that contradict the currently active tier
+                // (e.g., an older "L1 cancelled after l2_reality won" once L1 is active!).
+                match ev.reason_code.as_str() {
+                    "transport_selected"
+                    | "staggered_fallback"
+                    | "immediate_fallback"
+                    | "udp_marked_dead"
+                    | "udp_marked_uncertain" => {
+                        if ev_tier != cur_tier {
+                            return false;
+                        }
+                    }
+                    "udp_failure_non_blackhole" if cur_tier == AegisTier::L1QuicV2 => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            // Non-tier `server_id` identifies an endpoint: require it matches the active endpoint.
+            let matches_active = active_server_id.is_some_and(|id| id == srv)
+                || active_server_addr.is_some_and(|addr| addr == srv);
+            if !matches_active {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn latest_transport_decision_reason(
     pool: &FailoverPool,
     pref: TransportPref,
+    active_tier: Option<AegisTier>,
     actual_kind: Option<TransportKind>,
     has_pinned_quic: bool,
+    matched_dial_reason: Option<&str>,
+    active_server_addr: Option<&str>,
+    active_server_id: Option<&str>,
+    min_event_unix_secs: Option<u64>,
 ) -> Option<String> {
     if pref != TransportPref::Auto {
         return Some(format!(
@@ -547,28 +682,47 @@ fn latest_transport_decision_reason(
             transport_label(pref)
         ));
     }
-    if let Some(ev) = pool
-        .decision_log_snapshot(20)
-        .into_iter()
-        .find(|ev| is_transport_decision_reason_code(&ev.reason_code))
-    {
-        return Some(ev.summary);
+    if let Some(reason) = matched_dial_reason {
+        return Some(sanitize_decision_reason_text(reason));
     }
-    match actual_kind {
-        Some(TransportKind::Udp) => Some("Авто: активен основной UDP-транспорт".into()),
-        Some(TransportKind::Tcp) if has_pinned_quic => {
-            Some("Авто: активен резервный TCP/REALITY".into())
+    if let Some(ev) = pool.decision_log_snapshot(20).into_iter().find(|ev| {
+        event_matches_active_connection(
+            ev,
+            active_tier,
+            active_server_addr,
+            active_server_id,
+            min_event_unix_secs,
+        )
+    }) {
+        return Some(sanitize_decision_reason_text(&ev.summary));
+    }
+    match active_tier {
+        Some(AegisTier::L1QuicV2) => Some("Авто: активен основной QUIC (L1)".into()),
+        Some(AegisTier::L2Reality) if has_pinned_quic => {
+            Some("Авто: активен резервный REALITY TCP (L2)".into())
         }
-        Some(TransportKind::Tcp) => Some("Авто: активен TCP/REALITY".into()),
-        None => None,
+        Some(AegisTier::L2Reality) => Some("Авто: активен REALITY TCP (L2)".into()),
+        Some(AegisTier::L3MicroPool) => Some("Авто: активен резервный Micro-Pool (L3)".into()),
+        Some(AegisTier::L4DnsEmergency) => Some("Авто: активен аварийный DNS-туннель (L4)".into()),
+        None => match actual_kind {
+            Some(TransportKind::Udp) => Some("Авто: активен основной UDP-транспорт".into()),
+            Some(TransportKind::Tcp) if has_pinned_quic => {
+                Some("Авто: активен резервный TCP/REALITY".into())
+            }
+            Some(TransportKind::Tcp) => Some("Авто: активен TCP/REALITY".into()),
+            None => None,
+        },
     }
 }
 
 fn compute_backup_state(
     pref: TransportPref,
     active_uri: Option<&str>,
+    actual_tier: Option<AegisTier>,
     actual_kind: Option<TransportKind>,
     udp_mark_kind: Option<&str>,
+    cache: &NetworkProfileCache,
+    route_key: Option<&str>,
 ) -> String {
     if pref != TransportPref::Auto {
         return "manual".to_string();
@@ -579,34 +733,222 @@ fn compute_backup_state(
         .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
     let has_dns = parsed.as_ref().is_some_and(|u| u.dns.is_some());
 
+    let any_verified = |tiers: &[AegisTier]| -> bool {
+        route_key.is_some_and(|rk| tiers.iter().any(|&t| cache.has_verified_live_tier(rk, t)))
+    };
+
+    // Exact tier takes precedence over coarse TransportKind so L3 MicroPool and L4 DNS always
+    // report "active" fallback rather than pretending to be primary L2/L1.
+    if let Some(tier) = actual_tier {
+        return match tier {
+            AegisTier::L1QuicV2 => {
+                let mut backups = vec![AegisTier::L2Reality, AegisTier::L3MicroPool];
+                if has_dns {
+                    backups.push(AegisTier::L4DnsEmergency);
+                }
+                if any_verified(&backups) {
+                    "verified".to_string()
+                } else {
+                    "configured".to_string()
+                }
+            }
+            AegisTier::L2Reality => {
+                if has_pinned_quic || udp_mark_kind.is_some() {
+                    "active".to_string()
+                } else if has_dns {
+                    if any_verified(&[AegisTier::L4DnsEmergency]) {
+                        "verified".to_string()
+                    } else {
+                        "configured".to_string()
+                    }
+                } else {
+                    "unavailable".to_string()
+                }
+            }
+            AegisTier::L3MicroPool | AegisTier::L4DnsEmergency => "active".to_string(),
+        };
+    }
+
     match actual_kind {
         Some(TransportKind::Udp) => {
             if has_pinned_quic || parsed.is_none() {
-                "ready".to_string()
+                let mut backups = vec![AegisTier::L2Reality, AegisTier::L3MicroPool];
+                if has_dns {
+                    backups.push(AegisTier::L4DnsEmergency);
+                }
+                if any_verified(&backups) {
+                    "verified".to_string()
+                } else {
+                    "configured".to_string()
+                }
             } else if has_dns {
                 "active".to_string()
             } else {
-                "ready".to_string()
+                "configured".to_string()
             }
         }
         Some(TransportKind::Tcp) => {
             if has_pinned_quic || udp_mark_kind.is_some() {
                 "active".to_string()
             } else if has_dns {
-                "ready".to_string()
+                if any_verified(&[AegisTier::L4DnsEmergency]) {
+                    "verified".to_string()
+                } else {
+                    "configured".to_string()
+                }
             } else {
                 "unavailable".to_string()
             }
         }
         None => {
-            if udp_mark_kind.is_some() {
+            if udp_mark_kind == Some("dead") {
                 "active".to_string()
             } else if has_pinned_quic || has_dns {
-                "ready".to_string()
+                "configured".to_string()
             } else {
                 "unavailable".to_string()
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_transport_telemetry_for_generation(
+    pool: Option<&FailoverPool>,
+    cache: &NetworkProfileCache,
+    pref: TransportPref,
+    active_uri: Option<&str>,
+    fallback_server_id: Option<&str>,
+    actual_kind: Option<TransportKind>,
+    fallback_dial_generation: Option<u64>,
+    min_event_unix_secs: Option<u64>,
+) -> TransportTelemetrySnapshot {
+    let parsed_uri = active_uri.and_then(|u| RealityUri::parse(u.trim()).ok());
+    let active_server_addr = parsed_uri.as_ref().map(|u| u.server_addr.as_str());
+    let route_key = active_route_key(cache, active_uri, fallback_server_id);
+    let current_net = cache.current_network();
+
+    // Match the recorded ActiveDialInfo ONLY if it belongs to the active network scope,
+    // compatible transport kind, and active endpoint so stale metadata never leaks.
+    let matched_dial = cache.active_dial_info().filter(|info| {
+        if info.network_scope != current_net {
+            return false;
+        }
+        if let Some(kind) = actual_kind
+            && info.transport_kind != kind
+        {
+            return false;
+        }
+        if let Some(ref rk) = route_key
+            && rk.contains("|q=")
+            && info.route_key.contains("|q=")
+        {
+            return info.route_key == *rk;
+        }
+        if let Some(addr) = active_server_addr {
+            info.server_addr == addr
+        } else if let Some(id) = fallback_server_id {
+            info.server_addr == id
+        } else {
+            true
+        }
+    });
+
+    let active_tier = matched_dial.as_ref().map(|d| d.tier).or_else(|| {
+        infer_active_tier(
+            pref,
+            parsed_uri.as_ref(),
+            actual_kind,
+            cache,
+            route_key.as_deref(),
+        )
+    });
+
+    let dial_generation = matched_dial
+        .as_ref()
+        .map(|d| d.dial_generation)
+        .or(fallback_dial_generation);
+
+    let (udp_mark_kind, udp_mark_expires_in_secs) = route_key
+        .as_deref()
+        .and_then(|rk| cache.udp_mark_remaining(rk))
+        .map(|(kind, rem)| {
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            (Some(kind.to_string()), Some(secs))
+        })
+        .unwrap_or((None, None));
+    let has_pinned_quic = parsed_uri
+        .as_ref()
+        .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
+    let backup_state = Some(compute_backup_state(
+        pref,
+        active_uri,
+        active_tier,
+        actual_kind,
+        udp_mark_kind.as_deref(),
+        cache,
+        route_key.as_deref(),
+    ));
+    let transport_decision_reason = match pool {
+        Some(p) => latest_transport_decision_reason(
+            p,
+            pref,
+            active_tier,
+            actual_kind,
+            has_pinned_quic,
+            matched_dial
+                .as_ref()
+                .and_then(|d| d.decision_reason.as_deref()),
+            active_server_addr,
+            fallback_server_id,
+            min_event_unix_secs,
+        ),
+        None if pref != TransportPref::Auto => Some(format!(
+            "Ручной выбор транспорта: {}",
+            transport_label(pref)
+        )),
+        None => matched_dial
+            .as_ref()
+            .and_then(|d| d.decision_reason.as_deref())
+            .map(sanitize_decision_reason_text),
+    };
+
+    let (transport_history_samples, transport_history_age_secs) =
+        match (route_key.as_deref(), active_tier) {
+            (Some(rk), Some(tier)) => {
+                let samples = cache
+                    .transport_history_summary(rk, tier)
+                    .map(|s| s.goodput_sample_count as u32);
+                let age = cache.transport_history_age(rk, tier).map(|d| d.as_secs());
+                (samples, age)
+            }
+            _ => (None, None),
+        };
+
+    // Structured debug trace exposing tier, dial generation, history sample count/age, backup
+    // state, and sanitized decision reason WITHOUT logging destination domains or URI secrets.
+    tracing::debug!(
+        requested_transport = transport_label(pref),
+        active_transport_tier = active_tier.map(AegisTier::short_tier_str),
+        transport_kind = actual_kind.map(TransportKind::as_str),
+        dial_generation,
+        backup_state = backup_state.as_deref(),
+        history_samples = transport_history_samples,
+        history_age_secs = transport_history_age_secs,
+        decision_reason = transport_decision_reason.as_deref(),
+        "transport telemetry snapshot"
+    );
+
+    TransportTelemetrySnapshot {
+        requested_transport: Some(transport_label(pref).to_string()),
+        active_transport_tier: active_tier.map(|t| t.short_tier_str().to_string()),
+        dial_generation,
+        transport_decision_reason,
+        backup_state,
+        udp_mark_kind,
+        udp_mark_expires_in_secs,
+        transport_history_samples,
+        transport_history_age_secs,
     }
 }
 
@@ -618,57 +960,42 @@ fn collect_transport_telemetry(
     fallback_server_id: Option<&str>,
     actual_kind: Option<TransportKind>,
 ) -> TransportTelemetrySnapshot {
-    let route_key = active_route_key(cache, active_uri, fallback_server_id);
-    let (udp_mark_kind, udp_mark_expires_in_secs) = route_key
-        .as_deref()
-        .and_then(|rk| cache.udp_mark_remaining(rk))
-        .map(|(kind, rem)| {
-            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
-            (Some(kind.to_string()), Some(secs))
-        })
-        .unwrap_or((None, None));
-    let has_pinned_quic = active_uri
-        .and_then(|u| RealityUri::parse(u.trim()).ok())
-        .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
-    let backup_state = Some(compute_backup_state(
+    collect_transport_telemetry_for_generation(
+        pool,
+        cache,
         pref,
         active_uri,
+        fallback_server_id,
         actual_kind,
-        udp_mark_kind.as_deref(),
-    ));
-    let transport_decision_reason = match pool {
-        Some(p) => latest_transport_decision_reason(p, pref, actual_kind, has_pinned_quic),
-        None if pref != TransportPref::Auto => Some(format!(
-            "Ручной выбор транспорта: {}",
-            transport_label(pref)
-        )),
-        None => None,
-    };
-    TransportTelemetrySnapshot {
-        requested_transport: Some(transport_label(pref).to_string()),
-        transport_decision_reason,
-        backup_state,
-        udp_mark_kind,
-        udp_mark_expires_in_secs,
-    }
+        None,
+        None,
+    )
 }
 
 fn apply_transport_telemetry(t: &mut StatusTelemetry, snap: TransportTelemetrySnapshot) {
     t.requested_transport = snap.requested_transport;
+    t.active_transport_tier = snap.active_transport_tier;
+    t.dial_generation = snap.dial_generation;
     t.transport_decision_reason = snap.transport_decision_reason;
     t.backup_state = snap.backup_state;
     t.udp_mark_kind = snap.udp_mark_kind;
     t.udp_mark_expires_in_secs = snap.udp_mark_expires_in_secs;
+    t.transport_history_samples = snap.transport_history_samples;
+    t.transport_history_age_secs = snap.transport_history_age_secs;
 }
 
 fn clear_transient_transport_telemetry(t: &mut StatusTelemetry, clear_requested: bool) {
     if clear_requested {
         t.requested_transport = None;
     }
+    t.active_transport_tier = None;
+    t.dial_generation = None;
     t.transport_decision_reason = None;
     t.backup_state = None;
     t.udp_mark_kind = None;
     t.udp_mark_expires_in_secs = None;
+    t.transport_history_samples = None;
+    t.transport_history_age_secs = None;
 }
 
 /// 1 Hz live telemetry sampler: reads `tunnel.rtt_micros()`, `tunnel.remote_addr()`,
@@ -686,6 +1013,9 @@ async fn sample_live_telemetry(
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_reconnecting = false;
+    let mut fallback_dial_generation: u64 = 1;
+    let mut last_server_id: Option<String> = None;
+    let mut generation_started_unix: Option<u64> = None;
 
     loop {
         tick.tick().await;
@@ -720,29 +1050,49 @@ async fn sample_live_telemetry(
             None
         };
 
-        let log_tail = decision_log_summaries(&runtime.pool);
-        let cache = runtime.pool.cache();
-        let transport_snap = collect_transport_telemetry(
-            Some(&runtime.pool),
-            &cache,
-            runtime.pref,
-            active_cand.as_ref().map(|c| c.uri.as_str()),
-            active_server_id.as_deref(),
-            live_transport_kind,
-        );
-
-        if cancelled.load(Ordering::SeqCst) {
-            break;
-        }
-
         let mut entered_reconnect = false;
+        let mut generation_bumped = false;
         if reconnecting && !was_reconnecting {
             was_reconnecting = true;
             entered_reconnect = true;
             state_tx.send_replace(State::Reconnecting);
         } else if !reconnecting && was_reconnecting {
             was_reconnecting = false;
+            generation_bumped = true;
             state_tx.send_replace(State::Connected);
+        }
+        if active_server_id.is_some()
+            && last_server_id.is_some()
+            && active_server_id != last_server_id
+        {
+            generation_bumped = true;
+        }
+        if active_server_id.is_some() {
+            last_server_id = active_server_id.clone();
+        }
+        if generation_bumped {
+            fallback_dial_generation = fallback_dial_generation.saturating_add(1);
+            generation_started_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs());
+        }
+
+        let log_tail = decision_log_summaries(&runtime.pool);
+        let cache = runtime.pool.cache();
+        let transport_snap = collect_transport_telemetry_for_generation(
+            Some(&runtime.pool),
+            &cache,
+            runtime.pref,
+            active_cand.as_ref().map(|c| c.uri.as_str()),
+            active_server_id.as_deref(),
+            live_transport_kind,
+            Some(fallback_dial_generation),
+            generation_started_unix,
+        );
+
+        if cancelled.load(Ordering::SeqCst) {
+            break;
         }
 
         telemetry.update_if_changed(|t| {
@@ -1454,6 +1804,7 @@ impl VpnRunner for EngineRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.stats_tx.send_replace(zero_rates());
+        self.profile_cache.clear_active_dial();
         self.telemetry_updater().update(|t| {
             t.phase = HelperPhase::Disconnected;
             t.tun_ip = None;
@@ -1647,12 +1998,21 @@ pub mod test_support {
                     )
                 }),
                 backup_state: Some(if params.transport == TransportPref::Auto {
-                    "ready".into()
+                    "configured".into()
                 } else {
                     "manual".into()
                 }),
                 udp_mark_kind: None,
                 udp_mark_expires_in_secs: None,
+                active_transport_tier: Some(match params.transport {
+                    TransportPref::Quic => "quic".into(),
+                    TransportPref::Tcp | TransportPref::Auto => "reality".into(),
+                    TransportPref::MicroPool => "micropool".into(),
+                    TransportPref::Dns => "dns".into(),
+                }),
+                dial_generation: Some(1),
+                transport_history_samples: None,
+                transport_history_age_secs: None,
             });
             self.state_tx.send_replace(State::Connected);
             Ok(())
@@ -2620,6 +2980,9 @@ mod tests {
             },
         );
         let tcp_only_uri = test_reality_uri(0x22, "198.51.100.2:443", "b.example.com", 0x02, None);
+        let cache = NetworkProfileCache::new();
+        let aegis_parsed = RealityUri::parse(&aegis_uri).unwrap();
+        let aegis_rk = cache.scoped_route_key_for_uri(&aegis_parsed).as_key();
 
         // Manual transport preferences always report "manual".
         for manual in [
@@ -2629,27 +2992,86 @@ mod tests {
             TransportPref::Dns,
         ] {
             assert_eq!(
-                compute_backup_state(manual, Some(&aegis_uri), Some(TransportKind::Tcp), None),
+                compute_backup_state(
+                    manual,
+                    Some(&aegis_uri),
+                    None,
+                    Some(TransportKind::Tcp),
+                    None,
+                    &cache,
+                    Some(&aegis_rk),
+                ),
                 "manual"
             );
         }
 
-        // Auto on pinned QUIC URI: UDP primary -> "ready", TCP fallback -> "active".
+        // Auto on pinned QUIC URI: UDP primary with UNVERIFIED backup -> "configured";
+        // once backup L2 connects live on this route -> "verified"!
         assert_eq!(
             compute_backup_state(
                 TransportPref::Auto,
                 Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
                 Some(TransportKind::Udp),
-                None
+                None,
+                &cache,
+                Some(&aegis_rk),
             ),
-            "ready"
+            "configured"
+        );
+        cache.record_transport_connect(
+            &aegis_rk,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(35)),
         );
         assert_eq!(
             compute_backup_state(
                 TransportPref::Auto,
                 Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&aegis_rk),
+            ),
+            "verified"
+        );
+
+        // TCP/L2 fallback (or L3 MicroPool / L4 DNS) while pinned QUIC configured -> "active".
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L2Reality),
                 Some(TransportKind::Tcp),
-                None
+                None,
+                &cache,
+                Some(&aegis_rk),
+            ),
+            "active"
+        );
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L3MicroPool),
+                Some(TransportKind::Tcp),
+                None,
+                &cache,
+                Some(&aegis_rk),
+            ),
+            "active"
+        );
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L4DnsEmergency),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&aegis_rk),
             ),
             "active"
         );
@@ -2659,8 +3081,11 @@ mod tests {
             compute_backup_state(
                 TransportPref::Auto,
                 Some(&tcp_only_uri),
+                Some(AegisTier::L2Reality),
                 Some(TransportKind::Tcp),
-                None
+                None,
+                &cache,
+                None,
             ),
             "unavailable"
         );
@@ -2691,7 +3116,8 @@ mod tests {
 
         let cache = Arc::clone(&runner.profile_cache);
         let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
-        let route_key = cache.scoped_route_key("198.51.100.50:443");
+        let parsed_uri = RealityUri::parse(&p.uri).unwrap();
+        let route_key = cache.scoped_route_key_for_uri(&parsed_uri).as_key();
 
         // Record a transport decision and a 45s udp_uncertain mark on the active route.
         pool.decision_log().lock().unwrap().record(
@@ -2790,5 +3216,163 @@ mod tests {
         assert_eq!(stopped.backup_state, None);
         assert_eq!(stopped.udp_mark_kind, None);
         assert_eq!(stopped.udp_mark_expires_in_secs, None);
+        assert_eq!(stopped.active_transport_tier, None);
+        assert_eq!(stopped.dial_generation, None);
+        assert_eq!(stopped.transport_history_samples, None);
+        assert_eq!(stopped.transport_history_age_secs, None);
+    }
+
+    #[test]
+    fn m13_low02_backup_state_distinguishes_configured_vs_verified_and_filters_stale_reason() {
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.60:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x55u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.60:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed_aegis = RealityUri::parse(&aegis_uri).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+        let rk = cache.scoped_route_key_for_uri(&parsed_aegis).as_key();
+        let mut p = params();
+        p.uri = aegis_uri.clone();
+        p.transport = TransportPref::Auto;
+        let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
+
+        // Low 02: Backup is only configured in profile (never connected live on this network) ->
+        // must report "configured", NOT "ready" or "verified"!
+        let snap_before = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.60:443"),
+            Some(TransportKind::Udp),
+        );
+        assert_eq!(
+            snap_before.backup_state.as_deref(),
+            Some("configured"),
+            "unverified configured backup must report 'configured', not 'ready'/'verified'"
+        );
+        assert_eq!(snap_before.active_transport_tier.as_deref(), Some("quic"));
+
+        // Once backup L2 actually succeeds live on this route/network -> "verified"!
+        cache.record_transport_connect(
+            &rk,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(25)),
+        );
+        let snap_verified = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.60:443"),
+            Some(TransportKind::Udp),
+        );
+        assert_eq!(snap_verified.backup_state.as_deref(), Some("verified"));
+
+        // M13: A stale fallback reason from an earlier L2 fallback MUST NOT be shown once L1 UDP
+        // is active on the current connection!
+        pool.decision_log().lock().unwrap().record(
+            "udp_marked_uncertain",
+            "L1 QUICv2 отменён после победы l2_reality (650 мс); UDP помечен неопределённым на 45 с",
+            Some("l2_reality".into()),
+            Some("l1_quic_v2".into()),
+        );
+        let snap_after = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.60:443"),
+            Some(TransportKind::Udp),
+        );
+        assert!(
+            !snap_after
+                .transport_decision_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("отменён после победы l2_reality"),
+            "stale L2 fallback reason must be filtered out when L1 UDP is now active: {:?}",
+            snap_after.transport_decision_reason
+        );
+
+        // M13: Exact tier (L3 MicroPool vs L2 Reality — both Tcp!) + dial generation + history
+        // samples/age are carried accurately from ActiveDialInfo and scoped by active endpoint!
+        cache.record_transport_goodput(
+            &rk,
+            AegisTier::L3MicroPool,
+            512 * 1024,
+            Duration::from_secs(1),
+        );
+        cache.set_active_dial(leshiy_client::ladder::ActiveDialInfo {
+            dial_generation: 4,
+            tier: AegisTier::L3MicroPool,
+            transport_kind: TransportKind::Tcp,
+            route_key: rk.clone(),
+            server_addr: "198.51.100.60:443".into(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("Транспорт l3_micro_pool подключён за 48 мс".into()),
+            established_at: Instant::now(),
+        });
+        let snap_l3 = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.60:443"),
+            Some(TransportKind::Tcp),
+        );
+        assert_eq!(snap_l3.active_transport_tier.as_deref(), Some("micropool"));
+        assert_eq!(snap_l3.dial_generation, Some(4));
+        assert_eq!(snap_l3.backup_state.as_deref(), Some("active"));
+        assert_eq!(snap_l3.transport_history_samples, Some(1));
+        assert!(snap_l3.transport_history_age_secs.is_some());
+        assert_eq!(
+            snap_l3.transport_decision_reason.as_deref(),
+            Some("Транспорт l3_micro_pool подключён за 48 мс")
+        );
+
+        // Switching to a different endpoint MUST NOT inherit the previous endpoint's ActiveDialInfo
+        // or stale decision reason!
+        let other_uri = test_reality_uri(0x99, "198.51.100.99:443", "other.example", 0x99, None);
+        let snap_other = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&other_uri),
+            Some("198.51.100.99:443"),
+            Some(TransportKind::Tcp),
+        );
+        assert_eq!(snap_other.active_transport_tier.as_deref(), Some("reality"));
+        assert_eq!(snap_other.dial_generation, None);
+        assert!(
+            !snap_other
+                .transport_decision_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("l3_micro_pool"),
+            "different endpoint must not inherit previous endpoint's decision reason: {:?}",
+            snap_other.transport_decision_reason
+        );
+
+        // Sanitizer never leaks URI secrets/short_id/SNI in telemetry decision reasons.
+        let redacted = sanitize_decision_reason_text(
+            "Fallback (leshiy://supersecretkey@198.51.100.60:443?sni=private.dest.example&sid=deadbeef01020304), ok",
+        );
+        assert!(!redacted.contains("supersecretkey"));
+        assert!(!redacted.contains("deadbeef01020304"));
+        assert!(!redacted.contains("private.dest.example"));
+        assert!(redacted.contains("198.51.100.60:443"));
     }
 }

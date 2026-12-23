@@ -19,7 +19,7 @@ pub fn zero_rates() -> Rates {
 
 fn initial_backup_state(pref: TransportPref) -> &'static str {
     if pref == TransportPref::Auto {
-        "ready"
+        "configured"
     } else {
         "manual"
     }
@@ -117,6 +117,14 @@ pub struct GuiTelemetry {
     pub udp_mark_kind: Option<String>,
     #[serde(default)]
     pub udp_mark_expires_in_secs: Option<u64>,
+    #[serde(default)]
+    pub active_transport_tier: Option<String>,
+    #[serde(default)]
+    pub dial_generation: Option<u64>,
+    #[serde(default)]
+    pub transport_history_samples: Option<u32>,
+    #[serde(default)]
+    pub transport_history_age_secs: Option<u64>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -148,6 +156,10 @@ impl From<leshiy_helper::StatusTelemetry> for GuiTelemetry {
             backup_state: t.backup_state,
             udp_mark_kind: t.udp_mark_kind,
             udp_mark_expires_in_secs: t.udp_mark_expires_in_secs,
+            active_transport_tier: t.active_transport_tier,
+            dial_generation: t.dial_generation,
+            transport_history_samples: t.transport_history_samples,
+            transport_history_age_secs: t.transport_history_age_secs,
         }
     }
 }
@@ -252,6 +264,10 @@ impl GuiStatusSnapshot {
                 backup_state: None,
                 udp_mark_kind: None,
                 udp_mark_expires_in_secs: None,
+                active_transport_tier: None,
+                dial_generation: None,
+                transport_history_samples: None,
+                transport_history_age_secs: None,
             },
             rtt_source: None,
             active_server_label: None,
@@ -299,6 +315,10 @@ impl GuiStatusSnapshot {
             backup_state: Some(initial_backup_state(settings.transport).into()),
             udp_mark_kind: None,
             udp_mark_expires_in_secs: None,
+            active_transport_tier: None,
+            dial_generation: None,
+            transport_history_samples: None,
+            transport_history_age_secs: None,
         };
         self.rtt_source = None;
         self.active_server_label = None;
@@ -404,6 +424,10 @@ impl GuiStatusSnapshot {
                 self.telemetry.backup_state = None;
                 self.telemetry.udp_mark_kind = None;
                 self.telemetry.udp_mark_expires_in_secs = None;
+                self.telemetry.active_transport_tier = None;
+                self.telemetry.dial_generation = None;
+                self.telemetry.transport_history_samples = None;
+                self.telemetry.transport_history_age_secs = None;
             }
             State::Connecting => {
                 self.telemetry.phase = GuiPhase::Connecting;
@@ -414,6 +438,10 @@ impl GuiStatusSnapshot {
                 self.telemetry.backup_state = Some(initial_backup_state(settings.transport).into());
                 self.telemetry.udp_mark_kind = None;
                 self.telemetry.udp_mark_expires_in_secs = None;
+                self.telemetry.active_transport_tier = None;
+                self.telemetry.dial_generation = None;
+                self.telemetry.transport_history_samples = None;
+                self.telemetry.transport_history_age_secs = None;
                 self.telemetry.last_reason = None;
             }
             State::Connected => {
@@ -602,6 +630,10 @@ mod tests {
                 backup_state: Some("manual".into()),
                 udp_mark_kind: None,
                 udp_mark_expires_in_secs: None,
+                active_transport_tier: Some("reality".into()),
+                dial_generation: Some(1),
+                transport_history_samples: None,
+                transport_history_age_secs: None,
             }),
         });
         assert_eq!(snap.state, "Connecting");
@@ -648,6 +680,10 @@ mod tests {
                 backup_state: Some("active".into()),
                 udp_mark_kind: Some("uncertain".into()),
                 udp_mark_expires_in_secs: Some(38),
+                active_transport_tier: Some("reality".into()),
+                dial_generation: Some(2),
+                transport_history_samples: Some(3),
+                transport_history_age_secs: Some(9),
             },
         });
         assert_eq!(snap.state, "Connected");
@@ -697,6 +733,10 @@ mod tests {
                 backup_state: Some("active".into()),
                 udp_mark_kind: Some("dead".into()),
                 udp_mark_expires_in_secs: Some(540),
+                active_transport_tier: Some("micropool".into()),
+                dial_generation: Some(3),
+                transport_history_samples: Some(4),
+                transport_history_age_secs: Some(15),
             }),
         });
         assert_eq!(snap.state, "Connected");
@@ -755,13 +795,17 @@ mod tests {
             backup_state: Some("active".into()),
             udp_mark_kind: Some("uncertain".into()),
             udp_mark_expires_in_secs: Some(38),
+            active_transport_tier: Some("micropool".into()),
+            dial_generation: Some(5),
+            transport_history_samples: Some(4),
+            transport_history_age_secs: Some(22),
         };
         let encoded = serde_json::to_string(&full).expect("serialize GuiTelemetry");
         let decoded: GuiTelemetry =
             serde_json::from_str(&encoded).expect("deserialize GuiTelemetry");
         assert_eq!(decoded, full);
 
-        // Legacy payload missing all 5 Phase 09 fields (and earlier optional fields) must still
+        // Legacy payload missing all Phase 09 + M13 fields (and earlier optional fields) must still
         // deserialize cleanly with `#[serde(default)]`.
         let legacy_json = r#"{
             "phase": "connected",
@@ -788,6 +832,10 @@ mod tests {
         assert_eq!(legacy.backup_state, None);
         assert_eq!(legacy.udp_mark_kind, None);
         assert_eq!(legacy.udp_mark_expires_in_secs, None);
+        assert_eq!(legacy.active_transport_tier, None);
+        assert_eq!(legacy.dial_generation, None);
+        assert_eq!(legacy.transport_history_samples, None);
+        assert_eq!(legacy.transport_history_age_secs, None);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -800,15 +848,23 @@ mod tests {
             transport_decision_reason: Some(
                 "UDP blocked on leshiy://secretkey@198.51.100.7:443?sid=deadbeef".into(),
             ),
-            backup_state: Some("active".into()),
+            backup_state: Some("verified".into()),
             udp_mark_kind: Some("dead".into()),
             udp_mark_expires_in_secs: Some(540),
+            active_transport_tier: Some("micropool".into()),
+            dial_generation: Some(4),
+            transport_history_samples: Some(6),
+            transport_history_age_secs: Some(30),
             ..leshiy_helper::StatusTelemetry::default()
         };
         let gui = GuiTelemetry::from(helper);
         assert_eq!(gui.active_transport.as_deref(), Some("tcp"));
+        assert_eq!(gui.active_transport_tier.as_deref(), Some("micropool"));
+        assert_eq!(gui.dial_generation, Some(4));
+        assert_eq!(gui.transport_history_samples, Some(6));
+        assert_eq!(gui.transport_history_age_secs, Some(30));
         assert_eq!(gui.requested_transport.as_deref(), Some("auto"));
-        assert_eq!(gui.backup_state.as_deref(), Some("active"));
+        assert_eq!(gui.backup_state.as_deref(), Some("verified"));
         assert_eq!(gui.udp_mark_kind.as_deref(), Some("dead"));
         assert_eq!(gui.udp_mark_expires_in_secs, Some(540));
         let reason = gui.transport_decision_reason.as_deref().unwrap();
@@ -828,7 +884,7 @@ mod tests {
             GuiStatusSnapshot::disconnected(&auto_settings, &SubscriptionCache::default());
         snap.begin_vpn_connect(&auto_settings, &SubscriptionCache::default());
         assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("auto"));
-        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("ready"));
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("configured"));
         assert_eq!(snap.telemetry.transport_decision_reason, None);
         assert_eq!(snap.telemetry.udp_mark_kind, None);
         assert_eq!(snap.telemetry.udp_mark_expires_in_secs, None);
