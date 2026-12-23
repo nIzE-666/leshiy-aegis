@@ -41,6 +41,44 @@ const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
+
+/// Dual timeout budget: per-phase idle timeout prevents stalls while overall transfer deadline
+/// prevents infinite slow-drip transfers without prematurely killing large healthy transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransferTimeouts {
+    pub idle_timeout: Duration,
+    pub overall_deadline: Duration,
+}
+
+impl TransferTimeouts {
+    pub(crate) fn for_transfer(bytes: usize, idle_timeout: Duration) -> Self {
+        let overall_deadline = if idle_timeout < Duration::from_secs(1) {
+            idle_timeout.saturating_mul(4).max(idle_timeout)
+        } else {
+            // Assume a conservative ~1 Mbps (~128 KiB/s) floor so e.g. 64 MiB transfers have
+            // enough headroom while slow-drip stalls remain bounded by MAX_TRANSFER_DEADLINE.
+            let size_budget_secs = (bytes as u64).div_ceil(128 * 1024);
+            idle_timeout
+                .saturating_add(Duration::from_secs(size_budget_secs))
+                .min(MAX_TRANSFER_DEADLINE)
+                .max(idle_timeout.saturating_mul(2))
+        };
+        Self {
+            idle_timeout,
+            overall_deadline,
+        }
+    }
+
+    fn step_budget(&self, deadline: tokio::time::Instant) -> Option<(Duration, bool)> {
+        let rem = deadline.checked_duration_since(tokio::time::Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        let hit_deadline = rem <= self.idle_timeout;
+        Some((self.idle_timeout.min(rem), hit_deadline))
+    }
+}
 
 pub struct SpeedtestOpts<'a> {
     pub uri: &'a str,
@@ -71,6 +109,13 @@ pub enum DirectionOutcome {
         retry_after_secs: Option<u64>,
         #[serde(default)]
         payload_rejected: bool,
+    },
+    /// Server declared a `Content-Length` that disagrees with the expected body size; keeps
+    /// `declared` distinct from the number of payload bytes actually `received` on wire.
+    ContentLengthMismatch {
+        declared: u64,
+        expected: u64,
+        received: u64,
     },
     TruncatedBody {
         received: u64,
@@ -380,6 +425,7 @@ pub(crate) fn resolve_actual_transport(
 
 /// Sanitize diagnostic errors so URIs, query secrets, keys, or tokens never appear in output.
 pub(crate) fn sanitize_error_text(raw: &str) -> String {
+    const MAX_ERR_BYTES: usize = 160;
     let mut s = raw.to_string();
     for marker in ["leshiy://", "pbk=", "sid=", "qcert=", "dnsk=", "Bearer "] {
         if let Some(pos) = s.find(marker) {
@@ -387,8 +433,12 @@ pub(crate) fn sanitize_error_text(raw: &str) -> String {
             s.push_str("<redacted>");
         }
     }
-    if s.len() > 160 {
-        s.truncate(160);
+    if s.len() > MAX_ERR_BYTES {
+        let mut end = MAX_ERR_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
     }
     s.trim().to_string()
 }
@@ -426,7 +476,8 @@ pub(crate) fn estimate_protocol_overhead(
     if payload_bytes == 0 {
         return (0, 0.0);
     }
-    const MUX_FRAME_HEADER_BYTES: u64 = 9; // 4B length prefix + 4B stream_id + 1B frame type
+    // Actual `leshiy_core::frame::Frame::encode` header is 4B stream_id + 1B frame type = 5B.
+    const MUX_FRAME_HEADER_BYTES: u64 = 5;
     let payload = payload_bytes as u64;
     let (chunk_cap, per_chunk_overhead, session_overhead) = match transport {
         SpeedtestTransport::Tcp => (
@@ -457,8 +508,27 @@ pub(crate) fn estimate_protocol_overhead(
 pub(crate) struct ParsedHttpResponse {
     pub status_code: u16,
     pub headers: HashMap<String, String>,
+    pub declared_content_length: Option<u64>,
     pub body_bytes: u64,
     pub outcome: DirectionOutcome,
+}
+
+impl ParsedHttpResponse {
+    fn with_outcome(
+        status_code: u16,
+        headers: HashMap<String, String>,
+        declared_content_length: Option<u64>,
+        body_bytes: u64,
+        outcome: DirectionOutcome,
+    ) -> Self {
+        Self {
+            status_code,
+            headers,
+            declared_content_length,
+            body_bytes,
+            outcome,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,7 +541,7 @@ pub(crate) enum ExpectedBodyLen {
 }
 
 /// Read and strictly validate an HTTP/1.1 response from any `AsyncRead` stream with bounded
-/// header/chunk limits, per-op timeout, and cooperative cancellation.
+/// header/chunk limits, per-phase idle timeout, overall transfer deadline, and cancellation.
 pub(crate) async fn read_strict_http_response<R>(
     reader: &mut R,
     expected: ExpectedBodyLen,
@@ -481,75 +551,128 @@ pub(crate) async fn read_strict_http_response<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let expected_bytes = match expected {
+        ExpectedBodyLen::Exact(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        ExpectedBodyLen::AnyComplete => 0,
+    };
+    let timeouts = TransferTimeouts::for_transfer(expected_bytes, io_timeout);
+    read_strict_http_response_with_timeouts(reader, expected, timeouts, cancel).await
+}
+
+pub(crate) async fn read_strict_http_response_with_timeouts<R>(
+    reader: &mut R,
+    expected: ExpectedBodyLen,
+    timeouts: TransferTimeouts,
+    cancel: &mut watch::Receiver<bool>,
+) -> ParsedHttpResponse
+where
+    R: AsyncRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeouts.overall_deadline;
     let mut buf = Vec::<u8>::new();
     let mut tmp = vec![0u8; 32 * 1024];
 
     // 1. Read response headers up to MAX_HTTP_HEADER_BYTES.
     let hend = loop {
         if *cancel.borrow() {
-            return ParsedHttpResponse {
-                status_code: 0,
-                headers: HashMap::new(),
-                body_bytes: 0,
-                outcome: DirectionOutcome::Cancelled,
-            };
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::Cancelled,
+            );
+        }
+        // Check 64 KiB header size limit BEFORE scanning for \r\n\r\n.
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "HTTP response header exceeded 64 KiB".into(),
+                },
+            );
         }
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
-            return ParsedHttpResponse {
-                status_code: 0,
-                headers: HashMap::new(),
-                body_bytes: 0,
-                outcome: DirectionOutcome::MalformedHttp {
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::MalformedHttp {
                     reason: "HTTP response header exceeded 64 KiB".into(),
                 },
-            };
+            );
         }
+        let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::Timeout {
+                    phase: "response_headers_deadline".into(),
+                },
+            );
+        };
+        let read_cap = tmp.len().min(MAX_HTTP_HEADER_BYTES - buf.len());
         let step = tokio::select! {
             biased;
             _ = cancel.wait_for(|v| *v) => {
-                return ParsedHttpResponse {
-                    status_code: 0,
-                    headers: HashMap::new(),
-                    body_bytes: 0,
-                    outcome: DirectionOutcome::Cancelled,
-                };
+                return ParsedHttpResponse::with_outcome(
+                    0,
+                    HashMap::new(),
+                    None,
+                    0,
+                    DirectionOutcome::Cancelled,
+                );
             }
-            r = tokio::time::timeout(io_timeout, reader.read(&mut tmp)) => r,
+            r = tokio::time::timeout(step_timeout, reader.read(&mut tmp[..read_cap])) => r,
         };
         match step {
             Ok(Ok(0)) => {
-                return ParsedHttpResponse {
-                    status_code: 0,
-                    headers: HashMap::new(),
-                    body_bytes: 0,
-                    outcome: DirectionOutcome::MalformedHttp {
+                return ParsedHttpResponse::with_outcome(
+                    0,
+                    HashMap::new(),
+                    None,
+                    0,
+                    DirectionOutcome::MalformedHttp {
                         reason: "unexpected EOF before HTTP header terminator".into(),
                     },
-                };
+                );
             }
             Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
             Ok(Err(e)) => {
-                return ParsedHttpResponse {
-                    status_code: 0,
-                    headers: HashMap::new(),
-                    body_bytes: 0,
-                    outcome: DirectionOutcome::IoError {
+                return ParsedHttpResponse::with_outcome(
+                    0,
+                    HashMap::new(),
+                    None,
+                    0,
+                    DirectionOutcome::IoError {
                         reason: sanitize_error_text(&e.to_string()),
                     },
-                };
+                );
             }
             Err(_) => {
-                return ParsedHttpResponse {
-                    status_code: 0,
-                    headers: HashMap::new(),
-                    body_bytes: 0,
-                    outcome: DirectionOutcome::Timeout {
-                        phase: "response_headers".into(),
-                    },
+                let phase = if hit_deadline {
+                    "response_headers_deadline"
+                } else {
+                    "response_headers"
                 };
+                return ParsedHttpResponse::with_outcome(
+                    0,
+                    HashMap::new(),
+                    None,
+                    0,
+                    DirectionOutcome::Timeout {
+                        phase: phase.into(),
+                    },
+                );
             }
         }
     };
@@ -557,55 +680,61 @@ where
     // 2. Parse status line & headers strictly.
     let header_bytes = &buf[..hend - 4];
     let Ok(header_str) = std::str::from_utf8(header_bytes) else {
-        return ParsedHttpResponse {
-            status_code: 0,
-            headers: HashMap::new(),
-            body_bytes: 0,
-            outcome: DirectionOutcome::MalformedHttp {
+        return ParsedHttpResponse::with_outcome(
+            0,
+            HashMap::new(),
+            None,
+            0,
+            DirectionOutcome::MalformedHttp {
                 reason: "non-UTF8 HTTP response headers".into(),
             },
-        };
+        );
     };
     let mut lines = header_str.split("\r\n");
     let Some(status_line) = lines.next() else {
-        return ParsedHttpResponse {
-            status_code: 0,
-            headers: HashMap::new(),
-            body_bytes: 0,
-            outcome: DirectionOutcome::MalformedHttp {
+        return ParsedHttpResponse::with_outcome(
+            0,
+            HashMap::new(),
+            None,
+            0,
+            DirectionOutcome::MalformedHttp {
                 reason: "empty HTTP status line".into(),
             },
-        };
+        );
     };
     let mut status_parts = status_line.split_whitespace();
     let proto = status_parts.next().unwrap_or("");
     let code_str = status_parts.next().unwrap_or("");
     let Ok(status_code) = code_str.parse::<u16>() else {
-        return ParsedHttpResponse {
-            status_code: 0,
-            headers: HashMap::new(),
-            body_bytes: 0,
-            outcome: DirectionOutcome::MalformedHttp {
+        return ParsedHttpResponse::with_outcome(
+            0,
+            HashMap::new(),
+            None,
+            0,
+            DirectionOutcome::MalformedHttp {
                 reason: "invalid HTTP status code".into(),
             },
-        };
+        );
     };
     if !proto.starts_with("HTTP/1.") {
-        return ParsedHttpResponse {
-            status_code: 0,
-            headers: HashMap::new(),
-            body_bytes: 0,
-            outcome: DirectionOutcome::MalformedHttp {
+        return ParsedHttpResponse::with_outcome(
+            0,
+            HashMap::new(),
+            None,
+            0,
+            DirectionOutcome::MalformedHttp {
                 reason: "unsupported HTTP version".into(),
             },
-        };
+        );
     }
 
     let mut headers = HashMap::new();
     let mut header_count = 0usize;
     let mut content_length: Option<u64> = None;
     let mut saw_conflicting_cl = false;
-    let mut is_chunked = false;
+    let mut saw_transfer_encoding = false;
+    let mut te_tokens: Vec<String> = Vec::new();
+    let mut saw_empty_te_token = false;
 
     for line in lines {
         if line.is_empty() {
@@ -613,83 +742,203 @@ where
         }
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
-            return ParsedHttpResponse {
+            return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
-                body_bytes: 0,
-                outcome: DirectionOutcome::MalformedHttp {
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
                     reason: "too many HTTP response headers".into(),
                 },
-            };
+            );
         }
         let Some((k, v)) = line.split_once(':') else {
-            return ParsedHttpResponse {
+            return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
-                body_bytes: 0,
-                outcome: DirectionOutcome::MalformedHttp {
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
                     reason: "malformed HTTP header line".into(),
                 },
-            };
+            );
         };
         let kl = k.trim().to_ascii_lowercase();
         let vt = v.trim().to_string();
         if kl == "content-length" {
-            match vt.parse::<u64>() {
-                Ok(cl) => {
-                    if let Some(prev) = content_length
-                        && prev != cl
-                    {
-                        saw_conflicting_cl = true;
-                    }
-                    content_length = Some(cl);
-                }
-                Err(_) => {
-                    return ParsedHttpResponse {
+            let parts: Vec<&str> = vt.split(',').map(str::trim).collect();
+            if parts.is_empty() {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    content_length,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "invalid Content-Length header".into(),
+                    },
+                );
+            }
+            for part in parts {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: 0,
-                        outcome: DirectionOutcome::MalformedHttp {
+                        content_length,
+                        0,
+                        DirectionOutcome::MalformedHttp {
                             reason: "invalid Content-Length header".into(),
                         },
-                    };
+                    );
+                }
+                match part.parse::<u64>() {
+                    Ok(cl) => {
+                        if let Some(prev) = content_length
+                            && prev != cl
+                        {
+                            saw_conflicting_cl = true;
+                        }
+                        content_length = Some(cl);
+                    }
+                    Err(_) => {
+                        return ParsedHttpResponse::with_outcome(
+                            status_code,
+                            headers,
+                            content_length,
+                            0,
+                            DirectionOutcome::MalformedHttp {
+                                reason: "invalid Content-Length header".into(),
+                            },
+                        );
+                    }
                 }
             }
-        } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
-            is_chunked = true;
+        } else if kl == "transfer-encoding" {
+            saw_transfer_encoding = true;
+            for raw_tok in vt.split(',') {
+                let tok = raw_tok.trim().to_ascii_lowercase();
+                if tok.is_empty() {
+                    saw_empty_te_token = true;
+                } else {
+                    te_tokens.push(tok);
+                }
+            }
         }
         headers.insert(kl, vt);
     }
 
     if saw_conflicting_cl {
-        return ParsedHttpResponse {
+        return ParsedHttpResponse::with_outcome(
             status_code,
             headers,
-            body_bytes: 0,
-            outcome: DirectionOutcome::MalformedHttp {
+            content_length,
+            0,
+            DirectionOutcome::MalformedHttp {
                 reason: "conflicting Content-Length headers".into(),
             },
-        };
+        );
     }
+
+    // RFC 9112 §6.3 smuggling guard: NEVER accept both Transfer-Encoding and Content-Length.
+    if saw_transfer_encoding && content_length.is_some() {
+        return ParsedHttpResponse::with_outcome(
+            status_code,
+            headers,
+            content_length,
+            0,
+            DirectionOutcome::MalformedHttp {
+                reason: "conflicting Transfer-Encoding and Content-Length headers".into(),
+            },
+        );
+    }
+
+    let is_chunked = if saw_transfer_encoding {
+        if saw_empty_te_token || te_tokens.is_empty() {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "invalid Transfer-Encoding header".into(),
+                },
+            );
+        }
+        let chunked_count = te_tokens.iter().filter(|t| t.as_str() == "chunked").count();
+        if chunked_count > 1 {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "duplicate chunked Transfer-Encoding".into(),
+                },
+            );
+        }
+        if te_tokens.last().map(String::as_str) != Some("chunked") {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "Transfer-Encoding must end with chunked".into(),
+                },
+            );
+        }
+        true
+    } else {
+        false
+    };
 
     // 3. Reject non-2xx responses with explicit structured status (301, 403, 413, 429, 5xx, ...).
     if !(200..=299).contains(&status_code) {
         let retry_after_secs = headers
             .get("retry-after")
             .and_then(|v| v.parse::<u64>().ok());
-        return ParsedHttpResponse {
+        return ParsedHttpResponse::with_outcome(
             status_code,
             headers,
-            body_bytes: 0,
-            outcome: DirectionOutcome::HttpStatus {
+            content_length,
+            0,
+            DirectionOutcome::HttpStatus {
                 code: status_code,
                 retry_after_secs,
                 payload_rejected: status_code == 413,
             },
-        };
+        );
     }
 
     let initial_body = buf.split_off(hend);
+
+    // 3b. RFC 9110 §15.3.5 / RFC 9112 §6.3: 204 No Content has a zero-length body and MUST NOT
+    //     read payload bytes from the connection.
+    if status_code == 204 {
+        if saw_transfer_encoding || content_length.is_some_and(|cl| cl > 0) {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                content_length,
+                initial_body.len() as u64,
+                DirectionOutcome::MalformedHttp {
+                    reason: "204 No Content must not declare a message body".into(),
+                },
+            );
+        }
+        if !initial_body.is_empty() {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                content_length,
+                initial_body.len() as u64,
+                DirectionOutcome::ExcessBody {
+                    received: initial_body.len() as u64,
+                    expected: 0,
+                },
+            );
+        }
+        return finalize_body_length(status_code, headers, content_length, 0, expected, false);
+    }
 
     // 4. Decode body according to Transfer-Encoding: chunked, Content-Length, or close-delimited.
     if is_chunked {
@@ -702,24 +951,26 @@ where
                 // Strip optional chunk extensions (`;ext=val`).
                 let size_hex = line.split(';').next().unwrap_or("").trim();
                 let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::MalformedHttp {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::MalformedHttp {
                             reason: "invalid chunked hex length".into(),
                         },
-                    };
+                    );
                 };
                 if chunk_len > MAX_HTTP_CHUNK_BYTES {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::MalformedHttp {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::MalformedHttp {
                             reason: "chunk size exceeds limit".into(),
                         },
-                    };
+                    );
                 }
                 if chunk_len == 0 {
                     // Require terminating CRLF after zero-size chunk (or trailers ending in CRLFCRLF).
@@ -735,55 +986,77 @@ where
                     break;
                 }
                 if &wire[crlf + 2 + chunk_len..needed] != b"\r\n" {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::MalformedHttp {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::MalformedHttp {
                             reason: "missing CRLF after chunk payload".into(),
                         },
-                    };
+                    );
                 }
                 decoded_bytes = decoded_bytes.saturating_add(chunk_len as u64);
                 wire.drain(..needed);
                 if let ExpectedBodyLen::Exact(exp) = expected
                     && decoded_bytes > exp
                 {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::ExcessBody {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::ExcessBody {
                             received: decoded_bytes,
                             expected: exp,
                         },
-                    };
+                    );
                 }
             }
             if finished_chunks {
-                return finalize_body_length(status_code, headers, decoded_bytes, expected, false);
-            }
-            if wire.len() > MAX_HTTP_CHUNK_BYTES + 1024 {
-                return ParsedHttpResponse {
+                return finalize_body_length(
                     status_code,
                     headers,
-                    body_bytes: decoded_bytes,
-                    outcome: DirectionOutcome::MalformedHttp {
+                    content_length,
+                    decoded_bytes,
+                    expected,
+                    false,
+                );
+            }
+            if wire.len() > MAX_HTTP_CHUNK_BYTES + 1024 {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    content_length,
+                    decoded_bytes,
+                    DirectionOutcome::MalformedHttp {
                         reason: "chunked buffer overflow".into(),
                     },
-                };
+                );
             }
+            let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    content_length,
+                    decoded_bytes,
+                    DirectionOutcome::Timeout {
+                        phase: "chunked_body_deadline".into(),
+                    },
+                );
+            };
             let step = tokio::select! {
                 biased;
                 _ = cancel.wait_for(|v| *v) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::Cancelled,
-                    };
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::Cancelled,
+                    );
                 }
-                r = tokio::time::timeout(io_timeout, reader.read(&mut tmp)) => r,
+                r = tokio::time::timeout(step_timeout, reader.read(&mut tmp)) => r,
             };
             match step {
                 Ok(Ok(0)) => {
@@ -791,138 +1064,159 @@ where
                         ExpectedBodyLen::Exact(e) => e,
                         ExpectedBodyLen::AnyComplete => decoded_bytes + 1,
                     };
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::TruncatedBody {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::TruncatedBody {
                             received: decoded_bytes,
                             expected: exp,
                         },
-                    };
+                    );
                 }
                 Ok(Ok(n)) => wire.extend_from_slice(&tmp[..n]),
                 Ok(Err(e)) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::IoError {
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::IoError {
                             reason: sanitize_error_text(&e.to_string()),
                         },
-                    };
+                    );
                 }
                 Err(_) => {
-                    return ParsedHttpResponse {
+                    let phase = if hit_deadline {
+                        "chunked_body_deadline"
+                    } else {
+                        "chunked_body"
+                    };
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: decoded_bytes,
-                        outcome: DirectionOutcome::Timeout {
-                            phase: "chunked_body".into(),
+                        content_length,
+                        decoded_bytes,
+                        DirectionOutcome::Timeout {
+                            phase: phase.into(),
                         },
-                    };
+                    );
                 }
             }
         }
     } else if let Some(cl) = content_length {
-        if let ExpectedBodyLen::Exact(exp) = expected {
-            if cl < exp {
-                return ParsedHttpResponse {
-                    status_code,
-                    headers,
-                    body_bytes: initial_body.len() as u64,
-                    outcome: DirectionOutcome::TruncatedBody {
-                        received: cl,
-                        expected: exp,
-                    },
-                };
-            }
-            if cl > exp {
-                return ParsedHttpResponse {
-                    status_code,
-                    headers,
-                    body_bytes: initial_body.len() as u64,
-                    outcome: DirectionOutcome::ExcessBody {
-                        received: cl,
-                        expected: exp,
-                    },
-                };
-            }
-        }
         let mut received = initial_body.len() as u64;
-        if received > cl {
-            return ParsedHttpResponse {
+        if let ExpectedBodyLen::Exact(exp) = expected
+            && cl != exp
+        {
+            return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
-                body_bytes: received,
-                outcome: DirectionOutcome::ExcessBody {
+                Some(cl),
+                received,
+                DirectionOutcome::ContentLengthMismatch {
+                    declared: cl,
+                    expected: exp,
+                    received,
+                },
+            );
+        }
+        if received > cl {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                Some(cl),
+                received,
+                DirectionOutcome::ExcessBody {
                     received,
                     expected: cl,
                 },
-            };
+            );
         }
         while received < cl {
+            let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    Some(cl),
+                    received,
+                    DirectionOutcome::Timeout {
+                        phase: "recv_body_deadline".into(),
+                    },
+                );
+            };
             let step = tokio::select! {
                 biased;
                 _ = cancel.wait_for(|v| *v) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::Cancelled,
-                    };
+                        Some(cl),
+                        received,
+                        DirectionOutcome::Cancelled,
+                    );
                 }
-                r = tokio::time::timeout(io_timeout, reader.read(&mut tmp)) => r,
+                r = tokio::time::timeout(step_timeout, reader.read(&mut tmp)) => r,
             };
             match step {
                 Ok(Ok(0)) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::TruncatedBody {
+                        Some(cl),
+                        received,
+                        DirectionOutcome::TruncatedBody {
                             received,
                             expected: cl,
                         },
-                    };
+                    );
                 }
                 Ok(Ok(n)) => {
                     received = received.saturating_add(n as u64);
                     if received > cl {
-                        return ParsedHttpResponse {
+                        return ParsedHttpResponse::with_outcome(
                             status_code,
                             headers,
-                            body_bytes: received,
-                            outcome: DirectionOutcome::ExcessBody {
+                            Some(cl),
+                            received,
+                            DirectionOutcome::ExcessBody {
                                 received,
                                 expected: cl,
                             },
-                        };
+                        );
                     }
                 }
                 Ok(Err(e)) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::IoError {
+                        Some(cl),
+                        received,
+                        DirectionOutcome::IoError {
                             reason: sanitize_error_text(&e.to_string()),
                         },
-                    };
+                    );
                 }
                 Err(_) => {
-                    return ParsedHttpResponse {
+                    let phase = if hit_deadline {
+                        "recv_body_deadline"
+                    } else {
+                        "recv_body"
+                    };
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::Timeout {
-                            phase: "recv_body".into(),
+                        Some(cl),
+                        received,
+                        DirectionOutcome::Timeout {
+                            phase: phase.into(),
                         },
-                    };
+                    );
                 }
             }
         }
-        finalize_body_length(status_code, headers, received, expected, false)
+        finalize_body_length(status_code, headers, Some(cl), received, expected, false)
     } else {
         // Close-delimited response (no Content-Length and no Transfer-Encoding: chunked).
         let mut received = initial_body.len() as u64;
@@ -930,52 +1224,79 @@ where
             if let ExpectedBodyLen::Exact(exp) = expected
                 && received > exp
             {
-                return ParsedHttpResponse {
+                return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
-                    body_bytes: received,
-                    outcome: DirectionOutcome::ExcessBody {
+                    None,
+                    received,
+                    DirectionOutcome::ExcessBody {
                         received,
                         expected: exp,
                     },
-                };
+                );
             }
+            let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    None,
+                    received,
+                    DirectionOutcome::Timeout {
+                        phase: "close_delimited_body_deadline".into(),
+                    },
+                );
+            };
             let step = tokio::select! {
                 biased;
                 _ = cancel.wait_for(|v| *v) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::Cancelled,
-                    };
+                        None,
+                        received,
+                        DirectionOutcome::Cancelled,
+                    );
                 }
-                r = tokio::time::timeout(io_timeout, reader.read(&mut tmp)) => r,
+                r = tokio::time::timeout(step_timeout, reader.read(&mut tmp)) => r,
             };
             match step {
                 Ok(Ok(0)) => {
-                    return finalize_body_length(status_code, headers, received, expected, true);
+                    return finalize_body_length(
+                        status_code,
+                        headers,
+                        None,
+                        received,
+                        expected,
+                        true,
+                    );
                 }
                 Ok(Ok(n)) => received = received.saturating_add(n as u64),
                 Ok(Err(e)) => {
-                    return ParsedHttpResponse {
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::IoError {
+                        None,
+                        received,
+                        DirectionOutcome::IoError {
                             reason: sanitize_error_text(&e.to_string()),
                         },
-                    };
+                    );
                 }
                 Err(_) => {
-                    return ParsedHttpResponse {
+                    let phase = if hit_deadline {
+                        "close_delimited_body_deadline"
+                    } else {
+                        "close_delimited_body"
+                    };
+                    return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
-                        body_bytes: received,
-                        outcome: DirectionOutcome::Timeout {
-                            phase: "close_delimited_body".into(),
+                        None,
+                        received,
+                        DirectionOutcome::Timeout {
+                            phase: phase.into(),
                         },
-                    };
+                    );
                 }
             }
         }
@@ -985,6 +1306,7 @@ where
 fn finalize_body_length(
     status_code: u16,
     headers: HashMap<String, String>,
+    declared_content_length: Option<u64>,
     received: u64,
     expected: ExpectedBodyLen,
     close_delimited: bool,
@@ -994,51 +1316,56 @@ fn finalize_body_length(
             if close_delimited {
                 // Close without Content-Length/chunked cannot prove truncation didn't occur on
                 // wire; explicitly report CloseWithoutLength per §9.1!
-                return ParsedHttpResponse {
+                return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
-                    body_bytes: received,
-                    outcome: DirectionOutcome::CloseWithoutLength {
+                    declared_content_length,
+                    received,
+                    DirectionOutcome::CloseWithoutLength {
                         received,
                         expected: exp,
                     },
-                };
+                );
             }
             if received < exp {
-                return ParsedHttpResponse {
+                return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
-                    body_bytes: received,
-                    outcome: DirectionOutcome::TruncatedBody {
+                    declared_content_length,
+                    received,
+                    DirectionOutcome::TruncatedBody {
                         received,
                         expected: exp,
                     },
-                };
+                );
             }
             if received > exp {
-                return ParsedHttpResponse {
+                return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
-                    body_bytes: received,
-                    outcome: DirectionOutcome::ExcessBody {
+                    declared_content_length,
+                    received,
+                    DirectionOutcome::ExcessBody {
                         received,
                         expected: exp,
                     },
-                };
+                );
             }
-            ParsedHttpResponse {
+            ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
-                body_bytes: received,
-                outcome: DirectionOutcome::Ok,
-            }
+                declared_content_length,
+                received,
+                DirectionOutcome::Ok,
+            )
         }
-        ExpectedBodyLen::AnyComplete => ParsedHttpResponse {
+        ExpectedBodyLen::AnyComplete => ParsedHttpResponse::with_outcome(
             status_code,
             headers,
-            body_bytes: received,
-            outcome: DirectionOutcome::Ok,
-        },
+            declared_content_length,
+            received,
+            DirectionOutcome::Ok,
+        ),
     }
 }
 
@@ -1377,8 +1704,11 @@ pub(crate) async fn benchmark_over_echo_with_options(
     // 2. Full-duplex echo benchmark: start ONE honest clock `t0` BEFORE sending byte 0, and
     //    measure server-confirmed round-trip completion through the final echoed byte so a
     //    single chunk never yields a bogus ~0 µs duration.
+    //    Enforce BOTH a per-op idle timeout (detects stalls) and an overall transfer deadline
+    //    (prevents slow-drip hangs without killing large healthy transfers such as 64 MiB echo).
+    let timeouts = TransferTimeouts::for_transfer(bytes, io_timeout);
     let stream = Arc::new(
-        tokio::time::timeout(io_timeout, tunnel.open(echo_target))
+        tokio::time::timeout(timeouts.idle_timeout, tunnel.open(echo_target))
             .await
             .context("open throughput stream timed out")?
             .map_err(|e| {
@@ -1390,44 +1720,62 @@ pub(crate) async fn benchmark_over_echo_with_options(
     );
     let send_stream = Arc::clone(&stream);
     let recv_stream = Arc::clone(&stream);
+    let idle_timeout = timeouts.idle_timeout;
     let t0 = Instant::now();
+
+    #[derive(Clone)]
+    enum EchoTaskErr {
+        Io(String),
+        Timeout(&'static str),
+    }
+
+    impl EchoTaskErr {
+        fn into_outcome(self) -> DirectionOutcome {
+            match self {
+                Self::Io(reason) => DirectionOutcome::IoError { reason },
+                Self::Timeout(phase) => DirectionOutcome::Timeout {
+                    phase: phase.into(),
+                },
+            }
+        }
+    }
 
     let mut sender = tokio::spawn(async move {
         let payload = vec![0x5au8; CHUNK_SIZE];
         let mut remaining = bytes;
         while remaining > 0 {
             let n = remaining.min(CHUNK_SIZE);
-            send_stream
-                .send(payload[..n].to_vec().into())
+            tokio::time::timeout(idle_timeout, send_stream.send(payload[..n].to_vec().into()))
                 .await
-                .map_err(|e| sanitize_error_text(&e.to_string()))?;
+                .map_err(|_| EchoTaskErr::Timeout("echo_send_idle"))?
+                .map_err(|e| EchoTaskErr::Io(sanitize_error_text(&e.to_string())))?;
             remaining -= n;
         }
-        Ok::<Duration, String>(t0.elapsed())
+        Ok::<Duration, EchoTaskErr>(t0.elapsed())
     });
 
     let mut receiver = tokio::spawn(async move {
         let mut received = 0usize;
         while received < bytes {
-            let chunk = recv_stream
-                .recv()
+            let chunk = tokio::time::timeout(idle_timeout, recv_stream.recv())
                 .await
-                .map_err(|e| sanitize_error_text(&e.to_string()))?;
+                .map_err(|_| EchoTaskErr::Timeout("echo_recv_idle"))?
+                .map_err(|e| EchoTaskErr::Io(sanitize_error_text(&e.to_string())))?;
             if chunk.is_empty() {
-                return Err(format!(
+                return Err(EchoTaskErr::Io(format!(
                     "unexpected EOF during echo download ({received}/{bytes} bytes)"
-                ));
+                )));
             }
             received += chunk.len();
         }
-        Ok::<(usize, Duration), String>((received, t0.elapsed()))
+        Ok::<(usize, Duration), EchoTaskErr>((received, t0.elapsed()))
     });
 
-    let mut up_result: Option<std::result::Result<Duration, String>> = None;
-    let mut down_result: Option<std::result::Result<(usize, Duration), String>> = None;
+    let mut up_result: Option<std::result::Result<Duration, EchoTaskErr>> = None;
+    let mut down_result: Option<std::result::Result<(usize, Duration), EchoTaskErr>> = None;
     let mut abort_outcome: Option<DirectionOutcome> = None;
 
-    let deadline = tokio::time::sleep(io_timeout);
+    let deadline = tokio::time::sleep(timeouts.overall_deadline);
     tokio::pin!(deadline);
 
     while up_result.is_none() || down_result.is_none() {
@@ -1439,12 +1787,12 @@ pub(crate) async fn benchmark_over_echo_with_options(
             }
             () = &mut deadline => {
                 abort_outcome = Some(DirectionOutcome::Timeout {
-                    phase: "echo_transfer".into(),
+                    phase: "echo_transfer_deadline".into(),
                 });
                 break;
             }
             res = &mut sender, if up_result.is_none() => {
-                let inner = res.unwrap_or_else(|_| Err("upload task panicked".into()));
+                let inner = res.unwrap_or_else(|_| Err(EchoTaskErr::Io("upload task panicked".into())));
                 let failed = inner.is_err();
                 up_result = Some(inner);
                 if failed {
@@ -1452,7 +1800,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 }
             }
             res = &mut receiver, if down_result.is_none() => {
-                let inner = res.unwrap_or_else(|_| Err("download task panicked".into()));
+                let inner = res.unwrap_or_else(|_| Err(EchoTaskErr::Io("download task panicked".into())));
                 let failed = inner.is_err();
                 down_result = Some(inner);
                 if failed {
@@ -1502,20 +1850,8 @@ pub(crate) async fn benchmark_over_echo_with_options(
                     Some(bytes as u64),
                 )
             }
-            (None, Some(Err(e)), _) => (
-                DirectionOutcome::IoError { reason: e.clone() },
-                None,
-                None,
-                None,
-                None,
-            ),
-            (None, _, Some(Err(e))) => (
-                DirectionOutcome::IoError { reason: e.clone() },
-                None,
-                None,
-                None,
-                None,
-            ),
+            (None, Some(Err(e)), _) => (e.clone().into_outcome(), None, None, None, None),
+            (None, _, Some(Err(e))) => (e.clone().into_outcome(), None, None, None, None),
             _ => (
                 DirectionOutcome::TruncatedBody {
                     received: 0,
@@ -1546,12 +1882,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 None,
                 *recv_n as u64,
             ),
-            (None, Some(Err(e))) => (
-                DirectionOutcome::IoError { reason: e.clone() },
-                None,
-                None,
-                0u64,
-            ),
+            (None, Some(Err(e))) => (e.clone().into_outcome(), None, None, 0u64),
             (None, None) => (DirectionOutcome::Cancelled, None, None, 0u64),
         };
 
@@ -2932,5 +3263,295 @@ mod tests {
             assert!(json.contains("\"download_mbps\""));
             assert!(!json.contains("1122334455667788"));
         }
+    }
+
+    #[test]
+    fn sanitize_error_text_handles_multibyte_utf8_without_panicking() {
+        // 1 ASCII byte + 90 Cyrillic chars (2 bytes each = 181 bytes): byte 160 splits a Cyrillic char!
+        let ru = format!("x{}", "ошибка_соединения_".repeat(12));
+        let sanitized = sanitize_error_text(&ru);
+        assert!(sanitized.len() <= 160);
+        assert!(sanitized.is_char_boundary(sanitized.len()));
+
+        // 4-byte emoji straddling byte 160
+        let emoji = format!("{}🚀{}", "a".repeat(158), "b".repeat(20));
+        let sanitized_emoji = sanitize_error_text(&emoji);
+        assert!(sanitized_emoji.len() <= 160);
+        assert_eq!(sanitized_emoji, "a".repeat(158));
+
+        // Multibyte prefix followed by redacted secret
+        let secret_ru = format!(
+            "сбой подключения leshiy://secret?pbk=abc {}",
+            "я".repeat(100)
+        );
+        let sanitized_secret = sanitize_error_text(&secret_ru);
+        assert!(sanitized_secret.ends_with("<redacted>"));
+        assert!(!sanitized_secret.contains("secret"));
+    }
+
+    #[test]
+    fn mux_overhead_uses_actual_five_byte_frame_header() {
+        let encoded_empty = leshiy_core::frame::Frame {
+            stream_id: 1,
+            ftype: leshiy_core::frame::FrameType::Data as u8,
+            payload: Bytes::new(),
+        }
+        .encode();
+        assert_eq!(encoded_empty.len(), 5);
+
+        let payload = 1_048_576usize;
+        let chunks = (payload as u64).div_ceil(leshiy_core::frame::MAX_FRAME_PAYLOAD as u64);
+        let expected_wire_tcp = payload as u64 + chunks * (5 + 22 + 54) + 512;
+        let (wire_tcp, _) = estimate_protocol_overhead(payload, SpeedtestTransport::Tcp);
+        assert_eq!(
+            wire_tcp, expected_wire_tcp,
+            "TCP overhead must use 5-byte Frame::encode header, not 9 bytes"
+        );
+
+        let chunks_mp = (payload as u64).div_ceil(2048);
+        let expected_wire_mp =
+            payload as u64 + chunks_mp * (5 + 22 + 54) + (payload as u64 / 14_336 + 1) * 600;
+        let (wire_mp, _) = estimate_protocol_overhead(payload, SpeedtestTransport::MicroPool);
+        assert_eq!(
+            wire_mp, expected_wire_mp,
+            "MicroPool overhead must use 5-byte Frame::encode header, not 9 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_http_parser_m9_hardening_guards() {
+        // 1. Header > 64 KiB even when terminated by \r\n\r\n MUST be rejected!
+        let mut oversized = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', MAX_HTTP_HEADER_BYTES));
+        oversized.extend_from_slice(b"\r\n\r\n");
+        let r_big = parse_one_http_response(&oversized, ExpectedBodyLen::AnyComplete).await;
+        assert!(
+            matches!(r_big.outcome, DirectionOutcome::MalformedHttp { .. }),
+            "headers > 64 KiB must be rejected, got {:?}",
+            r_big.outcome
+        );
+
+        // Exact <= 64 KiB header MUST still succeed.
+        let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let pad_len = MAX_HTTP_HEADER_BYTES - prefix.len() - suffix.len();
+        let mut exact_max = Vec::with_capacity(MAX_HTTP_HEADER_BYTES + 2);
+        exact_max.extend_from_slice(prefix);
+        exact_max.extend(std::iter::repeat_n(b'b', pad_len));
+        exact_max.extend_from_slice(suffix);
+        exact_max.extend_from_slice(b"ok");
+        let r_exact = parse_one_http_response(&exact_max, ExpectedBodyLen::Exact(2)).await;
+        assert_eq!(r_exact.outcome, DirectionOutcome::Ok);
+        assert_eq!(r_exact.body_bytes, 2);
+
+        // 2. RFC 9112 §6.3 smuggling guard: BOTH Transfer-Encoding AND Content-Length rejected!
+        let smuggled = parse_one_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ExpectedBodyLen::Exact(5),
+        )
+        .await;
+        assert!(
+            matches!(smuggled.outcome, DirectionOutcome::MalformedHttp { .. }),
+            "TE + CL must be rejected, got {:?}",
+            smuggled.outcome
+        );
+
+        // 3. Transfer-Encoding token checks: chunked must be the FINAL token (not substring).
+        for bad_te in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .as_slice(),
+        ] {
+            let r = parse_one_http_response(bad_te, ExpectedBodyLen::Exact(5)).await;
+            assert!(
+                matches!(r.outcome, DirectionOutcome::MalformedHttp { .. }),
+                "invalid TE must be rejected, got {:?}",
+                r.outcome
+            );
+        }
+
+        // Valid Transfer-Encoding where chunked is the final token succeeds.
+        let te_final = parse_one_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ExpectedBodyLen::Exact(5),
+        )
+        .await;
+        assert_eq!(te_final.outcome, DirectionOutcome::Ok);
+        assert_eq!(te_final.body_bytes, 5);
+
+        // 4. 204 No Content MUST return zero-length immediately without reading payload / waiting EOF!
+        let (mut w204, mut r204) = tokio::io::duplex(256);
+        w204.write_all(b"HTTP/1.1 204 No Content\r\nX-Confirmed-Bytes: 1024\r\n\r\n")
+            .await
+            .unwrap();
+        // Deliberately keep `w204` open (no EOF)!
+        let (_tx, mut cancel) = watch::channel(false);
+        let resp_204 = read_strict_http_response(
+            &mut r204,
+            ExpectedBodyLen::AnyComplete,
+            Duration::from_millis(100),
+            &mut cancel,
+        )
+        .await;
+        assert_eq!(resp_204.status_code, 204);
+        assert_eq!(resp_204.body_bytes, 0);
+        assert_eq!(resp_204.outcome, DirectionOutcome::Ok);
+        drop(w204);
+
+        // 204 No Content when Exact(10) expected -> TruncatedBody { received: 0, expected: 10 }
+        let resp_204_exact = parse_one_http_response(
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            ExpectedBodyLen::Exact(10),
+        )
+        .await;
+        assert_eq!(
+            resp_204_exact.outcome,
+            DirectionOutcome::TruncatedBody {
+                received: 0,
+                expected: 10
+            }
+        );
+
+        // 5. Distinguish declared Content-Length from actually received bytes!
+        let cl_mismatch_under = parse_one_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n",
+            ExpectedBodyLen::Exact(1000),
+        )
+        .await;
+        assert_eq!(cl_mismatch_under.declared_content_length, Some(500));
+        assert_eq!(cl_mismatch_under.body_bytes, 0);
+        assert_eq!(
+            cl_mismatch_under.outcome,
+            DirectionOutcome::ContentLengthMismatch {
+                declared: 500,
+                expected: 1000,
+                received: 0,
+            }
+        );
+
+        let cl_mismatch_over = parse_one_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\n\r\n0123456789",
+            ExpectedBodyLen::Exact(1000),
+        )
+        .await;
+        assert_eq!(cl_mismatch_over.declared_content_length, Some(2000));
+        assert_eq!(cl_mismatch_over.body_bytes, 10);
+        assert_eq!(
+            cl_mismatch_over.outcome,
+            DirectionOutcome::ContentLengthMismatch {
+                declared: 2000,
+                expected: 1000,
+                received: 10,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_drip_http_response_is_terminated_by_overall_deadline() {
+        let (mut w, mut r) = tokio::io::duplex(256);
+        let drip = tokio::spawn(async move {
+            let _ = w
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+                .await;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                if w.write_all(b"x").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (_tx, mut cancel) = watch::channel(false);
+        // Each byte arrives every 12ms (< 45ms idle timeout), total would take ~480ms,
+        // so overall deadline (4x 45ms = 180ms) MUST terminate this slow drip!
+        let resp = read_strict_http_response(
+            &mut r,
+            ExpectedBodyLen::Exact(40),
+            Duration::from_millis(45),
+            &mut cancel,
+        )
+        .await;
+        drip.abort();
+        assert!(
+            matches!(resp.outcome, DirectionOutcome::Timeout { .. }),
+            "slow drip must hit overall transfer deadline instead of completing/hanging, got {:?}",
+            resp.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_timeouts_allow_healthy_long_transfer_and_size_64mib_headroom() {
+        // 64 MiB transfer MUST NOT be killed by a flat 30s timeout.
+        let t64 = TransferTimeouts::for_transfer(64 * 1024 * 1024, STREAM_IO_TIMEOUT);
+        assert_eq!(t64.idle_timeout, STREAM_IO_TIMEOUT);
+        assert!(
+            t64.overall_deadline >= Duration::from_secs(300),
+            "64 MiB transfer deadline must exceed 300s, got {:?}",
+            t64.overall_deadline
+        );
+
+        // Healthy transfer taking ~90ms total (> 55ms idle_timeout, < 220ms overall_deadline)
+        // MUST succeed in echo mode instead of dying at the single idle_timeout!
+        let delay_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delay_addr = delay_l.local_addr().unwrap().to_string();
+        let delay_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = delay_l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if n > 32 {
+                            // Drip back in 4 slices spaced 20ms apart (~80ms total, < 55ms per step).
+                            let mut off = 0;
+                            let step = (n / 4).max(1);
+                            while off < n {
+                                let end = (off + step).min(n);
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                if s.write_all(&buf[off..end]).await.is_err() {
+                                    return;
+                                }
+                                off = end;
+                            }
+                        } else if s.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let tunnel = DirectLoopbackTunnel {
+            kind: Some(TransportKind::Tcp),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+        let report = benchmark_over_echo_with_options(
+            &tunnel,
+            &delay_addr,
+            4096,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://test#<redacted>",
+            Duration::from_millis(60), // idle=60ms, overall_deadline=240ms
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        delay_task.abort();
+
+        assert_eq!(report.status, RunStatus::Complete);
+        assert_eq!(report.download_outcome, DirectionOutcome::Ok);
+        assert_eq!(report.upload_outcome, DirectionOutcome::Ok);
+        assert!(
+            report.download_duration_ms.unwrap() >= 70.0,
+            "transfer should exceed single idle_timeout (~80ms total) and still succeed"
+        );
     }
 }
