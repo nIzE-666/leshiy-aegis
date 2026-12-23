@@ -918,11 +918,61 @@ where
     let cleanup_budget = idle_limit.min(CLIENT_CLEANUP_TIMEOUT);
     if result.is_err() {
         // Preserve original error in `result` even if cleanup reset fails or times out.
-        let _ = tokio::time::timeout(cleanup_budget, stream.reset()).await;
-    } else {
-        let _ = tokio::time::timeout(cleanup_budget, stream.close()).await;
+        match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    error = %e,
+                    "REALITY client cleanup reset failed after primary error"
+                );
+            }
+            Err(_) => {
+                tracing::warn!("REALITY client cleanup reset timed out after primary error");
+            }
+        }
+        return result;
     }
-    result
+    match tokio::time::timeout(cleanup_budget, stream.close()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::debug!(
+                error = %e,
+                "REALITY client graceful stream close failed; resetting stream"
+            );
+            match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(
+                        error = %re,
+                        "REALITY client fallback reset failed after close error"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("REALITY client fallback reset timed out after close error");
+                }
+            }
+            Err(crate::RealityError::Malformed(e.to_string()))
+        }
+        Err(_) => {
+            tracing::warn!("REALITY client graceful stream close timed out; resetting stream");
+            match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(
+                        error = %re,
+                        "REALITY client fallback reset failed after close timeout"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("REALITY client fallback reset timed out after close timeout");
+                }
+            }
+            Err(crate::RealityError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "REALITY client stream close timed out",
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1222,5 +1272,71 @@ mod tests {
         .expect("pipe must succeed on normal idle + delayed response after local FIN");
         srv_task.await.unwrap();
         assert_eq!(cli_task.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn pipe_surfaces_close_error_when_primary_succeeded() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        // Legacy mode (no CAP_HALF_CLOSE): server sends clean CLOSE then tears down the transport
+        // so `client_stream.recv_chunk()` delivers clean EOF (`Ok(None)` -> primary Ok(())), while
+        // the subsequent graceful `client_stream.close()` returns `Err(Error::Closed)`.
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let client_stream = a.open("target:443").await.unwrap();
+        let server_stream = b.accept().await.unwrap();
+
+        server_stream.close().await.unwrap();
+        // Give the client reader time to process FrameType::Close (marking clean_eof = true),
+        // then drop server `b` so the client mux writer exits and `client_stream.close()` fails.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(server_stream);
+        drop(b);
+        let mut a_closed = a.closed_receiver();
+        tokio::time::timeout(std::time::Duration::from_secs(1), a_closed.wait_for(|c| *c))
+            .await
+            .expect("client mux must observe closed transport")
+            .unwrap();
+
+        let (_local_peer, relay_end) = tokio::io::duplex(256);
+        let (r, w) = tokio::io::split(relay_end);
+        let res = pipe_halves_with_limits(
+            r,
+            w,
+            client_stream,
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(crate::RealityError::Malformed(_))),
+            "pipe must surface Ok(Err) from graceful stream.close() when primary succeeded, got {res:?}"
+        );
     }
 }

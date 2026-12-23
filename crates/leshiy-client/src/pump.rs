@@ -315,20 +315,49 @@ where
     };
 
     if result.is_err() {
-        let _ = tokio::time::timeout(shutdown_limit, stream.reset()).await;
+        match tokio::time::timeout(shutdown_limit, stream.reset()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "pump cleanup reset failed after primary error");
+            }
+            Err(_) => {
+                tracing::warn!("pump cleanup reset timed out after primary error");
+            }
+        }
         return result;
     }
-    if tokio::time::timeout(shutdown_limit, stream.close())
-        .await
-        .is_err()
-    {
-        let _ = tokio::time::timeout(shutdown_limit, stream.reset()).await;
-        return Err(ClientError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "stream close timed out",
-        )));
+    match tokio::time::timeout(shutdown_limit, stream.close()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "pump graceful stream close failed; resetting stream");
+            match tokio::time::timeout(shutdown_limit, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(error = %re, "pump fallback reset failed after close error");
+                }
+                Err(_) => {
+                    tracing::warn!("pump fallback reset timed out after close error");
+                }
+            }
+            Err(e)
+        }
+        Err(_) => {
+            tracing::warn!("pump graceful stream close timed out; resetting stream");
+            match tokio::time::timeout(shutdown_limit, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(error = %re, "pump fallback reset failed after close timeout");
+                }
+                Err(_) => {
+                    tracing::warn!("pump fallback reset timed out after close timeout");
+                }
+            }
+            Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stream close timed out",
+            )))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1539,5 +1568,134 @@ mod tests {
         let got = drain_task.await.unwrap();
         assert!(got > 0, "should have received trickle chunks before cap");
         assert_eq!(counters.totals().1, got as u64);
+    }
+
+    #[tokio::test]
+    async fn pump_surfaces_close_error_when_primary_succeeded_and_preserves_primary_error() {
+        struct CloseErrorStream {
+            close_fails: bool,
+            close_pends: bool,
+            reset_called: Arc<AtomicBool>,
+            reset_fails: bool,
+        }
+
+        #[async_trait]
+        impl ProxyStream for CloseErrorStream {
+            async fn send(&self, _data: bytes::Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<bytes::Bytes> {
+                Ok(bytes::Bytes::new())
+            }
+            async fn shutdown_write(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                if self.close_pends {
+                    std::future::pending::<()>().await;
+                }
+                if self.close_fails {
+                    Err(ClientError::ConnectFailed)
+                } else {
+                    Ok(())
+                }
+            }
+            async fn reset(&self) -> Result<()> {
+                self.reset_called.store(true, Ordering::Release);
+                if self.reset_fails {
+                    Err(ClientError::ConnectFailed)
+                } else {
+                    Ok(())
+                }
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        let idle = Duration::from_millis(120);
+        let total = Duration::from_millis(400);
+        let shutdown = Duration::from_millis(40);
+
+        // 1. Primary succeeded cleanly, but graceful stream.close() returns Ok(Err(ConnectFailed)):
+        //    must surface Err(ConnectFailed) instead of silently returning Ok(()).
+        let (client, mut peer) = tokio::io::duplex(256);
+        peer.shutdown().await.unwrap();
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let mut s = CloseErrorStream {
+            close_fails: true,
+            close_pends: false,
+            reset_called: reset_called.clone(),
+            reset_fails: false,
+        };
+        let res = pump_with_limits(
+            client,
+            &mut s,
+            Arc::new(ByteCounters::new()),
+            idle,
+            total,
+            shutdown,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(ClientError::ConnectFailed)),
+            "primary Ok(()) + close() Err must surface close error, got {res:?}"
+        );
+        assert!(reset_called.load(Ordering::Acquire));
+
+        // 2. Primary succeeded cleanly, but graceful stream.close() times out:
+        //    must surface TimedOut and invoke fallback reset().
+        let (client2, mut peer2) = tokio::io::duplex(256);
+        peer2.shutdown().await.unwrap();
+        let reset_called2 = Arc::new(AtomicBool::new(false));
+        let mut s2 = CloseErrorStream {
+            close_fails: false,
+            close_pends: true,
+            reset_called: reset_called2.clone(),
+            reset_fails: false,
+        };
+        let res2 = pump_with_limits(
+            client2,
+            &mut s2,
+            Arc::new(ByteCounters::new()),
+            idle,
+            total,
+            shutdown,
+        )
+        .await;
+        assert!(
+            matches!(res2, Err(ClientError::Io(ref e)) if e.kind() == ErrorKind::TimedOut),
+            "primary Ok(()) + close() timeout must surface TimedOut, got {res2:?}"
+        );
+        assert!(reset_called2.load(Ordering::Acquire));
+
+        // 3. Primary failed with BrokenPipe and reset() also failed -> preserve primary BrokenPipe.
+        let (duplex3, _peer3) = tokio::io::duplex(256);
+        let client3 = FaultyClient::new(
+            duplex3,
+            WriteMode::Normal,
+            ShutdownMode::Error(ErrorKind::BrokenPipe),
+        );
+        let reset_called3 = Arc::new(AtomicBool::new(false));
+        let mut s3 = CloseErrorStream {
+            close_fails: true,
+            close_pends: false,
+            reset_called: reset_called3.clone(),
+            reset_fails: true,
+        };
+        let res3 = pump_with_limits(
+            client3,
+            &mut s3,
+            Arc::new(ByteCounters::new()),
+            idle,
+            total,
+            shutdown,
+        )
+        .await;
+        assert!(
+            matches!(res3, Err(ClientError::Io(ref e)) if e.kind() == ErrorKind::BrokenPipe),
+            "primary error must be preserved over secondary cleanup error, got {res3:?}"
+        );
+        assert!(reset_called3.load(Ordering::Acquire));
     }
 }

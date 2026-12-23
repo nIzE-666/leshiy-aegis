@@ -551,15 +551,99 @@ async fn serve_mux_streams(
                     | Err(_) => (false, false),
                 },
             };
-            if clean {
-                let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.close()).await;
-            } else {
-                let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.reset()).await;
+            if let Err(err) =
+                finish_mux_stream_cleanup(&stream, clean, SERVER_STREAM_CLEANUP_TIMEOUT).await
+            {
+                tracing::debug!(
+                    stream_id = stream.id(),
+                    error = %err,
+                    "REALITY server stream cleanup completed with error after clean relay"
+                );
             }
             if policy_denied {
                 let _ = stream_revoked_tx.send(true);
             }
         });
+    }
+}
+
+async fn finish_mux_stream_cleanup(
+    stream: &leshiy_core::mux::Stream,
+    clean: bool,
+    cleanup_timeout: std::time::Duration,
+) -> crate::Result<()> {
+    if clean {
+        match tokio::time::timeout(cleanup_timeout, stream.close()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    stream_id = stream.id(),
+                    error = %e,
+                    "REALITY server graceful stream close failed; resetting stream"
+                );
+                match tokio::time::timeout(cleanup_timeout, stream.reset()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(re)) => {
+                        tracing::debug!(
+                            stream_id = stream.id(),
+                            error = %re,
+                            "REALITY server fallback reset failed after close error"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            stream_id = stream.id(),
+                            "REALITY server fallback reset timed out after close error"
+                        );
+                    }
+                }
+                Err(crate::RealityError::Malformed(e.to_string()))
+            }
+            Err(_) => {
+                tracing::warn!(
+                    stream_id = stream.id(),
+                    "REALITY server graceful stream close timed out; resetting stream"
+                );
+                match tokio::time::timeout(cleanup_timeout, stream.reset()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(re)) => {
+                        tracing::debug!(
+                            stream_id = stream.id(),
+                            error = %re,
+                            "REALITY server fallback reset failed after close timeout"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            stream_id = stream.id(),
+                            "REALITY server fallback reset timed out after close timeout"
+                        );
+                    }
+                }
+                Err(crate::RealityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "REALITY server stream close timed out",
+                )))
+            }
+        }
+    } else {
+        match tokio::time::timeout(cleanup_timeout, stream.reset()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    stream_id = stream.id(),
+                    error = %e,
+                    "REALITY server cleanup reset failed after abnormal relay exit"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    stream_id = stream.id(),
+                    "REALITY server cleanup reset timed out after abnormal relay exit"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3737,6 +3821,66 @@ mod tests {
         assert!(
             small.try_acquire(lo_v4).is_some(),
             "dropping guards must release all admission slots"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_stream_cleanup_surfaces_close_error_when_primary_succeeded() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let client_stream = a.open("target:443").await.unwrap();
+        let server_stream = b.accept().await.unwrap();
+
+        // Tear down client mux so server_stream.close() returns Err(Error::Closed).
+        drop(client_stream);
+        drop(a);
+        let mut b_closed = b.closed_receiver();
+        tokio::time::timeout(Duration::from_secs(1), b_closed.wait_for(|c| *c))
+            .await
+            .expect("server mux must observe closed transport")
+            .unwrap();
+
+        let clean_res =
+            finish_mux_stream_cleanup(&server_stream, true, Duration::from_millis(50)).await;
+        assert!(
+            matches!(clean_res, Err(crate::RealityError::Malformed(_))),
+            "clean relay + close() Err must surface cleanup error, got {clean_res:?}"
+        );
+
+        // When primary already failed (clean == false), reset() error is logged, not surfaced as a new error.
+        let err_res =
+            finish_mux_stream_cleanup(&server_stream, false, Duration::from_millis(50)).await;
+        assert!(
+            err_res.is_ok(),
+            "secondary reset() error after abnormal relay must not mask primary failure, got {err_res:?}"
         );
     }
 }

@@ -1212,11 +1212,55 @@ where
     let cleanup_budget = idle_limit.min(TUN_CLEANUP_TIMEOUT);
     if result.is_err() {
         // Preserve original error in `result` even if cleanup reset fails or times out.
-        let _ = tokio::time::timeout(cleanup_budget, stream.reset()).await;
-    } else {
-        let _ = tokio::time::timeout(cleanup_budget, stream.close()).await;
+        match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "TUN TCP cleanup reset failed after primary error");
+            }
+            Err(_) => {
+                tracing::warn!("TUN TCP cleanup reset timed out after primary error");
+            }
+        }
+        return result;
     }
-    result
+    match tokio::time::timeout(cleanup_budget, stream.close()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "TUN TCP graceful stream close failed; resetting stream");
+            match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(error = %re, "TUN TCP fallback reset failed after close error");
+                }
+                Err(_) => {
+                    tracing::warn!("TUN TCP fallback reset timed out after close error");
+                }
+            }
+            Err(match e {
+                leshiy_client::error::ClientError::Io(io) => io,
+                other => to_io(other),
+            })
+        }
+        Err(_) => {
+            tracing::warn!("TUN TCP graceful stream close timed out; resetting stream");
+            match tokio::time::timeout(cleanup_budget, stream.reset()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(re)) => {
+                    tracing::debug!(
+                        error = %re,
+                        "TUN TCP fallback reset failed after close timeout"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("TUN TCP fallback reset timed out after close timeout");
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TUN TCP stream close timed out",
+            ))
+        }
+    }
 }
 
 async fn pump_udp(
@@ -2775,5 +2819,117 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].0.as_ref().map(|e| e.dest.addr), Some(server_a));
         assert_eq!(updates[0].1.dest.addr, rotated_c);
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_surfaces_close_error_and_timeout_when_primary_succeeded() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        enum CloseMode {
+            ConnectFailed,
+            IoBrokenPipe,
+            PendingForever,
+        }
+        struct CleanupFaultStream {
+            mode: CloseMode,
+            reset_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for CleanupFaultStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                Ok(bytes::Bytes::new())
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                match self.mode {
+                    CloseMode::ConnectFailed => {
+                        Err(leshiy_client::error::ClientError::ConnectFailed)
+                    }
+                    CloseMode::IoBrokenPipe => Err(leshiy_client::error::ClientError::Io(
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "close broken pipe"),
+                    )),
+                    CloseMode::PendingForever => {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                }
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        // 1. Primary succeeded, close() returns Ok(Err(ConnectFailed)) -> surfaces Err + calls reset().
+        {
+            let (mut near, far) = tokio::io::duplex(64);
+            near.shutdown().await.unwrap();
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let res = relay_tcp_with_limits(
+                far,
+                Box::new(CleanupFaultStream {
+                    mode: CloseMode::ConnectFailed,
+                    reset_called: reset_called.clone(),
+                }),
+                &ByteCounters::new(),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "TUN relay must surface Ok(Err) from stream.close() when primary succeeded"
+            );
+            assert!(reset_called.load(Ordering::Acquire));
+        }
+
+        // 2. Primary succeeded, close() returns Ok(Err(Io(BrokenPipe))) -> preserves BrokenPipe.
+        {
+            let (mut near, far) = tokio::io::duplex(64);
+            near.shutdown().await.unwrap();
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let err = relay_tcp_with_limits(
+                far,
+                Box::new(CleanupFaultStream {
+                    mode: CloseMode::IoBrokenPipe,
+                    reset_called: reset_called.clone(),
+                }),
+                &ByteCounters::new(),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("TUN relay must surface Io error from stream.close()");
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(reset_called.load(Ordering::Acquire));
+        }
+
+        // 3. Primary succeeded, close() times out -> surfaces TimedOut + calls reset().
+        {
+            let (mut near, far) = tokio::io::duplex(64);
+            near.shutdown().await.unwrap();
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let err = relay_tcp_with_limits(
+                far,
+                Box::new(CleanupFaultStream {
+                    mode: CloseMode::PendingForever,
+                    reset_called: reset_called.clone(),
+                }),
+                &ByteCounters::new(),
+                Duration::from_millis(40),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("TUN relay must surface TimedOut when stream.close() times out");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(reset_called.load(Ordering::Acquire));
+        }
     }
 }
