@@ -35,11 +35,11 @@ use leshiy_reality::config::{QuicEndpoint, RealityUri};
 use leshiy_reality::error::RealityError;
 use leshiy_reality::micro_pool::{MicroPoolConfig, connect_reality_micro_pool};
 use leshiy_tls::desync::DesyncMode;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -77,14 +77,24 @@ fn default_decision_log() -> Arc<Mutex<DecisionLog>> {
 // Organic 16 KiB Silent-Freeze Detection Wrapper (Stage 5.2)
 // ============================================================================
 
+#[derive(Default)]
+struct StreamFreezeInfo {
+    bytes_sent: u64,
+    bytes_recv: u64,
+    sent_since_last_recv: u64,
+    write_finished: bool,
+    pending_reads: usize,
+    read_wait_started_at: Option<Instant>,
+}
+
 struct FreezeTracker {
     detector: SilentFreezeDetector,
     bytes_sent: u64,
     bytes_recv: u64,
     sent_since_last_recv: u64,
-    pending_reads: usize,
+    closed_non_post_upload_sent: u64,
+    streams: HashMap<u64, StreamFreezeInfo>,
     last_progress: Instant,
-    read_wait_started_at: Option<Instant>,
 }
 
 impl FreezeTracker {
@@ -97,18 +107,28 @@ impl FreezeTracker {
             bytes_sent: 0,
             bytes_recv: 0,
             sent_since_last_recv: 0,
-            pending_reads: 0,
+            closed_non_post_upload_sent: 0,
+            streams: HashMap::new(),
             last_progress: now,
-            read_wait_started_at: None,
         }
     }
 
-    fn record_send(&mut self, bytes: u64, now: Instant) {
+    fn is_post_upload_pause(&self, s: &StreamFreezeInfo) -> bool {
+        // Distinguish a legitimate completed large upload (`bytes_sent > max_bytes` with clean
+        // write finish via `shutdown_write()`) awaiting server processing from the TSPU 16 KiB
+        // initial-flow silent freeze corridor.
+        s.write_finished && s.bytes_sent > self.detector.max_bytes
+    }
+
+    fn record_send_stream(&mut self, stream_id: u64, bytes: u64, now: Instant) {
         if bytes == 0 {
             return;
         }
         self.bytes_sent = self.bytes_sent.saturating_add(bytes);
         self.sent_since_last_recv = self.sent_since_last_recv.saturating_add(bytes);
+        let entry = self.streams.entry(stream_id).or_default();
+        entry.bytes_sent = entry.bytes_sent.saturating_add(bytes);
+        entry.sent_since_last_recv = entry.sent_since_last_recv.saturating_add(bytes);
 
         // Keep `SilentFreezeDetector` within the freeze corridor until verified server replies
         // (`bytes_recv`) actually cross `max_bytes`, so local kernel TCP send-buffer queuing
@@ -133,54 +153,115 @@ impl FreezeTracker {
         self.last_progress = now;
     }
 
-    fn record_recv(&mut self, bytes: u64, now: Instant) {
+    #[cfg(test)]
+    fn record_send(&mut self, bytes: u64, now: Instant) {
+        self.record_send_stream(0, bytes, now);
+    }
+
+    fn record_recv_stream(&mut self, stream_id: u64, bytes: u64, now: Instant) {
         if bytes == 0 {
             return;
         }
         self.bytes_recv = self.bytes_recv.saturating_add(bytes);
         self.sent_since_last_recv = self.sent_since_last_recv.saturating_sub(bytes);
+        let entry = self.streams.entry(stream_id).or_default();
+        entry.bytes_recv = entry.bytes_recv.saturating_add(bytes);
+        entry.sent_since_last_recv = entry.sent_since_last_recv.saturating_sub(bytes);
         self.detector.record_bytes(bytes, now);
         self.last_progress = now;
     }
 
+    fn record_write_finished_stream(&mut self, stream_id: u64, now: Instant) {
+        let entry = self.streams.entry(stream_id).or_default();
+        entry.write_finished = true;
+        self.detector.touch_progress(now);
+        if now > self.last_progress {
+            self.last_progress = now;
+        }
+    }
+
+    fn enter_read_stream(&mut self, stream_id: u64, now: Instant) {
+        let entry = self.streams.entry(stream_id).or_default();
+        if entry.pending_reads == 0 {
+            entry.read_wait_started_at = Some(now);
+        }
+        entry.pending_reads = entry.pending_reads.saturating_add(1);
+    }
+
+    #[cfg(test)]
     fn enter_read(&mut self, now: Instant) {
-        if self.pending_reads == 0 {
-            self.read_wait_started_at = Some(now);
-        }
-        self.pending_reads = self.pending_reads.saturating_add(1);
+        self.enter_read_stream(0, now);
     }
 
-    fn exit_read(&mut self) {
-        self.pending_reads = self.pending_reads.saturating_sub(1);
-        if self.pending_reads == 0 {
-            self.read_wait_started_at = None;
+    fn exit_read_stream(&mut self, stream_id: u64) {
+        if let Some(entry) = self.streams.get_mut(&stream_id) {
+            entry.pending_reads = entry.pending_reads.saturating_sub(1);
+            if entry.pending_reads == 0 {
+                entry.read_wait_started_at = None;
+            }
         }
     }
 
-    /// Returns `true` only when real outbound data (`>= min_bytes`) has been written with
-    /// unanswered bytes still expected and at least one active stream read is waiting while
-    /// verified inbound traffic has not escaped the `max_bytes` 16 KiB freeze corridor.
+    fn remove_stream(&mut self, stream_id: u64) {
+        if let Some(removed) = self.streams.remove(&stream_id)
+            && !self.is_post_upload_pause(&removed)
+        {
+            self.closed_non_post_upload_sent = self
+                .closed_non_post_upload_sent
+                .saturating_add(removed.bytes_sent);
+        }
+    }
+
+    /// Returns `true` only when real outbound data (`>= min_bytes`) has been written on
+    /// non-post-upload streams with unanswered bytes still expected and at least one waiting
+    /// stream read while verified inbound traffic has not escaped the `max_bytes` 16 KiB freeze
+    /// corridor.
     ///
     /// Guarantees zero false triggers on:
     /// - Idle SSH / WebSocket connections with 0 or `< min_bytes` sent;
     /// - Connections where the server already replied to everything sent;
     /// - Connections with no active stalled reader;
-    /// - Connections that already received `> max_bytes` (past the TSPU 16 KiB corridor).
+    /// - Connections that already received `> max_bytes` (past the TSPU 16 KiB corridor);
+    /// - Legitimate post-upload server processing pauses (`bytes_sent > max_bytes` after clean
+    ///   `shutdown_write()`), even when another idle/healthy stream is open on the same tunnel.
     fn is_corridor_armed(&self) -> bool {
-        if self.pending_reads == 0 {
-            return false;
-        }
-        if self.bytes_sent < self.detector.min_bytes {
-            return false;
-        }
         if self.bytes_recv > self.detector.max_bytes {
             return false;
         }
-        self.sent_since_last_recv > 0 || self.bytes_sent > self.bytes_recv
+        let mut non_post_upload_sent = self.closed_non_post_upload_sent;
+        let mut has_waiting_unanswered_stream = false;
+        for s in self.streams.values() {
+            if self.is_post_upload_pause(s) {
+                continue;
+            }
+            non_post_upload_sent = non_post_upload_sent.saturating_add(s.bytes_sent);
+            let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
+            if s.pending_reads > 0 && s.bytes_sent > 0 && unanswered {
+                has_waiting_unanswered_stream = true;
+            }
+        }
+        has_waiting_unanswered_stream && non_post_upload_sent >= self.detector.min_bytes
     }
 
     fn stall_reference(&self) -> Instant {
-        match self.read_wait_started_at {
+        let mut earliest_armed_wait: Option<Instant> = None;
+        for s in self.streams.values() {
+            if self.is_post_upload_pause(s) {
+                continue;
+            }
+            let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
+            if s.pending_reads > 0
+                && s.bytes_sent > 0
+                && unanswered
+                && let Some(started) = s.read_wait_started_at
+            {
+                earliest_armed_wait = Some(match earliest_armed_wait {
+                    Some(prev) => prev.min(started),
+                    None => started,
+                });
+            }
+        }
+        match earliest_armed_wait {
             Some(started) => self.last_progress.max(started),
             None => self.last_progress,
         }
@@ -197,8 +278,8 @@ impl FreezeTracker {
         if self.detector.is_16kb_frozen(now) {
             return true;
         }
-        // Handle large buffered writes (e.g. 64 KiB queued locally) where verified replies
-        // stalled inside [0..=max_bytes].
+        // Handle large buffered writes (e.g. 40 KiB queued locally without write finish) where
+        // verified replies stalled inside [0..=max_bytes].
         self.detector.handshake_completed()
             && self.bytes_sent >= self.detector.min_bytes
             && self.bytes_recv <= self.detector.max_bytes
@@ -220,6 +301,7 @@ struct FreezeState {
     frozen: AtomicBool,
     frozen_notify: Notify,
     activity_notify: Notify,
+    next_stream_id: AtomicU64,
     tracker: Mutex<FreezeTracker>,
 }
 
@@ -237,6 +319,7 @@ impl FreezeState {
             frozen: AtomicBool::new(false),
             frozen_notify: Notify::new(),
             activity_notify: Notify::new(),
+            next_stream_id: AtomicU64::new(1),
             tracker: Mutex::new(FreezeTracker::new(
                 min_bytes,
                 max_bytes,
@@ -246,30 +329,66 @@ impl FreezeState {
         }
     }
 
+    fn alloc_stream_id(&self) -> u64 {
+        self.next_stream_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn is_frozen(&self) -> bool {
         self.frozen.load(Ordering::Acquire)
     }
 
-    fn record_send(&self, bytes: u64) {
+    fn record_send(&self, stream_id: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let armed_now = {
+        let transition = {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.record_send(bytes, Instant::now());
-            tracker.is_corridor_armed()
+            let was_armed = tracker.is_corridor_armed();
+            tracker.record_send_stream(stream_id, bytes, Instant::now());
+            was_armed != tracker.is_corridor_armed()
         };
-        if armed_now {
+        if transition {
             self.activity_notify.notify_waiters();
         }
     }
 
-    fn record_recv(&self, bytes: u64) {
+    fn record_recv(&self, stream_id: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.record_recv(bytes, Instant::now());
+        let disarmed = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let was_armed = tracker.is_corridor_armed();
+            tracker.record_recv_stream(stream_id, bytes, Instant::now());
+            was_armed && !tracker.is_corridor_armed()
+        };
+        if disarmed {
+            self.activity_notify.notify_waiters();
+        }
+    }
+
+    fn record_write_finished(&self, stream_id: u64) {
+        let transition = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let was_armed = tracker.is_corridor_armed();
+            tracker.record_write_finished_stream(stream_id, Instant::now());
+            was_armed != tracker.is_corridor_armed()
+        };
+        if transition {
+            self.activity_notify.notify_waiters();
+        }
+    }
+
+    fn remove_stream(&self, stream_id: u64) {
+        let transition = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let was_armed = tracker.is_corridor_armed();
+            tracker.remove_stream(stream_id);
+            was_armed != tracker.is_corridor_armed()
+        };
+        if transition {
+            self.activity_notify.notify_waiters();
+        }
     }
 
     fn next_check_delay(&self) -> Option<Duration> {
@@ -277,15 +396,25 @@ impl FreezeState {
         tracker.next_check_delay(Instant::now())
     }
 
-    fn check_and_trigger_freeze(&self) -> bool {
+    /// Check stall elapsed and mark `frozen` atomically under the same `tracker` mutex lock so a
+    /// concurrent `record_recv()` can never sneak between the check and setting `frozen`, then
+    /// wake all registered `frozen_notify` waiters.
+    fn check_and_mark_frozen(&self) -> bool {
         if self.is_frozen() {
             return true;
         }
-        let triggered = {
+        let newly_frozen = {
             let tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.is_frozen_at(Instant::now())
+            if self.frozen.load(Ordering::Acquire) {
+                return true;
+            }
+            if tracker.is_frozen_at(Instant::now()) {
+                !self.frozen.swap(true, Ordering::AcqRel)
+            } else {
+                false
+            }
         };
-        if triggered && !self.frozen.swap(true, Ordering::AcqRel) {
+        if newly_frozen {
             tracing::warn!(
                 route = %self.route_key,
                 "organic 16 KiB silent TCP freeze detected; caching cut_16kb for L3 MicroPool promotion"
@@ -294,40 +423,52 @@ impl FreezeState {
             self.cache
                 .record_transport_stall(&self.route_key, AegisTier::L2Reality);
             self.frozen_notify.notify_waiters();
+            return true;
         }
-        triggered || self.is_frozen()
+        self.is_frozen()
     }
 }
 
 struct PendingReadGuard<'a> {
     state: &'a FreezeState,
+    stream_id: u64,
 }
 
 impl<'a> PendingReadGuard<'a> {
-    fn enter(state: &'a FreezeState) -> Self {
+    fn enter(state: &'a FreezeState, stream_id: u64) -> Self {
         {
             let mut tracker = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.enter_read(Instant::now());
+            tracker.enter_read_stream(stream_id, Instant::now());
         }
-        Self { state }
+        Self { state, stream_id }
     }
 }
 
 impl Drop for PendingReadGuard<'_> {
     fn drop(&mut self) {
         let mut tracker = self.state.tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.exit_read();
+        tracker.exit_read_stream(self.stream_id);
     }
 }
 
 struct FreezeDetectingStream {
     inner: Box<dyn ProxyStream>,
     state: Arc<FreezeState>,
+    stream_id: u64,
+}
+
+impl Drop for FreezeDetectingStream {
+    fn drop(&mut self) {
+        self.state.remove_stream(self.stream_id);
+    }
 }
 
 #[async_trait]
 impl ProxyStream for FreezeDetectingStream {
     async fn send(&self, data: Bytes) -> Result<()> {
+        let frozen_notified = self.state.frozen_notify.notified();
+        tokio::pin!(frozen_notified);
+        frozen_notified.as_mut().enable();
         if self.state.is_frozen() {
             return Err(ClientError::Io(std::io::Error::new(
                 ErrorKind::BrokenPipe,
@@ -337,7 +478,7 @@ impl ProxyStream for FreezeDetectingStream {
         let len = data.len() as u64;
         let res = tokio::select! {
             biased;
-            () = self.state.frozen_notify.notified() => {
+            () = &mut frozen_notified => {
                 return Err(ClientError::Io(std::io::Error::new(
                     ErrorKind::BrokenPipe,
                     "tunnel frozen at 16 KiB",
@@ -346,25 +487,26 @@ impl ProxyStream for FreezeDetectingStream {
             res = self.inner.send(data) => res,
         };
         if res.is_ok() {
-            self.state.record_send(len);
+            self.state.record_send(self.stream_id, len);
         }
         res
     }
 
     async fn recv(&self) -> Result<Bytes> {
-        if self.state.is_frozen() {
-            return Err(ClientError::Io(std::io::Error::new(
-                ErrorKind::BrokenPipe,
-                "tunnel frozen at 16 KiB",
-            )));
-        }
-
-        let _guard = PendingReadGuard::enter(&self.state);
+        let _guard = PendingReadGuard::enter(&self.state, self.stream_id);
         let inner_recv = self.inner.recv();
         tokio::pin!(inner_recv);
 
         loop {
-            if self.state.check_and_trigger_freeze() {
+            let frozen_notified = self.state.frozen_notify.notified();
+            tokio::pin!(frozen_notified);
+            frozen_notified.as_mut().enable();
+
+            let activity_notified = self.state.activity_notify.notified();
+            tokio::pin!(activity_notified);
+            activity_notified.as_mut().enable();
+
+            if self.state.check_and_mark_frozen() {
                 return Err(ClientError::Io(std::io::Error::new(
                     ErrorKind::TimedOut,
                     "16 KiB silent TCP freeze detected",
@@ -376,7 +518,7 @@ impl ProxyStream for FreezeDetectingStream {
                 None => {
                     tokio::select! {
                         biased;
-                        () = self.state.frozen_notify.notified() => {
+                        () = &mut frozen_notified => {
                             return Err(ClientError::Io(std::io::Error::new(
                                 ErrorKind::TimedOut,
                                 "16 KiB silent TCP freeze detected",
@@ -384,11 +526,11 @@ impl ProxyStream for FreezeDetectingStream {
                         }
                         res = &mut inner_recv => {
                             if let Ok(ref chunk) = res && !chunk.is_empty() {
-                                self.state.record_recv(chunk.len() as u64);
+                                self.state.record_recv(self.stream_id, chunk.len() as u64);
                             }
                             return res;
                         }
-                        () = self.state.activity_notify.notified() => {
+                        () = &mut activity_notified => {
                             continue;
                         }
                     }
@@ -396,7 +538,7 @@ impl ProxyStream for FreezeDetectingStream {
                 Some(wait_dur) => {
                     tokio::select! {
                         biased;
-                        () = self.state.frozen_notify.notified() => {
+                        () = &mut frozen_notified => {
                             return Err(ClientError::Io(std::io::Error::new(
                                 ErrorKind::TimedOut,
                                 "16 KiB silent TCP freeze detected",
@@ -404,12 +546,15 @@ impl ProxyStream for FreezeDetectingStream {
                         }
                         res = &mut inner_recv => {
                             if let Ok(ref chunk) = res && !chunk.is_empty() {
-                                self.state.record_recv(chunk.len() as u64);
+                                self.state.record_recv(self.stream_id, chunk.len() as u64);
                             }
                             return res;
                         }
+                        () = &mut activity_notified => {
+                            continue;
+                        }
                         () = tokio::time::sleep(wait_dur) => {
-                            if self.state.check_and_trigger_freeze() {
+                            if self.state.check_and_mark_frozen() {
                                 return Err(ClientError::Io(std::io::Error::new(
                                     ErrorKind::TimedOut,
                                     "16 KiB silent TCP freeze detected",
@@ -423,7 +568,29 @@ impl ProxyStream for FreezeDetectingStream {
     }
 
     async fn shutdown_write(&self) -> Result<()> {
-        self.inner.shutdown_write().await
+        let frozen_notified = self.state.frozen_notify.notified();
+        tokio::pin!(frozen_notified);
+        frozen_notified.as_mut().enable();
+        if self.state.is_frozen() {
+            return Err(ClientError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "tunnel frozen at 16 KiB",
+            )));
+        }
+        let res = tokio::select! {
+            biased;
+            () = &mut frozen_notified => {
+                return Err(ClientError::Io(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "tunnel frozen at 16 KiB",
+                )));
+            }
+            res = self.inner.shutdown_write() => res,
+        };
+        if res.is_ok() {
+            self.state.record_write_finished(self.stream_id);
+        }
+        res
     }
 
     async fn close(&self) -> Result<()> {
@@ -500,51 +667,84 @@ impl FreezeDetectingTunnel {
 #[async_trait]
 impl Tunnel for FreezeDetectingTunnel {
     async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+        let frozen_notified = self.state.frozen_notify.notified();
+        tokio::pin!(frozen_notified);
+        frozen_notified.as_mut().enable();
         if self.state.is_frozen() {
             return Err(ClientError::Io(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "tunnel frozen at 16 KiB",
             )));
         }
-        let inner = self.inner.open(target).await?;
+        let inner = tokio::select! {
+            biased;
+            () = &mut frozen_notified => {
+                return Err(ClientError::Io(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "tunnel frozen at 16 KiB",
+                )));
+            }
+            res = self.inner.open(target) => res?,
+        };
+        let stream_id = self.state.alloc_stream_id();
         Ok(Box::new(FreezeDetectingStream {
             inner,
             state: Arc::clone(&self.state),
+            stream_id,
         }))
     }
 
     async fn open_datagram(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+        let frozen_notified = self.state.frozen_notify.notified();
+        tokio::pin!(frozen_notified);
+        frozen_notified.as_mut().enable();
         if self.state.is_frozen() {
             return Err(ClientError::Io(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "tunnel frozen at 16 KiB",
             )));
         }
-        self.inner.open_datagram(target).await
+        tokio::select! {
+            biased;
+            () = &mut frozen_notified => Err(ClientError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "tunnel frozen at 16 KiB",
+            ))),
+            res = self.inner.open_datagram(target) => res,
+        }
     }
 
     async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+        let frozen_notified = self.state.frozen_notify.notified();
+        tokio::pin!(frozen_notified);
+        frozen_notified.as_mut().enable();
         if self.state.is_frozen() {
             return Err(ClientError::Io(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "tunnel frozen at 16 KiB",
             )));
         }
-        self.inner.open_icmp(target).await
+        tokio::select! {
+            biased;
+            () = &mut frozen_notified => Err(ClientError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "tunnel frozen at 16 KiB",
+            ))),
+            res = self.inner.open_icmp(target) => res,
+        }
     }
 
     async fn closed(&self) {
-        if self.state.is_frozen() {
-            return;
-        }
         let notified = self.state.frozen_notify.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.state.is_frozen() {
             return;
         }
         tokio::select! {
-            () = self.inner.closed() => {}
+            biased;
             () = &mut notified => {}
+            () = self.inner.closed() => {}
         }
     }
 
@@ -4776,5 +4976,439 @@ mod tests {
                 .is_none_or(|s| s.goodput_sample_count == 0),
             "reset stream must never flush goodput"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r2_m12_freeze_notification_race_never_misses_wakeup() {
+        type FreezeHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+        // Manual (non-async_trait) Tunnel/ProxyStream implementations fire the freeze hook
+        // synchronously at the exact moment `inner.send()` / `inner.recv()` / `inner.closed()`
+        // is constructed — i.e., strictly AFTER `is_frozen()` returned `false` and BEFORE
+        // `tokio::select!` polls `frozen_notify.notified()` for the first time!
+        // Unless `notified.as_mut().enable()` ran BEFORE checking `is_frozen()`, `notify_waiters()`
+        // misses the unregistered waiter and the call hangs forever.
+        struct SyncFreezeTriggerStream {
+            on_send: FreezeHook,
+            on_recv: FreezeHook,
+        }
+
+        impl ProxyStream for SyncFreezeTriggerStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                if let Some(f) = self.on_send.lock().unwrap().take() {
+                    f();
+                }
+                Box::pin(std::future::pending::<Result<()>>())
+            }
+
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Bytes>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                if let Some(f) = self.on_recv.lock().unwrap().take() {
+                    f();
+                }
+                Box::pin(std::future::pending::<Result<Bytes>>())
+            }
+
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct SyncFreezeTriggerTunnel {
+            on_send: FreezeHook,
+            on_recv: FreezeHook,
+            on_closed: FreezeHook,
+        }
+
+        impl Tunnel for SyncFreezeTriggerTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Box<dyn ProxyStream>>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let on_send = Arc::clone(&self.on_send);
+                let on_recv = Arc::clone(&self.on_recv);
+                Box::pin(async move {
+                    Ok(Box::new(SyncFreezeTriggerStream { on_send, on_recv })
+                        as Box<dyn ProxyStream>)
+                })
+            }
+
+            fn closed<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                if let Some(f) = self.on_closed.lock().unwrap().take() {
+                    f();
+                }
+                Box::pin(std::future::pending::<()>())
+            }
+        }
+
+        // 1a. Deterministic race on `FreezeDetectingTunnel::closed()`.
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let route_key = cache.scoped_route_key("race-close-det.example:443");
+            let on_closed: FreezeHook = Arc::new(Mutex::new(None));
+            let tunnel = Arc::new(FreezeDetectingTunnel::with_thresholds(
+                Box::new(SyncFreezeTriggerTunnel {
+                    on_send: Arc::new(Mutex::new(None)),
+                    on_recv: Arc::new(Mutex::new(None)),
+                    on_closed: Arc::clone(&on_closed),
+                }),
+                Arc::clone(&cache),
+                &route_key,
+                10 * 1024,
+                32 * 1024,
+                Duration::from_secs(60),
+            ));
+            let state = Arc::clone(&tunnel.state);
+            *on_closed.lock().unwrap() = Some(Box::new(move || {
+                if !state.frozen.swap(true, Ordering::AcqRel) {
+                    state.frozen_notify.notify_waiters();
+                }
+            }));
+            tokio::time::timeout(Duration::from_millis(200), tunnel.closed())
+                .await
+                .expect("FreezeDetectingTunnel::closed() missed freeze notify_waiters()");
+        }
+
+        // 1b. Deterministic race on `FreezeDetectingStream::send()`.
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let route_key = cache.scoped_route_key("race-send-det.example:443");
+            let on_send: FreezeHook = Arc::new(Mutex::new(None));
+            let tunnel = Arc::new(FreezeDetectingTunnel::with_thresholds(
+                Box::new(SyncFreezeTriggerTunnel {
+                    on_send: Arc::clone(&on_send),
+                    on_recv: Arc::new(Mutex::new(None)),
+                    on_closed: Arc::new(Mutex::new(None)),
+                }),
+                Arc::clone(&cache),
+                &route_key,
+                10 * 1024,
+                32 * 1024,
+                Duration::from_secs(60),
+            ));
+            let stream = tunnel.open("send-race.example:443").await.unwrap();
+            let state = Arc::clone(&tunnel.state);
+            *on_send.lock().unwrap() = Some(Box::new(move || {
+                if !state.frozen.swap(true, Ordering::AcqRel) {
+                    state.frozen_notify.notify_waiters();
+                }
+            }));
+            let err = tokio::time::timeout(
+                Duration::from_millis(200),
+                stream.send(Bytes::from_static(b"payload")),
+            )
+            .await
+            .expect("FreezeDetectingStream::send() missed freeze notify_waiters()")
+            .expect_err("frozen send must return Err");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::BrokenPipe));
+        }
+
+        // 1c. Deterministic race on `FreezeDetectingStream::recv()`.
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let route_key = cache.scoped_route_key("race-recv-det.example:443");
+            let on_recv: FreezeHook = Arc::new(Mutex::new(None));
+            let tunnel = Arc::new(FreezeDetectingTunnel::with_thresholds(
+                Box::new(SyncFreezeTriggerTunnel {
+                    on_send: Arc::new(Mutex::new(None)),
+                    on_recv: Arc::clone(&on_recv),
+                    on_closed: Arc::new(Mutex::new(None)),
+                }),
+                Arc::clone(&cache),
+                &route_key,
+                10 * 1024,
+                32 * 1024,
+                Duration::from_secs(60),
+            ));
+            let stream = tunnel.open("recv-race.example:443").await.unwrap();
+            let state = Arc::clone(&tunnel.state);
+            *on_recv.lock().unwrap() = Some(Box::new(move || {
+                if !state.frozen.swap(true, Ordering::AcqRel) {
+                    state.frozen_notify.notify_waiters();
+                }
+            }));
+            let err = tokio::time::timeout(Duration::from_millis(200), stream.recv())
+                .await
+                .expect("FreezeDetectingStream::recv() missed freeze notify_waiters()")
+                .expect_err("frozen recv must return Err");
+            assert!(matches!(
+                err,
+                ClientError::Io(ref io)
+                    if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::BrokenPipe)
+            ));
+        }
+
+        // 2. Concurrent multi-threaded stress: racing `send()`, `recv()`, and `closed()` against
+        //    concurrent freeze notification must NEVER miss a wakeup across 120 iterations.
+        struct PendingSendRecvStream;
+
+        #[async_trait]
+        impl ProxyStream for PendingSendRecvStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                std::future::pending::<Result<()>>().await
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                std::future::pending::<Result<Bytes>>().await
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct PendingSendRecvTunnel;
+
+        #[async_trait]
+        impl Tunnel for PendingSendRecvTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(PendingSendRecvStream))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        for iter in 0..120 {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let route_key = cache.scoped_route_key(&format!("race-mt-{iter}.example:443"));
+            let tunnel = Arc::new(FreezeDetectingTunnel::with_thresholds(
+                Box::new(PendingSendRecvTunnel),
+                Arc::clone(&cache),
+                &route_key,
+                10 * 1024,
+                32 * 1024,
+                Duration::from_secs(60),
+            ));
+            let s1 = Arc::new(tunnel.open("a.example:443").await.unwrap());
+            let s2 = Arc::new(tunnel.open("b.example:443").await.unwrap());
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+            let b1 = Arc::clone(&barrier);
+            let s1_c = Arc::clone(&s1);
+            let send_task = tokio::spawn(async move {
+                b1.wait().await;
+                s1_c.send(Bytes::from_static(b"hello")).await
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let s2_c = Arc::clone(&s2);
+            let recv_task = tokio::spawn(async move {
+                b2.wait().await;
+                s2_c.recv().await
+            });
+
+            let b3 = Arc::clone(&barrier);
+            let t_c = Arc::clone(&tunnel);
+            let close_task = tokio::spawn(async move {
+                b3.wait().await;
+                t_c.closed().await;
+            });
+
+            barrier.wait().await;
+            if !tunnel.state.frozen.swap(true, Ordering::AcqRel) {
+                tunnel.state.frozen_notify.notify_waiters();
+            }
+
+            let res = tokio::time::timeout(Duration::from_millis(500), async {
+                let send_res = send_task.await.unwrap();
+                let recv_res = recv_task.await.unwrap();
+                close_task.await.unwrap();
+                (send_res, recv_res)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("concurrent send/recv/closed missed freeze notification on iter {iter}")
+            });
+            assert!(res.0.is_err(), "frozen send must return Err");
+            assert!(res.1.is_err(), "frozen recv must return Err");
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_m12_post_upload_server_processing_pause_alongside_second_stream_no_false_freeze() {
+        struct DelayedPostUploadStream {
+            reply_after: Duration,
+            write_done: Arc<Notify>,
+            reply_body: Bytes,
+        }
+
+        #[async_trait]
+        impl ProxyStream for DelayedPostUploadStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                self.write_done.notified().await;
+                tokio::time::sleep(self.reply_after).await;
+                Ok(self.reply_body.clone())
+            }
+            async fn shutdown_write(&self) -> Result<()> {
+                self.write_done.notify_one();
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SecondaryHealthyStream {
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProxyStream for SecondaryHealthyStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                self.release.notified().await;
+                Ok(Bytes::from_static(b"second-stream-ok"))
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct PostUploadMuxTunnel {
+            reply_after: Duration,
+            second_release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl Tunnel for PostUploadMuxTunnel {
+            async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+                if target.starts_with("upload") {
+                    Ok(Box::new(DelayedPostUploadStream {
+                        reply_after: self.reply_after,
+                        write_done: Arc::new(Notify::new()),
+                        reply_body: Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\nDONE"),
+                    }))
+                } else {
+                    Ok(Box::new(SecondaryHealthyStream {
+                        release: Arc::clone(&self.second_release),
+                    }))
+                }
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let route_key = cache.scoped_route_key("198.51.100.120:443");
+        let stall = Duration::from_millis(80);
+        let second_release = Arc::new(Notify::new());
+        let tunnel = FreezeDetectingTunnel::with_thresholds(
+            Box::new(PostUploadMuxTunnel {
+                // Server processing pause is > 3x stall_timeout (260ms vs 80ms)!
+                reply_after: Duration::from_millis(260),
+                second_release: Arc::clone(&second_release),
+            }),
+            Arc::clone(&cache),
+            &route_key,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            stall,
+        );
+
+        let upload_stream = Arc::new(tunnel.open("upload.example.com:443").await.unwrap());
+        let second_stream = Arc::new(tunnel.open("keepalive.example.com:443").await.unwrap());
+
+        let up_recv_stream = Arc::clone(&upload_stream);
+        let up_recv = tokio::spawn(async move { up_recv_stream.recv().await });
+        let sec_recv_stream = Arc::clone(&second_stream);
+        let sec_recv = tokio::spawn(async move { sec_recv_stream.recv().await });
+
+        // Upload 128 KiB (>= 64 KiB, well past 32 KiB max_bytes) and cleanly finish writing!
+        for _ in 0..4 {
+            upload_stream
+                .send(Bytes::from(vec![0x77; 32 * 1024]))
+                .await
+                .unwrap();
+        }
+        upload_stream.shutdown_write().await.unwrap();
+
+        // Await server processing pause (> 3x stall_timeout): MUST NOT trigger false 16 KiB freeze!
+        let up_reply = tokio::time::timeout(Duration::from_secs(2), up_recv)
+            .await
+            .expect("post-upload reply must arrive")
+            .unwrap()
+            .expect("legitimate post-upload server pause must NOT falsely kill tunnel");
+        assert!(up_reply.starts_with(b"HTTP/1.1 200 OK"));
+
+        // Release second stream and verify it stayed alive and unaffected!
+        second_release.notify_one();
+        let sec_reply = tokio::time::timeout(Duration::from_secs(2), sec_recv)
+            .await
+            .expect("second stream reply must arrive")
+            .unwrap()
+            .expect("second stream must remain healthy during first stream's post-upload pause");
+        assert_eq!(sec_reply.as_ref(), b"second-stream-ok");
+        assert!(!tunnel.is_frozen());
+        assert!(!cache.is_16kb_cut(&route_key));
+
+        // Companion positive check: genuine 16 KiB stall (inside 10..=32 KiB, zero RX & zero TX)
+        // MUST still trigger freeze cleanly!
+        let genuine_key = cache.scoped_route_key("198.51.100.121:443");
+        let genuine_tunnel = FreezeDetectingTunnel::with_thresholds(
+            Box::new(StallingTunnel),
+            Arc::clone(&cache),
+            &genuine_key,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            stall,
+        );
+        let stalled = genuine_tunnel.open("stall.example.com:443").await.unwrap();
+        stalled
+            .send(Bytes::from(vec![0x33; 16 * 1024]))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), stalled.recv())
+            .await
+            .expect("genuine 16 KiB stall must not hang")
+            .expect_err("genuine 16 KiB stall must trigger freeze");
+        assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+        assert!(genuine_tunnel.is_frozen());
+        assert!(cache.is_16kb_cut(&genuine_key));
     }
 }
