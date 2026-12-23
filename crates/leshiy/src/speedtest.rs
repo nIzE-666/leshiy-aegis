@@ -40,6 +40,7 @@ const DEFAULT_PUBLIC_PORT: u16 = 443;
 const CHUNK_SIZE: usize = 16 * 1024;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CLEAN_CLOSE_GRACE: Duration = Duration::from_millis(250);
+const CLEANUP_BUDGET: Duration = Duration::from_millis(500);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_INTERIM_RESPONSES: usize = 8;
@@ -1970,6 +1971,13 @@ fn finalize_body_length(
 // AsyncRead/AsyncWrite Bridge Over ProxyStream (Enables Real TLS Verification)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeCloseMode {
+    Open,
+    Clean,
+    Abort,
+}
+
 struct BridgeState {
     recv_err: std::sync::Mutex<Option<String>>,
     send_err: std::sync::Mutex<Option<String>>,
@@ -1979,13 +1987,17 @@ struct BridgeState {
     sent_to_stream: AtomicU64,
     upload_progress: std::sync::Mutex<Option<Arc<UploadProgressSignal>>>,
     send_err_tx: watch::Sender<Option<String>>,
-    closing_tx: watch::Sender<bool>,
+    closing_tx: watch::Sender<BridgeCloseMode>,
 }
 
 impl BridgeState {
-    fn new() -> (Self, watch::Receiver<Option<String>>, watch::Receiver<bool>) {
+    fn new() -> (
+        Self,
+        watch::Receiver<Option<String>>,
+        watch::Receiver<BridgeCloseMode>,
+    ) {
         let (send_err_tx, send_err_rx) = watch::channel(None);
-        let (closing_tx, closing_rx) = watch::channel(false);
+        let (closing_tx, closing_rx) = watch::channel(BridgeCloseMode::Open);
         (
             Self {
                 recv_err: std::sync::Mutex::new(None),
@@ -2094,7 +2106,27 @@ impl BridgeState {
     }
 
     fn signal_closing(&self) {
-        let _ = self.closing_tx.send(true);
+        self.closing_tx.send_if_modified(|m| {
+            if *m == BridgeCloseMode::Open {
+                *m = BridgeCloseMode::Clean;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn signal_abort(&self) {
+        let _ = self.closing_tx.send(BridgeCloseMode::Abort);
+        if let Some(w) = self
+            .write_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            w.wake();
+        }
+        self.wake_flush();
     }
 }
 
@@ -2217,7 +2249,9 @@ impl AsyncWrite for BridgeIo {
     }
 }
 
-/// Ensures the background bridge task is ALWAYS aborted on early error, panic, or drop.
+/// Ensures the background bridge task is ALWAYS aborted on early error, panic, cancellation,
+/// or drop. Keeps the `JoinHandle` inside `self.handle` while awaiting so cancelling
+/// `finish_clean` / `abort_and_await` mid-await immediately aborts the task on `Drop`.
 struct PumpTaskGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -2229,23 +2263,60 @@ impl PumpTaskGuard {
         }
     }
 
-    async fn finish_clean(mut self, state: &BridgeState) {
-        state.signal_closing();
-        if let Some(mut handle) = self.handle.take()
-            && tokio::time::timeout(BRIDGE_CLEAN_CLOSE_GRACE, &mut handle)
-                .await
-                .is_err()
-        {
-            handle.abort();
-            let _ = handle.await;
-        }
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn finish_clean(self, state: &BridgeState) -> bool {
+        self.finish_clean_until(state, tokio::time::Instant::now() + CLEANUP_BUDGET)
+            .await
     }
 
-    async fn abort_and_await(mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-            let _ = handle.await;
+    async fn finish_clean_until(
+        mut self,
+        state: &BridgeState,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        state.signal_closing();
+        let Some(ref mut handle) = self.handle else {
+            return true;
+        };
+        let grace = BRIDGE_CLEAN_CLOSE_GRACE
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let clean = if !grace.is_zero() {
+            tokio::time::timeout(grace, &mut *handle).await.is_ok()
+        } else {
+            false
+        };
+        if clean {
+            self.handle = None;
+            return true;
         }
+        state.signal_abort();
+        handle.abort();
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !rem.is_zero() {
+            let _ = tokio::time::timeout(rem, &mut *handle).await;
+        }
+        self.handle = None;
+        false
+    }
+
+    async fn abort_and_await_until(
+        mut self,
+        state: &BridgeState,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        state.signal_abort();
+        let Some(ref mut handle) = self.handle else {
+            return true;
+        };
+        handle.abort();
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let joined = if !rem.is_zero() {
+            tokio::time::timeout(rem, &mut *handle).await.is_ok()
+        } else {
+            false
+        };
+        self.handle = None;
+        joined
     }
 }
 
@@ -2253,6 +2324,41 @@ impl Drop for PumpTaskGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
+        }
+    }
+}
+
+async fn bounded_stream_cleanup(
+    stream: &dyn ProxyStream,
+    clean: bool,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    let op_name = if clean { "close" } else { "reset" };
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        let msg = format!("stream {op_name} skipped: cleanup budget exhausted");
+        tracing::debug!("speedtest cleanup warning: {msg}");
+        return Some(msg);
+    }
+    let res = if clean {
+        tokio::time::timeout(rem, stream.close()).await
+    } else {
+        tokio::time::timeout(rem, stream.reset()).await
+    };
+    match res {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => {
+            let msg = format!(
+                "stream {op_name} failed during cleanup: {}",
+                sanitize_error_text(&e.to_string())
+            );
+            tracing::debug!("speedtest cleanup warning: {msg}");
+            Some(msg)
+        }
+        Err(_) => {
+            let msg = format!("stream {op_name} timed out within cleanup budget");
+            tracing::debug!("speedtest cleanup warning: {msg}");
+            Some(msg)
         }
     }
 }
@@ -2265,14 +2371,39 @@ struct BridgeTeardown {
 }
 
 impl BridgeTeardown {
-    async fn finish(self, clean: bool) {
-        if clean {
-            self.pump_guard.finish_clean(&self.state).await;
-            let _ = self.stream.close().await;
+    async fn finish(self, clean: bool) -> Option<String> {
+        self.finish_until(clean, tokio::time::Instant::now() + CLEANUP_BUDGET)
+            .await
+    }
+
+    async fn finish_until(self, clean: bool, deadline: tokio::time::Instant) -> Option<String> {
+        let mut secondary_err: Option<String> = None;
+        let stream_clean = if clean {
+            let pump_clean = self
+                .pump_guard
+                .finish_clean_until(&self.state, deadline)
+                .await;
+            if !pump_clean {
+                let msg = "bridge pump exceeded clean close grace".to_string();
+                tracing::debug!("speedtest cleanup warning: {msg}");
+                secondary_err = Some(msg);
+            }
+            pump_clean
         } else {
-            self.pump_guard.abort_and_await().await;
-            let _ = self.stream.reset().await;
-        }
+            let joined = self
+                .pump_guard
+                .abort_and_await_until(&self.state, deadline)
+                .await;
+            if !joined {
+                let msg = "bridge pump abort timed out within cleanup budget".to_string();
+                tracing::debug!("speedtest cleanup warning: {msg}");
+                secondary_err = Some(msg);
+            }
+            false
+        };
+        let stream_err =
+            bounded_stream_cleanup(self.stream.as_ref().as_ref(), stream_clean, deadline).await;
+        secondary_err.or(stream_err)
     }
 }
 
@@ -2285,26 +2416,49 @@ impl TunneledIo {
     fn new(stream: Box<dyn ProxyStream>) -> Self {
         let stream = Arc::new(stream);
         let (local, remote) = tokio::io::duplex(64 * 1024);
-        let (state, send_err_rx, mut closing_rx) = BridgeState::new();
+        let (state, send_err_rx, closing_rx) = BridgeState::new();
         let state = Arc::new(state);
         let s_up = Arc::clone(&stream);
         let s_down = Arc::clone(&stream);
         let state_up = Arc::clone(&state);
         let state_down = Arc::clone(&state);
         let (mut rr, mut rw) = tokio::io::split(remote);
+        let mut closing_rx_up = closing_rx.clone();
+        let mut closing_rx_down = closing_rx;
         let pump_task = tokio::spawn(async move {
             let up = async {
                 let mut buf = vec![0u8; CHUNK_SIZE];
                 loop {
-                    match rr.read(&mut buf).await {
+                    if *closing_rx_up.borrow() == BridgeCloseMode::Abort {
+                        break;
+                    }
+                    let read_step = tokio::select! {
+                        biased;
+                        r = rr.read(&mut buf) => r,
+                        _ = closing_rx_up.wait_for(|m| *m != BridgeCloseMode::Open) => break,
+                    };
+                    match read_step {
                         Ok(0) => {
-                            if let Err(e) = s_up.shutdown_write().await {
+                            let shutdown_step = tokio::select! {
+                                biased;
+                                _ = closing_rx_up.wait_for(|m| *m == BridgeCloseMode::Abort) => break,
+                                r = s_up.shutdown_write() => r,
+                            };
+                            if let Err(e) = shutdown_step {
                                 state_up.set_send_err(e.to_string());
                             }
                             break;
                         }
                         Ok(n) => {
-                            if let Err(e) = s_up.send(Bytes::copy_from_slice(&buf[..n])).await {
+                            let send_step = tokio::select! {
+                                biased;
+                                _ = closing_rx_up.wait_for(|m| *m == BridgeCloseMode::Abort) => {
+                                    state_up.set_send_err("stream closing".into());
+                                    break;
+                                }
+                                r = s_up.send(Bytes::copy_from_slice(&buf[..n])) => r,
+                            };
+                            if let Err(e) = send_step {
                                 state_up.set_send_err(e.to_string());
                                 break;
                             }
@@ -2322,7 +2476,7 @@ impl TunneledIo {
                 loop {
                     let step = tokio::select! {
                         biased;
-                        _ = closing_rx.wait_for(|v| *v) => break,
+                        _ = closing_rx_down.wait_for(|m| *m != BridgeCloseMode::Open) => break,
                         r = s_down.recv() => r,
                     };
                     match step {
@@ -2363,15 +2517,42 @@ impl TunneledIo {
         }
     }
 
-    async fn close_clean(mut self) {
-        let _ = self.io.shutdown().await;
+    async fn close_clean_until(mut self, deadline: tokio::time::Instant) -> Option<String> {
+        let shutdown_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(BRIDGE_CLEAN_CLOSE_GRACE);
+        let mut shutdown_err: Option<String> = None;
+        let mut clean = true;
+        if shutdown_budget.is_zero() {
+            clean = false;
+            shutdown_err = Some("duplex shutdown skipped: cleanup budget exhausted".into());
+        } else {
+            match tokio::time::timeout(shutdown_budget, self.io.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    clean = false;
+                    shutdown_err = Some(format!(
+                        "duplex shutdown failed: {}",
+                        sanitize_error_text(&e.to_string())
+                    ));
+                }
+                Err(_) => {
+                    clean = false;
+                    shutdown_err = Some("duplex shutdown timed out within cleanup budget".into());
+                }
+            }
+        }
+        if let Some(ref msg) = shutdown_err {
+            tracing::debug!("speedtest cleanup warning: {msg}");
+        }
         drop(self.io);
-        self.teardown.finish(true).await;
+        let teardown_err = self.teardown.finish_until(clean, deadline).await;
+        shutdown_err.or(teardown_err)
     }
 
-    async fn abort_and_reset(self) {
+    async fn abort_and_reset_until(self, deadline: tokio::time::Instant) -> Option<String> {
         drop(self.io);
-        self.teardown.finish(false).await;
+        self.teardown.finish_until(false, deadline).await
     }
 }
 
@@ -2608,21 +2789,51 @@ impl SpeedtestStream {
         }
     }
 
-    async fn finish(self, clean: bool) {
+    async fn finish(self, clean: bool) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
         match self {
             Self::Plain(t) => {
                 if clean {
-                    t.close_clean().await;
+                    t.close_clean_until(deadline).await
                 } else {
-                    t.abort_and_reset().await;
+                    t.abort_and_reset_until(deadline).await
                 }
             }
             Self::Tls { mut tls, teardown } => {
+                let mut shutdown_err: Option<String> = None;
+                let mut teardown_clean = clean;
                 if clean {
-                    let _ = tls.shutdown().await;
+                    let shutdown_budget = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(BRIDGE_CLEAN_CLOSE_GRACE);
+                    if shutdown_budget.is_zero() {
+                        teardown_clean = false;
+                        shutdown_err =
+                            Some("TLS shutdown skipped: cleanup budget exhausted".into());
+                    } else {
+                        match tokio::time::timeout(shutdown_budget, tls.shutdown()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                teardown_clean = false;
+                                shutdown_err = Some(format!(
+                                    "TLS shutdown failed during cleanup: {}",
+                                    sanitize_error_text(&e.to_string())
+                                ));
+                            }
+                            Err(_) => {
+                                teardown_clean = false;
+                                shutdown_err =
+                                    Some("TLS shutdown timed out within cleanup budget".into());
+                            }
+                        }
+                    }
+                    if let Some(ref msg) = shutdown_err {
+                        tracing::debug!("speedtest cleanup warning: {msg}");
+                    }
                 }
                 drop(tls);
-                teardown.finish(clean).await;
+                let teardown_err = teardown.finish_until(teardown_clean, deadline).await;
+                shutdown_err.or(teardown_err)
             }
         }
     }
@@ -2694,11 +2905,12 @@ pub(crate) async fn benchmark_over_echo_with_options(
             Ok(())
         }
         .await;
+        let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
         if probe_res.is_err() {
-            let _ = stream.reset().await;
+            let _ = bounded_stream_cleanup(stream.as_ref(), false, cleanup_deadline).await;
             probe_res?;
         }
-        let _ = stream.close().await;
+        let _ = bounded_stream_cleanup(stream.as_ref(), true, cleanup_deadline).await;
     }
 
     // 2. Full-duplex echo benchmark: start ONE honest clock `t0` BEFORE sending byte 0, and
@@ -2743,7 +2955,34 @@ pub(crate) async fn benchmark_over_echo_with_options(
     let written_up = Arc::new(AtomicU64::new(0));
     let written_up_sender = Arc::clone(&written_up);
 
-    let mut sender = tokio::spawn(async move {
+    struct TaskAbortGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> TaskAbortGuard<T> {
+        async fn abort_and_await_until(&mut self, deadline: tokio::time::Instant) -> bool {
+            let Some(ref mut handle) = self.0 else {
+                return true;
+            };
+            handle.abort();
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let joined = if !rem.is_zero() {
+                tokio::time::timeout(rem, &mut *handle).await.is_ok()
+            } else {
+                false
+            };
+            self.0 = None;
+            joined
+        }
+    }
+
+    impl<T> Drop for TaskAbortGuard<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    let mut sender = TaskAbortGuard(Some(tokio::spawn(async move {
         let payload = vec![0x5au8; CHUNK_SIZE];
         let mut remaining = bytes;
         while remaining > 0 {
@@ -2756,9 +2995,9 @@ pub(crate) async fn benchmark_over_echo_with_options(
             remaining -= n;
         }
         Ok::<Duration, EchoTaskErr>(t0.elapsed())
-    });
+    })));
 
-    let mut receiver = tokio::spawn(async move {
+    let mut receiver = TaskAbortGuard(Some(tokio::spawn(async move {
         let mut received = 0usize;
         while received < bytes {
             let chunk = tokio::time::timeout(idle_timeout, recv_stream.recv())
@@ -2773,7 +3012,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
             received += chunk.len();
         }
         Ok::<(usize, Duration), EchoTaskErr>((received, t0.elapsed()))
-    });
+    })));
 
     let mut up_result: Option<std::result::Result<Duration, EchoTaskErr>> = None;
     let mut down_result: Option<std::result::Result<(usize, Duration), EchoTaskErr>> = None;
@@ -2795,7 +3034,8 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 });
                 break;
             }
-            res = &mut sender, if up_result.is_none() => {
+            res = async { sender.0.as_mut().expect("sender present").await }, if up_result.is_none() => {
+                sender.0 = None;
                 let inner = res.unwrap_or_else(|_| Err(EchoTaskErr::Io("upload task panicked".into())));
                 let failed = inner.is_err();
                 up_result = Some(inner);
@@ -2803,7 +3043,8 @@ pub(crate) async fn benchmark_over_echo_with_options(
                     break;
                 }
             }
-            res = &mut receiver, if down_result.is_none() => {
+            res = async { receiver.0.as_mut().expect("receiver present").await }, if down_result.is_none() => {
+                receiver.0 = None;
                 let inner = res.unwrap_or_else(|_| Err(EchoTaskErr::Io("download task panicked".into())));
                 let failed = inner.is_err();
                 down_result = Some(inner);
@@ -2814,24 +3055,23 @@ pub(crate) async fn benchmark_over_echo_with_options(
         }
     }
 
-    // ALWAYS abort & await any unfinished background task and close/reset the stream so ZERO
-    // background transfer can continue after a timeout, error, or cancellation (§9.1).
+    // ALWAYS abort & await any unfinished background task and close/reset the stream within a
+    // single finite CLEANUP_BUDGET so ZERO background transfer or stuck reset can hang (§9.1).
     let had_abort = abort_outcome.is_some()
         || up_result.as_ref().is_some_and(|r| r.is_err())
         || down_result.as_ref().is_some_and(|r| r.is_err());
 
+    let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
     if had_abort {
-        if up_result.is_none() {
-            sender.abort();
-            let _ = sender.await;
+        if up_result.is_none() && !sender.abort_and_await_until(cleanup_deadline).await {
+            tracing::debug!("speedtest echo cleanup warning: sender task abort timed out");
         }
-        if down_result.is_none() {
-            receiver.abort();
-            let _ = receiver.await;
+        if down_result.is_none() && !receiver.abort_and_await_until(cleanup_deadline).await {
+            tracing::debug!("speedtest echo cleanup warning: receiver task abort timed out");
         }
-        let _ = stream.reset().await;
+        let _ = bounded_stream_cleanup(stream.as_ref().as_ref(), false, cleanup_deadline).await;
     } else {
-        let _ = stream.close().await;
+        let _ = bounded_stream_cleanup(stream.as_ref().as_ref(), true, cleanup_deadline).await;
     }
 
     let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
@@ -3440,12 +3680,39 @@ async fn execute_http_post_upload_with_timeouts(
     };
 
     let clean = result.outcome.is_ok();
+    let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
+    let mut teardown_clean = clean;
     if clean {
-        let _ = writer.shutdown().await;
+        let shutdown_budget = cleanup_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(BRIDGE_CLEAN_CLOSE_GRACE);
+        if shutdown_budget.is_zero() {
+            teardown_clean = false;
+            tracing::debug!("speedtest POST cleanup warning: writer shutdown skipped (budget)");
+        } else {
+            match tokio::time::timeout(shutdown_budget, writer.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    teardown_clean = false;
+                    tracing::debug!(
+                        "speedtest POST cleanup warning: writer shutdown failed: {}",
+                        sanitize_error_text(&e.to_string())
+                    );
+                }
+                Err(_) => {
+                    teardown_clean = false;
+                    tracing::debug!(
+                        "speedtest POST cleanup warning: writer shutdown timed out within cleanup budget"
+                    );
+                }
+            }
+        }
     }
     drop(writer);
     drop(reader);
-    teardown.finish(clean).await;
+    let _ = teardown
+        .finish_until(teardown_clean, cleanup_deadline)
+        .await;
     result
 }
 
@@ -7648,5 +7915,525 @@ mod tests {
         let mut valid_partial = bad_non_ok_mbps;
         valid_partial.groups[0].connections[1].mbps = None;
         assert!(valid_partial.validate_invariants().is_ok());
+    }
+
+    /// Medium #10(a): Cancelling `PumpTaskGuard::finish_clean` mid-await MUST immediately abort
+    /// the background pump task (0 leaked tasks), AND `closing_rx` wired to the upload half MUST
+    /// unwind a stuck upload promptly on teardown.
+    #[tokio::test]
+    async fn pump_task_guard_finish_clean_is_cancel_safe_and_unwinds_stuck_upload() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Cancel `finish_clean` mid-await (at 25ms inside 250ms grace) -> task MUST abort!
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let dropped_task = Arc::clone(&dropped);
+        let ticks_task = Arc::clone(&ticks);
+        let handle = tokio::spawn(async move {
+            let _flag = DropFlag(dropped_task);
+            loop {
+                ticks_task.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let guard = PumpTaskGuard::new(handle);
+        let (state, _send_err_rx, _closing_rx) = BridgeState::new();
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(25), guard.finish_clean(&state)).await;
+        assert!(
+            timed_out.is_err(),
+            "outer timeout should cancel finish_clean mid-await"
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelling finish_clean mid-await MUST abort the background task (0 leaked tasks)"
+        );
+        let ticks_after_cancel = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            ticks_after_cancel,
+            ticks.load(Ordering::SeqCst),
+            "no ticks may occur after finish_clean cancellation"
+        );
+
+        // 2. Upload half watching `closing_rx`: even while `io` is held open (so `rr.read` is
+        //    pending), `teardown.pump_guard.finish_clean(&state)` unwinds promptly (<100ms, NOT
+        //    hitting the full 250ms grace timeout!).
+        struct PendingStream;
+        impl ProxyStream for PendingStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        let TunneledIo {
+            io: _held_io,
+            teardown,
+        } = TunneledIo::new(Box::new(PendingStream));
+        let t0 = Instant::now();
+        teardown.pump_guard.finish_clean(&teardown.state).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(120),
+            "closing_rx wired to upload half must unwind stuck rr.read promptly (<120ms), took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Medium #10(b): Stuck `stream.close()` / `stream.reset()` / `tls.shutdown()` during HTTP
+    /// POST, plain/TLS finish, and Echo teardown MUST terminate within `CLEANUP_BUDGET` (500ms)
+    /// and preserve the primary error!
+    #[tokio::test]
+    async fn stuck_stream_close_and_reset_terminate_within_cleanup_budget_preserving_primary_error()
+    {
+        struct StuckCleanupStream {
+            recv_payload: Option<Bytes>,
+            recv_sent: AtomicBool,
+            hang_recv: bool,
+            hang_close_and_reset: bool,
+        }
+        impl ProxyStream for StuckCleanupStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let payload = self.recv_payload.clone();
+                let hang = self.hang_recv;
+                Box::pin(async move {
+                    if hang {
+                        std::future::pending().await
+                    } else if !self.recv_sent.swap(true, Ordering::SeqCst)
+                        && let Some(p) = payload
+                    {
+                        Ok(p)
+                    } else {
+                        Ok(Bytes::new())
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let hang = self.hang_close_and_reset;
+                Box::pin(async move {
+                    if hang {
+                        std::future::pending().await
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn reset<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let hang = self.hang_close_and_reset;
+                Box::pin(async move {
+                    if hang {
+                        std::future::pending().await
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+        struct SingleFactoryTunnel {
+            calls: AtomicUsize,
+            factory: Box<dyn Fn(usize) -> Box<dyn ProxyStream> + Send + Sync>,
+        }
+        impl Tunnel for SingleFactoryTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let s = (self.factory)(idx);
+                Box::pin(async move { Ok(s) })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. POST primary error (HTTP 413) with permanently hung `reset()`:
+        //    MUST finish within CLEANUP_BUDGET and preserve HTTP 413!
+        let post_tunnel = SingleFactoryTunnel {
+            calls: AtomicUsize::new(0),
+            factory: Box::new(|_| {
+                Box::new(StuckCleanupStream {
+                    recv_payload: Some(Bytes::from_static(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )),
+                    recv_sent: AtomicBool::new(false),
+                    hang_recv: false,
+                    hang_close_and_reset: true,
+                })
+            }),
+        };
+        let conn = SpeedtestStream::open(
+            &post_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let t_post = Instant::now();
+        let post_res = tokio::time::timeout(
+            Duration::from_millis(1200),
+            execute_http_post_upload(
+                conn,
+                "127.0.0.1",
+                65_536,
+                Duration::from_secs(1),
+                &mut cancel,
+            ),
+        )
+        .await
+        .expect("POST with stuck stream.reset() MUST terminate within CLEANUP_BUDGET");
+        assert!(
+            t_post.elapsed() < Duration::from_millis(950),
+            "POST cleanup should finish within CLEANUP_BUDGET (~500ms), took {:?}",
+            t_post.elapsed()
+        );
+        assert_eq!(
+            post_res.outcome,
+            DirectionOutcome::HttpStatus {
+                code: 413,
+                retry_after_secs: None,
+                payload_rejected: true,
+            },
+            "primary HTTP 413 error MUST be preserved when reset() hangs"
+        );
+
+        // 2. Clean SpeedtestStream::finish(true) with permanently hung `close()`:
+        //    MUST terminate within CLEANUP_BUDGET!
+        let close_tunnel = SingleFactoryTunnel {
+            calls: AtomicUsize::new(0),
+            factory: Box::new(|_| {
+                Box::new(StuckCleanupStream {
+                    recv_payload: None,
+                    recv_sent: AtomicBool::new(false),
+                    hang_recv: true,
+                    hang_close_and_reset: true,
+                })
+            }),
+        };
+        let conn_clean = SpeedtestStream::open(
+            &close_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let t_clean = Instant::now();
+        let clean_err = tokio::time::timeout(Duration::from_millis(1200), conn_clean.finish(true))
+            .await
+            .expect(
+                "SpeedtestStream::finish(true) with stuck close() MUST terminate within CLEANUP_BUDGET",
+            );
+        assert!(
+            t_clean.elapsed() < Duration::from_millis(950),
+            "clean finish should be bounded by CLEANUP_BUDGET (~500ms), took {:?}",
+            t_clean.elapsed()
+        );
+        assert!(
+            clean_err
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out") || m.contains("close")),
+            "secondary cleanup timeout should be recorded, got {clean_err:?}"
+        );
+
+        // 2b. TLS SpeedtestStream::finish(true) with stuck send/close/reset MUST also terminate
+        //     within CLEANUP_BUDGET and record secondary cleanup error!
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let tls_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = tls_l.local_addr().unwrap().port();
+        let tls_srv = tokio::spawn(async move {
+            if let Ok((sock, _)) = tls_l.accept().await
+                && let Ok(_tls) = acceptor.accept(sock).await
+            {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        struct FreezeAfterHandshakeStream {
+            reader: tokio::sync::Mutex<tokio::net::tcp::OwnedReadHalf>,
+            writer: tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>,
+            freeze: Arc<AtomicBool>,
+        }
+        impl ProxyStream for FreezeAfterHandshakeStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.freeze.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    self.writer
+                        .lock()
+                        .await
+                        .write_all(&data)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = self
+                        .reader
+                        .lock()
+                        .await
+                        .read(&mut buf)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)?;
+                    buf.truncate(n);
+                    Ok(Bytes::from(buf))
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn reset<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+        }
+        struct FreezeTlsTunnel {
+            freeze: Arc<AtomicBool>,
+        }
+        impl Tunnel for FreezeTlsTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let freeze = Arc::clone(&self.freeze);
+                Box::pin(async move {
+                    let sock = tokio::net::TcpStream::connect(target)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)?;
+                    let (r, w) = sock.into_split();
+                    Ok(Box::new(FreezeAfterHandshakeStream {
+                        reader: tokio::sync::Mutex::new(r),
+                        writer: tokio::sync::Mutex::new(w),
+                        freeze,
+                    }) as Box<dyn ProxyStream>)
+                })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+        }
+        let freeze = Arc::new(AtomicBool::new(false));
+        let freeze_tunnel = FreezeTlsTunnel {
+            freeze: Arc::clone(&freeze),
+        };
+        let tls_conn = SpeedtestStream::open(
+            &freeze_tunnel,
+            "localhost",
+            tls_port,
+            true,
+            Some(client_tls),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        freeze.store(true, Ordering::SeqCst);
+        let t_tls_clean = Instant::now();
+        let tls_clean_err = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tls_conn.finish(true),
+        )
+        .await
+        .expect("TLS finish(true) with stuck shutdown/reset MUST terminate within CLEANUP_BUDGET");
+        tls_srv.abort();
+        assert!(
+            t_tls_clean.elapsed() < Duration::from_millis(950),
+            "TLS finish(true) should be bounded by CLEANUP_BUDGET (~500ms), took {:?}",
+            t_tls_clean.elapsed()
+        );
+        assert!(
+            tls_clean_err.is_some(),
+            "stuck TLS shutdown/reset should record secondary cleanup failure"
+        );
+
+        // 3. Echo primary error (Timeout) with permanently hung `reset()`:
+        //    MUST terminate within CLEANUP_BUDGET and preserve Timeout!
+        let echo_tunnel = SingleFactoryTunnel {
+            calls: AtomicUsize::new(0),
+            factory: Box::new(|idx| {
+                if idx == 0 {
+                    // RTT stream: instant 32-byte zero ping echo + normal close.
+                    Box::new(StuckCleanupStream {
+                        recv_payload: Some(Bytes::from(vec![0u8; 32])),
+                        recv_sent: AtomicBool::new(false),
+                        hang_recv: false,
+                        hang_close_and_reset: false,
+                    })
+                } else {
+                    // Throughput stream: recv hangs (primary timeout), reset hangs forever!
+                    Box::new(StuckCleanupStream {
+                        recv_payload: None,
+                        recv_sent: AtomicBool::new(false),
+                        hang_recv: true,
+                        hang_close_and_reset: true,
+                    })
+                }
+            }),
+        };
+        let t_echo = Instant::now();
+        let echo_report = tokio::time::timeout(
+            Duration::from_millis(1400),
+            benchmark_over_echo_with_options(
+                &echo_tunnel,
+                "127.0.0.1:9",
+                65_536,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_millis(80),
+                &mut cancel,
+            ),
+        )
+        .await
+        .expect("Echo benchmark with stuck reset() MUST terminate within CLEANUP_BUDGET")
+        .unwrap();
+        assert!(
+            t_echo.elapsed() < Duration::from_millis(1100),
+            "Echo teardown with stuck reset() should complete within ~80ms + CLEANUP_BUDGET, took {:?}",
+            t_echo.elapsed()
+        );
+        assert_eq!(echo_report.status, RunStatus::CompletedWithErrors);
+        assert!(
+            matches!(
+                echo_report.download_outcome,
+                DirectionOutcome::Timeout { .. }
+            ),
+            "primary echo Timeout must be preserved when reset() hangs, got {:?}",
+            echo_report.download_outcome
+        );
     }
 }
