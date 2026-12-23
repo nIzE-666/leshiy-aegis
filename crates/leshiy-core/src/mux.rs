@@ -24,23 +24,91 @@ const VIP_BURST_LIMIT: u8 = 8;
 /// Upper bound on concurrently-open peer-initiated streams. A peer that exceeds
 /// it is aborting the session via resource exhaustion, so we tear the session
 /// down rather than grow the stream map without bound. (L3)
-const MAX_CONCURRENT_PEER_STREAMS: usize = 1024;
+pub const MAX_CONCURRENT_PEER_STREAMS: usize = 1024;
+
+/// Legacy initial per-stream receive window granted by pre-Phase-06 peers (256 KiB).
+pub const LEGACY_INIT_WINDOW: usize = 256 * 1024;
+/// Legacy maximum single `WindowUpdate` credit accepted without clamping (256 KiB).
+pub const LEGACY_MAX_CREDIT: usize = LEGACY_INIT_WINDOW;
 
 /// Initial per-stream receive window granted to the peer (bytes): the sender may have at most this
 /// many bytes in flight before a `WindowUpdate` credits more. Kept well under [`MAX_BUFFERED`] so a
 /// compliant peer never trips the runaway guard, and comfortably above [`MAX_FRAME_PAYLOAD`] so a
 /// single chunk always fits the window.
-const INIT_WINDOW: usize = 256 * 1024;
-/// Re-grant credit once the consumer has drained at least this much (half the window), so the
-/// sender refills before stalling without flooding the link with `WindowUpdate`s.
-const WINDOW_THRESHOLD: usize = INIT_WINDOW / 2;
+pub const INIT_WINDOW: usize = 256 * 1024;
+/// Re-grant credit once the consumer has drained at least 64 KiB (1/4 of the 256 KiB legacy
+/// window). Phase 05 release A-B-B-A benchmarks at 200 ms RTT showed +55.1% (16378 B frames) and
+/// +49.7% (variable 1400/4096/16378 B frames) vs 128 KiB, while 32 KiB added ~1.8x WindowUpdate
+/// frames for 0.0% additional throughput.
+pub const WINDOW_THRESHOLD: usize = 64 * 1024;
 /// Clamp a single `WindowUpdate`'s credit so a misbehaving peer can't overflow the send permits.
-const MAX_CREDIT: usize = INIT_WINDOW;
+pub const MAX_CREDIT: usize = INIT_WINDOW;
 /// Hard cap on bytes buffered for one stream awaiting its consumer. With flow control a compliant
 /// peer stays under [`INIT_WINDOW`]; this is the safety net against a peer that ignores the window
 /// (e.g. a pre-flow-control build) — that one stream is reset rather than letting the buffer grow
 /// without bound or blocking the shared reader.
-const MAX_BUFFERED: usize = 4 * 1024 * 1024;
+pub const MAX_BUFFERED: usize = 4 * 1024 * 1024;
+/// Default inbound per-stream mpsc channel capacity (message slots).
+pub const DEFAULT_STREAM_RX_SLOTS: usize = 1024;
+
+/// Independent per-stream L2 MUX flow-control parameters.
+///
+/// Keeping `init_window`, `window_threshold`, inbound `max_window_update`, and outbound
+/// `max_outbound_window_update` orthogonal allows controlled one-variable-at-a-time tuning and
+/// strict wire compatibility with legacy peers that clamp single `WindowUpdate` frames at 256 KiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuxFlowControlConfig {
+    /// Initial per-stream send credit window (bytes) when `CAP_FLOWCONTROL` is negotiated.
+    pub init_window: usize,
+    /// Minimum drained bytes before the receiver emits a `WindowUpdate` frame.
+    pub window_threshold: usize,
+    /// Maximum credit accepted from a single inbound `WindowUpdate` frame (bytes).
+    pub max_window_update: usize,
+    /// Maximum credit emitted in a single outbound `WindowUpdate` frame (bytes).
+    /// Larger drained accumulations are split across multiple frames so older peers never
+    /// silently clamp away part of the window.
+    pub max_outbound_window_update: usize,
+    /// Hard per-stream inbound byte cap awaiting `recv()`.
+    pub max_buffered: usize,
+    /// Hard per-stream inbound channel slot cap awaiting `recv()`.
+    pub rx_channel_slots: usize,
+}
+
+impl Default for MuxFlowControlConfig {
+    fn default() -> Self {
+        Self {
+            init_window: INIT_WINDOW,
+            window_threshold: WINDOW_THRESHOLD,
+            max_window_update: MAX_CREDIT,
+            max_outbound_window_update: LEGACY_MAX_CREDIT,
+            max_buffered: MAX_BUFFERED,
+            rx_channel_slots: DEFAULT_STREAM_RX_SLOTS,
+        }
+    }
+}
+
+impl MuxFlowControlConfig {
+    /// Sanitize parameters so invariants hold (non-zero threshold/slots/max credit,
+    /// `max_buffered >= init_window`).
+    pub fn sanitized(self) -> Self {
+        let init_window = self.init_window.max(MAX_FRAME_PAYLOAD);
+        let window_threshold = self.window_threshold.clamp(1, init_window);
+        let max_window_update = self.max_window_update.max(MAX_FRAME_PAYLOAD);
+        let max_outbound_window_update = self
+            .max_outbound_window_update
+            .clamp(MAX_FRAME_PAYLOAD, u32::MAX as usize);
+        let max_buffered = self.max_buffered.max(init_window);
+        let rx_channel_slots = self.rx_channel_slots.max(16);
+        Self {
+            init_window,
+            window_threshold,
+            max_window_update,
+            max_outbound_window_update,
+            max_buffered,
+            rx_channel_slots,
+        }
+    }
+}
 
 /// Keepalive timing for a mux. Only takes effect once both peers advertise
 /// [`CAP_KEEPALIVE`]; otherwise the mux behaves exactly as before (a blocking read
@@ -86,7 +154,7 @@ impl KeepaliveConfig {
 }
 
 /// Optional AEGIS tuning passed to [`Mux::start_with_options`] / [`Mux::new_with_options`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct MuxOptions {
     /// Keepalive timing and jitter configuration.
     pub keepalive: KeepaliveConfig,
@@ -100,6 +168,23 @@ pub struct MuxOptions {
     /// Enable detailed bounded ring-buffer event recording inside [`MuxDiagnostics`].
     /// Off by default (cheap atomic counters are always maintained with zero disk I/O).
     pub enable_diag_events: bool,
+    /// Per-stream flow-control window, threshold, and buffer limits.
+    pub flow_control: MuxFlowControlConfig,
+    /// Upper bound on concurrently open peer-initiated streams for this mux session.
+    pub max_concurrent_peer_streams: usize,
+}
+
+impl Default for MuxOptions {
+    fn default() -> Self {
+        Self {
+            keepalive: KeepaliveConfig::default(),
+            early_padding: EarlyPaddingConfig::default(),
+            qos_vip: false,
+            enable_diag_events: false,
+            flow_control: MuxFlowControlConfig::default(),
+            max_concurrent_peer_streams: MAX_CONCURRENT_PEER_STREAMS,
+        }
+    }
 }
 
 impl MuxOptions {
@@ -111,12 +196,26 @@ impl MuxOptions {
             early_padding: EarlyPaddingConfig::default(),
             qos_vip: true,
             enable_diag_events: false,
+            flow_control: MuxFlowControlConfig::default(),
+            max_concurrent_peer_streams: MAX_CONCURRENT_PEER_STREAMS,
         }
     }
 
     /// Return a copy with detailed diagnostic ring-event recording toggled.
     pub fn with_diag_events(mut self, enabled: bool) -> Self {
         self.enable_diag_events = enabled;
+        self
+    }
+
+    /// Return a copy with an explicit [`MuxFlowControlConfig`].
+    pub fn with_flow_control(mut self, flow_control: MuxFlowControlConfig) -> Self {
+        self.flow_control = flow_control.sanitized();
+        self
+    }
+
+    /// Return a copy with an explicit peer-stream concurrency ceiling.
+    pub fn with_max_concurrent_peer_streams(mut self, max_streams: usize) -> Self {
+        self.max_concurrent_peer_streams = max_streams.max(1);
         self
     }
 }
@@ -266,20 +365,22 @@ fn window_update_frame(stream_id: u32, credit: u32) -> Frame {
 
 /// Create the receiver/sender halves of a new stream: a message-bounded data channel (the shared
 /// reader uses try_send, never waiting), a shared buffered-bytes counter, and — when flow control
-/// is on — a send window seeded with [`INIT_WINDOW`] credit. `target` is the stream's display
+/// is on — a send window seeded with `fc.init_window` credit. `target` is the stream's display
 /// target; the OPEN frame's wire payload is sent separately by the caller.
+#[allow(clippy::too_many_arguments)]
 fn new_stream(
     id: u32,
     target: String,
     kind: StreamKind,
     cmd_tx: CommandTx,
     flowcontrol: bool,
+    fc: MuxFlowControlConfig,
     half_close: bool,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
-    let (data_tx, rx) = mpsc::channel::<Option<Bytes>>(1024);
+    let (data_tx, rx) = mpsc::channel::<Option<Bytes>>(fc.rx_channel_slots);
     let buffered = Arc::new(AtomicUsize::new(0));
-    let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(INIT_WINDOW)));
+    let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(fc.init_window)));
     let remote_eof_clean = Arc::new(AtomicBool::new(false));
     let remote_fin_pending = Arc::new(AtomicBool::new(false));
     let local_fin_sent = Arc::new(AtomicBool::new(false));
@@ -301,6 +402,7 @@ fn new_stream(
         tx: cmd_tx,
         is_vip,
         half_close,
+        fc,
         send_gate: tokio::sync::Mutex::new(SendState {
             closing: false,
             fin_sent: false,
@@ -347,6 +449,8 @@ pub struct Stream {
     is_vip: bool,
     /// True iff both peers negotiated [`CAP_HALF_CLOSE`].
     half_close: bool,
+    /// Effective per-stream flow-control configuration.
+    fc: MuxFlowControlConfig,
     /// Serializes `send()`, `shutdown_write()`, and graceful `close()` on this stream (independent
     /// of `receive`, so upload and download remain full-duplex concurrent and the shared stream map
     /// mutex is never held across I/O).
@@ -355,7 +459,7 @@ pub struct Stream {
     aborted: AtomicBool,
     receive: tokio::sync::Mutex<ReceiveState>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
-    /// reader, which increments it and enforces [`MAX_BUFFERED`].
+    /// reader, which increments it and enforces `fc.max_buffered`.
     buffered: Arc<AtomicUsize>,
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
@@ -565,15 +669,24 @@ impl Stream {
                 }
             }
         }
-        if receive.consumed >= WINDOW_THRESHOLD {
-            let credit = receive.consumed.min(u32::MAX as usize) as u32;
-            // Reserve first: cancellation must not lose the payload or its credit update.
-            if let Ok(permit) = self.tx.vip.reserve().await {
-                permit.send(Command::Write(window_update_frame(self.id, credit)));
-                self.diag
-                    .note_window_update_queued(self.id, credit as usize);
+        if receive.consumed >= self.fc.window_threshold {
+            let max_step = self
+                .fc
+                .max_outbound_window_update
+                .clamp(1, u32::MAX as usize);
+            // Reserve first per step: cancellation must never lose the pending payload or
+            // partially committed credit, and splitting prevents legacy peers (256 KiB clamp)
+            // from silently dropping excess credit.
+            while receive.consumed > 0 {
+                let step = receive.consumed.min(max_step);
+                if let Ok(permit) = self.tx.vip.reserve().await {
+                    permit.send(Command::Write(window_update_frame(self.id, step as u32)));
+                    self.diag.note_window_update_queued(self.id, step);
+                    receive.consumed -= step;
+                } else {
+                    break;
+                }
             }
-            receive.consumed = 0;
         }
         Ok(Some(receive.pending.take().expect("pending receive chunk")))
     }
@@ -838,6 +951,8 @@ pub struct Mux {
     /// Whether per-stream flow control was negotiated; controls whether outgoing streams get a
     /// send window.
     flowcontrol: bool,
+    /// Effective per-stream flow-control configuration.
+    flow_control: MuxFlowControlConfig,
     /// Whether independent write half-close (`FrameType::Fin`) was negotiated.
     half_close: bool,
     /// Last keepalive round-trip latency (lock-free read handle).
@@ -944,6 +1059,8 @@ impl Mux {
         let early_padding_on =
             options.early_padding.enabled && (negotiated.capabilities & CAP_EARLY_PADDING != 0);
         let qos_vip_on = options.qos_vip || (negotiated.capabilities & CAP_QOS_VIP != 0);
+        let flow_control = options.flow_control.sanitized();
+        let max_peer_streams = options.max_concurrent_peer_streams.max(1);
 
         // --- shared state ---
         let diag = Arc::new(MuxDiagnostics::new(options.enable_diag_events));
@@ -1195,12 +1312,13 @@ impl Mux {
                                 kind,
                                 r_cmd_tx.clone(),
                                 flowcontrol_on,
+                                flow_control,
                                 half_close_on,
                                 r_diag.clone(),
                             );
                             {
                                 let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
-                                if map.len() >= MAX_CONCURRENT_PEER_STREAMS {
+                                if map.len() >= max_peer_streams {
                                     break; // peer opened too many concurrent streams → abort (L3)
                                 }
                                 map.insert(f.stream_id, sink);
@@ -1224,7 +1342,7 @@ impl Mux {
                             if let Some(sink) = sink {
                                 let n = f.payload.len();
                                 let buffered = sink.buffered.fetch_add(n, Ordering::SeqCst) + n;
-                                let overflow = buffered > MAX_BUFFERED;
+                                let overflow = buffered > flow_control.max_buffered;
                                 let try_send_err = if overflow {
                                     false
                                 } else {
@@ -1282,7 +1400,7 @@ impl Mux {
                                     .get(&f.stream_id)
                                     && let Some(sem) = &sink.send_window
                                 {
-                                    let granted = credit.min(MAX_CREDIT);
+                                    let granted = credit.min(flow_control.max_window_update);
                                     sem.add_permits(granted);
                                     r_diag.note_window_update_received(
                                         f.stream_id,
@@ -1432,10 +1550,16 @@ impl Mux {
             negotiated,
             closed_rx,
             flowcontrol: flowcontrol_on,
+            flow_control,
             half_close: half_close_on,
             rtt: rtt_handle,
             diag,
         })
+    }
+
+    /// Effective per-stream flow-control configuration used by this mux.
+    pub fn flow_control_config(&self) -> MuxFlowControlConfig {
+        self.flow_control
     }
 
     /// Cheap lock-free diagnostic handle for this mux (zero disk I/O).
@@ -1464,6 +1588,7 @@ impl Mux {
             StreamKind::Tcp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.flow_control,
             self.half_close,
             self.diag.clone(),
         );
@@ -1491,6 +1616,7 @@ impl Mux {
             StreamKind::Udp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.flow_control,
             self.half_close,
             self.diag.clone(),
         );
@@ -1518,6 +1644,7 @@ impl Mux {
             StreamKind::Icmp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.flow_control,
             self.half_close,
             self.diag.clone(),
         );
@@ -1856,6 +1983,7 @@ mod tests {
             StreamKind::Tcp,
             cmd_tx,
             true,
+            MuxFlowControlConfig::default(),
             true,
             Arc::new(MuxDiagnostics::new(false)),
         );
@@ -3470,6 +3598,7 @@ mod tests {
             StreamKind::Tcp,
             cmd_tx,
             true,
+            MuxFlowControlConfig::default(),
             true,
             Arc::new(MuxDiagnostics::new(false)),
         );
