@@ -694,14 +694,21 @@ fn new_stream(
             pending: None,
             eof_seen: false,
         }),
-        rx,
+        rx: rx.clone(),
         buffered,
-        send_window,
+        send_window: send_window.clone(),
         send_in_flight,
         remote_fin_received,
         remote_reset,
-        streams,
-        diag,
+        streams: streams.clone(),
+        diag: diag.clone(),
+        _drop_guard: StreamDropGuard {
+            id,
+            rx,
+            send_window,
+            streams,
+            diag,
+        },
     };
     (stream, sink)
 }
@@ -756,6 +763,37 @@ pub struct Stream {
     remote_reset: Arc<AtomicBool>,
     streams: Option<Streams>,
     diag: Arc<MuxDiagnostics>,
+    /// Field-level drop guard (keeps `pub target: String` movable without triggering E0509).
+    _drop_guard: StreamDropGuard,
+}
+
+/// Reclaims 100% of unread inbound buffered bytes synchronously when a [`Stream`] is dropped,
+/// closes the inbound queue so the reader will not buffer further frames for an abandoned stream,
+/// and releases the `streams` map slot.
+struct StreamDropGuard {
+    id: u32,
+    rx: Arc<RxBuffer>,
+    send_window: Option<Arc<Semaphore>>,
+    streams: Option<Streams>,
+    diag: Arc<MuxDiagnostics>,
+}
+
+impl Drop for StreamDropGuard {
+    fn drop(&mut self) {
+        self.rx.evict_and_abort();
+        if let Some(sem) = &self.send_window {
+            sem.close();
+        }
+        if let Some(streams) = &self.streams
+            && let Some(sink) = streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id)
+        {
+            sink.close_abort();
+            self.diag.note_stream_removed(self.id);
+        }
+    }
 }
 
 struct ReceiveState {
