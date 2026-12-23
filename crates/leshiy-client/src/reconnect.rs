@@ -1945,12 +1945,13 @@ mod tests {
     async fn stale_epoch_single_server_dial_never_publishes_to_current() {
         use crate::health::{InterfaceType, IpFamily};
 
+        type CurrentTunnelRx = watch::Receiver<Option<Arc<dyn Tunnel>>>;
+
         let addr_stale: SocketAddr = "198.51.100.88:443".parse().unwrap();
         let addr_fresh: SocketAddr = "203.0.113.66:443".parse().unwrap();
 
         let tunnel_slot: Arc<Mutex<Option<Arc<ReconnectingTunnel>>>> = Arc::new(Mutex::new(None));
-        let cur_rx_slot: Arc<Mutex<Option<watch::Receiver<Option<Arc<dyn Tunnel>>>>>> =
-            Arc::new(Mutex::new(None));
+        let cur_rx_slot: Arc<Mutex<Option<CurrentTunnelRx>>> = Arc::new(Mutex::new(None));
         let dial1_started = Arc::new(Notify::new());
         let release_dial1 = Arc::new(Notify::new());
         let dial2_started = Arc::new(Notify::new());
@@ -1961,7 +1962,7 @@ mod tests {
         struct StaleRaceSingleTransport {
             dials: Arc<AtomicUsize>,
             tunnel_slot: Arc<Mutex<Option<Arc<ReconnectingTunnel>>>>,
-            cur_rx_slot: Arc<Mutex<Option<watch::Receiver<Option<Arc<dyn Tunnel>>>>>>,
+            cur_rx_slot: Arc<Mutex<Option<CurrentTunnelRx>>>,
             dial1_started: Arc<Notify>,
             release_dial1: Arc<Notify>,
             dial2_started: Arc<Notify>,
