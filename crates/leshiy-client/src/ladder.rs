@@ -488,6 +488,12 @@ impl PassiveGoodputTracker {
         self.cache.is_goodput_binding_valid(&self.binding)
     }
 
+    /// Allocate a fresh monotonic stream/transfer observation ID for deduplicating periodic
+    /// emissions from a single stream into at most one vote per `(stream_obs_id, direction)`.
+    pub fn next_stream_obs_id(&self) -> u64 {
+        self.cache.next_stream_observation_id()
+    }
+
     /// Commit a qualified passive goodput sample if and only if the binding is still valid.
     pub fn commit_sample(
         &self,
@@ -496,12 +502,52 @@ impl PassiveGoodputTracker {
         duration: Duration,
         now: Instant,
     ) -> bool {
-        if !self.is_valid() {
+        if self.invalidated.load(Ordering::Acquire) {
             return false;
         }
         self.cache
             .record_transport_goodput_bound(&self.binding, direction, bytes, duration, now)
     }
+
+    /// Commit or update a per-stream qualified passive goodput sample in place so one long stream
+    /// contributes at most one independent vote per direction.
+    pub fn commit_stream_sample(
+        &self,
+        direction: TransferDirection,
+        stream_obs_id: u64,
+        bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.record_transport_goodput_bound_stream(
+            &self.binding,
+            direction,
+            Some(stream_obs_id),
+            bytes,
+            duration,
+            now,
+        )
+    }
+
+    /// Remove any earlier periodic sample emitted by `stream_obs_id` when that stream errors or
+    /// resets before clean completion.
+    pub fn discard_stream_sample(&self, stream_obs_id: u64) {
+        self.cache
+            .discard_stream_goodput_bound(&self.binding, stream_obs_id);
+    }
+}
+
+/// A single passively observed goodput sample for one independent transfer/stream and direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoodputSample {
+    pub timestamp: Instant,
+    pub mbps: f64,
+    pub stream_obs_id: Option<u64>,
+    pub bytes: u64,
+    pub duration: Duration,
 }
 
 /// Bounded per-`(network, server, transport)` passive observation record stored inside
@@ -512,12 +558,22 @@ pub struct TransportHistoryEntry {
     pub connect_failures: u32,
     pub stalls: u32,
     pub connect_rtt_ewma_ms: Option<f64>,
-    pub goodput_samples: VecDeque<(Instant, f64)>,
+    pub download_goodput_samples: VecDeque<GoodputSample>,
+    pub upload_goodput_samples: VecDeque<GoodputSample>,
     pub last_updated: Instant,
     connect_success_events: VecDeque<Instant>,
     connect_failure_events: VecDeque<Instant>,
     stall_events: VecDeque<Instant>,
     connect_rtt_updated_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct DetailedTransportSummary {
+    summary: TransportHistorySummary,
+    score_without_goodput: f64,
+    score_with_download: Option<f64>,
+    score_with_upload: Option<f64>,
+    score_with_both: Option<f64>,
 }
 
 impl TransportHistoryEntry {
@@ -527,7 +583,8 @@ impl TransportHistoryEntry {
             connect_failures: 0,
             stalls: 0,
             connect_rtt_ewma_ms: None,
-            goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
+            download_goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
+            upload_goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
             last_updated: now,
             connect_success_events: VecDeque::with_capacity(8),
             connect_failure_events: VecDeque::with_capacity(8),
@@ -557,14 +614,55 @@ impl TransportHistoryEntry {
         q.push_back(ts);
     }
 
-    fn prune_samples(&mut self, now: Instant) {
-        while let Some(&(ts, _)) = self.goodput_samples.front() {
-            if now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL {
-                self.goodput_samples.pop_front();
-            } else {
-                break;
+    fn upsert_directional_sample(
+        samples: &mut VecDeque<GoodputSample>,
+        stream_obs_id: Option<u64>,
+        transferred_bytes: u64,
+        duration: Duration,
+        mbps: f64,
+        now: Instant,
+    ) {
+        if let Some(id) = stream_obs_id
+            && let Some(pos) = samples.iter().position(|s| s.stream_obs_id == Some(id))
+            && let Some(mut existing) = samples.remove(pos)
+        {
+            existing.bytes = existing.bytes.saturating_add(transferred_bytes);
+            existing.duration = existing.duration.saturating_add(duration);
+            if !existing.duration.is_zero() {
+                let combined_mbps =
+                    (existing.bytes as f64) * 8.0 / existing.duration.as_secs_f64() / 1_000_000.0;
+                if combined_mbps.is_finite() && combined_mbps > 0.0 {
+                    existing.mbps = combined_mbps;
+                }
             }
+            existing.timestamp = now;
+            samples.push_back(existing);
+            return;
         }
+        while samples.len() >= TRANSPORT_HISTORY_MAX_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(GoodputSample {
+            timestamp: now,
+            mbps,
+            stream_obs_id,
+            bytes: transferred_bytes,
+            duration,
+        });
+    }
+
+    fn remove_stream_samples(&mut self, stream_obs_id: u64) {
+        self.download_goodput_samples
+            .retain(|s| s.stream_obs_id != Some(stream_obs_id));
+        self.upload_goodput_samples
+            .retain(|s| s.stream_obs_id != Some(stream_obs_id));
+    }
+
+    fn prune_samples(&mut self, now: Instant) {
+        self.download_goodput_samples
+            .retain(|s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
+        self.upload_goodput_samples
+            .retain(|s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
         Self::prune_ts_queue(&mut self.connect_success_events, now);
         Self::prune_ts_queue(&mut self.connect_failure_events, now);
         Self::prune_ts_queue(&mut self.stall_events, now);
@@ -586,19 +684,36 @@ impl TransportHistoryEntry {
             .count() as u32
     }
 
-    fn active_goodput_samples(&self, now: Instant) -> Vec<f64> {
-        self.goodput_samples
+    fn active_directional_samples(samples: &VecDeque<GoodputSample>, now: Instant) -> Vec<f64> {
+        samples
             .iter()
-            .filter(|(ts, _)| now.saturating_duration_since(*ts) < TRANSPORT_HISTORY_TTL)
-            .map(|(_, mbps)| *mbps)
+            .filter(|s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL)
+            .map(|s| s.mbps)
             .collect()
+    }
+
+    fn median_of(values: &mut [f64]) -> Option<f64> {
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(f64::total_cmp);
+        let mid = values.len() / 2;
+        if values.len() % 2 == 1 {
+            Some(values[mid])
+        } else {
+            Some((values[mid - 1] + values[mid]) / 2.0)
+        }
+    }
+
+    fn goodput_points(mbps: f64) -> f64 {
+        40.0 * (mbps / (mbps + 15.0))
     }
 
     fn summarize_detailed(
         &self,
         tier: AegisTier,
         now: Instant,
-    ) -> Option<(TransportHistorySummary, f64, Option<f64>)> {
+    ) -> Option<DetailedTransportSummary> {
         if self.is_expired(now) {
             return None;
         }
@@ -610,19 +725,23 @@ impl TransportHistoryEntry {
             .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
             .and(self.connect_rtt_ewma_ms);
 
-        let mut active_goodput = self.active_goodput_samples(now);
-        let goodput_sample_count = active_goodput.len();
-        let median_goodput_mbps = if active_goodput.is_empty() {
-            None
-        } else {
-            active_goodput.sort_by(f64::total_cmp);
-            let mid = active_goodput.len() / 2;
-            if active_goodput.len() % 2 == 1 {
-                Some(active_goodput[mid])
+        let mut active_dl = Self::active_directional_samples(&self.download_goodput_samples, now);
+        let mut active_ul = Self::active_directional_samples(&self.upload_goodput_samples, now);
+        let download_goodput_sample_count = active_dl.len();
+        let upload_goodput_sample_count = active_ul.len();
+        let goodput_sample_count =
+            download_goodput_sample_count.saturating_add(upload_goodput_sample_count);
+
+        let median_download_goodput_mbps = Self::median_of(&mut active_dl);
+        let median_upload_goodput_mbps = Self::median_of(&mut active_ul);
+        let median_goodput_mbps =
+            if download_goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS {
+                median_download_goodput_mbps
+            } else if upload_goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS {
+                median_upload_goodput_mbps
             } else {
-                Some((active_goodput[mid - 1] + active_goodput[mid]) / 2.0)
-            }
-        };
+                median_download_goodput_mbps.or(median_upload_goodput_mbps)
+            };
 
         let observations = active_successes
             .saturating_add(active_failures)
@@ -648,7 +767,8 @@ impl TransportHistoryEntry {
 
         // RTT contributes at most 10 pts (healthy non-goodput range [60..70], max ratio 1.167 < 1.20),
         // guaranteeing handshake RTT alone can NEVER flip base transport priority without either
-        // reliability/stall degradation or >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS goodput samples.
+        // reliability/stall degradation or >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS independent
+        // same-direction goodput samples.
         let rtt_pts = if let Some(rtt_ms) = active_rtt {
             10.0 * (100.0 / (100.0 + rtt_ms.max(0.0)))
         } else {
@@ -656,16 +776,30 @@ impl TransportHistoryEntry {
         };
         let score_without_goodput = (connect_pts + stability_pts + rtt_pts).clamp(0.0, 100.0);
 
-        let score_with_goodput = if goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS {
-            median_goodput_mbps.map(|mbps| {
-                let goodput_pts = 40.0 * (mbps / (mbps + 15.0));
-                (connect_pts + stability_pts + goodput_pts).clamp(0.0, 100.0)
-            })
-        } else {
-            None
+        let dl_pts = (download_goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS)
+            .then_some(median_download_goodput_mbps)
+            .flatten()
+            .map(Self::goodput_points);
+        let ul_pts = (upload_goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS)
+            .then_some(median_upload_goodput_mbps)
+            .flatten()
+            .map(Self::goodput_points);
+
+        let score_with_download =
+            dl_pts.map(|pts| (connect_pts + stability_pts + pts).clamp(0.0, 100.0));
+        let score_with_upload =
+            ul_pts.map(|pts| (connect_pts + stability_pts + pts).clamp(0.0, 100.0));
+        let score_with_both = match (dl_pts, ul_pts) {
+            (Some(d), Some(u)) => {
+                Some((connect_pts + stability_pts + 0.5 * (d + u)).clamp(0.0, 100.0))
+            }
+            _ => None,
         };
 
-        let score = score_with_goodput.unwrap_or(score_without_goodput);
+        let score = score_with_both
+            .or(score_with_download)
+            .or(score_with_upload)
+            .unwrap_or(score_without_goodput);
         let summary = TransportHistorySummary {
             tier,
             observations,
@@ -675,13 +809,23 @@ impl TransportHistoryEntry {
             connect_rtt_ewma_ms: active_rtt,
             median_goodput_mbps,
             goodput_sample_count,
+            median_download_goodput_mbps,
+            download_goodput_sample_count,
+            median_upload_goodput_mbps,
+            upload_goodput_sample_count,
             score,
         };
-        Some((summary, score_without_goodput, score_with_goodput))
+        Some(DetailedTransportSummary {
+            summary,
+            score_without_goodput,
+            score_with_download,
+            score_with_upload,
+            score_with_both,
+        })
     }
 
     fn summarize(&self, tier: AegisTier, now: Instant) -> Option<TransportHistorySummary> {
-        self.summarize_detailed(tier, now).map(|(s, _, _)| s)
+        self.summarize_detailed(tier, now).map(|d| d.summary)
     }
 }
 
@@ -696,6 +840,10 @@ pub struct TransportHistorySummary {
     pub connect_rtt_ewma_ms: Option<f64>,
     pub median_goodput_mbps: Option<f64>,
     pub goodput_sample_count: usize,
+    pub median_download_goodput_mbps: Option<f64>,
+    pub download_goodput_sample_count: usize,
+    pub median_upload_goodput_mbps: Option<f64>,
+    pub upload_goodput_sample_count: usize,
     pub score: f64,
 }
 
@@ -737,6 +885,7 @@ pub struct NetworkProfileCache {
     generation: Arc<AtomicU64>,
     network_epoch: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
+    stream_observation_id: Arc<AtomicU64>,
     active_route_generations: Arc<Mutex<HashMap<String, u64>>>,
     active_dial: Arc<Mutex<Option<ActiveDialInfo>>>,
 }
@@ -756,6 +905,7 @@ impl NetworkProfileCache {
             generation: Arc::new(AtomicU64::new(0)),
             network_epoch: Arc::new(AtomicU64::new(0)),
             connection_generation: Arc::new(AtomicU64::new(0)),
+            stream_observation_id: Arc::new(AtomicU64::new(0)),
             active_route_generations: Arc::new(Mutex::new(HashMap::new())),
             active_dial: Arc::new(Mutex::new(None)),
         }
@@ -786,13 +936,12 @@ impl NetworkProfileCache {
 
     /// Atomically snapshot `(active_network_scope, network_epoch)`.
     pub fn current_network_state(&self) -> (String, u64) {
-        let scope = self
+        let active = self
             .active_network
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .unwrap_or_else(|e| e.into_inner());
         let epoch = self.network_epoch.load(Ordering::Acquire);
-        (scope, epoch)
+        (active.clone(), epoch)
     }
 
     /// Allocate the next monotonic connection/dial generation identifier (`>= 1`).
@@ -800,7 +949,18 @@ impl NetworkProfileCache {
         self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Allocate the next monotonic stream/transfer observation identifier (`>= 1`).
+    pub fn next_stream_observation_id(&self) -> u64 {
+        self.stream_observation_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     fn register_active_connection_generation(&self, resolved_route: &str, gen_id: u64) {
+        // Follow strict lock order: transport_history -> active_network -> active_route_generations
+        // so superseding a connection generation is strictly serialized with atomic goodput commits.
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut map = self
             .active_route_generations
             .lock()
@@ -824,7 +984,7 @@ impl NetworkProfileCache {
             .copied()
     }
 
-    fn is_goodput_binding_valid(&self, binding: &GoodputBinding) -> bool {
+    fn is_goodput_binding_valid_locked(&self, binding: &GoodputBinding) -> bool {
         let (scope, epoch) = self.current_network_state();
         if epoch != binding.network_epoch || scope != binding.network_scope {
             return false;
@@ -835,6 +995,10 @@ impl NetworkProfileCache {
             .get(&binding.route_key)
             .copied()
             == Some(binding.connection_generation)
+    }
+
+    fn is_goodput_binding_valid(&self, binding: &GoodputBinding) -> bool {
+        self.is_goodput_binding_valid_locked(binding)
     }
 
     fn evict_route_health_if_needed(map: &mut HashMap<String, RouteHealthRecord>, now: Instant) {
@@ -959,6 +1123,12 @@ impl NetworkProfileCache {
                 format!("net-{epoch}")
             }
         };
+        // Follow strict lock order: transport_history -> active_network so network epoch transitions
+        // are strictly serialized with `record_transport_goodput_with_epoch`.
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut active = self
             .active_network
             .lock()
@@ -1374,29 +1544,203 @@ impl NetworkProfileCache {
         entry.last_updated = now;
     }
 
-    /// Record a passive goodput sample strictly bound to a live [`GoodputBinding`], rejecting
-    /// stale/roamed samples if the network epoch, network scope, or connection generation changed.
-    pub fn record_transport_goodput_bound(
+    fn insert_goodput_locked(
+        hist: &mut HashMap<(String, AegisTier), TransportHistoryEntry>,
+        resolved: String,
+        tier: AegisTier,
+        direction: TransferDirection,
+        stream_obs_id: Option<u64>,
+        transferred_bytes: u64,
+        duration: Duration,
+        mbps: f64,
+        now: Instant,
+    ) {
+        let key = (resolved, tier);
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(hist, now);
+        }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        let bucket = match direction {
+            TransferDirection::Download => &mut entry.download_goodput_samples,
+            TransferDirection::Upload => &mut entry.upload_goodput_samples,
+        };
+        TransportHistoryEntry::upsert_directional_sample(
+            bucket,
+            stream_obs_id,
+            transferred_bytes,
+            duration,
+            mbps,
+            now,
+        );
+        entry.last_updated = now;
+    }
+
+    fn compute_qualified_goodput_mbps(transferred_bytes: u64, duration: Duration) -> Option<f64> {
+        if transferred_bytes < MIN_PASSIVE_GOODPUT_BYTES || duration.is_zero() {
+            return None;
+        }
+        let mbps = (transferred_bytes as f64) * 8.0 / duration.as_secs_f64() / 1_000_000.0;
+        (mbps.is_finite() && mbps > 0.0).then_some(mbps)
+    }
+
+    /// Record a directional passive goodput sample while verifying `expected_network_epoch`
+    /// atomically INSIDE the `transport_history` lock, preventing stale-epoch samples from
+    /// sneaking in between validation and insertion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_transport_goodput_with_epoch(
         &self,
-        binding: &GoodputBinding,
-        _direction: TransferDirection,
+        route_key: &str,
+        tier: AegisTier,
+        direction: TransferDirection,
+        expected_network_epoch: u64,
+        stream_obs_id: Option<u64>,
         transferred_bytes: u64,
         duration: Duration,
         now: Instant,
     ) -> bool {
-        if !self.is_goodput_binding_valid(binding) {
+        let Some(mbps) = Self::compute_qualified_goodput_mbps(transferred_bytes, duration) else {
+            return false;
+        };
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (active_scope, current_epoch) = self.current_network_state();
+        if current_epoch != expected_network_epoch {
             return false;
         }
-        self.record_transport_goodput_at(
-            &binding.route_key,
+        let resolved = if route_key.contains("::") {
+            route_key.to_string()
+        } else {
+            Self::route_key(Some(&active_scope), route_key)
+        };
+        Self::insert_goodput_locked(
+            &mut hist,
+            resolved,
+            tier,
+            direction,
+            stream_obs_id,
+            transferred_bytes,
+            duration,
+            mbps,
+            now,
+        );
+        true
+    }
+
+    /// Record a passive goodput sample strictly bound to a live [`GoodputBinding`] and optional
+    /// `stream_obs_id`, verifying network epoch, scope, and connection generation atomically
+    /// INSIDE the `transport_history` lock.
+    pub fn record_transport_goodput_bound_stream(
+        &self,
+        binding: &GoodputBinding,
+        direction: TransferDirection,
+        stream_obs_id: Option<u64>,
+        transferred_bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        let Some(mbps) = Self::compute_qualified_goodput_mbps(transferred_bytes, duration) else {
+            return false;
+        };
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.is_goodput_binding_valid_locked(binding) {
+            return false;
+        }
+        Self::insert_goodput_locked(
+            &mut hist,
+            binding.route_key.clone(),
             binding.tier,
+            direction,
+            stream_obs_id,
+            transferred_bytes,
+            duration,
+            mbps,
+            now,
+        );
+        true
+    }
+
+    /// Remove any intermediate sample recorded for `stream_obs_id` under `binding` when that
+    /// stream encounters an error or reset before clean completion.
+    pub fn discard_stream_goodput_bound(&self, binding: &GoodputBinding, stream_obs_id: u64) {
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = hist.get_mut(&(binding.route_key.clone(), binding.tier)) {
+            entry.remove_stream_samples(stream_obs_id);
+        }
+    }
+
+    /// Record a passive goodput sample strictly bound to a live [`GoodputBinding`], rejecting
+    /// stale/roamed samples atomically inside the `transport_history` lock if the network epoch,
+    /// network scope, or connection generation changed.
+    pub fn record_transport_goodput_bound(
+        &self,
+        binding: &GoodputBinding,
+        direction: TransferDirection,
+        transferred_bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        self.record_transport_goodput_bound_stream(
+            binding,
+            direction,
+            None,
             transferred_bytes,
             duration,
             now,
         )
     }
 
-    /// Record a passive goodput observation for `(route_key, tier)`.
+    /// Record a directional passive goodput observation for `(route_key, tier, direction)`.
+    ///
+    /// Samples carrying fewer than [`MIN_PASSIVE_GOODPUT_BYTES`] (256 KiB) or zero duration are
+    /// ignored completely so idle or interactive applications never count as slow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_transport_goodput_directional_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        direction: TransferDirection,
+        stream_obs_id: Option<u64>,
+        transferred_bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        let Some(mbps) = Self::compute_qualified_goodput_mbps(transferred_bytes, duration) else {
+            return false;
+        };
+        let resolved = self.resolve_key(route_key);
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::insert_goodput_locked(
+            &mut hist,
+            resolved,
+            tier,
+            direction,
+            stream_obs_id,
+            transferred_bytes,
+            duration,
+            mbps,
+            now,
+        );
+        true
+    }
+
+    /// Record a passive download goodput observation for `(route_key, tier)`.
     ///
     /// Samples carrying fewer than [`MIN_PASSIVE_GOODPUT_BYTES`] (256 KiB) or zero duration are
     /// ignored completely so idle or interactive applications never count as slow.
@@ -1424,35 +1768,15 @@ impl NetworkProfileCache {
         duration: Duration,
         now: Instant,
     ) -> bool {
-        if transferred_bytes < MIN_PASSIVE_GOODPUT_BYTES || duration.is_zero() {
-            return false;
-        }
-        let mbps = (transferred_bytes as f64) * 8.0 / duration.as_secs_f64() / 1_000_000.0;
-        if !mbps.is_finite() || mbps <= 0.0 {
-            return false;
-        }
-        let resolved = self.resolve_key(route_key);
-        let key = (resolved, tier);
-        let mut hist = self
-            .transport_history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !hist.contains_key(&key) {
-            Self::evict_history_if_needed(&mut hist, now);
-        }
-        let entry = hist
-            .entry(key)
-            .or_insert_with(|| TransportHistoryEntry::new(now));
-        if entry.is_expired(now) {
-            *entry = TransportHistoryEntry::new(now);
-        }
-        entry.prune_samples(now);
-        while entry.goodput_samples.len() >= TRANSPORT_HISTORY_MAX_SAMPLES {
-            entry.goodput_samples.pop_front();
-        }
-        entry.goodput_samples.push_back((now, mbps));
-        entry.last_updated = now;
-        true
+        self.record_transport_goodput_directional_at(
+            route_key,
+            tier,
+            TransferDirection::Download,
+            None,
+            transferred_bytes,
+            duration,
+            now,
+        )
     }
 
     /// Snapshot passive transport history summary for `(route_key, tier)` if active and non-expired.
@@ -1565,27 +1889,36 @@ impl NetworkProfileCache {
                 .get(&(resolved.clone(), incumbent))
                 .and_then(|e| e.summarize_detailed(incumbent, now));
 
-            if let Some((inc, inc_no_gp, inc_with_gp)) = incumbent_detail
-                && inc.observations >= TRANSPORT_HISTORY_MIN_OBS
+            if let Some(inc) = incumbent_detail
+                && inc.summary.observations >= TRANSPORT_HISTORY_MIN_OBS
             {
                 let mut best_challenger: Option<(usize, f64)> = None;
                 for (idx, &tier) in primary.iter().enumerate().skip(1) {
-                    let Some((sum, cand_no_gp, cand_with_gp)) = hist
+                    let Some(cand) = hist
                         .get(&(resolved.clone(), tier))
                         .and_then(|e| e.summarize_detailed(tier, now))
                     else {
                         continue;
                     };
-                    if sum.observations < TRANSPORT_HISTORY_MIN_OBS {
+                    if cand.summary.observations < TRANSPORT_HISTORY_MIN_OBS {
                         continue;
                     }
-                    // Compare apples-to-apples: passive goodput only overrides base priority once
-                    // BOTH incumbent and challenger have >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS
-                    // independent qualified goodput samples. Otherwise compare reliability/stability
-                    // without goodput so 3 handshakes + 1 slow sample can never flip choice.
-                    let (cand_score, inc_score) = match (cand_with_gp, inc_with_gp) {
-                        (Some(c), Some(i)) => (c, i),
-                        _ => (cand_no_gp, inc_no_gp),
+                    // Compare apples-to-apples by matching direction: passive goodput only
+                    // overrides base priority once BOTH incumbent and challenger have
+                    // >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS independent stream samples in the
+                    // SAME direction (Download vs Download, Upload vs Upload, or both).
+                    let (cand_score, inc_score) = match (
+                        cand.score_with_both,
+                        inc.score_with_both,
+                        cand.score_with_download,
+                        inc.score_with_download,
+                        cand.score_with_upload,
+                        inc.score_with_upload,
+                    ) {
+                        (Some(c), Some(i), _, _, _, _) => (c, i),
+                        (_, _, Some(c), Some(i), _, _) => (c, i),
+                        (_, _, _, _, Some(c), Some(i)) => (c, i),
+                        _ => (cand.score_without_goodput, inc.score_without_goodput),
                     };
                     if beats_with_hysteresis(cand_score, inc_score)
                         && best_challenger.is_none_or(|(_, best_score)| cand_score > best_score)
@@ -2920,6 +3253,216 @@ mod tests {
                 AegisTier::L2Reality,
                 AegisTier::L3MicroPool
             ]
+        );
+    }
+
+    #[test]
+    fn r2_m11_download_and_upload_cannot_form_mixed_direction_quorum() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let addr = "198.51.100.81:443";
+        let base = [AegisTier::L1QuicV2, AegisTier::L2Reality];
+        let t0 = Instant::now();
+
+        for i in 0..3u64 {
+            let ti = t0 + Duration::from_secs(i);
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(40)),
+                ti,
+            );
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L2Reality,
+                true,
+                Some(Duration::from_millis(40)),
+                ti,
+            );
+        }
+
+        let gen_l1 = cache.next_connection_generation();
+        let l1_tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L1QuicV2, gen_l1);
+        // 2 slow downloads + 1 slow upload on L1 (NOT 3 download samples!).
+        assert!(l1_tracker.commit_sample(
+            TransferDirection::Download,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(4),
+            t0 + Duration::from_secs(10),
+        ));
+        assert!(l1_tracker.commit_sample(
+            TransferDirection::Download,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(4),
+            t0 + Duration::from_secs(11),
+        ));
+        assert!(l1_tracker.commit_sample(
+            TransferDirection::Upload,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(4),
+            t0 + Duration::from_secs(12),
+        ));
+
+        let gen_l2 = cache.next_connection_generation();
+        let l2_tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L2Reality, gen_l2);
+        // 3 fast downloads on L2.
+        for i in 13..16u64 {
+            assert!(l2_tracker.commit_sample(
+                TransferDirection::Download,
+                32 * 1024 * 1024,
+                Duration::from_secs(1),
+                t0 + Duration::from_secs(i),
+            ));
+        }
+
+        // L1 only has 2 DL + 1 UL, so it MUST NOT pretend to have 3 DL samples or flip priority!
+        let l1_summary = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t0 + Duration::from_secs(20))
+            .expect("L1 summary must exist");
+        assert_eq!(l1_summary.download_goodput_sample_count, 2);
+        assert_eq!(l1_summary.upload_goodput_sample_count, 1);
+        assert_eq!(l1_summary.goodput_sample_count, 3);
+        assert!(l1_summary.median_download_goodput_mbps.is_some());
+        assert!(l1_summary.median_upload_goodput_mbps.is_some());
+
+        let l2_summary = cache
+            .transport_history_summary_at(addr, AegisTier::L2Reality, t0 + Duration::from_secs(20))
+            .expect("L2 summary must exist");
+        assert_eq!(l2_summary.download_goodput_sample_count, 3);
+        assert_eq!(l2_summary.upload_goodput_sample_count, 0);
+        assert!(l2_summary.median_download_goodput_mbps.is_some());
+        assert!(l2_summary.median_upload_goodput_mbps.is_none());
+
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(20)),
+            base,
+            "2 DL + 1 UL on incumbent must NOT satisfy 3-DL quorum to flip Auto priority"
+        );
+
+        // Adding a 3rd independent slow download on L1 reaches 3-DL quorum on both -> flips!
+        let gen_l1_2 = cache.next_connection_generation();
+        let l1_tracker2 =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L1QuicV2, gen_l1_2);
+        assert!(l1_tracker2.commit_sample(
+            TransferDirection::Download,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(4),
+            t0 + Duration::from_secs(21),
+        ));
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(22)),
+            vec![AegisTier::L2Reality, AegisTier::L1QuicV2],
+            "3 independent slow DL vs 3 fast DL must flip Auto priority"
+        );
+    }
+
+    #[test]
+    fn r2_m11_single_5s_10mib_download_is_one_vote_and_atomic_epoch_check_rejects_stale() {
+        let cache = NetworkProfileCache::new();
+        let addr = "198.51.100.82:443";
+        let base = [AegisTier::L1QuicV2, AegisTier::L2Reality];
+        let t0 = Instant::now();
+        let epoch0 = cache.network_epoch();
+
+        // Give both tiers 3 identical handshakes and L2 3 independent fast DL transfers.
+        for i in 0..3u64 {
+            let ti = t0 + Duration::from_secs(i);
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(35)),
+                ti,
+            );
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L2Reality,
+                true,
+                Some(Duration::from_millis(35)),
+                ti,
+            );
+            assert!(cache.record_transport_goodput_with_epoch(
+                addr,
+                AegisTier::L2Reality,
+                TransferDirection::Download,
+                epoch0,
+                Some(cache.next_stream_observation_id()),
+                32 * 1024 * 1024,
+                Duration::from_secs(1),
+                ti,
+            ));
+        }
+
+        // Simulate ONE single long 5s / 10 MiB download on L1 (160 chunks x 64 KiB, ~31.25ms each),
+        // emitting periodic 1s samples under a SINGLE stream_obs_id.
+        let single_stream_id = cache.next_stream_observation_id();
+        let mut win = DirectionalGoodputWindow::new(TransferDirection::Download);
+        let mut periodic_emissions = 0usize;
+        for chunk_idx in 0..160u64 {
+            let op_start = t0 + Duration::from_secs(10) + Duration::from_micros(chunk_idx * 31_250);
+            let op_end = op_start + Duration::from_micros(31_250);
+            if let Some((b, d)) = win.record_io(64 * 1024, op_start, op_end) {
+                periodic_emissions += 1;
+                assert!(cache.record_transport_goodput_with_epoch(
+                    addr,
+                    AegisTier::L1QuicV2,
+                    TransferDirection::Download,
+                    epoch0,
+                    Some(single_stream_id),
+                    b,
+                    d,
+                    op_end,
+                ));
+            }
+        }
+        if let Some((b, d)) = win.finish() {
+            assert!(cache.record_transport_goodput_with_epoch(
+                addr,
+                AegisTier::L1QuicV2,
+                TransferDirection::Download,
+                epoch0,
+                Some(single_stream_id),
+                b,
+                d,
+                t0 + Duration::from_secs(15),
+            ));
+        }
+        assert!(
+            periodic_emissions >= 4,
+            "5s / 10 MiB download should trigger multiple 1s periodic emissions (got {periodic_emissions})"
+        );
+
+        let l1_sum = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t0 + Duration::from_secs(16))
+            .expect("L1 summary must exist");
+        assert_eq!(
+            l1_sum.download_goodput_sample_count, 1,
+            "single 5s / 10 MiB download must collapse all periodic updates into 1 vote"
+        );
+        assert_eq!(l1_sum.upload_goodput_sample_count, 0);
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(16)),
+            base,
+            "1 single long slow download must NOT alone flip Auto priority"
+        );
+
+        // Atomic epoch check: changing network bumps epoch, rejecting stale-epoch commits.
+        let _ = cache.on_network_changed(Some("net-roam-epoch"));
+        assert_ne!(cache.network_epoch(), epoch0);
+        assert!(
+            !cache.record_transport_goodput_with_epoch(
+                addr,
+                AegisTier::L1QuicV2,
+                TransferDirection::Download,
+                epoch0,
+                Some(cache.next_stream_observation_id()),
+                1024 * 1024,
+                Duration::from_secs(1),
+                t0 + Duration::from_secs(17),
+            ),
+            "stale network_epoch must be rejected atomically inside transport_history lock"
         );
     }
 }

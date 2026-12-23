@@ -568,24 +568,31 @@ impl Tunnel for FreezeDetectingTunnel {
 struct GoodputObservingStream {
     inner: Box<dyn ProxyStream>,
     tracker: Arc<PassiveGoodputTracker>,
+    stream_obs_id: u64,
     download: Mutex<DirectionalGoodputWindow>,
     upload: Mutex<DirectionalGoodputWindow>,
-    errored: AtomicBool,
+    errored_or_reset: AtomicBool,
+    download_completed: AtomicBool,
+    upload_completed: AtomicBool,
 }
 
 impl GoodputObservingStream {
     fn new(inner: Box<dyn ProxyStream>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+        let stream_obs_id = tracker.next_stream_obs_id();
         Self {
             inner,
             tracker,
+            stream_obs_id,
             download: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Download)),
             upload: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Upload)),
-            errored: AtomicBool::new(false),
+            errored_or_reset: AtomicBool::new(false),
+            download_completed: AtomicBool::new(false),
+            upload_completed: AtomicBool::new(false),
         }
     }
 
     fn discard_all(&self) {
-        self.errored.store(true, Ordering::Release);
+        self.errored_or_reset.store(true, Ordering::Release);
         self.download
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -594,6 +601,7 @@ impl GoodputObservingStream {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset();
+        self.tracker.discard_stream_sample(self.stream_obs_id);
     }
 
     fn record_io(
@@ -603,7 +611,7 @@ impl GoodputObservingStream {
         op_start: Instant,
         op_end: Instant,
     ) {
-        if self.errored.load(Ordering::Acquire) || !self.tracker.is_valid() {
+        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
             self.discard_all();
             return;
         }
@@ -619,14 +627,21 @@ impl GoodputObservingStream {
                 .unwrap_or_else(|e| e.into_inner())
                 .record_io(bytes, op_start, op_end),
         };
-        if let Some((sample_bytes, sample_dur)) = sample {
-            self.tracker
-                .commit_sample(direction, sample_bytes, sample_dur, op_end);
+        if let Some((sample_bytes, sample_dur)) = sample
+            && !self.tracker.commit_stream_sample(
+                direction,
+                self.stream_obs_id,
+                sample_bytes,
+                sample_dur,
+                op_end,
+            )
+        {
+            self.discard_all();
         }
     }
 
     fn flush_direction(&self, direction: TransferDirection) {
-        if self.errored.load(Ordering::Acquire) || !self.tracker.is_valid() {
+        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
             self.discard_all();
             return;
         }
@@ -643,19 +658,41 @@ impl GoodputObservingStream {
                 .finish(),
         };
         if let Some((sample_bytes, sample_dur)) = sample {
-            self.tracker
-                .commit_sample(direction, sample_bytes, sample_dur, Instant::now());
+            let _ = self.tracker.commit_stream_sample(
+                direction,
+                self.stream_obs_id,
+                sample_bytes,
+                sample_dur,
+                Instant::now(),
+            );
         }
     }
 }
 
 impl Drop for GoodputObservingStream {
     fn drop(&mut self) {
-        if !self.errored.load(Ordering::Acquire) && self.tracker.is_valid() {
+        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
+            self.discard_all();
+            return;
+        }
+        // Only flush directions that reached clean completion (`close()`, `shutdown_write()`, or
+        // clean EOF). Dropping a stream mid-flight without clean completion is an abort/cancel and
+        // MUST NOT flush an incomplete sample into transport history.
+        if self.upload_completed.load(Ordering::Acquire) {
             self.flush_direction(TransferDirection::Upload);
+        } else {
+            self.upload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+        }
+        if self.download_completed.load(Ordering::Acquire) {
             self.flush_direction(TransferDirection::Download);
         } else {
-            self.discard_all();
+            self.download
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
         }
     }
 }
@@ -677,7 +714,10 @@ impl ProxyStream for GoodputObservingStream {
         let op_start = Instant::now();
         let res = self.inner.recv().await;
         match &res {
-            Ok(chunk) if chunk.is_empty() => self.flush_direction(TransferDirection::Download),
+            Ok(chunk) if chunk.is_empty() => {
+                self.download_completed.store(true, Ordering::Release);
+                self.flush_direction(TransferDirection::Download);
+            }
             Ok(chunk) => self.record_io(
                 TransferDirection::Download,
                 chunk.len() as u64,
@@ -692,6 +732,7 @@ impl ProxyStream for GoodputObservingStream {
     async fn shutdown_write(&self) -> Result<()> {
         let res = self.inner.shutdown_write().await;
         if res.is_ok() {
+            self.upload_completed.store(true, Ordering::Release);
             self.flush_direction(TransferDirection::Upload);
         } else {
             self.discard_all();
@@ -702,6 +743,8 @@ impl ProxyStream for GoodputObservingStream {
     async fn close(&self) -> Result<()> {
         let res = self.inner.close().await;
         if res.is_ok() {
+            self.upload_completed.store(true, Ordering::Release);
+            self.download_completed.store(true, Ordering::Release);
             self.flush_direction(TransferDirection::Upload);
             self.flush_direction(TransferDirection::Download);
         } else {
@@ -723,48 +766,74 @@ impl ProxyStream for GoodputObservingStream {
 struct GoodputObservingDatagram {
     inner: Box<dyn DatagramFlow>,
     tracker: Arc<PassiveGoodputTracker>,
+    stream_obs_id: u64,
     download: DirectionalGoodputWindow,
     upload: DirectionalGoodputWindow,
-    errored: bool,
+    errored_or_reset: bool,
+    download_completed: bool,
+    upload_completed: bool,
 }
 
 impl GoodputObservingDatagram {
     fn new(inner: Box<dyn DatagramFlow>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+        let stream_obs_id = tracker.next_stream_obs_id();
         Self {
             inner,
             tracker,
+            stream_obs_id,
             download: DirectionalGoodputWindow::new(TransferDirection::Download),
             upload: DirectionalGoodputWindow::new(TransferDirection::Upload),
-            errored: false,
+            errored_or_reset: false,
+            download_completed: false,
+            upload_completed: false,
         }
     }
 
     fn discard_all(&mut self) {
-        self.errored = true;
+        self.errored_or_reset = true;
         self.download.reset();
         self.upload.reset();
+        self.tracker.discard_stream_sample(self.stream_obs_id);
     }
 
-    fn flush_all(&mut self) {
-        if self.errored || !self.tracker.is_valid() {
+    fn flush_completed(&mut self) {
+        if self.errored_or_reset || !self.tracker.is_valid() {
             self.discard_all();
             return;
         }
         let now = Instant::now();
-        if let Some((b, d)) = self.upload.finish() {
-            self.tracker
-                .commit_sample(TransferDirection::Upload, b, d, now);
+        if self.upload_completed {
+            if let Some((b, d)) = self.upload.finish() {
+                let _ = self.tracker.commit_stream_sample(
+                    TransferDirection::Upload,
+                    self.stream_obs_id,
+                    b,
+                    d,
+                    now,
+                );
+            }
+        } else {
+            self.upload.reset();
         }
-        if let Some((b, d)) = self.download.finish() {
-            self.tracker
-                .commit_sample(TransferDirection::Download, b, d, now);
+        if self.download_completed {
+            if let Some((b, d)) = self.download.finish() {
+                let _ = self.tracker.commit_stream_sample(
+                    TransferDirection::Download,
+                    self.stream_obs_id,
+                    b,
+                    d,
+                    now,
+                );
+            }
+        } else {
+            self.download.reset();
         }
     }
 }
 
 impl Drop for GoodputObservingDatagram {
     fn drop(&mut self) {
-        self.flush_all();
+        self.flush_completed();
     }
 }
 
@@ -776,13 +845,20 @@ impl DatagramFlow for GoodputObservingDatagram {
         let res = self.inner.send(data).await;
         match &res {
             Ok(()) => {
-                if self.errored || !self.tracker.is_valid() {
+                if self.errored_or_reset || !self.tracker.is_valid() {
                     self.discard_all();
                 } else {
                     let op_end = Instant::now();
-                    if let Some((b, d)) = self.upload.record_io(len, op_start, op_end) {
-                        self.tracker
-                            .commit_sample(TransferDirection::Upload, b, d, op_end);
+                    if let Some((b, d)) = self.upload.record_io(len, op_start, op_end)
+                        && !self.tracker.commit_stream_sample(
+                            TransferDirection::Upload,
+                            self.stream_obs_id,
+                            b,
+                            d,
+                            op_end,
+                        )
+                    {
+                        self.discard_all();
                     }
                 }
             }
@@ -796,10 +872,12 @@ impl DatagramFlow for GoodputObservingDatagram {
         let res = self.inner.recv().await;
         match &res {
             Ok(chunk) if chunk.is_empty() => {
-                if !self.errored && self.tracker.is_valid() {
+                self.download_completed = true;
+                if !self.errored_or_reset && self.tracker.is_valid() {
                     if let Some((b, d)) = self.download.finish() {
-                        self.tracker.commit_sample(
+                        let _ = self.tracker.commit_stream_sample(
                             TransferDirection::Download,
+                            self.stream_obs_id,
                             b,
                             d,
                             Instant::now(),
@@ -810,16 +888,22 @@ impl DatagramFlow for GoodputObservingDatagram {
                 }
             }
             Ok(chunk) => {
-                if self.errored || !self.tracker.is_valid() {
+                if self.errored_or_reset || !self.tracker.is_valid() {
                     self.discard_all();
                 } else {
                     let op_end = Instant::now();
                     if let Some((b, d)) =
                         self.download
                             .record_io(chunk.len() as u64, op_start, op_end)
+                        && !self.tracker.commit_stream_sample(
+                            TransferDirection::Download,
+                            self.stream_obs_id,
+                            b,
+                            d,
+                            op_end,
+                        )
                     {
-                        self.tracker
-                            .commit_sample(TransferDirection::Download, b, d, op_end);
+                        self.discard_all();
                     }
                 }
             }
@@ -831,7 +915,9 @@ impl DatagramFlow for GoodputObservingDatagram {
     async fn close(&mut self) -> Result<()> {
         let res = self.inner.close().await;
         if res.is_ok() {
-            self.flush_all();
+            self.upload_completed = true;
+            self.download_completed = true;
+            self.flush_completed();
         } else {
             self.discard_all();
         }
@@ -3731,10 +3817,15 @@ mod tests {
                 .goodput_sample_count,
             1
         );
-        // Active session stability: keep using `l1_tunnel` for 2 more independent real transfers
-        // (1 download + 1 upload >= 256 KiB) without any interruption.
+        // Active session stability: keep using `l1_tunnel` for 3 more independent real transfers
+        // (2 more downloads + 1 upload >= 256 KiB -> 3 DL + 1 UL separately tracked) without any
+        // interruption.
         {
             let s = l1_tunnel.open("bulk2.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        {
+            let s = l1_tunnel.open("bulk3.test:443").await.unwrap();
             assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
         }
         {
@@ -3744,13 +3835,20 @@ mod tests {
             }
             s.shutdown_write().await.unwrap();
         }
+        let l1_sum = cache
+            .transport_history_summary(&key_a, AegisTier::L1QuicV2)
+            .unwrap();
         assert_eq!(
-            cache
-                .transport_history_summary(&key_a, AegisTier::L1QuicV2)
-                .unwrap()
-                .goodput_sample_count,
-            3,
-            "real passive download + upload transfers must populate 3 independent L1 samples"
+            l1_sum.download_goodput_sample_count, 3,
+            "3 independent L1 downloads must populate 3 DL samples"
+        );
+        assert_eq!(
+            l1_sum.upload_goodput_sample_count, 1,
+            "1 independent L1 upload must populate 1 separate UL sample"
+        );
+        assert_eq!(
+            l1_sum.goodput_sample_count, 4,
+            "total directional goodput samples must equal DL + UL"
         );
         // L2 still has 0 goodput samples -> priority MUST still be [L1, L2]!
         assert_eq!(
@@ -4539,6 +4637,144 @@ mod tests {
                 .is_some_and(|r| r.contains("l3_micro_pool")),
             "dial 2 decision_reason must reflect L3 MicroPool: {:?}",
             info2.decision_reason
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_m11_single_long_stream_download_emits_at_most_one_vote_and_cannot_flip_priority() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let parsed = sample_pinned_aegis_uri("198.51.100.110:443", "198.51.100.110:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+
+        // Give both tiers 3 identical healthy handshakes and L2 3 fast independent downloads.
+        for _ in 0..3 {
+            cache.record_transport_connect(
+                &route_key,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(30)),
+            );
+            cache.record_transport_connect(
+                &route_key,
+                AegisTier::L2Reality,
+                true,
+                Some(Duration::from_millis(30)),
+            );
+            assert!(cache.record_transport_goodput(
+                &route_key,
+                AegisTier::L2Reality,
+                32 * 1024 * 1024,
+                Duration::from_secs(1),
+            ));
+        }
+
+        // Now run ONE single long slow download (~3.3s > 3 * PASSIVE_GOODPUT_SAMPLE_INTERVAL)
+        // on L1 over a single GoodputObservingStream!
+        let gen_l1 = cache.next_connection_generation();
+        let tracker = PassiveGoodputTracker::bind(
+            Arc::clone(&cache),
+            &route_key,
+            AegisTier::L1QuicV2,
+            gen_l1,
+        );
+        let tunnel = GoodputObservingTunnel::new(
+            Box::new(PacedTransferTunnel {
+                addr: "198.51.100.110:8443".parse().unwrap(),
+                kind: TransportKind::Udp,
+                // 66 chunks * 64 KiB = 4.125 MiB over 66 * 50ms = ~3.3s (~10 Mbps, vs L2 ~268 Mbps)
+                total_recv_bytes: 66 * 64 * 1024,
+                chunk_size: 64 * 1024,
+                recv_delay: Duration::from_millis(50),
+                send_delay: Duration::ZERO,
+                close_notify: Arc::new(Notify::new()),
+            }),
+            tracker,
+        );
+        let stream = tunnel.open("long-dl.example.com:443").await.unwrap();
+        assert_eq!(drain_stream(stream.as_ref()).await, 66 * 64 * 1024);
+        stream.close().await.unwrap();
+
+        let summary = cache
+            .transport_history_summary(&route_key, AegisTier::L1QuicV2)
+            .expect("single long download must record 1 sample");
+        assert_eq!(
+            summary.goodput_sample_count, 1,
+            "a single long download stream must produce at most 1 independent goodput vote"
+        );
+        assert_eq!(
+            build_auto_candidates(&cache, &route_key, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
+            "a single long slow download stream must NEVER alone satisfy 3-sample quorum or flip priority"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_m11_aborted_or_dropped_mid_transfer_stream_does_not_flush_goodput() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let key = cache.scoped_route_key("198.51.100.111:443");
+        let gen1 = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L1QuicV2, gen1);
+        let tunnel = GoodputObservingTunnel::new(
+            Box::new(PacedTransferTunnel {
+                addr: "198.51.100.111:8443".parse().unwrap(),
+                kind: TransportKind::Udp,
+                total_recv_bytes: 512 * 1024,
+                chunk_size: 32 * 1024,
+                recv_delay: Duration::from_millis(2),
+                send_delay: Duration::from_millis(2),
+                close_notify: Arc::new(Notify::new()),
+            }),
+            tracker,
+        );
+
+        // 1. Mid-download drop (read 320 KiB >= 256 KiB, NO EOF, NO close()) -> MUST NOT flush!
+        {
+            let s = tunnel.open("abort-dl.example:443").await.unwrap();
+            for _ in 0..10 {
+                assert!(!s.recv().await.unwrap().is_empty());
+            }
+            drop(s);
+        }
+        assert!(
+            cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .is_none_or(|s| s.goodput_sample_count == 0),
+            "dropping a download stream mid-transfer without clean EOF/close must NOT flush goodput"
+        );
+
+        // 2. Mid-upload drop (sent 320 KiB >= 256 KiB, NO shutdown_write(), NO close()) -> MUST NOT flush!
+        {
+            let s = tunnel.open("abort-ul.example:443").await.unwrap();
+            for _ in 0..10 {
+                s.send(Bytes::from(vec![0x5A; 32 * 1024])).await.unwrap();
+            }
+            drop(s);
+        }
+        assert!(
+            cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .is_none_or(|s| s.goodput_sample_count == 0),
+            "dropping an upload stream mid-transfer without shutdown_write/close must NOT flush goodput"
+        );
+
+        // 3. Explicit reset() after >= 256 KiB -> MUST NOT flush even if close() is called later!
+        {
+            let s = tunnel.open("reset-ul.example:443").await.unwrap();
+            for _ in 0..10 {
+                s.send(Bytes::from(vec![0x5A; 32 * 1024])).await.unwrap();
+            }
+            s.reset().await.unwrap();
+            let _ = s.close().await;
+        }
+        assert!(
+            cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .is_none_or(|s| s.goodput_sample_count == 0),
+            "reset stream must never flush goodput"
         );
     }
 }
