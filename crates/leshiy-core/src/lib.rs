@@ -7,6 +7,7 @@ pub mod frame;
 pub mod handshake;
 pub mod icmp;
 pub mod mux;
+pub mod mux_diag;
 // Android-only: a registry for the `VpnService.protect(fd)` callback, so the outbound tunnel
 // socket bypasses the VPN (no loop). Lives here because it's the dependency sink shared by the
 // reality/quic dial crates. No-op (absent) on every other platform.

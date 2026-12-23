@@ -1,6 +1,7 @@
 //! Stream multiplexer over one Session. OPEN carries the target as UTF-8 in its payload.
 use crate::error::{Error, Result};
 use crate::frame::{Frame, FrameType, MAX_FRAME_PAYLOAD, base_type, is_critical};
+use crate::mux_diag::MuxDiagnostics;
 use crate::shaping::{
     DEFAULT_KEEPALIVE_JITTER_PCT, EarlyPaddingConfig, PaddingState, jittered_interval,
 };
@@ -95,6 +96,9 @@ pub struct MuxOptions {
     /// [`CAP_QOS_VIP`]. When `false`, VIP QoS activates automatically whenever [`CAP_QOS_VIP`]
     /// is negotiated.
     pub qos_vip: bool,
+    /// Enable detailed bounded ring-buffer event recording inside [`MuxDiagnostics`].
+    /// Off by default (cheap atomic counters are always maintained with zero disk I/O).
+    pub enable_diag_events: bool,
 }
 
 impl MuxOptions {
@@ -105,7 +109,14 @@ impl MuxOptions {
             keepalive: KeepaliveConfig::aegis_default(),
             early_padding: EarlyPaddingConfig::default(),
             qos_vip: true,
+            enable_diag_events: false,
         }
+    }
+
+    /// Return a copy with detailed diagnostic ring-event recording toggled.
+    pub fn with_diag_events(mut self, enabled: bool) -> Self {
+        self.enable_diag_events = enabled;
+        self
     }
 }
 
@@ -252,6 +263,7 @@ fn new_stream(
     kind: StreamKind,
     cmd_tx: CommandTx,
     flowcontrol: bool,
+    diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
     let (data_tx, rx) = mpsc::channel::<Bytes>(1024);
     let buffered = Arc::new(AtomicUsize::new(0));
@@ -275,6 +287,7 @@ fn new_stream(
         }),
         buffered,
         send_window,
+        diag,
     };
     (stream, sink)
 }
@@ -297,6 +310,7 @@ pub struct Stream {
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
     send_window: Option<Arc<Semaphore>>,
+    diag: Arc<MuxDiagnostics>,
 }
 
 struct ReceiveState {
@@ -307,6 +321,21 @@ struct ReceiveState {
 }
 
 impl Stream {
+    /// Stream identifier on the wire.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Remaining send credit in bytes when flow control is negotiated, or `None`.
+    pub fn available_credit(&self) -> Option<usize> {
+        self.send_window.as_ref().map(|s| s.available_permits())
+    }
+
+    /// Inbound bytes currently queued for this stream awaiting `recv`.
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered.load(Ordering::Relaxed)
+    }
+
     /// Send payload bytes. TCP streams chunk into `Data` frames; UDP streams send the
     /// whole datagram in one `Datagram` frame (oversized datagrams are rejected).
     ///
@@ -329,6 +358,7 @@ impl Stream {
                     let n = data.len().min(MAX_FRAME_PAYLOAD);
                     let chunk = data.split_to(n);
                     self.acquire_credit(n).await?;
+                    let wait_start = Instant::now();
                     tx.send(Command::Write(Frame {
                         stream_id: self.id,
                         ftype: FrameType::Data as u8,
@@ -336,6 +366,12 @@ impl Stream {
                     }))
                     .await
                     .map_err(|_| Error::Closed)?;
+                    let wait_us = wait_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    if wait_us > 0 {
+                        self.diag.note_writer_queue_wait(wait_us);
+                    }
+                    self.diag
+                        .note_data_queued(self.id, n, self.available_credit().unwrap_or(0));
                 }
                 Ok(())
             }
@@ -345,7 +381,8 @@ impl Stream {
                 if data.len() > MAX_FRAME_PAYLOAD {
                     return Err(Error::Protocol("datagram exceeds max frame payload".into()));
                 }
-                self.acquire_credit(data.len()).await?;
+                let n = data.len();
+                self.acquire_credit(n).await?;
                 self.tx
                     .vip
                     .send(Command::Write(Frame {
@@ -354,7 +391,10 @@ impl Stream {
                         payload: data,
                     }))
                     .await
-                    .map_err(|_| Error::Closed)
+                    .map_err(|_| Error::Closed)?;
+                self.diag
+                    .note_data_queued(self.id, n, self.available_credit().unwrap_or(0));
+                Ok(())
             }
         }
     }
@@ -366,10 +406,22 @@ impl Stream {
     /// stream / tunnel died) surfaces as [`Error::Closed`].
     async fn acquire_credit(&self, n: usize) -> Result<()> {
         if let Some(sem) = &self.send_window {
+            let avail_before = sem.available_permits();
+            if avail_before >= n
+                && let Ok(permit) = sem.try_acquire_many(n as u32)
+            {
+                permit.forget();
+                return Ok(());
+            }
+            self.diag.note_credit_wait_start(self.id, n, avail_before);
+            let t0 = Instant::now();
             sem.acquire_many(n as u32)
                 .await
                 .map_err(|_| Error::Closed)?
                 .forget();
+            let wait_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.diag
+                .note_credit_wait_done(self.id, n, wait_us, sem.available_permits());
         }
         Ok(())
     }
@@ -379,7 +431,9 @@ impl Stream {
         let mut receive = self.receive.lock().await;
         if receive.pending.is_none() {
             let chunk = receive.rx.recv().await.ok_or(Error::Closed)?;
-            self.buffered.fetch_sub(chunk.len(), Ordering::SeqCst);
+            let prev = self.buffered.fetch_sub(chunk.len(), Ordering::SeqCst);
+            let after = prev.saturating_sub(chunk.len());
+            self.diag.note_app_read(self.id, chunk.len(), after);
             if self.send_window.is_some() {
                 receive.consumed += chunk.len();
             }
@@ -390,6 +444,8 @@ impl Stream {
             // Reserve first: cancellation must not lose the payload or its credit update.
             if let Ok(permit) = self.tx.vip.reserve().await {
                 permit.send(Command::Write(window_update_frame(self.id, credit)));
+                self.diag
+                    .note_window_update_queued(self.id, credit as usize);
             }
             receive.consumed = 0;
         }
@@ -398,6 +454,12 @@ impl Stream {
 
     /// Send a CLOSE frame and remove the stream from the registry.
     pub async fn close(&self) -> Result<()> {
+        let queued_approx = self
+            .tx
+            .bulk
+            .max_capacity()
+            .saturating_sub(self.tx.bulk.capacity());
+        self.diag.note_close_queued(self.id, queued_approx);
         self.tx
             .vip
             .send(Command::Write(Frame {
@@ -566,6 +628,8 @@ pub struct Mux {
     flowcontrol: bool,
     /// Last keepalive round-trip latency (lock-free read handle).
     rtt: RttHandle,
+    /// Lightweight diagnostic counters and optional bounded ring event log.
+    diag: Arc<MuxDiagnostics>,
 }
 
 impl Mux {
@@ -667,6 +731,7 @@ impl Mux {
         let qos_vip_on = options.qos_vip || (negotiated.capabilities & CAP_QOS_VIP != 0);
 
         // --- shared state ---
+        let diag = Arc::new(MuxDiagnostics::new(options.enable_diag_events));
         let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
         let (vip_tx, mut vip_rx) = mpsc::channel::<Command>(256);
         let (bulk_tx, mut bulk_rx) = if qos_vip_on {
@@ -692,6 +757,7 @@ impl Mux {
             let w_streams = streams.clone();
             let w_closed = closed_tx.clone();
             let w_last_real_tx = last_real_tx.clone();
+            let w_diag = diag.clone();
             let mut writer_closed = closed_rx.clone();
             let mut padding_state =
                 early_padding_on.then(|| PaddingState::new(options.early_padding));
@@ -704,10 +770,12 @@ impl Mux {
                     {
                         let wrote_real_frame = match cmd {
                             Command::Open(id, target, sink) => {
-                                w_streams
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(id, sink);
+                                {
+                                    let mut map =
+                                        w_streams.lock().unwrap_or_else(|e| e.into_inner());
+                                    map.insert(id, sink);
+                                    w_diag.note_active_streams(map.len());
+                                }
                                 if writer
                                     .write_frame(&Frame {
                                         stream_id: id,
@@ -731,9 +799,33 @@ impl Mux {
                                         .remove(&f.stream_id)
                                 {
                                     sink.close();
+                                    w_diag.note_stream_removed(f.stream_id);
                                 }
+                                let write_t0 = Instant::now();
                                 if writer.write_frame(&f).await.is_err() {
                                     break;
+                                }
+                                let write_us =
+                                    write_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                                if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
+                                    w_diag.note_data_written(
+                                        f.stream_id,
+                                        f.payload.len(),
+                                        write_us,
+                                    );
+                                } else if bt == FrameType::Close as u8 {
+                                    let bulk_pending = bulk_rx.as_ref().map_or(0, |b| b.len());
+                                    w_diag.note_close_written(f.stream_id, bulk_pending);
+                                } else if bt == FrameType::WindowUpdate as u8
+                                    && f.payload.len() >= 4
+                                {
+                                    let credit = u32::from_be_bytes([
+                                        f.payload[0],
+                                        f.payload[1],
+                                        f.payload[2],
+                                        f.payload[3],
+                                    ]) as usize;
+                                    w_diag.note_window_update_written(f.stream_id, credit);
                                 }
                                 if bt != FrameType::Ping as u8
                                     && bt != FrameType::Pong as u8
@@ -817,6 +909,7 @@ impl Mux {
             let r_closed = closed_tx.clone();
             let r_last_seen = last_seen.clone();
             let r_last_real_rx = last_real_rx.clone();
+            let r_diag = diag.clone();
             let idle_timeout = local_idle_timeout;
             let mut reader_closed = closed_rx.clone();
             tokio::spawn(async move {
@@ -874,6 +967,7 @@ impl Mux {
                                 kind,
                                 r_cmd_tx.clone(),
                                 flowcontrol_on,
+                                r_diag.clone(),
                             );
                             {
                                 let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -881,6 +975,7 @@ impl Mux {
                                     break; // peer opened too many concurrent streams → abort (L3)
                                 }
                                 map.insert(f.stream_id, sink);
+                                r_diag.note_active_streams(map.len());
                             }
                             if inc_tx.send(stream).await.is_err() {
                                 break;
@@ -900,18 +995,32 @@ impl Mux {
                             if let Some(sink) = sink {
                                 let n = f.payload.len();
                                 let buffered = sink.buffered.fetch_add(n, Ordering::SeqCst) + n;
-                                if buffered > MAX_BUFFERED
-                                    || sink.data_tx.try_send(f.payload).is_err()
-                                {
+                                let overflow = buffered > MAX_BUFFERED;
+                                let try_send_err = if overflow {
+                                    false
+                                } else {
+                                    sink.data_tx.try_send(f.payload).is_err()
+                                };
+                                if overflow || try_send_err {
                                     // The peer is ignoring its window (or there is none): reset just this
                                     // stream instead of buffering without bound or stalling the mux.
                                     sink.buffered.fetch_sub(n, Ordering::SeqCst);
+                                    if overflow {
+                                        r_diag.note_rx_buffer_overflow_reset(
+                                            f.stream_id,
+                                            n,
+                                            buffered,
+                                        );
+                                    } else {
+                                        r_diag.note_rx_try_send_failed(f.stream_id, n, buffered);
+                                    }
                                     if let Some(sink) = r_streams
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&f.stream_id)
                                     {
                                         sink.close();
+                                        r_diag.note_stream_removed(f.stream_id);
                                     }
                                     let _ = r_cmd_tx
                                         .vip
@@ -921,7 +1030,11 @@ impl Mux {
                                             payload: Bytes::new(),
                                         }))
                                         .await;
+                                } else {
+                                    r_diag.note_data_received(f.stream_id, n, buffered);
                                 }
+                            } else {
+                                r_diag.note_late_data_dropped(f.stream_id, f.payload.len());
                             }
                         } else if bt == FrameType::WindowUpdate as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
@@ -940,17 +1053,25 @@ impl Mux {
                                     .get(&f.stream_id)
                                     && let Some(sem) = &sink.send_window
                                 {
-                                    sem.add_permits(credit.min(MAX_CREDIT));
+                                    let granted = credit.min(MAX_CREDIT);
+                                    sem.add_permits(granted);
+                                    r_diag.note_window_update_received(
+                                        f.stream_id,
+                                        granted,
+                                        sem.available_permits(),
+                                    );
                                 }
                             }
                         } else if bt == FrameType::Close as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
+                            r_diag.note_close_received(f.stream_id);
                             if let Some(sink) = r_streams
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&f.stream_id)
                             {
                                 sink.close();
+                                r_diag.note_stream_removed(f.stream_id);
                             }
                         } else if is_critical(f.ftype) {
                             break; // unknown critical frame → abort session
@@ -1060,7 +1181,13 @@ impl Mux {
             closed_rx,
             flowcontrol: flowcontrol_on,
             rtt: rtt_handle,
+            diag,
         })
+    }
+
+    /// Cheap lock-free diagnostic handle for this mux (zero disk I/O).
+    pub fn diagnostics(&self) -> Arc<MuxDiagnostics> {
+        self.diag.clone()
     }
 
     /// A lock-free handle to this mux's last keepalive round-trip latency.
@@ -1084,7 +1211,9 @@ impl Mux {
             StreamKind::Tcp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.diag.clone(),
         );
+        self.diag.note_open_queued(id);
         self.cmd_tx
             .vip
             .send(Command::Open(id, target.to_string(), sink))
@@ -1108,7 +1237,9 @@ impl Mux {
             StreamKind::Udp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.diag.clone(),
         );
+        self.diag.note_open_queued(id);
         self.cmd_tx
             .vip
             .send(Command::Open(id, format!("udp:{target}"), sink))
@@ -1132,7 +1263,9 @@ impl Mux {
             StreamKind::Icmp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.diag.clone(),
         );
+        self.diag.note_open_queued(id);
         self.cmd_tx
             .vip
             .send(Command::Open(id, format!("icmp:{target}"), sink))
@@ -1461,7 +1594,14 @@ mod tests {
             vip: tx.clone(),
             bulk: tx.clone(),
         };
-        let (stream, sink) = new_stream(1, "target:443".into(), StreamKind::Tcp, cmd_tx, true);
+        let (stream, sink) = new_stream(
+            1,
+            "target:443".into(),
+            StreamKind::Tcp,
+            cmd_tx,
+            true,
+            Arc::new(MuxDiagnostics::new(false)),
+        );
         tx.send(Command::Write(window_update_frame(99, 1)))
             .await
             .unwrap();
@@ -2476,6 +2616,7 @@ mod tests {
                 max_pad: 96,
             },
             qos_vip: true,
+            ..MuxOptions::default()
         };
 
         let mut mux = Mux::new_with_options(
@@ -2535,6 +2676,7 @@ mod tests {
             },
             early_padding: EarlyPaddingConfig::disabled(),
             qos_vip: true,
+            ..MuxOptions::default()
         };
 
         let srv = tokio::spawn(async move {

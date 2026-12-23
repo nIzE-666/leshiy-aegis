@@ -14,6 +14,7 @@
 //!
 //! Also provides [`ActiveProbeCheck`] / [`probe_tls_server_flight`] (`Aparecium` active TLS probe).
 
+pub mod diag_harness;
 pub mod probe;
 pub mod proxy;
 pub mod reliability;

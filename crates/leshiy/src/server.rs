@@ -1372,6 +1372,7 @@ async fn serve_dns_mux_session(
         // Never waste narrow DNS bandwidth on TLS-in-TLS early padding frames.
         early_padding: leshiy_core::shaping::EarlyPaddingConfig::disabled(),
         qos_vip: true,
+        ..leshiy_core::mux::MuxOptions::default()
     };
     let mut mux = match leshiy_core::mux::Mux::start_with_options(
         r,

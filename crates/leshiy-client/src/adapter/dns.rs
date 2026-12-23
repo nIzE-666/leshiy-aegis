@@ -51,6 +51,7 @@ fn dns_mux_options() -> MuxOptions {
         // Never emit TLS-in-TLS early padding frames over the narrow DNS pipe.
         early_padding: EarlyPaddingConfig::disabled(),
         qos_vip: true,
+        ..MuxOptions::default()
     }
 }
 
