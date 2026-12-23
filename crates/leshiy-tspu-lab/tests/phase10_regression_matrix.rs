@@ -50,7 +50,7 @@ use leshiy_tspu_lab::diag_harness::{
     run_diagnostic_get_with_options,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -646,7 +646,7 @@ fn test_dial_opts() -> ClientDialOptions {
 /// Explicit summary of concurrent latency probes run through a [`RealityTunnel`] (M15/M16).
 ///
 /// Failed probes or a panicked probe task are NEVER coerced to `0.0` ms.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct TunnelProbeReport {
     total: usize,
     ok: usize,
@@ -3731,7 +3731,7 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10IterationRecord {
     iteration: usize,
     duration_ms: f64,
@@ -3741,7 +3741,7 @@ struct Phase10IterationRecord {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10ScenarioSummary {
     label: String,
     method: String,
@@ -3757,7 +3757,7 @@ struct Phase10ScenarioSummary {
     iterations: Vec<Phase10IterationRecord>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10LongBidiSummary {
     bytes_per_dir: usize,
     duration_ms: f64,
@@ -3765,7 +3765,7 @@ struct Phase10LongBidiSummary {
     per_dir_mbps: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10StabilitySummary {
     cycles: usize,
     warmup_cycles: usize,
@@ -3780,15 +3780,574 @@ struct Phase10StabilitySummary {
     total_closes: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10ReleaseSummary {
     status: String,
+    stage: String,
     git_sha: Option<String>,
     rtt_ms: u64,
     repeats_per_scenario: usize,
     scenarios: Vec<Phase10ScenarioSummary>,
     long_transfers_bidi: Vec<Phase10LongBidiSummary>,
-    bounded_stability_loop: Phase10StabilitySummary,
+    bounded_stability_loop: Option<Phase10StabilitySummary>,
+    errors: Vec<String>,
+}
+
+const PHASE10_REQUIRED_SCENARIOS: [&str; 6] = [
+    "L2_GET_4MiB_200ms",
+    "L2_POST_4MiB_200ms",
+    "L2_POST_8MiB_200ms",
+    "L2_GET_12MiB_200ms",
+    "L2_POST_12MiB_200ms",
+    "L2_GET_16MiB_200ms",
+];
+
+const PHASE10_EXPECTED_LONG_BIDI_SIZES: [usize; 3] =
+    [16 * MIB + 137, 32 * MIB + 251, 64 * MIB + 509];
+
+fn is_valid_git_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_gitdir_path(base_dir: &std::path::Path, raw_gitdir: &str) -> std::path::PathBuf {
+    let trimmed = raw_gitdir.trim();
+    let candidate = std::path::PathBuf::from(trimmed);
+    if candidate.is_absolute() && candidate.exists() {
+        return candidate;
+    }
+    let joined = base_dir.join(trimmed);
+    if joined.exists() {
+        return joined;
+    }
+    // Translate Windows drive paths (`C:/...` or `C:\...`) for WSL2 worktrees when `git` is absent.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = trimmed[3..].replace('\\', "/");
+        let wsl_path = std::path::PathBuf::from(format!("/mnt/{drive}/{rest}"));
+        if wsl_path.exists() {
+            return wsl_path;
+        }
+    }
+    joined
+}
+
+fn read_packed_ref(git_dir: &std::path::Path, ref_name: &str) -> Option<String> {
+    let packed = std::fs::read_to_string(git_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let sha = parts.next()?;
+        let name = parts.next()?;
+        if name == ref_name && is_valid_git_sha(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_git_sha_from_dot_git(start_dir: &std::path::Path) -> Option<String> {
+    for ancestor in start_dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))?;
+            resolve_gitdir_path(ancestor, raw)
+        } else {
+            continue;
+        };
+
+        let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        if is_valid_git_sha(head) {
+            return Some(head.to_string());
+        }
+        let ref_name = head.strip_prefix("ref:")?.trim();
+        let direct_ref = git_dir.join(ref_name);
+        if let Ok(sha) = std::fs::read_to_string(&direct_ref) {
+            let sha = sha.trim();
+            if is_valid_git_sha(sha) {
+                return Some(sha.to_string());
+            }
+        }
+        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .map(|c| resolve_gitdir_path(&git_dir, &c));
+        if let Some(ref common) = common_dir {
+            if let Ok(sha) = std::fs::read_to_string(common.join(ref_name)) {
+                let sha = sha.trim();
+                if is_valid_git_sha(sha) {
+                    return Some(sha.to_string());
+                }
+            }
+            if let Some(sha) = read_packed_ref(common, ref_name) {
+                return Some(sha);
+            }
+        }
+        if let Some(sha) = read_packed_ref(&git_dir, ref_name) {
+            return Some(sha);
+        }
+        return None;
+    }
+    None
+}
+
+fn resolve_git_sha_with_env(
+    phase10_env: Option<&str>,
+    github_env: Option<&str>,
+    repo_dir: &std::path::Path,
+) -> Option<String> {
+    if let Some(sha) = phase10_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(sha.to_string());
+    }
+    if let Some(sha) = github_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(sha.to_string());
+    }
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        && output.status.success()
+        && let Ok(stdout) = String::from_utf8(output.stdout)
+    {
+        let sha = stdout.trim();
+        if is_valid_git_sha(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    resolve_git_sha_from_dot_git(repo_dir)
+}
+
+fn resolve_git_sha() -> Option<String> {
+    let phase10_env = std::env::var("PHASE10_GIT_SHA").ok();
+    let github_env = std::env::var("GITHUB_SHA").ok();
+    resolve_git_sha_with_env(
+        phase10_env.as_deref(),
+        github_env.as_deref(),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+fn validate_release_summary(
+    summary: &Phase10ReleaseSummary,
+    expected_git_sha: Option<&str>,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if summary.status != "pass" {
+        errs.push(format!(
+            "summary status must be 'pass', got '{}'",
+            summary.status
+        ));
+    }
+    match summary.git_sha.as_deref() {
+        Some(sha) if is_valid_git_sha(sha) => {
+            if let Some(exp) = expected_git_sha
+                && sha != exp
+            {
+                errs.push(format!("git_sha mismatch: expected {exp}, got {sha}"));
+            }
+        }
+        other => errs.push(format!(
+            "git_sha must be a valid 40-char hex SHA, got {other:?}"
+        )),
+    }
+    if summary.rtt_ms != 200 {
+        errs.push(format!("rtt_ms must be 200, got {}", summary.rtt_ms));
+    }
+    if summary.repeats_per_scenario != 20 {
+        errs.push(format!(
+            "repeats_per_scenario must be 20, got {}",
+            summary.repeats_per_scenario
+        ));
+    }
+    if !summary.errors.is_empty() {
+        errs.push(format!(
+            "passing summary must have empty errors, found {:?}",
+            summary.errors
+        ));
+    }
+    if summary.scenarios.is_empty() {
+        errs.push("scenarios must not be empty".into());
+    } else {
+        for req in PHASE10_REQUIRED_SCENARIOS {
+            match summary.scenarios.iter().find(|s| s.label == req) {
+                None => errs.push(format!("missing required scenario '{req}'")),
+                Some(sc) => {
+                    if sc.repeats != 20 || sc.passed != 20 {
+                        errs.push(format!(
+                            "scenario '{req}' expected 20/20 passed, got {}/{}",
+                            sc.passed, sc.repeats
+                        ));
+                    }
+                    if sc.iterations.len() != 20 {
+                        errs.push(format!(
+                            "scenario '{req}' expected 20 iteration records, got {}",
+                            sc.iterations.len()
+                        ));
+                    }
+                    if sc.lost_bytes_total != 0 || sc.dup_bytes_total != 0 {
+                        errs.push(format!(
+                            "scenario '{req}' had lost={} dup={}",
+                            sc.lost_bytes_total, sc.dup_bytes_total
+                        ));
+                    }
+                    if let Err(pe) = sc.probe.ensure_healthy(req) {
+                        errs.push(pe);
+                    }
+                }
+            }
+        }
+    }
+    for req_size in PHASE10_EXPECTED_LONG_BIDI_SIZES {
+        match summary
+            .long_transfers_bidi
+            .iter()
+            .find(|b| b.bytes_per_dir == req_size)
+        {
+            None => errs.push(format!("missing long_transfers_bidi size={req_size}")),
+            Some(b) => {
+                if !(b.duration_ms > 0.0 && b.agg_mbps > 0.0 && b.per_dir_mbps > 0.0) {
+                    errs.push(format!(
+                        "invalid long_transfers_bidi metrics for size={req_size}: {b:?}"
+                    ));
+                }
+            }
+        }
+    }
+    match &summary.bounded_stability_loop {
+        None => errs.push("missing bounded_stability_loop summary".into()),
+        Some(stab) => {
+            if stab.cycles != 20 {
+                errs.push(format!(
+                    "bounded_stability_loop.cycles must be 20, got {}",
+                    stab.cycles
+                ));
+            }
+            if stab.active_streams_end != 0 {
+                errs.push(format!(
+                    "bounded_stability_loop.active_streams_end must be 0, got {}",
+                    stab.active_streams_end
+                ));
+            }
+            if stab.total_opens == 0 || stab.total_opens != stab.total_closes {
+                errs.push(format!(
+                    "bounded_stability_loop stream open/close mismatch: opens={}, closes={}",
+                    stab.total_opens, stab.total_closes
+                ));
+            }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+struct Phase10SummaryTracker {
+    out_path: Option<std::path::PathBuf>,
+    summary: Phase10ReleaseSummary,
+    finalized: bool,
+}
+
+impl Phase10SummaryTracker {
+    fn new(out_path: Option<String>, git_sha: Option<String>) -> Self {
+        Self {
+            out_path: out_path.map(std::path::PathBuf::from),
+            summary: Phase10ReleaseSummary {
+                status: "running".into(),
+                stage: "init".into(),
+                git_sha,
+                rtt_ms: 200,
+                repeats_per_scenario: 20,
+                scenarios: Vec::new(),
+                long_transfers_bidi: Vec::new(),
+                bounded_stability_loop: None,
+                errors: Vec::new(),
+            },
+            finalized: false,
+        }
+    }
+
+    fn set_stage(&mut self, stage: impl Into<String>) {
+        self.summary.stage = stage.into();
+    }
+
+    fn flush_to_disk(&self) -> Result<(), String> {
+        let Some(path) = &self.out_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let json = serde_json::to_string_pretty(&self.summary)
+            .map_err(|e| format!("failed to serialize Phase10ReleaseSummary JSON: {e}"))?;
+        std::fs::write(path, json).map_err(|e| {
+            format!(
+                "failed to write PHASE10_SUMMARY_OUT {}: {e}",
+                path.display()
+            )
+        })
+    }
+
+    fn fail_and_panic(&mut self, err: String) -> ! {
+        self.summary.status = "failed".into();
+        self.summary.errors.push(err.clone());
+        self.finalized = true;
+        if let Err(write_err) = self.flush_to_disk() {
+            eprintln!("[Phase 10] WARNING: failed to flush partial summary on error: {write_err}");
+        } else if let Some(path) = &self.out_path {
+            println!(
+                "[Phase 10] wrote partial/failure summary artifact to {} (stage={})",
+                path.display(),
+                self.summary.stage
+            );
+        }
+        panic!("{err}");
+    }
+
+    fn finish_and_write(&mut self) {
+        self.summary.stage = "complete".into();
+        self.summary.status = "pass".into();
+        if let Err(validation_errs) = validate_release_summary(&self.summary, None) {
+            self.fail_and_panic(format!(
+                "Phase 10 release summary failed completeness validation: {}",
+                validation_errs.join("; ")
+            ));
+        }
+        self.finalized = true;
+        self.flush_to_disk().unwrap_or_else(|e| panic!("{e}"));
+        if let Some(path) = &self.out_path {
+            println!(
+                "[Phase 10] wrote release long-matrix summary artifact to {}",
+                path.display()
+            );
+        }
+    }
+}
+
+impl Drop for Phase10SummaryTracker {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.summary.status = "failed".into();
+            if self.summary.errors.is_empty() {
+                self.summary.errors.push(format!(
+                    "aborted/panicked during stage '{}'",
+                    self.summary.stage
+                ));
+            }
+            let _ = self.flush_to_disk();
+        }
+    }
+}
+
+#[test]
+fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
+    // 1. resolve_git_sha() MUST return a valid 40-char hex SHA in a git checkout, even when
+    //    PHASE10_GIT_SHA and GITHUB_SHA are absent (never null on local runs!).
+    let local_sha =
+        resolve_git_sha_with_env(None, None, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("resolve_git_sha must resolve HEAD SHA in git checkout without env vars");
+    assert!(
+        is_valid_git_sha(&local_sha),
+        "resolved local git_sha must be 40-char hex, got {local_sha:?}"
+    );
+    let current_sha = resolve_git_sha().expect("resolve_git_sha() must return Some in checkout");
+    assert!(
+        is_valid_git_sha(&current_sha),
+        "resolve_git_sha() returned invalid SHA: {current_sha:?}"
+    );
+
+    // Env precedence: PHASE10_GIT_SHA > GITHUB_SHA > git HEAD.
+    let fake_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fake_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(
+        resolve_git_sha_with_env(
+            Some(fake_a),
+            Some(fake_b),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        )
+        .as_deref(),
+        Some(fake_a)
+    );
+    assert_eq!(
+        resolve_git_sha_with_env(
+            Some("  "),
+            Some(fake_b),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        )
+        .as_deref(),
+        Some(fake_b)
+    );
+
+    // 2. Build a complete valid summary and confirm validation passes, then break each required
+    //    field individually and confirm validation rejects every incomplete/empty form.
+    let make_scenario = |label: &str| Phase10ScenarioSummary {
+        label: label.to_string(),
+        method: if label.contains("POST") {
+            "POST"
+        } else {
+            "GET"
+        }
+        .to_string(),
+        payload_bytes: 4 * MIB,
+        repeats: 20,
+        passed: 20,
+        lost_bytes_total: 0,
+        dup_bytes_total: 0,
+        median_mbps: 12.5,
+        min_mbps: 11.0,
+        max_mbps: 14.0,
+        probe: TunnelProbeReport {
+            total: 4,
+            ok: 4,
+            failed: 0,
+            max_rtt_ms: Some(212.5),
+            first_sent_us: Some(100),
+            last_done_us: Some(2_000_000),
+            errors: Vec::new(),
+        },
+        iterations: (1..=20)
+            .map(|i| Phase10IterationRecord {
+                iteration: i,
+                duration_ms: 2500.0,
+                mbps: 12.5,
+                lost_bytes: 0,
+                dup_bytes: 0,
+                error: None,
+            })
+            .collect(),
+    };
+
+    let valid_summary = Phase10ReleaseSummary {
+        status: "pass".into(),
+        stage: "complete".into(),
+        git_sha: Some(local_sha.clone()),
+        rtt_ms: 200,
+        repeats_per_scenario: 20,
+        scenarios: PHASE10_REQUIRED_SCENARIOS
+            .iter()
+            .map(|l| make_scenario(l))
+            .collect(),
+        long_transfers_bidi: PHASE10_EXPECTED_LONG_BIDI_SIZES
+            .iter()
+            .map(|&sz| Phase10LongBidiSummary {
+                bytes_per_dir: sz,
+                duration_ms: 1500.0,
+                agg_mbps: 180.0,
+                per_dir_mbps: 90.0,
+            })
+            .collect(),
+        bounded_stability_loop: Some(Phase10StabilitySummary {
+            cycles: 20,
+            warmup_cycles: 3,
+            rss_baseline_kib: Some(40_000),
+            rss_end_kib: Some(41_000),
+            rss_max_kib: 42_000,
+            fd_baseline: Some(20),
+            fd_end: Some(20),
+            fd_max: 24,
+            active_streams_end: 0,
+            total_opens: 92,
+            total_closes: 92,
+        }),
+        errors: Vec::new(),
+    };
+    assert!(
+        validate_release_summary(&valid_summary, Some(&local_sha)).is_ok(),
+        "complete valid summary must pass validation"
+    );
+
+    // Empty scenarios rejected.
+    let mut empty_scenarios = valid_summary.clone();
+    empty_scenarios.scenarios.clear();
+    assert!(validate_release_summary(&empty_scenarios, None).is_err());
+
+    // Missing one required scenario rejected.
+    let mut missing_one = valid_summary.clone();
+    missing_one.scenarios.pop();
+    let errs = validate_release_summary(&missing_one, None).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("L2_GET_16MiB_200ms")),
+        "expected missing scenario error, got {errs:?}"
+    );
+
+    // Partial repeats / unhealthy probe / null git_sha / missing long_bidi / missing stability rejected.
+    let mut partial_rep = valid_summary.clone();
+    partial_rep.scenarios[0].passed = 19;
+    assert!(validate_release_summary(&partial_rep, None).is_err());
+
+    let mut bad_probe = valid_summary.clone();
+    bad_probe.scenarios[0].probe.failed = 1;
+    assert!(validate_release_summary(&bad_probe, None).is_err());
+
+    let mut null_sha = valid_summary.clone();
+    null_sha.git_sha = None;
+    assert!(validate_release_summary(&null_sha, None).is_err());
+
+    let mut mismatched_sha = valid_summary.clone();
+    mismatched_sha.git_sha = Some(fake_a.into());
+    assert!(validate_release_summary(&mismatched_sha, Some(&local_sha)).is_err());
+
+    let mut missing_bidi = valid_summary.clone();
+    missing_bidi.long_transfers_bidi.pop();
+    assert!(validate_release_summary(&missing_bidi, None).is_err());
+
+    let mut missing_stab = valid_summary.clone();
+    missing_stab.bounded_stability_loop = None;
+    assert!(validate_release_summary(&missing_stab, None).is_err());
+
+    // 3. Partial/failure summary flush BEFORE panic preserves stage, git_sha, partial scenarios,
+    //    and exact error diagnostics on disk.
+    let out_file = std::env::temp_dir().join(format!(
+        "leshiy-phase10-m14-partial-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out_file);
+    let out_str = out_file.to_str().unwrap().to_string();
+    let panic_res = std::panic::catch_unwind(|| {
+        let mut tracker = Phase10SummaryTracker::new(Some(out_str), Some(local_sha.clone()));
+        tracker.set_stage("part1:L2_POST_4MiB_200ms");
+        tracker
+            .summary
+            .scenarios
+            .push(make_scenario("L2_GET_4MiB_200ms"));
+        tracker.fail_and_panic("simulated scenario failure on iter 3".into());
+    });
+    assert!(
+        panic_res.is_err(),
+        "fail_and_panic must panic after flushing"
+    );
+    let flushed_raw =
+        std::fs::read_to_string(&out_file).expect("partial summary JSON must exist on disk");
+    let flushed: Phase10ReleaseSummary =
+        serde_json::from_str(&flushed_raw).expect("partial summary must parse as valid JSON");
+    assert_eq!(flushed.status, "failed");
+    assert_eq!(flushed.stage, "part1:L2_POST_4MiB_200ms");
+    assert_eq!(flushed.git_sha.as_deref(), Some(local_sha.as_str()));
+    assert_eq!(flushed.scenarios.len(), 1);
+    assert!(
+        flushed
+            .errors
+            .iter()
+            .any(|e| e.contains("simulated scenario failure on iter 3"))
+    );
+    assert!(validate_release_summary(&flushed, None).is_err());
+    let _ = std::fs::remove_file(&out_file);
 }
 
 // ============================================================================
@@ -3812,22 +4371,18 @@ struct Phase10ReleaseSummary {
 #[tokio::test]
 #[ignore]
 async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
-    let git_sha = std::env::var("PHASE10_GIT_SHA")
-        .or_else(|_| std::env::var("GITHUB_SHA"))
-        .ok()
-        .filter(|s| !s.is_empty());
+    let git_sha = resolve_git_sha();
     let summary_out = std::env::var("PHASE10_SUMMARY_OUT")
         .ok()
         .filter(|s| !s.is_empty());
-
-    let mut scenario_summaries: Vec<Phase10ScenarioSummary> = Vec::new();
-    let mut long_bidi_summaries: Vec<Phase10LongBidiSummary> = Vec::new();
+    let mut tracker = Phase10SummaryTracker::new(summary_out, git_sha);
 
     // --- Part 1: 20 consecutive clean repeats of 4/8/12/16 MiB GET/POST at 200 ms RTT ---
     println!(
         "\n=== PHASE 10 PART 1: 20x CONSECUTIVE L2 REPEATS @200ms RTT (4/8/12/16 MiB GET/POST) ==="
     );
     {
+        tracker.set_stage("part1:setup");
         let metrics = Arc::new(ActiveStreamMetricsSink::default());
         let env = spawn_reality_env_with_metrics(metrics.clone()).await;
         let http = ControlledHttpServer::start(ControlledServerConfig::default())
@@ -3859,6 +4414,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
         ];
 
         for (sc_idx, (label, is_post, size)) in scenarios.into_iter().enumerate() {
+            tracker.set_stage(format!("part1:{label}"));
             let mut mbps_runs = Vec::with_capacity(20);
             let mut iterations = Vec::with_capacity(20);
             let mut passed = 0usize;
@@ -3874,6 +4430,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             );
 
             for rep in 0..20usize {
+                tracker.set_stage(format!("part1:{label}:iter={}/20", rep + 1));
                 let req_id = format!("p10-{sc_idx}-{rep}");
                 let seed = 0x1060_0000 + (sc_idx as u64) * 1000 + rep as u64;
                 let iter_t0 = Instant::now();
@@ -3908,9 +4465,6 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
 
             let probe_report = probes.stop().await;
             wait_active_streams_zero(&metrics, label).await;
-            let probe_max_ms = probe_report
-                .ensure_healthy(label)
-                .unwrap_or_else(|e| panic!("{e}"));
 
             let med = median(&mbps_runs);
             let min = mbps_runs.iter().copied().fold(f64::INFINITY, f64::min);
@@ -3919,15 +4473,10 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 .iter()
                 .map(|v| (v * 100.0).round() / 100.0)
                 .collect();
-            println!(
-                "SUMMARY [20x {label}]: passed={passed}/20 | lost_bytes={lost_total} | dup_bytes={dup_total} | median={med:.3} Mbps | min={min:.3} Mbps | max={max:.3} Mbps | probes_ok={} probe_max={probe_max_ms:.1}ms | runs={rounded:?}",
-                probe_report.ok
-            );
-            assert_eq!(passed, 20, "{label}: all 20 consecutive runs must pass");
-            assert_eq!(lost_total, 0, "{label}: 0 lost bytes required");
-            assert_eq!(dup_total, 0, "{label}: 0 duplicated bytes required");
 
-            scenario_summaries.push(Phase10ScenarioSummary {
+            let probe_health = probe_report.ensure_healthy(label);
+            let probe_ok_count = probe_report.ok;
+            tracker.summary.scenarios.push(Phase10ScenarioSummary {
                 label: label.to_string(),
                 method: if is_post { "POST" } else { "GET" }.to_string(),
                 payload_bytes: size,
@@ -3941,6 +4490,29 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 probe: probe_report,
                 iterations,
             });
+
+            let probe_max_ms = match probe_health {
+                Ok(ms) => ms,
+                Err(e) => tracker.fail_and_panic(e),
+            };
+            println!(
+                "SUMMARY [20x {label}]: passed={passed}/20 | lost_bytes={lost_total} | dup_bytes={dup_total} | median={med:.3} Mbps | min={min:.3} Mbps | max={max:.3} Mbps | probes_ok={probe_ok_count} probe_max={probe_max_ms:.1}ms | runs={rounded:?}"
+            );
+            if passed != 20 {
+                tracker.fail_and_panic(format!(
+                    "{label}: all 20 consecutive runs must pass (passed={passed}/20)"
+                ));
+            }
+            if lost_total != 0 {
+                tracker.fail_and_panic(format!(
+                    "{label}: 0 lost bytes required (lost_total={lost_total})"
+                ));
+            }
+            if dup_total != 0 {
+                tracker.fail_and_panic(format!(
+                    "{label}: 0 duplicated bytes required (dup_total={dup_total})"
+                ));
+            }
         }
 
         drop(tunnel);
@@ -3951,6 +4523,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
     // --- Part 2: Full bidirectional long transfers (16, 32, 64 MiB + non-multiple tail) ---
     println!("\n=== PHASE 10 PART 2: LONG BIDIRECTIONAL TRANSFERS (16 / 32 / 64 MiB + TAIL) ===");
     {
+        tracker.set_stage("part2:setup");
         let (mut cli, srv, proxy) = establish_mux_pair(
             Duration::from_millis(2),
             hello_extended(),
@@ -3963,10 +4536,8 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
         let srv_diag = srv.diagnostics();
         let srv_task = spawn_mux_pattern_server(srv);
 
-        for (idx, &size) in [16 * MIB + 137, 32 * MIB + 251, 64 * MIB + 509]
-            .iter()
-            .enumerate()
-        {
+        for (idx, &size) in PHASE10_EXPECTED_LONG_BIDI_SIZES.iter().enumerate() {
+            tracker.set_stage(format!("part2:long_bidi:{size}B"));
             let seed_ul = 0x1071_0000 + idx as u64;
             let seed_dl = 0x1072_0000 + idx as u64;
             let dur =
@@ -3977,23 +4548,32 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 "SUMMARY [LONG_BIDI size={size}B]: dur={dur_ms:.0}ms | agg={agg_mbps:.2} Mbps | per_dir={:.2} Mbps | corruption=0",
                 agg_mbps / 2.0
             );
-            long_bidi_summaries.push(Phase10LongBidiSummary {
-                bytes_per_dir: size,
-                duration_ms: (dur_ms * 10.0).round() / 10.0,
-                agg_mbps: (agg_mbps * 100.0).round() / 100.0,
-                per_dir_mbps: ((agg_mbps / 2.0) * 100.0).round() / 100.0,
-            });
+            tracker
+                .summary
+                .long_transfers_bidi
+                .push(Phase10LongBidiSummary {
+                    bytes_per_dir: size,
+                    duration_ms: (dur_ms * 10.0).round() / 10.0,
+                    agg_mbps: (agg_mbps * 100.0).round() / 100.0,
+                    per_dir_mbps: ((agg_mbps / 2.0) * 100.0).round() / 100.0,
+                });
         }
 
         let cs = cli_diag.snapshot();
         let ss = srv_diag.snapshot();
-        assert_eq!(cs.late_data_after_close_dropped, 0);
-        assert_eq!(ss.late_data_after_close_dropped, 0);
-        assert_eq!(cs.rx_try_send_failed, 0);
-        assert_eq!(ss.rx_try_send_failed, 0);
-        assert_eq!(cs.rx_buffer_overflow_resets, 0);
-        assert_eq!(ss.rx_buffer_overflow_resets, 0);
-        assert_eq!(cli.session_buffered_bytes(), 0);
+        if cs.late_data_after_close_dropped != 0
+            || ss.late_data_after_close_dropped != 0
+            || cs.rx_try_send_failed != 0
+            || ss.rx_try_send_failed != 0
+            || cs.rx_buffer_overflow_resets != 0
+            || ss.rx_buffer_overflow_resets != 0
+            || cli.session_buffered_bytes() != 0
+        {
+            tracker.fail_and_panic(format!(
+                "part2 mux diagnostics non-zero: cli={cs:?} srv={ss:?} session_buffered_bytes={}",
+                cli.session_buffered_bytes()
+            ));
+        }
 
         drop(cli);
         srv_task.await.unwrap();
@@ -4004,7 +4584,8 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
     println!(
         "\n=== PHASE 10 PART 3: BOUNDED LAB STABILITY LOOP (20 CYCLES; NOT A 30-60 MIN SOAK) ==="
     );
-    let stability_summary = {
+    {
+        tracker.set_stage("part3:setup");
         let metrics = Arc::new(ActiveStreamMetricsSink::default());
         let env = spawn_reality_env_with_metrics(metrics.clone()).await;
         let http = Arc::new(
@@ -4037,6 +4618,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
 
         // 3 warm-up cycles (0..3) + 20 measured cycles (3..23).
         for cycle in 0..23usize {
+            tracker.set_stage(format!("part3:stability:cycle={cycle}/23"));
             let t1 = tunnel.clone();
             let h1 = http.clone();
             let t2 = tunnel.clone();
@@ -4078,8 +4660,13 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             let (_, l1, d1) = g1.await.unwrap();
             let (_, l2, d2) = g2.await.unwrap();
             let (_, l3, d3) = p1.await.unwrap();
-            assert_eq!(l1 + l2 + l3, 0);
-            assert_eq!(d1 + d2 + d3, 0);
+            if l1 + l2 + l3 != 0 || d1 + d2 + d3 != 0 {
+                tracker.fail_and_panic(format!(
+                    "stability cycle={cycle} byte error: lost={} dup={}",
+                    l1 + l2 + l3,
+                    d1 + d2 + d3
+                ));
+            }
 
             run_reality_http_probe(&tunnel, &http, &format!("soak-probe-{cycle}")).await;
             wait_active_streams_zero(&metrics, &format!("soak-cycle-{cycle}")).await;
@@ -4114,19 +4701,6 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             metrics.closes(),
         );
 
-        if let (Some(base), Some(end)) = (fd_baseline, fd_end) {
-            assert!(
-                end <= base + 8,
-                "monotonic FD leak detected across 20 cycles: baseline={base}, end={end}, max={fd_max}"
-            );
-        }
-        if let (Some(base), Some(end)) = (rss_baseline, rss_end) {
-            assert!(
-                end <= base + 32 * KIB as u64,
-                "monotonic VmRSS growth detected across 20 cycles: baseline={base} KiB, end={end} KiB, max={rss_max} KiB"
-            );
-        }
-
         let summary = Phase10StabilitySummary {
             cycles: 20,
             warmup_cycles: 3,
@@ -4140,29 +4714,29 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             total_opens: metrics.opens(),
             total_closes: metrics.closes(),
         };
+        tracker.summary.bounded_stability_loop = Some(summary);
 
         drop(tunnel);
         proxy.shutdown().await;
         if let Ok(h) = Arc::try_unwrap(http) {
             h.shutdown().await;
         }
-        summary
-    };
 
-    if let Some(out_path) = summary_out {
-        let summary = Phase10ReleaseSummary {
-            status: "pass".into(),
-            git_sha,
-            rtt_ms: 200,
-            repeats_per_scenario: 20,
-            scenarios: scenario_summaries,
-            long_transfers_bidi: long_bidi_summaries,
-            bounded_stability_loop: stability_summary,
-        };
-        let json =
-            serde_json::to_string_pretty(&summary).expect("serialize Phase10ReleaseSummary JSON");
-        std::fs::write(&out_path, json)
-            .unwrap_or_else(|e| panic!("failed to write PHASE10_SUMMARY_OUT {out_path}: {e}"));
-        println!("[Phase 10] wrote release long-matrix summary artifact to {out_path}");
+        if let (Some(base), Some(end)) = (fd_baseline, fd_end)
+            && end > base + 8
+        {
+            tracker.fail_and_panic(format!(
+                "monotonic FD leak detected across 20 cycles: baseline={base}, end={end}, max={fd_max}"
+            ));
+        }
+        if let (Some(base), Some(end)) = (rss_baseline, rss_end)
+            && end > base + 32 * KIB as u64
+        {
+            tracker.fail_and_panic(format!(
+                "monotonic VmRSS growth detected across 20 cycles: baseline={base} KiB, end={end} KiB, max={rss_max} KiB"
+            ));
+        }
     }
+
+    tracker.finish_and_write();
 }

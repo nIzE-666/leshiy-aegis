@@ -142,6 +142,7 @@ jobs:
           GIT_SHA: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
+          PHASE10_SUMMARY_OUT: ${{ github.workspace }}/phase10-long-matrix-summary.json
         run: |
           python3 - <<'PY'
           import json, os, socket
@@ -158,14 +159,18 @@ jobs:
                   reasons.append(f"loopback {kind} bind failed: {exc}")
 
           gh_out = os.environ["GITHUB_OUTPUT"]
+          summary_path = os.environ["PHASE10_SUMMARY_OUT"]
           if reasons:
               reason = "; ".join(reasons)
               summary = {
                   "status": "skipped",
+                  "stage": "lab_env_check",
                   "git_sha": os.environ.get("GIT_SHA"),
                   "git_ref": os.environ.get("GIT_REF"),
                   "event": os.environ.get("EVENT_NAME"),
                   "skip_reason": reason,
+                  "rtt_ms": 200,
+                  "repeats_per_scenario": 20,
                   "parameters": {
                       "test": "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak",
                       "profile": "release",
@@ -181,8 +186,11 @@ jobs:
                       ],
                   },
                   "scenarios": [],
+                  "long_transfers_bidi": [],
+                  "bounded_stability_loop": None,
+                  "errors": [],
               }
-              with open("phase10-long-matrix-summary.json", "w", encoding="utf-8") as f:
+              with open(summary_path, "w", encoding="utf-8") as f:
                   json.dump(summary, f, indent=2)
               with open(gh_out, "a", encoding="utf-8") as f:
                   f.write("available=false\n")
@@ -197,53 +205,247 @@ jobs:
         if: steps.lab_env.outputs.available == 'true'
         env:
           PHASE10_GIT_SHA: ${{ github.sha }}
-          PHASE10_SUMMARY_OUT: phase10-long-matrix-summary.json
+          PHASE10_SUMMARY_OUT: ${{ github.workspace }}/phase10-long-matrix-summary.json
+          PHASE10_LOG_OUT: ${{ github.workspace }}/phase10-long-matrix.log
           GIT_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -o pipefail
+          rm -f "$PHASE10_SUMMARY_OUT" "$PHASE10_LOG_OUT"
           rc=0
           cargo test --release --locked -p leshiy-tspu-lab \
             --test phase10_regression_matrix \
             phase10_release_20x_l2_200ms_and_64mib_and_stability_soak \
-            -- --ignored --nocapture 2>&1 | tee phase10-long-matrix.log || rc=$?
-          if [ ! -f phase10-long-matrix-summary.json ]; then
-            python3 - "$rc" <<'PY'
-          import json, os, sys
+            -- --ignored --nocapture 2>&1 | tee "$PHASE10_LOG_OUT" || rc=$?
+          python3 - "$rc" <<'PY'
+          import json, os, re, sys
 
           rc = int(sys.argv[1])
+          summary_path = os.environ["PHASE10_SUMMARY_OUT"]
+          log_path = os.environ["PHASE10_LOG_OUT"]
+          expected_sha = (os.environ.get("PHASE10_GIT_SHA") or "").strip()
+          test_name = "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak"
+          required_scenarios = [
+              "L2_GET_4MiB_200ms",
+              "L2_POST_4MiB_200ms",
+              "L2_POST_8MiB_200ms",
+              "L2_GET_12MiB_200ms",
+              "L2_POST_12MiB_200ms",
+              "L2_GET_16MiB_200ms",
+          ]
+          mib = 1024 * 1024
+          required_bidi_sizes = [16 * mib + 137, 32 * mib + 251, 64 * mib + 509]
+
+          log_text = ""
           log_lines = []
-          if os.path.exists("phase10-long-matrix.log"):
-              with open("phase10-long-matrix.log", encoding="utf-8", errors="replace") as f:
-                  log_lines = [line.rstrip("\n") for line in f]
+          if os.path.exists(log_path):
+              with open(log_path, encoding="utf-8", errors="replace") as f:
+                  log_text = f.read()
+                  log_lines = log_text.splitlines()
+
+          validation_errors = []
+          if not re.search(rf"(?m)^test\s+{re.escape(test_name)}\s+\.\.\.\s+ok\s*$", log_text):
+              validation_errors.append(
+                  f"log missing passing test line for '{test_name}'"
+              )
+          if not re.search(r"(?m)^test result:\s+ok\.\s+1 passed;\s+0 failed;", log_text):
+              if re.search(r"(?m)^test result:\s+ok\.\s+0 passed;", log_text):
+                  validation_errors.append(
+                      "cargo test matched 0 passed tests (never treated as pass)"
+                  )
+              else:
+                  validation_errors.append(
+                      "log missing 'test result: ok. 1 passed; 0 failed;'"
+                  )
+
+          data = None
+          if not os.path.isfile(summary_path):
+              validation_errors.append(
+                  f"Rust test did not write PHASE10_SUMMARY_OUT at {summary_path}"
+              )
+          else:
+              try:
+                  with open(summary_path, encoding="utf-8") as f:
+                      parsed = json.load(f)
+                  if isinstance(parsed, dict):
+                      data = parsed
+                  else:
+                      validation_errors.append("summary JSON root must be an object")
+              except Exception as exc:
+                  validation_errors.append(f"failed to parse summary JSON: {exc}")
+
+          if data is not None:
+              if data.get("status") != "pass":
+                  validation_errors.append(
+                      f"summary status must be 'pass', got {data.get('status')!r}"
+                  )
+              git_sha = data.get("git_sha")
+              if not isinstance(git_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", git_sha):
+                  validation_errors.append(
+                      f"summary git_sha must be a 40-char hex SHA, got {git_sha!r}"
+                  )
+              elif expected_sha and git_sha.lower() != expected_sha.lower():
+                  validation_errors.append(
+                      f"summary git_sha mismatch: expected {expected_sha}, got {git_sha}"
+                  )
+              if data.get("rtt_ms") != 200:
+                  validation_errors.append(f"rtt_ms must be 200, got {data.get('rtt_ms')!r}")
+              if data.get("repeats_per_scenario") != 20:
+                  validation_errors.append(
+                      f"repeats_per_scenario must be 20, got {data.get('repeats_per_scenario')!r}"
+                  )
+              if data.get("errors"):
+                  validation_errors.append(f"summary contains errors: {data.get('errors')!r}")
+
+              scenarios = data.get("scenarios")
+              if not isinstance(scenarios, list) or not scenarios:
+                  validation_errors.append("summary missing non-empty scenarios list")
+              else:
+                  by_label = {
+                      sc.get("label"): sc
+                      for sc in scenarios
+                      if isinstance(sc, dict) and isinstance(sc.get("label"), str)
+                  }
+                  for label in required_scenarios:
+                      sc = by_label.get(label)
+                      if sc is None:
+                          validation_errors.append(f"missing required scenario {label}")
+                          continue
+                      if sc.get("repeats") != 20 or sc.get("passed") != 20:
+                          validation_errors.append(
+                              f"scenario {label}: expected 20/20 passed, got {sc.get('passed')}/{sc.get('repeats')}"
+                          )
+                      iters = sc.get("iterations")
+                      if not isinstance(iters, list) or len(iters) != 20:
+                          validation_errors.append(
+                              f"scenario {label}: expected 20 iteration records"
+                          )
+                      else:
+                          bad_iters = [
+                              it.get("iteration")
+                              for it in iters
+                              if not isinstance(it, dict)
+                              or it.get("error") is not None
+                              or it.get("lost_bytes") != 0
+                              or it.get("dup_bytes") != 0
+                          ]
+                          if bad_iters:
+                              validation_errors.append(
+                                  f"scenario {label}: failed iterations {bad_iters}"
+                              )
+                      if sc.get("lost_bytes_total") != 0 or sc.get("dup_bytes_total") != 0:
+                          validation_errors.append(
+                              f"scenario {label}: non-zero lost={sc.get('lost_bytes_total')} dup={sc.get('dup_bytes_total')}"
+                          )
+                      probe = sc.get("probe")
+                      if not isinstance(probe, dict):
+                          validation_errors.append(f"scenario {label}: missing probe report")
+                      else:
+                          if (
+                              (probe.get("ok") or 0) <= 0
+                              or (probe.get("failed") or 0) != 0
+                              or probe.get("max_rtt_ms") is None
+                              or probe.get("errors")
+                          ):
+                              validation_errors.append(
+                                  f"scenario {label}: unhealthy probe {probe!r}"
+                              )
+
+              long_bidi = data.get("long_transfers_bidi")
+              if not isinstance(long_bidi, list) or not long_bidi:
+                  validation_errors.append("summary missing long_transfers_bidi")
+              else:
+                  bidi_by_size = {
+                      entry.get("bytes_per_dir"): entry
+                      for entry in long_bidi
+                      if isinstance(entry, dict)
+                  }
+                  for sz in required_bidi_sizes:
+                      entry = bidi_by_size.get(sz)
+                      if entry is None:
+                          validation_errors.append(f"missing long_transfers_bidi size={sz}")
+                      elif not (
+                          isinstance(entry.get("duration_ms"), (int, float))
+                          and entry["duration_ms"] > 0
+                          and isinstance(entry.get("agg_mbps"), (int, float))
+                          and entry["agg_mbps"] > 0
+                      ):
+                          validation_errors.append(
+                              f"invalid long_transfers_bidi entry for size={sz}: {entry!r}"
+                          )
+
+              stability = data.get("bounded_stability_loop")
+              if not isinstance(stability, dict):
+                  validation_errors.append("summary missing bounded_stability_loop")
+              else:
+                  if stability.get("cycles") != 20:
+                      validation_errors.append(
+                          f"bounded_stability_loop.cycles must be 20, got {stability.get('cycles')!r}"
+                      )
+                  if stability.get("active_streams_end") != 0:
+                      validation_errors.append(
+                          f"bounded_stability_loop.active_streams_end must be 0, got {stability.get('active_streams_end')!r}"
+                      )
+                  opens = stability.get("total_opens") or 0
+                  closes = stability.get("total_closes") or 0
+                  if opens <= 0 or opens != closes:
+                      validation_errors.append(
+                          f"bounded_stability_loop open/close mismatch: opens={opens} closes={closes}"
+                      )
+
+          if rc == 0 and not validation_errors:
+              print(
+                  f"Phase 10 release long-matrix validated: 1 passed, 6/6 scenarios (20/20 + probes), "
+                  f"3/3 long_bidi, 20-cycle stability, git_sha={data['git_sha']}"
+              )
+              raise SystemExit(0)
+
+          # Failure or incomplete run: preserve any partial Rust diagnostics, NEVER emit status='pass'.
           iter_lines = [l for l in log_lines if "iter=" in l or "SUMMARY [" in l]
-          error_lines = [l for l in log_lines if "panicked" in l or "FAILED" in l or "error:" in l][-25:]
-          summary = {
-              "status": "pass" if rc == 0 else "failed",
-              "exit_code": rc,
-              "git_sha": os.environ.get("PHASE10_GIT_SHA"),
-              "git_ref": os.environ.get("GIT_REF"),
-              "event": os.environ.get("EVENT_NAME"),
-              "parameters": {
-                  "test": "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak",
-                  "profile": "release",
-                  "rtt_ms": 200,
-                  "repeats_per_scenario": 20,
-              },
-              "observed_iteration_lines": iter_lines,
-              "errors": error_lines,
+          log_error_lines = [
+              l for l in log_lines if "panicked" in l or "FAILED" in l or "error:" in l
+          ][-25:]
+          summary = dict(data) if isinstance(data, dict) else {
+              "stage": "missing_summary",
+              "git_sha": expected_sha or None,
+              "rtt_ms": 200,
+              "repeats_per_scenario": 20,
+              "scenarios": [],
+              "long_transfers_bidi": [],
+              "bounded_stability_loop": None,
           }
-          with open("phase10-long-matrix-summary.json", "w", encoding="utf-8") as f:
+          summary["status"] = "failed" if rc != 0 else "incomplete"
+          summary["exit_code"] = rc
+          summary["git_ref"] = os.environ.get("GIT_REF")
+          summary["event"] = os.environ.get("EVENT_NAME")
+          summary["validation_errors"] = validation_errors
+          existing_errors = summary.get("errors") if isinstance(summary.get("errors"), list) else []
+          merged_errors = []
+          for item in [*existing_errors, *validation_errors, *log_error_lines]:
+              if item not in merged_errors:
+                  merged_errors.append(item)
+          summary["errors"] = merged_errors
+          if iter_lines and "observed_iteration_lines" not in summary:
+              summary["observed_iteration_lines"] = iter_lines
+
+          with open(summary_path, "w", encoding="utf-8") as f:
               json.dump(summary, f, indent=2)
+
+          print(
+              f"Phase 10 release long-matrix validation FAILED (rc={rc}, status={summary['status']}):",
+              file=sys.stderr,
+          )
+          for err in validation_errors:
+              print(f"  - {err}", file=sys.stderr)
+          raise SystemExit(rc if rc != 0 else 1)
           PY
-          fi
-          exit "$rc"
       - name: Write Phase 10 step summary
         if: always()
         env:
           GIT_SHA: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
+          PHASE10_SUMMARY_OUT: ${{ github.workspace }}/phase10-long-matrix-summary.json
         run: |
           python3 - <<'PY'
           import json, os
@@ -251,10 +453,16 @@ jobs:
           summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
           if not summary_file:
               raise SystemExit(0)
+          summary_path = os.environ["PHASE10_SUMMARY_OUT"]
           data = {}
-          if os.path.exists("phase10-long-matrix-summary.json"):
-              with open("phase10-long-matrix-summary.json", encoding="utf-8") as f:
-                  data = json.load(f)
+          if os.path.exists(summary_path):
+              try:
+                  with open(summary_path, encoding="utf-8") as f:
+                      loaded = json.load(f)
+                  if isinstance(loaded, dict):
+                      data = loaded
+              except Exception as exc:
+                  data = {"status": "incomplete", "errors": [f"unreadable summary JSON: {exc}"]}
 
           lines = [
               "## Phase 10 Release Long Matrix Summary",
@@ -264,6 +472,8 @@ jobs:
               f"- **Ref:** `{os.environ.get('GIT_REF')}` (`{os.environ.get('EVENT_NAME')}`)",
               f"- **RTT / Repeats:** `{data.get('rtt_ms', 200)} ms` / `{data.get('repeats_per_scenario', 20)}x`",
           ]
+          if data.get("stage"):
+              lines.append(f"- **Stage:** `{data['stage']}`")
           if data.get("skip_reason"):
               lines.append(f"- **Skip reason:** {data['skip_reason']}")
           scenarios = data.get("scenarios") or []
@@ -280,6 +490,29 @@ jobs:
                       f"{sc['dup_bytes_total']} | {sc['median_mbps']:.3f} | {sc['min_mbps']:.3f}..{sc['max_mbps']:.3f} | "
                       f"{p.get('ok', 0)} / {p.get('failed', 0)} / {p.get('max_rtt_ms')} |"
                   )
+          long_bidi = data.get("long_transfers_bidi") or []
+          if long_bidi:
+              lines += [
+                  "",
+                  "| Long Bidi Bytes/Dir | Duration ms | Agg Mbps | Per-Dir Mbps |",
+                  "|---:|---:|---:|---:|",
+              ]
+              for entry in long_bidi:
+                  lines.append(
+                      f"| `{entry['bytes_per_dir']}` | {entry['duration_ms']:.1f} | "
+                      f"{entry['agg_mbps']:.2f} | {entry['per_dir_mbps']:.2f} |"
+                  )
+          stab = data.get("bounded_stability_loop")
+          if isinstance(stab, dict):
+              lines += [
+                  "",
+                  f"- **Stability loop:** `{stab.get('cycles')} cycles` | `active_streams_end={stab.get('active_streams_end')}` | "
+                  f"`opens/closes={stab.get('total_opens')}/{stab.get('total_closes')}` | "
+                  f"`rss_kib={stab.get('rss_baseline_kib')}->{stab.get('rss_end_kib')} (max {stab.get('rss_max_kib')})` | "
+                  f"`fd={stab.get('fd_baseline')}->{stab.get('fd_end')} (max {stab.get('fd_max')})`",
+              ]
+          if data.get("validation_errors"):
+              lines += ["", "### Validation Errors", "```text", *data["validation_errors"], "```"]
           if data.get("errors"):
               lines += ["", "### Errors", "```text", *data["errors"], "```"]
 
