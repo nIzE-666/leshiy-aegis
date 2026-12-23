@@ -14,7 +14,10 @@
 //! tunnel) and then **fail closed** — a quick reconnect is invisible to apps, and a longer
 //! outage fails the flow rather than leaking traffic outside the tunnel.
 use crate::error::{ClientError, Result};
-use crate::failover::FailoverPool;
+use crate::failover::{
+    FailoverPool, extract_uri_server_addr, parse_literal_ip, resolve_hostname_ips,
+    split_host_and_port,
+};
 use crate::failure::classify_client_error;
 use crate::health::{NetworkFingerprint, TransportKind};
 use crate::settings::TransportPref;
@@ -31,6 +34,11 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout_at};
 
 /// Interval at which live tunnel `rtt_micros()` is fed back into [`FailoverPool`].
 const LIVE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Short bounded DNS lookup budget when resolving a failover candidate hostname prior to
+/// `transport.dial()`, so a blackholed resolver under a dead TUN / Strict Kill Switch cannot
+/// stall failover.
+const PRE_DIAL_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Default reconnect tuning, matching the SOCKS supervisor's backoff
 /// ([`crate::runtime::SupervisorConfig`]).
@@ -150,7 +158,10 @@ impl ReconnectingTunnel {
     ///    [`crate::ConnectionManager::race_transports`] for [`crate::RealTransport`] in `Auto`);
     /// 2. Records failures and successes into `EndpointSelector` & `DecisionLog`, failing over
     ///    immediately from dead servers to healthy alternatives without backoff delay;
-    /// 3. Publishes the newly connected server's [`IpAddr`] on [`Self::subscribe_server_ip`];
+    /// 3. Announces each candidate's target [`IpAddr`] on [`Self::subscribe_server_ip`] **before**
+    ///    dialing (so a watching `TunEngine` can refresh OS bypass routes and Strict Kill Switch
+    ///    allowlists before packets leave the host), and reconciles with `tunnel.remote_addr()`
+    ///    after `dial()` succeeds if the connected peer IP differs;
     /// 4. Periodically feeds live `rtt_micros()` back into `EndpointSelector`.
     pub fn spawn_with_failover<T: Transport + 'static>(
         transport: T,
@@ -195,8 +206,9 @@ impl ReconnectingTunnel {
         self.current.borrow().is_none()
     }
 
-    /// Subscribe to live connected server [`IpAddr`] updates (published whenever a reconnect or
-    /// failover connects to a new peer address).
+    /// Subscribe to upstream server [`IpAddr`] updates (announced prior to failover dials so OS
+    /// bypass routes / Strict Kill Switch allowlists can be refreshed before packets are sent, and
+    /// reconciled with the connected peer address after `dial()` succeeds).
     pub fn subscribe_server_ip(&self) -> watch::Receiver<Option<IpAddr>> {
         self.server_ip.clone()
     }
@@ -232,18 +244,41 @@ fn default_transport_kind(pref: TransportPref) -> TransportKind {
     }
 }
 
+/// Publish `ip` on `ip_tx` if it differs from the currently published value, returning `true`
+/// when watchers were notified.
+fn publish_ip(ip_tx: &watch::Sender<Option<IpAddr>>, ip: IpAddr) -> bool {
+    ip_tx.send_if_modified(|cur| {
+        let next = Some(ip);
+        if *cur != next {
+            *cur = next;
+            true
+        } else {
+            false
+        }
+    })
+}
+
 fn publish_server_ip(ip_tx: &watch::Sender<Option<IpAddr>>, tunnel: &dyn Tunnel) {
     if let Some(ip) = tunnel.remote_addr().map(|a| a.ip()) {
-        ip_tx.send_if_modified(|cur| {
-            let next = Some(ip);
-            if *cur != next {
-                *cur = next;
-                true
-            } else {
-                false
-            }
-        });
+        publish_ip(ip_tx, ip);
     }
+}
+
+/// Extract or resolve the candidate server's target [`IpAddr`] from `uri` prior to calling
+/// `transport.dial()`.
+///
+/// Performs a fast non-blocking parse for literal IPv4 / bracketed IPv6 hosts first, falling back
+/// to a short bounded `tokio::net::lookup_host` when the host is a DNS hostname.
+async fn extract_uri_ip(uri: &str) -> Option<IpAddr> {
+    let server_addr = extract_uri_server_addr(uri)?;
+    if let Some(ip) = parse_literal_ip(server_addr) {
+        return Some(ip);
+    }
+    let (host, port) = split_host_and_port(server_addr)?;
+    resolve_hostname_ips(host, port, PRE_DIAL_RESOLVE_TIMEOUT)
+        .await
+        .into_iter()
+        .next()
 }
 
 /// Background loop: wait for the live tunnel to drop, then re-dial with capped exponential
@@ -368,6 +403,32 @@ async fn supervise_failover<T: Transport>(
             let mut kicked_mid_pass = false;
 
             for cand in candidates {
+                // Under an active Strict System VPN, announce the candidate's target IP on
+                // `ip_tx` BEFORE dialing so a watching `TunEngine` can add its bypass route and
+                // firewall allowlist rule before packets leave the host (avoiding TUN-loop /
+                // Strict Kill Switch deadlock on backup VPS or DNS rotation).
+                let candidate_ip = tokio::select! {
+                    biased;
+                    () = kick.notified() => {
+                        attempt = 0;
+                        kicked_mid_pass = true;
+                        break;
+                    }
+                    ip = extract_uri_ip(&cand.uri) => ip,
+                };
+                if let Some(candidate_ip) = candidate_ip
+                    && publish_ip(&ip_tx, candidate_ip)
+                {
+                    tracing::debug!(
+                        server = %cand.id,
+                        %candidate_ip,
+                        "announced failover candidate server IP prior to dial"
+                    );
+                    // Yield briefly so a watching `TunEngine` task observes the pre-dial update
+                    // before `transport.dial()` transmits its first packet.
+                    tokio::task::yield_now().await;
+                }
+
                 let dial_started = std::time::Instant::now();
                 let dial_res = tokio::select! {
                     biased;
@@ -393,6 +454,8 @@ async fn supervise_failover<T: Transport>(
                         pool.report_dial_success(&cand.id, rtt_ms, kind);
                         *active_server.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(cand.id.clone());
+                        // Reconcile with the actual connected peer IP if it differs from the
+                        // pre-dial IP (e.g., Happy Eyeballs chose a secondary A/AAAA record).
                         publish_server_ip(&ip_tx, tunnel.as_ref());
                         current = tunnel.clone();
                         current_id = cand.id.clone();
@@ -1245,5 +1308,276 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("notify_network_change did not trigger immediate reconnect");
+    }
+
+    struct StrictKillSwitchTransport {
+        server_ip_rx: Arc<Mutex<Option<watch::Receiver<Option<IpAddr>>>>>,
+        allowed_ips: Arc<Mutex<std::collections::HashSet<IpAddr>>>,
+        allowlist_updated: Arc<Notify>,
+        observed_pre_dial: Arc<AtomicBool>,
+        dead_server_host: String,
+        expected_pre_dial_ip: IpAddr,
+        connected_addr: SocketAddr,
+    }
+
+    #[async_trait]
+    impl Transport for StrictKillSwitchTransport {
+        async fn dial(&self, uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+            if uri.contains(&self.dead_server_host) {
+                return Err(ClientError::ConnectFailed);
+            }
+
+            let mut rx = self
+                .server_ip_rx
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("server_ip_rx must be registered before failover starts");
+            if *rx.borrow() == Some(self.expected_pre_dial_ip) {
+                self.observed_pre_dial.store(true, Ordering::SeqCst);
+            }
+
+            // Simulate a Strict Kill Switch + TunEngine: dial() cannot complete until
+            // `server_ip_rx` has observed Server B's IP and the watcher task has installed
+            // Server B into the OS allowlist. Without pre-dial announcement this deadlocks.
+            timeout(Duration::from_secs(1), async {
+                rx.wait_for(|ip| *ip == Some(self.expected_pre_dial_ip))
+                    .await
+                    .expect("server_ip sender must remain alive");
+                loop {
+                    let notified = self.allowlist_updated.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self
+                        .allowed_ips
+                        .lock()
+                        .unwrap()
+                        .contains(&self.expected_pre_dial_ip)
+                    {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect(
+                "Strict Kill Switch deadlock: backup Server B IP was not announced before dial()",
+            );
+
+            Ok(Box::new(AddressedFakeTunnel {
+                drop_signal: Arc::new(Notify::new()),
+                alive: Arc::new(AtomicBool::new(true)),
+                addr: self.connected_addr,
+                rtt_us: Some(30_000),
+                kind: TransportKind::Tcp,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_announces_backup_server_ip_before_dial_completes_under_strict_kill_switch() {
+        use crate::failover::FailoverCandidate;
+        use crate::health::{SelectorMode, UsageProfile};
+        use crate::ladder::NetworkProfileCache;
+        use std::collections::HashSet;
+
+        let addr_a: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let addr_b: SocketAddr = "203.0.113.20:443".parse().unwrap();
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = Arc::new(FailoverPool::new(
+            vec![
+                FailoverCandidate::new("srv-a", "Server A", "leshiy://k@198.51.100.10:443"),
+                FailoverCandidate::new("srv-b", "Server B", "leshiy://k@203.0.113.20:443"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            cache,
+        ));
+
+        let seed_alive = Arc::new(AtomicBool::new(true));
+        let seed_drop = Arc::new(Notify::new());
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(AddressedFakeTunnel {
+            drop_signal: Arc::clone(&seed_drop),
+            alive: Arc::clone(&seed_alive),
+            addr: addr_a,
+            rtt_us: Some(20_000),
+            kind: TransportKind::Udp,
+        });
+
+        let server_ip_slot = Arc::new(Mutex::new(None));
+        let allowed_ips = Arc::new(Mutex::new(HashSet::from([addr_a.ip()])));
+        let allowlist_updated = Arc::new(Notify::new());
+        let observed_pre_dial = Arc::new(AtomicBool::new(false));
+
+        let transport = StrictKillSwitchTransport {
+            server_ip_rx: Arc::clone(&server_ip_slot),
+            allowed_ips: Arc::clone(&allowed_ips),
+            allowlist_updated: Arc::clone(&allowlist_updated),
+            observed_pre_dial: Arc::clone(&observed_pre_dial),
+            dead_server_host: "198.51.100.10".to_string(),
+            expected_pre_dial_ip: addr_b.ip(),
+            connected_addr: addr_b,
+        };
+
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_tunnel,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+
+        *server_ip_slot.lock().unwrap() = Some(tunnel.subscribe_server_ip());
+
+        // Simulated TunEngine watcher that opens the Strict Kill Switch for newly announced IPs.
+        let mut watcher_rx = tunnel.subscribe_server_ip();
+        let watcher_allowed = Arc::clone(&allowed_ips);
+        let watcher_notify = Arc::clone(&allowlist_updated);
+        let watcher_task = tokio::spawn(async move {
+            let _ = watcher_rx.borrow_and_update();
+            while watcher_rx.changed().await.is_ok() {
+                if let Some(new_ip) = *watcher_rx.borrow_and_update() {
+                    watcher_allowed.lock().unwrap().insert(new_ip);
+                    watcher_notify.notify_waiters();
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Kill Server A -> supervisor must announce Server B's IP BEFORE dial() completes.
+        seed_alive.store(false, Ordering::SeqCst);
+        seed_drop.notify_one();
+
+        timeout(Duration::from_secs(2), tunnel.open("target.example:443"))
+            .await
+            .expect("failover must not deadlock under Strict Kill Switch")
+            .expect("open must succeed on backup Server B");
+
+        assert!(
+            observed_pre_dial.load(Ordering::SeqCst),
+            "Server B IP must already be published on server_ip_rx when transport.dial() starts"
+        );
+        assert!(allowed_ips.lock().unwrap().contains(&addr_b.ip()));
+        assert_eq!(tunnel.remote_addr(), Some(addr_b));
+        assert_eq!(tunnel.active_server_id().as_deref(), Some("srv-b"));
+
+        watcher_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failover_reconciles_secondary_connected_ip_after_pre_dial_announcement() {
+        use crate::failover::FailoverCandidate;
+        use crate::health::{SelectorMode, UsageProfile};
+        use crate::ladder::NetworkProfileCache;
+        use std::collections::HashSet;
+
+        let addr_a: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let pre_dial_b_ip: IpAddr = "203.0.113.20".parse().unwrap();
+        let connected_b_secondary: SocketAddr = "203.0.113.21:443".parse().unwrap();
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = Arc::new(FailoverPool::new(
+            vec![
+                FailoverCandidate::new("srv-a", "Server A", "leshiy://k@198.51.100.10:443"),
+                FailoverCandidate::new("srv-b", "Server B", "leshiy://k@203.0.113.20:443"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            cache,
+        ));
+
+        let seed_alive = Arc::new(AtomicBool::new(true));
+        let seed_drop = Arc::new(Notify::new());
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(AddressedFakeTunnel {
+            drop_signal: Arc::clone(&seed_drop),
+            alive: Arc::clone(&seed_alive),
+            addr: addr_a,
+            rtt_us: Some(20_000),
+            kind: TransportKind::Udp,
+        });
+
+        let server_ip_slot = Arc::new(Mutex::new(None));
+        let allowed_ips = Arc::new(Mutex::new(HashSet::from([addr_a.ip()])));
+        let allowlist_updated = Arc::new(Notify::new());
+        let observed_pre_dial = Arc::new(AtomicBool::new(false));
+
+        let transport = StrictKillSwitchTransport {
+            server_ip_rx: Arc::clone(&server_ip_slot),
+            allowed_ips: Arc::clone(&allowed_ips),
+            allowlist_updated: Arc::clone(&allowlist_updated),
+            observed_pre_dial: Arc::clone(&observed_pre_dial),
+            dead_server_host: "198.51.100.10".to_string(),
+            expected_pre_dial_ip: pre_dial_b_ip,
+            connected_addr: connected_b_secondary,
+        };
+
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_tunnel,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+
+        *server_ip_slot.lock().unwrap() = Some(tunnel.subscribe_server_ip());
+
+        let mut watcher_rx = tunnel.subscribe_server_ip();
+        let watcher_allowed = Arc::clone(&allowed_ips);
+        let watcher_notify = Arc::clone(&allowlist_updated);
+        let watcher_task = tokio::spawn(async move {
+            let _ = watcher_rx.borrow_and_update();
+            while watcher_rx.changed().await.is_ok() {
+                if let Some(new_ip) = *watcher_rx.borrow_and_update() {
+                    watcher_allowed.lock().unwrap().insert(new_ip);
+                    watcher_notify.notify_waiters();
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let mut final_ip_rx = tunnel.subscribe_server_ip();
+        seed_alive.store(false, Ordering::SeqCst);
+        seed_drop.notify_one();
+
+        timeout(Duration::from_secs(2), tunnel.open("target.example:443"))
+            .await
+            .expect("failover must succeed")
+            .expect("open must succeed on Server B secondary IP");
+
+        timeout(
+            Duration::from_secs(1),
+            final_ip_rx.wait_for(|ip| *ip == Some(connected_b_secondary.ip())),
+        )
+        .await
+        .expect("post-dial secondary IP must be published on server_ip_rx")
+        .expect("server_ip sender must stay alive");
+
+        assert!(observed_pre_dial.load(Ordering::SeqCst));
+        assert_eq!(tunnel.remote_addr(), Some(connected_b_secondary));
+
+        watcher_task.abort();
+    }
+
+    #[tokio::test]
+    async fn extract_uri_ip_handles_ipv4_bracketed_ipv6_localhost_and_invalid_uris() {
+        assert_eq!(
+            extract_uri_ip("leshiy://secret@198.51.100.42:443?sni=example.com&sid=1111").await,
+            Some("198.51.100.42".parse().unwrap())
+        );
+        assert_eq!(
+            extract_uri_ip("leshiy://secret@[2001:db8::42]:443?sni=example.com#EU").await,
+            Some("2001:db8::42".parse().unwrap())
+        );
+        let local = extract_uri_ip("leshiy://secret@localhost:443").await;
+        assert!(
+            local.is_some_and(|ip| ip.is_loopback()),
+            "localhost URI must resolve to a loopback IP, got {local:?}"
+        );
+        assert_eq!(extract_uri_ip("not-a-uri").await, None);
     }
 }

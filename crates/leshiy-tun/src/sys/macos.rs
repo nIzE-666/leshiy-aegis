@@ -95,16 +95,32 @@ impl PrivilegedOps for MacOsOps {
             .ok()
             .flatten()
             .and_then(|r| r.ifindex);
-        let exc = &plan.server_exception;
-        // One synchronous command avoids cancellation between the kernel add and
-        // recording ownership. Failed/duplicate adds must never become ours to delete.
-        if let Some(args) = exception_add_args(&exc.dest, exc.gateway) {
-            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-            if cmd::run(ROUTE, &argv).is_ok() {
-                installed_bypass
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(exc.dest);
+        for exc in plan.all_server_exceptions() {
+            // One synchronous command avoids cancellation between the kernel add and
+            // recording ownership. Failed/duplicate adds must never become ours to delete.
+            if let Some(args) = exception_add_args(&exc.dest, exc.gateway) {
+                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                match cmd::run(ROUTE, &argv) {
+                    Ok(()) => {
+                        let mut list = installed_bypass.lock().unwrap_or_else(|e| e.into_inner());
+                        if !list.contains(&exc.dest) {
+                            list.push(exc.dest);
+                        }
+                    }
+                    Err(e) => {
+                        if plan.block_non_tunnel {
+                            return Err(std::io::Error::other(format!(
+                                "failed to install mandatory server exception route {} via {}: {e}",
+                                exc.dest, exc.gateway
+                            )));
+                        }
+                        tracing::warn!(
+                            dest = %exc.dest,
+                            gateway = %exc.gateway,
+                            "macOS server exception route install failed: {e}"
+                        );
+                    }
+                }
             }
         }
         // via_tun + bypass go through the net_route `Handle` (PF_ROUTE socket) — thousands of
@@ -200,6 +216,11 @@ impl PrivilegedOps for MacOsOps {
             }
         }
 
+        let pinned_server_ips: Vec<IpAddr> = plan
+            .extra_server_exceptions
+            .iter()
+            .map(|e| e.dest.addr)
+            .collect();
         let controller = Arc::new(MacOsController {
             handle,
             tun_idx,
@@ -209,6 +230,7 @@ impl PrivilegedOps for MacOsOps {
             orig_idx,
             carry_v6,
             installed_bypass: installed_bypass.clone(),
+            pinned_server_ips,
         });
         Ok(TunSession {
             device,
@@ -235,6 +257,8 @@ struct MacOsController {
     /// Whether IPv6 is carried this session (gates resolved v6 domain via-tun / bypass routes).
     carry_v6: bool,
     installed_bypass: Arc<Mutex<Vec<Cidr>>>,
+    /// Pre-configured failover backup server IPs that must never be evicted during reconnects.
+    pinned_server_ips: Vec<IpAddr>,
 }
 
 impl MacOsController {
@@ -255,6 +279,55 @@ impl MacOsController {
         } else {
             None
         }
+    }
+
+    async fn add_server_route(&self, active: &ServerException) -> std::io::Result<()> {
+        let Some(args) = exception_add_args(&active.dest, active.gateway) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "server exception address family mismatch",
+            ));
+        };
+        let inserted = {
+            let mut list = self
+                .installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.contains(&active.dest) {
+                false
+            } else {
+                list.push(active.dest);
+                true
+            }
+        };
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Err(e) = cmd::run(ROUTE, &argv) {
+            let idx = if active.dest.addr.is_ipv4() {
+                self.orig_idx
+            } else {
+                None
+            };
+            if self
+                .handle
+                .add(&gateway_route(
+                    active.dest.addr,
+                    active.dest.prefix,
+                    active.gateway,
+                    idx,
+                ))
+                .await
+                .is_err()
+            {
+                if inserted {
+                    self.installed_bypass
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|x| x != &active.dest);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -316,6 +389,9 @@ impl RouteController for MacOsController {
         })
         .await;
     }
+    async fn add_server_exception(&self, active: &ServerException) -> std::io::Result<()> {
+        self.add_server_route(active).await
+    }
     async fn update_server_exception(
         &self,
         removed: Option<&ServerException>,
@@ -324,43 +400,10 @@ impl RouteController for MacOsController {
         if removed == Some(active) {
             return Ok(());
         }
-        let Some(args) = exception_add_args(&active.dest, active.gateway) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "server exception address family mismatch",
-            ));
-        };
-        self.installed_bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(active.dest);
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        if let Err(e) = cmd::run(ROUTE, &argv) {
-            let idx = if active.dest.addr.is_ipv4() {
-                self.orig_idx
-            } else {
-                None
-            };
-            if self
-                .handle
-                .add(&gateway_route(
-                    active.dest.addr,
-                    active.dest.prefix,
-                    active.gateway,
-                    idx,
-                ))
-                .await
-                .is_err()
-            {
-                self.installed_bypass
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|x| x != &active.dest);
-                return Err(e);
-            }
-        }
+        self.add_server_route(active).await?;
         if let Some(old) = removed
             && old.dest != active.dest
+            && !self.pinned_server_ips.contains(&old.dest.addr)
         {
             let mut del_args = cmd::mac_route_del_args(&old.dest.addr.to_string(), old.dest.prefix);
             if old.dest.addr.is_ipv6() {

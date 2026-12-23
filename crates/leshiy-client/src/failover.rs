@@ -11,12 +11,17 @@ use crate::health::{
 };
 use crate::ladder::NetworkProfileCache;
 use crate::profile::redact_uri;
+use leshiy_reality::config::RealityUri;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Per-hostname DNS lookup budget for [`FailoverPool::resolve_all_candidate_ips`].
+const CANDIDATE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One selectable server endpoint in a [`FailoverPool`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,144 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Extract the `host[:port]` authority segment from a `leshiy://` (or generic scheme) URI
+/// without requiring full cryptographic query parameters.
+pub(crate) fn extract_uri_server_addr(uri: &str) -> Option<&str> {
+    let trimmed = uri.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return None;
+    }
+    let without_frag = rest.split_once('#').map_or(rest, |(b, _)| b);
+    let authority_and_path = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(ap, _)| ap);
+    let authority = authority_and_path
+        .split_once('/')
+        .map_or(authority_and_path, |(a, _)| a);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        None
+    } else {
+        Some(host_port)
+    }
+}
+
+/// Parse a literal IPv4 or IPv6 address from `host[:port]` (supporting `1.2.3.4:443`,
+/// `[2001:db8::1]:443`, `[2001:db8::1]`, `1.2.3.4`, and bare `2001:db8::1`) synchronously
+/// without touching DNS.
+pub(crate) fn parse_literal_ip(host_port: &str) -> Option<IpAddr> {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(v6) = inner.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    None
+}
+
+/// Split a non-IPv6-literal `host[:port]` into `(host, port)`, defaulting to port `443`
+/// when no explicit port is present so `tokio::net::lookup_host` always receives a valid pair.
+pub(crate) fn split_host_and_port(host_port: &str) -> Option<(&str, u16)> {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return None;
+    }
+    match trimmed.matches(':').count() {
+        0 => Some((trimmed, 443)),
+        1 => {
+            let (host, port_str) = trimmed.rsplit_once(':')?;
+            if host.is_empty() {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, port))
+        }
+        // Multiple colons without brackets is not a valid hostname:port.
+        _ => None,
+    }
+}
+
+/// Resolve `host:port` to deduplicated [`IpAddr`]s within `timeout`, returning an empty list
+/// on timeout or DNS error without logging URI secrets.
+pub(crate) async fn resolve_hostname_ips(host: &str, port: u16, timeout: Duration) -> Vec<IpAddr> {
+    match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
+        Ok(Ok(addrs)) => {
+            let mut seen = HashSet::new();
+            let mut ips = Vec::new();
+            for addr in addrs {
+                let ip = addr.ip();
+                if seen.insert(ip) {
+                    ips.push(ip);
+                }
+            }
+            ips
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(host, port, %err, "candidate hostname DNS resolution failed");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!(
+                host,
+                port,
+                ?timeout,
+                "candidate hostname DNS resolution timed out"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn normalized_host_key(addr: &str) -> String {
+    if let Some(ip) = parse_literal_ip(addr) {
+        ip.to_string()
+    } else if let Some((host, _)) = split_host_and_port(addr) {
+        host.to_ascii_lowercase()
+    } else {
+        addr.trim().to_ascii_lowercase()
+    }
+}
+
+fn candidate_server_addrs(uri: &str) -> Vec<String> {
+    let mut addrs = Vec::with_capacity(2);
+    let mut seen_hosts = Vec::with_capacity(2);
+
+    if let Some(primary) = extract_uri_server_addr(uri) {
+        seen_hosts.push(normalized_host_key(primary));
+        addrs.push(primary.to_string());
+    }
+    if let Ok(parsed) = RealityUri::parse(uri.trim())
+        && let Some(quic) = parsed.quic
+    {
+        let q_addr = quic.addr.trim();
+        if !q_addr.is_empty() {
+            let q_key = normalized_host_key(q_addr);
+            if !seen_hosts.contains(&q_key) {
+                seen_hosts.push(q_key);
+                addrs.push(q_addr.to_string());
+            }
+        }
+    }
+    addrs
 }
 
 /// Thread-safe multi-server failover coordinator combining TiredVPN's [`EndpointSelector`]
@@ -213,6 +356,79 @@ impl FailoverPool {
     /// Look up one configured candidate by `id`.
     pub fn candidate_by_id(&self, id: &str) -> Option<FailoverCandidate> {
         self.candidates.iter().find(|c| c.id == id).cloned()
+    }
+
+    /// Extract all literal IPv4 and IPv6 server addresses from configured failover candidates
+    /// synchronously without performing DNS lookups.
+    ///
+    /// Returns deduplicated [`IpAddr`]s in candidate registration order (skipping hostname
+    /// endpoints and malformed URIs). Use [`Self::resolve_all_candidate_ips`] when hostname
+    /// candidates should also be resolved upfront.
+    pub fn candidate_server_ips(&self) -> Vec<IpAddr> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for cand in &self.candidates {
+            for addr in candidate_server_addrs(&cand.uri) {
+                if let Some(ip) = parse_literal_ip(&addr)
+                    && seen.insert(ip)
+                {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve all configured primary and backup candidate server IPs upfront (literal IPv4/IPv6
+    /// parsed immediately; hostnames resolved concurrently with a bounded `lookup_host` timeout),
+    /// returning deduplicated [`IpAddr`]s in deterministic candidate order.
+    ///
+    /// Intended for callers (such as `leshiy-helper`) to pre-populate OS bypass routes and Strict
+    /// Kill Switch allowlists before `TunEngine` starts.
+    pub async fn resolve_all_candidate_ips(&self) -> Vec<IpAddr> {
+        let mut addrs = Vec::new();
+        for cand in &self.candidates {
+            addrs.extend(candidate_server_addrs(&cand.uri));
+        }
+
+        let mut slots: Vec<Vec<IpAddr>> = vec![Vec::new(); addrs.len()];
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut seen_hostnames: HashSet<String> = HashSet::new();
+
+        for (idx, addr) in addrs.into_iter().enumerate() {
+            if let Some(ip) = parse_literal_ip(&addr) {
+                slots[idx].push(ip);
+                continue;
+            }
+            let Some((host, port)) = split_host_and_port(&addr) else {
+                continue;
+            };
+            if !seen_hostnames.insert(host.to_ascii_lowercase()) {
+                continue;
+            }
+            let host = host.to_string();
+            join_set.spawn(async move {
+                let resolved = resolve_hostname_ips(&host, port, CANDIDATE_RESOLVE_TIMEOUT).await;
+                (idx, resolved)
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, ips)) = res {
+                slots[idx] = ips;
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for ips in slots {
+            for ip in ips {
+                if seen.insert(ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        out
     }
 
     /// Return the shared [`NetworkProfileCache`].
@@ -738,5 +954,113 @@ mod tests {
         assert!(!restored.decision_log_snapshot(20).is_empty());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn candidate_server_ips_returns_deduplicated_ipv4_and_bracketed_ipv6() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = FailoverPool::new(
+            vec![
+                FailoverCandidate::new("v4-a", "V4 A", "leshiy://secret1@198.51.100.1:443?sid=11"),
+                FailoverCandidate::new(
+                    "v6-a",
+                    "V6 A",
+                    "leshiy://secret2@[2001:db8::1]:443?sid=22#EU",
+                ),
+                // Duplicate IPv4 on another port and expanded IPv6 form must deduplicate.
+                FailoverCandidate::new(
+                    "v4-dup",
+                    "V4 Dup",
+                    "leshiy://secret3@198.51.100.1:8443?sid=33",
+                ),
+                FailoverCandidate::new(
+                    "v6-dup",
+                    "V6 Dup",
+                    "leshiy://secret4@[2001:0db8:0000:0000:0000:0000:0000:0001]:8443?sid=44",
+                ),
+                // Hostname and malformed URI must be skipped synchronously without DNS.
+                FailoverCandidate::new("host", "Localhost", "leshiy://secret5@localhost:443"),
+                FailoverCandidate::new("bad", "Malformed", "not-a-valid-uri"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            cache,
+        );
+
+        let ips = pool.candidate_server_ips();
+        let expected: Vec<IpAddr> = vec![
+            "198.51.100.1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        assert_eq!(ips, expected);
+    }
+
+    #[tokio::test]
+    async fn resolve_all_candidate_ips_deduplicates_ipv4_bracketed_ipv6_and_localhost() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = FailoverPool::new(
+            vec![
+                FailoverCandidate::new("v4-a", "V4 A", "leshiy://secret1@198.51.100.1:443?sid=11"),
+                FailoverCandidate::new(
+                    "v6-a",
+                    "V6 A",
+                    "leshiy://secret2@[2001:db8::1]:443?sid=22#Tokyo",
+                ),
+                FailoverCandidate::new("v4-dup", "V4 Dup", "leshiy://secret3@198.51.100.1:8443"),
+                FailoverCandidate::new("v6-dup", "V6 Dup", "leshiy://secret4@[2001:db8::1]:8443"),
+                FailoverCandidate::new("local-1", "Local 1", "leshiy://secret5@localhost:443"),
+                FailoverCandidate::new("local-2", "Local 2", "leshiy://secret6@localhost:8443"),
+                FailoverCandidate::new("local-lit", "Loopback", "leshiy://secret7@127.0.0.1:443"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            cache,
+        );
+
+        let ips = pool.resolve_all_candidate_ips().await;
+        let v4: IpAddr = "198.51.100.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert_eq!(ips[0], v4);
+        assert_eq!(ips[1], v6);
+        assert!(
+            ips.iter().any(IpAddr::is_loopback),
+            "localhost must resolve to at least one loopback IP, got {ips:?}"
+        );
+        assert!(
+            ips.contains(&loopback_v4),
+            "explicit 127.0.0.1 literal must be included, got {ips:?}"
+        );
+        let unique: HashSet<IpAddr> = ips.iter().copied().collect();
+        assert_eq!(
+            ips.len(),
+            unique.len(),
+            "resolved candidate IPs must be deduplicated, got {ips:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_server_ips_includes_distinct_explicit_quic_endpoint_ip() {
+        let pk_b64 = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+        let uri = format!(
+            "leshiy://{pk_b64}@198.51.100.10:443?sni=example.com&sid=0102030405060708&quic=203.0.113.99:8443&qsni=example.com"
+        );
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = FailoverPool::new(
+            vec![FailoverCandidate::new("split-quic", "Split QUIC", uri)],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            cache,
+        );
+
+        let ips = pool.candidate_server_ips();
+        assert_eq!(
+            ips,
+            vec![
+                "198.51.100.10".parse::<IpAddr>().unwrap(),
+                "203.0.113.99".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 }

@@ -162,6 +162,11 @@ pub struct RoutePlan {
     pub tun_addr6: Option<IpAddr>,
     pub via_tun: Vec<Cidr>,
     pub server_exception: ServerException,
+    /// Pre-authorized failover / backup VPN server host bypass routes via the original gateway
+    /// of each IP's address family. Always installed alongside `server_exception` (even under
+    /// `KillSwitchMode::Strict`) so failover dials can reach backup servers without looping into
+    /// a dead TUN or getting dropped by the kill-switch.
+    pub extra_server_exceptions: Vec<ServerException>,
     /// Split-tunnel **Exclude**-mode routes: each listed CIDR escapes the tunnel via the
     /// original gateway of its own address family (structurally a `ServerException`). Empty
     /// for plain full-tunnel, Include mode, and `KillSwitchMode::Strict`.
@@ -447,6 +452,7 @@ impl RoutePlan {
             tun_addr6: effective_tun_addr6,
             via_tun,
             server_exception,
+            extra_server_exceptions: Vec::new(),
             bypass,
             orig_gateway4,
             orig_gateway6: v6_gateway,
@@ -459,12 +465,90 @@ impl RoutePlan {
         })
     }
 
+    /// Pre-authorize additional failover / backup VPN server IPs by installing host bypass
+    /// [`ServerException`] entries (`/32` or `/128` via the matching-family original gateway) in
+    /// [`extra_server_exceptions`](Self::extra_server_exceptions) and stripping any conflicting
+    /// exact-host routes from [`via_tun`](Self::via_tun).
+    ///
+    /// Entries matching the primary [`server_exception`](Self::server_exception), duplicates, or
+    /// IPs whose address family has no known original gateway (`orig_gateway4` / `orig_gateway6`)
+    /// are safely skipped.
+    #[must_use]
+    pub fn with_extra_server_ips(mut self, extra_ips: &[IpAddr]) -> Self {
+        for &ip in extra_ips {
+            let _ = self.add_server_ip(ip);
+        }
+        self
+    }
+
+    /// All deduplicated VPN server IPs authorized by this plan: the active primary
+    /// [`server_exception`](Self::server_exception) first, followed by every entry in
+    /// [`extra_server_exceptions`](Self::extra_server_exceptions).
+    pub fn all_server_ips(&self) -> Vec<IpAddr> {
+        let mut ips = Vec::with_capacity(1 + self.extra_server_exceptions.len());
+        ips.push(self.server_exception.dest.addr);
+        for exc in &self.extra_server_exceptions {
+            if !ips.contains(&exc.dest.addr) {
+                ips.push(exc.dest.addr);
+            }
+        }
+        ips
+    }
+
+    /// All deduplicated server host bypass exceptions (primary first, then extras).
+    pub fn all_server_exceptions(&self) -> Vec<ServerException> {
+        let mut excs = Vec::with_capacity(1 + self.extra_server_exceptions.len());
+        excs.push(self.server_exception.clone());
+        for exc in &self.extra_server_exceptions {
+            if !excs.iter().any(|existing| existing.dest == exc.dest) {
+                excs.push(exc.clone());
+            }
+        }
+        excs
+    }
+
+    /// Pre-authorize an additional server IP (e.g. a DNS-rotated failover candidate) WITHOUT
+    /// removing the current active [`server_exception`](Self::server_exception).
+    ///
+    /// Returns `Some(ServerException)` when a new host bypass entry was added to
+    /// [`extra_server_exceptions`](Self::extra_server_exceptions) (also stripping any conflicting
+    /// exact-host `via_tun` route), or `None` if `new_ip` is already authorized or has no
+    /// matching-family original gateway.
+    pub fn add_server_ip(&mut self, new_ip: IpAddr) -> Option<ServerException> {
+        if new_ip == self.server_exception.dest.addr
+            || self
+                .extra_server_exceptions
+                .iter()
+                .any(|e| e.dest.addr == new_ip)
+        {
+            return None;
+        }
+        let gateway = if new_ip.is_ipv4() {
+            self.orig_gateway4
+        } else {
+            self.orig_gateway6
+        }?;
+        let host_prefix = if new_ip.is_ipv4() { 32 } else { 128 };
+        let exc = ServerException {
+            dest: Cidr {
+                addr: new_ip,
+                prefix: host_prefix,
+            },
+            gateway,
+        };
+        // Strip any conflicting exact-host via_tun route so server traffic never loops.
+        self.via_tun.retain(|c| *c != exc.dest);
+        self.extra_server_exceptions.push(exc.clone());
+        Some(exc)
+    }
+
     /// Synchronize the server host bypass route when the dialer resolves or reconnects to a
     /// different server IP, preventing tunneling loops back into the TUN interface.
     ///
     /// Uses the stored original gateway matching `new_ip`'s address family (`orig_gateway4` or
     /// `orig_gateway6`). Returns [`RoutePlanError::FamilyMismatch`] if no gateway of that family
-    /// is known. Removes any exact host route matching `new_ip` from `via_tun`.
+    /// is known. Removes any exact host route matching `new_ip` from `via_tun` while preserving
+    /// [`extra_server_exceptions`](Self::extra_server_exceptions).
     pub fn update_server_ip(&mut self, new_ip: IpAddr) -> Result<ServerIpUpdate, RoutePlanError> {
         if new_ip == self.server_exception.dest.addr {
             return Ok(ServerIpUpdate {
@@ -519,8 +603,14 @@ impl RoutePlan {
         // Strip any conflicting exact-host via_tun route so server traffic never loops.
         self.via_tun.retain(|c| *c != new_exc.dest);
         let old = std::mem::replace(&mut self.server_exception, new_exc.clone());
+        // Never mark a pre-authorized extra server exception for removal so backup failover routes
+        // stay intact across reconnects.
+        let old_is_extra = self
+            .extra_server_exceptions
+            .iter()
+            .any(|e| e.dest == old.dest);
         Ok(ServerIpUpdate {
-            removed: Some(old),
+            removed: (!old_is_extra).then_some(old),
             active: new_exc,
         })
     }
@@ -1278,5 +1368,111 @@ mod tests {
                 "Strict must block public CIDR {c}"
             );
         }
+    }
+
+    #[test]
+    fn extra_server_ips_preauthorized_under_strict_and_strip_conflicting_via_tun() {
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let server_v6: IpAddr = "2001:db8::20".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let gw6: IpAddr = "fe80::1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let conflict_b = Cidr {
+            addr: server_b,
+            prefix: 32,
+        };
+        let lan_exclude = Cidr {
+            addr: "192.168.1.0".parse().unwrap(),
+            prefix: 24,
+        };
+        let plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[conflict_b],
+            &[lan_exclude],
+            server_a,
+            gw4,
+            Some(gw6),
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap()
+        .with_extra_server_ips(&[server_a, server_b, server_b, server_v6]);
+
+        // Strict still drops all non-server bypasses (including LAN).
+        assert!(plan.bypass.is_empty());
+        // Both Server A (primary) and Server B + v6 backup are pre-authorized via original gateways.
+        assert_eq!(plan.server_exception.dest.addr, server_a);
+        assert_eq!(plan.extra_server_exceptions.len(), 2);
+        assert_eq!(
+            plan.extra_server_exceptions[0].dest.to_string(),
+            "203.0.113.20/32"
+        );
+        assert_eq!(plan.extra_server_exceptions[0].gateway, gw4);
+        assert_eq!(
+            plan.extra_server_exceptions[1].dest.to_string(),
+            "2001:db8::20/128"
+        );
+        assert_eq!(plan.extra_server_exceptions[1].gateway, gw6);
+        assert_eq!(plan.all_server_ips(), vec![server_a, server_b, server_v6]);
+        // Conflicting exact-host via_tun route for backup Server B was stripped to prevent loops.
+        assert!(!plan.via_tun.contains(&conflict_b));
+
+        // Without a v6 gateway, IPv6 extra server IPs are safely skipped while IPv4 extras stay.
+        let v4_only = RoutePlan::full_tunnel(server_a, gw4, tun4)
+            .unwrap()
+            .with_extra_server_ips(&[server_b, server_v6]);
+        assert_eq!(v4_only.all_server_ips(), vec![server_a, server_b]);
+    }
+
+    #[test]
+    fn add_server_ip_and_update_server_ip_preserve_extra_server_exceptions() {
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let server_c: IpAddr = "198.51.100.99".parse().unwrap();
+        let server_d: IpAddr = "198.51.100.100".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let mut plan = RoutePlan::full_tunnel(server_a, gw4, tun4)
+            .unwrap()
+            .with_extra_server_ips(&[server_b]);
+
+        // Adding already-present primary or backup returns None.
+        assert_eq!(plan.add_server_ip(server_a), None);
+        assert_eq!(plan.add_server_ip(server_b), None);
+
+        // Pre-dial add_server_ip adds Server C without removing Server A or Server B.
+        let added = plan
+            .add_server_ip(server_c)
+            .expect("new server IP should be added");
+        assert_eq!(added.dest.to_string(), "198.51.100.99/32");
+        assert_eq!(added.gateway, gw4);
+        assert_eq!(plan.server_exception.dest.addr, server_a);
+        assert_eq!(plan.all_server_ips(), vec![server_a, server_b, server_c]);
+
+        // update_server_ip to Server D removes non-extra Server A while preserving extras B and C.
+        let upd = plan.update_server_ip(server_d).unwrap();
+        assert_eq!(upd.removed.as_ref().map(|e| e.dest.addr), Some(server_a));
+        assert_eq!(upd.active.dest.addr, server_d);
+        assert_eq!(plan.all_server_ips(), vec![server_d, server_b, server_c]);
+
+        // Switching to extra Server B and then updating to Server A must NOT remove protected B.
+        let upd_to_b = plan.update_server_ip(server_b).unwrap();
+        assert_eq!(
+            upd_to_b.removed.as_ref().map(|e| e.dest.addr),
+            Some(server_d)
+        );
+        assert_eq!(upd_to_b.active.dest.addr, server_b);
+        let upd_from_b = plan.update_server_ip(server_a).unwrap();
+        assert_eq!(
+            upd_from_b.removed, None,
+            "protected extra Server B must never be returned as removed"
+        );
+        assert_eq!(upd_from_b.active.dest.addr, server_a);
+        assert_eq!(plan.all_server_ips(), vec![server_a, server_b, server_c]);
     }
 }

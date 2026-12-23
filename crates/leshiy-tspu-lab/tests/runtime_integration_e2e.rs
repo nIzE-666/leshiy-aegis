@@ -744,14 +744,28 @@ async fn endpoint_selector_auto_fails_over_from_dead_server_a_to_server_b() {
     // Phase 2: Kill Server A (drops its listener AND active connection tasks!).
     server_a.kill().await;
 
-    // Wait for automatic failover to Server B ("tokyo") and verify server_ip_rx updates cleanly.
+    // Wait for pre-dial Server B IP announcement on server_ip_rx (unblocks Strict Kill Switch
+    // routes before dial packets leave the host), then wait for the failover handshake to settle.
     tokio::time::timeout(
         Duration::from_secs(6),
         server_ip_rx.wait_for(|ip| *ip == Some(server_b.addr.ip())),
     )
     .await
-    .expect("ReconnectingTunnel must fail over and publish Server B IP on server_ip_rx")
+    .expect("ReconnectingTunnel must announce Server B IP on server_ip_rx")
     .expect("server_ip watch channel must remain open");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tunnel.active_server_id().as_deref() != Some("tokyo")
+        || tunnel.remote_addr() != Some(server_b.addr)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active_server_id did not switch to 'tokyo' within 6s: id={:?}, remote={:?}",
+            tunnel.active_server_id(),
+            tunnel.remote_addr()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     assert_eq!(
         tunnel.active_server_id().as_deref(),

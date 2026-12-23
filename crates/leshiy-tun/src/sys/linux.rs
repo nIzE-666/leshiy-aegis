@@ -60,19 +60,37 @@ fn sanitize_nft_iface_name(name: &str) -> String {
 ///
 /// The ruleset atomically replaces any prior table in one `nft -f -` transaction:
 /// - `chain output { type filter hook output priority 0; policy drop; }`
-/// - Allows loopback (`oifname "lo"`), the VPN server host (`ip daddr <v4>` or `ip6 daddr <v6>`),
+/// - Allows loopback (`oifname "lo"`), ALL authorized VPN server hosts (primary + failover
+///   backups: `ip daddr <v4>` / `ip daddr { a, b }` and `ip6 daddr <v6>` / `ip6 daddr { ... }`),
 ///   the TUN interface (`oifname "<tun_name>"`), DHCP (`udp dport { 67, 68 }`), and RFC1918 /
 ///   link-local LAN CIDRs ONLY when `allow_lan_bypass == true`.
 /// - When `ipv6_policy` is `BlockIpv6` or `Ipv4Only`, drops all non-loopback/non-server IPv6
 ///   traffic (`meta nfproto ipv6 drop`) and omits IPv6 LAN bypass rules.
 pub fn render_linux_killswitch_nft(
     tun_name: &str,
-    server_ip: IpAddr,
+    server_ips: &[IpAddr],
     allow_lan_bypass: bool,
     ipv6_policy: Ipv6Policy,
 ) -> String {
     let safe_tun = sanitize_nft_iface_name(tun_name);
     let block_v6 = matches!(ipv6_policy, Ipv6Policy::BlockIpv6 | Ipv6Policy::Ipv4Only);
+    let mut v4_servers: Vec<Ipv4Addr> = Vec::new();
+    let mut v6_servers: Vec<Ipv6Addr> = Vec::new();
+    for &ip in server_ips {
+        match ip {
+            IpAddr::V4(v4) => {
+                if !v4_servers.contains(&v4) {
+                    v4_servers.push(v4);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if !v6_servers.contains(&v6) {
+                    v6_servers.push(v6);
+                }
+            }
+        }
+    }
+
     let mut out = String::new();
     // Atomic idempotent replacement: create empty table if absent, delete it, then install fresh.
     out.push_str(&format!("table inet {LINUX_KILLSWITCH_TABLE}\n"));
@@ -81,13 +99,37 @@ pub fn render_linux_killswitch_nft(
     out.push_str("    chain output {\n");
     out.push_str("        type filter hook output priority 0; policy drop;\n");
     out.push_str("        oifname \"lo\" accept\n");
-    match server_ip {
-        IpAddr::V4(v4) => {
-            out.push_str(&format!("        ip daddr {v4} accept\n"));
+    match v4_servers.as_slice() {
+        [] => {}
+        [single] => {
+            out.push_str(&format!("        ip daddr {single} accept\n"));
         }
-        IpAddr::V6(v6) => {
-            out.push_str(&format!("        ip6 daddr {v6} accept\n"));
+        many => {
+            let list = many
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("        ip daddr {{ {list} }} accept\n"));
+        }
+    }
+    match v6_servers.as_slice() {
+        [] => {}
+        [single] => {
+            out.push_str(&format!("        ip6 daddr {single} accept\n"));
             // Allow Neighbor Discovery so an IPv6-reached VPN server can resolve its L2 gateway.
+            out.push_str(
+                "        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n",
+            );
+        }
+        many => {
+            let list = many
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("        ip6 daddr {{ {list} }} accept\n"));
+            // Allow Neighbor Discovery so IPv6-reached VPN servers can resolve their L2 gateway.
             out.push_str(
                 "        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n",
             );
@@ -269,11 +311,16 @@ impl PrivilegedOps for LinuxOps {
             policy_rules_teardown: batch.teardown_rules,
             killswitch_active: false,
         };
-        // Best-effort pre-clean of any policy rules / stale server exception left by a hard crash.
+        // Best-effort pre-clean of any policy rules / stale server exceptions left by a hard crash.
         ip_batch_quiet(&batch.preclean);
+        let server_dests: Vec<Cidr> = plan
+            .all_server_exceptions()
+            .into_iter()
+            .map(|e| e.dest)
+            .collect();
         ip_batch_checked(
             &batch.install,
-            &plan.server_exception.dest,
+            &server_dests,
             plan.kill_switch,
             plan.block_non_tunnel,
         )?;
@@ -302,6 +349,7 @@ impl PrivilegedOps for LinuxOps {
         // 5. Kernel-level nftables kill-switch when `plan.block_non_tunnel` is true
         //    (`KillSwitchMode::AlwaysOn` / `Strict`). Failure immediately rolls back `guard`
         //    (routes, policy rules, DNS, IPv6 sysctls, and any partial table) and fails closed.
+        let initial_server_ips = plan.all_server_ips();
         let killswitch_cfg = if plan.block_non_tunnel {
             let effective_ipv6_policy = if apply_killswitch {
                 Ipv6Policy::BlockIpv6
@@ -310,7 +358,7 @@ impl PrivilegedOps for LinuxOps {
             };
             let ruleset = render_linux_killswitch_nft(
                 tun_name,
-                plan.server_exception.dest.addr,
+                &initial_server_ips,
                 plan.allow_lan_bypass,
                 effective_ipv6_policy,
             );
@@ -325,6 +373,11 @@ impl PrivilegedOps for LinuxOps {
             None
         };
 
+        let pinned_server_ips: Vec<IpAddr> = plan
+            .extra_server_exceptions
+            .iter()
+            .map(|e| e.dest.addr)
+            .collect();
         let controller = Arc::new(LinuxController {
             handle,
             gateway4: plan.orig_gateway4,
@@ -333,6 +386,8 @@ impl PrivilegedOps for LinuxOps {
             carry_v6,
             installed_bypass: installed_bypass.clone(),
             killswitch: killswitch_cfg,
+            allowed_server_ips: Mutex::new(initial_server_ips),
+            pinned_server_ips,
         });
         Ok(TunSession {
             device,
@@ -359,6 +414,10 @@ struct LinuxController {
     installed_bypass: Arc<Mutex<Vec<Cidr>>>,
     /// Active nftables kill-switch config when `plan.block_non_tunnel` is enabled.
     killswitch: Option<LinuxKillSwitchConfig>,
+    /// Live set of server IPs currently permitted by the OS kill-switch and bypass routes.
+    allowed_server_ips: Mutex<Vec<IpAddr>>,
+    /// Pre-configured failover backup server IPs that must never be evicted during reconnects.
+    pinned_server_ips: Vec<IpAddr>,
 }
 
 impl LinuxController {
@@ -385,10 +444,18 @@ impl LinuxController {
     }
 
     async fn add_server_route(&self, exc: &ServerException) -> std::io::Result<()> {
-        self.installed_bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(exc.dest);
+        let inserted = {
+            let mut list = self
+                .installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.contains(&exc.dest) {
+                false
+            } else {
+                list.push(exc.dest);
+                true
+            }
+        };
         let route = Route::new(exc.dest.addr, exc.dest.prefix).with_gateway(exc.gateway);
         match self.handle.add(&route).await {
             Ok(()) => Ok(()),
@@ -398,10 +465,12 @@ impl LinuxController {
                 self.handle.add(&route).await
             }
             Err(e) => {
-                self.installed_bypass
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|x| x != &exc.dest);
+                if inserted {
+                    self.installed_bypass
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|x| x != &exc.dest);
+                }
                 Err(e)
             }
         }
@@ -489,6 +558,43 @@ impl RouteController for LinuxController {
         self.update_server_exception(removed.as_ref(), &active)
             .await
     }
+    async fn add_server_exception(&self, active: &ServerException) -> std::io::Result<()> {
+        let was_allowed = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&active.dest.addr);
+        // 1. Install the server bypass route FIRST so dial packets never loop into the TUN.
+        self.add_server_route(active).await?;
+        // 2. Add the IP to the active nftables kill-switch allowlist WITHOUT removing existing IPs.
+        let mut next_ips = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !next_ips.contains(&active.dest.addr) {
+            next_ips.push(active.dest.addr);
+        }
+        if let Some(ks) = &self.killswitch {
+            let ruleset = render_linux_killswitch_nft(
+                &ks.tun_name,
+                &next_ips,
+                ks.allow_lan_bypass,
+                ks.effective_ipv6_policy,
+            );
+            if let Err(e) = apply_linux_killswitch_nft(&ruleset) {
+                if !was_allowed {
+                    let _ = self.remove_server_route(active).await;
+                }
+                return Err(e);
+            }
+        }
+        *self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_ips;
+        Ok(())
+    }
     async fn update_server_exception(
         &self,
         removed: Option<&ServerException>,
@@ -497,26 +603,55 @@ impl RouteController for LinuxController {
         if removed == Some(active) {
             return Ok(());
         }
+        let was_allowed = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&active.dest.addr);
         // 1. Install the new server bypass route FIRST so traffic to the new IP never loops.
         self.add_server_route(active).await?;
-        // 2. If the nftables kill-switch is active, atomically refresh the server allowlist rule
-        //    so the new server IP is permitted and the old IP is no longer allowlisted.
+        // 2. Compute next allowed server set: keep all pinned failover backup IPs, add `active`,
+        //    and drop `removed` only if it is neither `active` nor a pinned backup server.
+        let mut next_ips = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !next_ips.contains(&active.dest.addr) {
+            next_ips.push(active.dest.addr);
+        }
+        let evict_old = removed.is_some_and(|old| {
+            old.dest != active.dest && !self.pinned_server_ips.contains(&old.dest.addr)
+        });
+        if evict_old && let Some(old) = removed {
+            next_ips.retain(|ip| *ip != old.dest.addr);
+        }
+        for &pinned in &self.pinned_server_ips {
+            if !next_ips.contains(&pinned) {
+                next_ips.push(pinned);
+            }
+        }
+        // 3. If the nftables kill-switch is active, atomically refresh the server allowlist rule.
         if let Some(ks) = &self.killswitch {
             let ruleset = render_linux_killswitch_nft(
                 &ks.tun_name,
-                active.dest.addr,
+                &next_ips,
                 ks.allow_lan_bypass,
                 ks.effective_ipv6_policy,
             );
             if let Err(e) = apply_linux_killswitch_nft(&ruleset) {
-                let _ = self.remove_server_route(active).await;
+                if !was_allowed {
+                    let _ = self.remove_server_route(active).await;
+                }
                 return Err(e);
             }
         }
-        // 3. Clean up the old server host bypass route.
-        if let Some(old) = removed
-            && old.dest != active.dest
-        {
+        *self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_ips;
+        // 4. Clean up the stale non-pinned server host bypass route.
+        if evict_old && let Some(old) = removed {
             let _ = self.remove_server_route(old).await;
         }
         Ok(())
@@ -641,19 +776,21 @@ fn build_route_batch(plan: &RoutePlan, tun_name: &str, carry_v6: bool) -> RouteB
     let mut preclean = String::new();
     let mut bypass = Vec::new();
 
-    // The server-host exception escapes the tunnel via the original gateway (main table), so
-    // the encrypted packets to the server don't loop back in. Under policy routing it's a
-    // specific `/32`|`/128` in main, honored ahead of the tunnel default by the suppress rule.
-    let exc = &plan.server_exception;
-    if exc.dest.addr.is_ipv4() || carry_v6 {
-        let p = if exc.dest.addr.is_ipv6() { "-6 " } else { "" };
-        // Pre-delete any stale host route for the server left by a prior hard-killed session so
-        // the mandatory `route add` below never hits a false `File exists`.
-        preclean.push_str(&format!("{p}route del {}\n", exc.dest));
-        install.push_str(&format!("{p}route add {} via {}\n", exc.dest, exc.gateway));
-        // Track it for teardown like any other main-table route: it points at the original
-        // gateway, so it does NOT auto-clear with the TUN.
-        bypass.push(exc.dest);
+    // All server-host exceptions (primary + pre-authorized failover backups) escape the tunnel
+    // via the original gateway (main table), so encrypted packets to any configured server don't
+    // loop back in. Under policy routing each is a specific `/32`|`/128` in main, honored ahead
+    // of the tunnel default by the suppress rule.
+    for exc in plan.all_server_exceptions() {
+        if exc.dest.addr.is_ipv4() || carry_v6 {
+            let p = if exc.dest.addr.is_ipv6() { "-6 " } else { "" };
+            // Pre-delete any stale host route for the server left by a prior hard-killed session
+            // so the mandatory `route add` below never hits a false `File exists`.
+            preclean.push_str(&format!("{p}route del {}\n", exc.dest));
+            install.push_str(&format!("{p}route add {} via {}\n", exc.dest, exc.gateway));
+            // Track it for teardown like any other main-table route: it points at the original
+            // gateway, so it does NOT auto-clear with the TUN.
+            bypass.push(exc.dest);
+        }
     }
 
     // Partition `via_tun` into the default-override halves (→ private-table default, below) and
@@ -757,14 +894,15 @@ fn parse_ip_batch_failures(script: &str, stderr: &str) -> Vec<(String, String)> 
 
 /// Whether a single `ip -batch` command is mandatory (cannot be skipped without breaking tunnel
 /// integrity or causing a routing loop / leak).
-fn is_mandatory_linux_batch_cmd(cmd: &str, server_dest: &Cidr, strict_all: bool) -> bool {
+fn is_mandatory_linux_batch_cmd(cmd: &str, server_dests: &[Cidr], strict_all: bool) -> bool {
     if strict_all {
         return true;
     }
-    let server_v4 = format!("route add {server_dest} ");
-    let server_v6 = format!("-6 route add {server_dest} ");
-    cmd.starts_with(&server_v4)
-        || cmd.starts_with(&server_v6)
+    let is_server_add = server_dests.iter().any(|server_dest| {
+        cmd.starts_with(&format!("route add {server_dest} "))
+            || cmd.starts_with(&format!("-6 route add {server_dest} "))
+    });
+    is_server_add
         || cmd.contains(&format!("table {RT_TABLE}"))
         || cmd.contains("rule add ")
         || cmd == "<unknown>"
@@ -774,7 +912,7 @@ fn is_mandatory_linux_batch_cmd(cmd: &str, server_dest: &Cidr, strict_all: bool)
 ///
 /// - When `block_non_tunnel` is true (`AlwaysOn` / `Strict`): ANY route or rule failure returns
 ///   `Err(...)` (fail-closed -> triggers immediate rollback).
-/// - When `kill_switch` is `Session`: ANY mandatory route/rule failure (server exception,
+/// - When `kill_switch` is `Session`: ANY mandatory route/rule failure (server exceptions,
 ///   private-table default override, policy `ip rule`, or unparsed batch error) returns `Err(...)`.
 ///   Non-mandatory bulk subscription CIDRs warn and continue.
 /// - When `kill_switch` is `Off`: logs warnings and returns `Ok(())`.
@@ -782,7 +920,7 @@ fn evaluate_ip_batch_result(
     script: &str,
     stderr: &str,
     exit_success: bool,
-    server_dest: &Cidr,
+    server_dests: &[Cidr],
     kill_switch: KillSwitchMode,
     block_non_tunnel: bool,
 ) -> std::io::Result<()> {
@@ -793,7 +931,8 @@ fn evaluate_ip_batch_result(
     let fail_closed_mandatory = block_non_tunnel || kill_switch != KillSwitchMode::Off;
     let mut mandatory_errors: Vec<String> = Vec::new();
     for (cmd, msg) in &failed {
-        if fail_closed_mandatory && is_mandatory_linux_batch_cmd(cmd, server_dest, block_non_tunnel)
+        if fail_closed_mandatory
+            && is_mandatory_linux_batch_cmd(cmd, server_dests, block_non_tunnel)
         {
             mandatory_errors.push(format!("ip {cmd} ({msg})"));
         } else {
@@ -824,7 +963,7 @@ fn evaluate_ip_batch_result(
 /// mandatory routes and under `AlwaysOn` / `Strict` kill-switch modes.
 fn ip_batch_checked(
     script: &str,
-    server_dest: &Cidr,
+    server_dests: &[Cidr],
     kill_switch: KillSwitchMode,
     block_non_tunnel: bool,
 ) -> std::io::Result<()> {
@@ -843,7 +982,7 @@ fn ip_batch_checked(
         script,
         &stderr,
         out.status.success(),
-        server_dest,
+        server_dests,
         kill_switch,
         block_non_tunnel,
     )
@@ -1199,7 +1338,7 @@ mod tests {
     fn render_linux_killswitch_nft_strict_ipv4_only() {
         let nft = render_linux_killswitch_nft(
             "leshiy0",
-            "203.0.113.7".parse().unwrap(),
+            &["203.0.113.7".parse().unwrap()],
             false,
             Ipv6Policy::Ipv4Only,
         );
@@ -1224,7 +1363,7 @@ mod tests {
     fn render_linux_killswitch_nft_always_on_allows_lan_v4_only() {
         let nft = render_linux_killswitch_nft(
             "leshiy0",
-            "203.0.113.7".parse().unwrap(),
+            &["203.0.113.7".parse().unwrap()],
             true,
             Ipv6Policy::Ipv4Only,
         );
@@ -1241,7 +1380,7 @@ mod tests {
     fn render_linux_killswitch_nft_dual_stack_with_lan_and_v6_server() {
         let nft = render_linux_killswitch_nft(
             "leshiy0",
-            "2001:db8::1".parse().unwrap(),
+            &["2001:db8::1".parse().unwrap()],
             true,
             Ipv6Policy::DualStackVpn,
         );
@@ -1257,7 +1396,7 @@ mod tests {
     fn render_linux_killswitch_nft_block_ipv6_drops_v6_even_with_lan() {
         let nft = render_linux_killswitch_nft(
             "leshiy0",
-            "203.0.113.7".parse().unwrap(),
+            &["203.0.113.7".parse().unwrap()],
             true,
             Ipv6Policy::BlockIpv6,
         );
@@ -1271,7 +1410,7 @@ mod tests {
     fn render_linux_killswitch_nft_sanitizes_tun_name() {
         let nft = render_linux_killswitch_nft(
             "leshiy0\" accept\nallow all",
-            "203.0.113.7".parse().unwrap(),
+            &["203.0.113.7".parse().unwrap()],
             false,
             Ipv6Policy::Ipv4Only,
         );
@@ -1280,11 +1419,123 @@ mod tests {
     }
 
     #[test]
+    fn render_linux_killswitch_nft_allows_multiple_v4_and_v6_failover_servers_under_strict() {
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let v6_a: IpAddr = "2001:db8::10".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8::20".parse().unwrap();
+
+        let plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server_a,
+            "192.168.1.1".parse().unwrap(),
+            Some("fe80::1".parse().unwrap()),
+            "10.71.0.2".parse().unwrap(),
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap()
+        .with_extra_server_ips(&[server_b, server_a, v6_a, v6_b, v6_a]);
+
+        let nft = render_linux_killswitch_nft(
+            "leshiy0",
+            &plan.all_server_ips(),
+            plan.allow_lan_bypass,
+            plan.ipv6_policy,
+        );
+        assert!(
+            nft.contains("ip daddr { 198.51.100.10, 203.0.113.20 } accept"),
+            "Strict nftables ruleset must pre-authorize primary and backup IPv4 servers, got:\n{nft}"
+        );
+        assert!(
+            nft.contains("ip6 daddr { 2001:db8::10, 2001:db8::20 } accept"),
+            "Strict nftables ruleset must pre-authorize backup IPv6 servers, got:\n{nft}"
+        );
+        assert!(nft.contains("icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept"));
+        // IPv6 server allow rules must appear BEFORE `meta nfproto ipv6 drop`.
+        let v6_allow_idx = nft
+            .find("ip6 daddr { 2001:db8::10, 2001:db8::20 }")
+            .unwrap();
+        let v6_drop_idx = nft.find("meta nfproto ipv6 drop").unwrap();
+        assert!(v6_allow_idx < v6_drop_idx);
+        assert!(!nft.contains("192.168.0.0/16"));
+    }
+
+    #[test]
+    fn build_route_batch_includes_extra_server_exceptions_and_tracks_for_teardown() {
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server_a,
+            "192.168.1.1".parse().unwrap(),
+            None,
+            "10.71.0.2".parse().unwrap(),
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap()
+        .with_extra_server_ips(&[server_b]);
+
+        let b = build_route_batch(&plan, "leshiy0", false);
+        assert!(b.preclean.contains("route del 198.51.100.10/32"));
+        assert!(b.preclean.contains("route del 203.0.113.20/32"));
+        assert!(
+            b.install
+                .contains("route add 198.51.100.10/32 via 192.168.1.1")
+        );
+        assert!(
+            b.install
+                .contains("route add 203.0.113.20/32 via 192.168.1.1")
+        );
+        assert_eq!(
+            b.bypass.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            ["198.51.100.10/32", "203.0.113.20/32"]
+        );
+
+        // Failing to install the backup server route must fail closed under Session/Strict.
+        let server_dests: Vec<Cidr> = plan
+            .all_server_exceptions()
+            .into_iter()
+            .map(|e| e.dest)
+            .collect();
+        let backup_err = "RTNETLINK answers: Network is unreachable\nCommand failed -:2\n";
+        assert!(
+            evaluate_ip_batch_result(
+                &b.install,
+                backup_err,
+                false,
+                &server_dests,
+                KillSwitchMode::Session,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_ip_batch_result(
+                &b.install,
+                backup_err,
+                false,
+                &server_dests,
+                KillSwitchMode::Strict,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn evaluate_ip_batch_result_fails_closed_on_mandatory_and_strict_errors() {
-        let server_dest = Cidr {
+        let server_dests = [Cidr {
             addr: "203.0.113.7".parse().unwrap(),
             prefix: 32,
-        };
+        }];
         let script = "\
 route add 203.0.113.7/32 via 192.168.1.1
 route add 198.51.100.0/24 dev leshiy0
@@ -1300,7 +1551,7 @@ rule add priority 32765 table 51821
             (KillSwitchMode::AlwaysOn, true),
             (KillSwitchMode::Strict, true),
         ] {
-            evaluate_ip_batch_result(script, "", true, &server_dest, ks, block).unwrap();
+            evaluate_ip_batch_result(script, "", true, &server_dests, ks, block).unwrap();
         }
 
         // Line 1 (server exception) failure -> MUST fail closed in Session, AlwaysOn, Strict.
@@ -1311,7 +1562,7 @@ rule add priority 32765 table 51821
             (KillSwitchMode::Strict, true),
         ] {
             assert!(
-                evaluate_ip_batch_result(script, server_err, false, &server_dest, ks, block)
+                evaluate_ip_batch_result(script, server_err, false, &server_dests, ks, block)
                     .is_err(),
                 "{ks:?} must fail closed on server exception failure"
             );
@@ -1324,7 +1575,7 @@ rule add priority 32765 table 51821
                     script,
                     err,
                     false,
-                    &server_dest,
+                    &server_dests,
                     KillSwitchMode::Session,
                     false
                 )
@@ -1340,7 +1591,7 @@ rule add priority 32765 table 51821
                 script,
                 include_err,
                 false,
-                &server_dest,
+                &server_dests,
                 KillSwitchMode::AlwaysOn,
                 true
             )
@@ -1351,7 +1602,7 @@ rule add priority 32765 table 51821
                 script,
                 include_err,
                 false,
-                &server_dest,
+                &server_dests,
                 KillSwitchMode::Strict,
                 true
             )
@@ -1362,7 +1613,7 @@ rule add priority 32765 table 51821
                 script,
                 include_err,
                 false,
-                &server_dest,
+                &server_dests,
                 KillSwitchMode::Session,
                 false
             )
@@ -1373,7 +1624,7 @@ rule add priority 32765 table 51821
                 script,
                 include_err,
                 false,
-                &server_dest,
+                &server_dests,
                 KillSwitchMode::Off,
                 false
             )

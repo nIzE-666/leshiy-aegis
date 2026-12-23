@@ -18,7 +18,7 @@ pub use profiles::{ProfileInfo, ProfileManager};
 pub use provision::{
     ProvisionConfig, ProvisionListener, ProvisionUpdate, Provisioner, default_image_ref,
 };
-pub use release_sig::verify_release_checksums;
+pub use release_sig::{is_release_signing_configured, verify_release_checksums};
 pub use server::{RemoteUserInfo, ServerInfo, ServerManager};
 pub use status::{ConnState, Status};
 

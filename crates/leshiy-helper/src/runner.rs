@@ -425,6 +425,7 @@ fn build_tun_config(
     params: &StartParams,
     dns_ip: IpAddr,
     server_ip: IpAddr,
+    extra_server_ips: Vec<IpAddr>,
     orig_gateway: IpAddr,
     orig_gateway6: Option<IpAddr>,
 ) -> TunConfig {
@@ -445,10 +446,15 @@ fn build_tun_config(
         }
         leshiy_tun::Ipv6Policy::Ipv4Only | leshiy_tun::Ipv6Policy::BlockIpv6 => None,
     };
+    let deduped_extras: Vec<IpAddr> = extra_server_ips
+        .into_iter()
+        .filter(|ip| *ip != server_ip)
+        .collect();
     TunConfig {
         tun_name: params.tun_name.clone(),
         mtu: clamped_mtu,
         server_ip,
+        extra_server_ips: deduped_extras,
         orig_gateway,
         orig_gateway6,
         dns: vec![dns_ip],
@@ -847,13 +853,24 @@ impl EngineRunner {
             ReconnectParams::default(),
             kick,
         );
+        // Pre-resolve every configured failover candidate IP before TunEngine installs routes and
+        // OS firewall kill-switch rules, so backup servers are immediately reachable if the active
+        // server dies under `KillSwitchMode::Strict` / `AlwaysOn`.
+        let extra_server_ips = pool.resolve_all_candidate_ips().await;
         let runtime = ActiveRuntime {
             tunnel: Arc::clone(&tunnel),
             pool,
             pref,
         };
 
-        let cfg = build_tun_config(params, dns_ip, server_ip, orig_gateway, orig_gateway6);
+        let cfg = build_tun_config(
+            params,
+            dns_ip,
+            server_ip,
+            extra_server_ips,
+            orig_gateway,
+            orig_gateway6,
+        );
         Ok(((tunnel, cfg), Some(runtime)))
     }
 
@@ -1477,10 +1494,13 @@ mod tests {
         p.kill_switch = KillSwitchMode::Strict;
         p.ipv6_policy = Ipv6Policy::BlockIpv6;
 
+        let backup_ip: IpAddr = "198.51.100.20".parse().unwrap();
+        let primary_ip: IpAddr = "203.0.113.7".parse().unwrap();
         let cfg = build_tun_config(
             &p,
             "1.1.1.1".parse().unwrap(),
-            "203.0.113.7".parse().unwrap(),
+            primary_ip,
+            vec![primary_ip, backup_ip],
             "192.168.1.1".parse().unwrap(),
             Some("fe80::1".parse().unwrap()),
         );
@@ -1489,6 +1509,7 @@ mod tests {
         assert_eq!(cfg.kill_switch, KillSwitchMode::Strict);
         assert_eq!(cfg.ipv6_policy, Ipv6Policy::BlockIpv6);
         assert_eq!(cfg.tun_addr6, None);
+        assert_eq!(cfg.extra_server_ips, vec![backup_ip]);
 
         // Low MTU clamps up to MIN_TUN_MTU (1280) and legacy ipv6=true enables DualStackVpn.
         let mut p_low = params();
@@ -1497,13 +1518,15 @@ mod tests {
         let cfg_v6 = build_tun_config(
             &p_low,
             "1.1.1.1".parse().unwrap(),
-            "203.0.113.7".parse().unwrap(),
+            primary_ip,
+            Vec::new(),
             "192.168.1.1".parse().unwrap(),
             None,
         );
         assert_eq!(cfg_v6.mtu, MIN_TUN_MTU);
         assert_eq!(cfg_v6.ipv6_policy, Ipv6Policy::DualStackVpn);
         assert_eq!(cfg_v6.tun_addr6, Some(TunConfig::default_tun_addr6()));
+        assert!(cfg_v6.extra_server_ips.is_empty());
     }
 
     #[tokio::test]

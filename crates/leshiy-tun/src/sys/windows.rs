@@ -70,9 +70,11 @@ impl WinFailClosedPolicy {
     }
 }
 
-/// Standalone emergency network recovery for Windows: restores Windows Firewall default outbound
-/// action to `Allow` and deletes all rules in `-Group 'Leshiy-AEGIS-KillSwitch'`. Safe to call
-/// after an app/helper crash or on a clean host.
+/// Standalone emergency network recovery for Windows: restores each Windows Firewall profile
+/// (`Domain`, `Private`, `Public`) individually from
+/// `%ProgramData%\Leshiy-AEGIS\firewall-profiles-backup.json` (or resets to `NotConfigured` if the
+/// backup is missing while AEGIS rules remain) and deletes all rules in
+/// `-Group 'Leshiy-AEGIS-KillSwitch'`. Safe to call after an app/helper crash or on a clean host.
 pub fn emergency_restore_network() -> std::io::Result<()> {
     let args = cmd::win_powershell_command_args(cmd::win_killswitch_disable_script());
     cmd::run(POWERSHELL, &as_argv(&args))
@@ -172,52 +174,65 @@ impl PrivilegedOps for WindowsOps {
             _ => false,
         };
 
-        // 2a. Server host-exception FIRST via the original gateway so encrypted tunnel packets
-        //     never loop back into Wintun. Tracked in `installed_bypass` so rollback/teardown
-        //     removes this physical-gateway host route cleanly.
-        let exc = &plan.server_exception;
-        let exc_idx = if exc.dest.addr.is_ipv4() {
-            orig_idx
-        } else {
-            None
-        };
-        installed_bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(exc.dest);
-        let exc_route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, exc_idx);
-        let exc_res = match handle.add(&exc_route).await {
-            Ok(()) => Ok(()),
-            Err(e) if exc.dest.addr.is_ipv4() && !orig_iface_str.is_empty() => {
-                let args = cmd::win_route_add_via_gateway_args(
-                    &format!("{}/{}", exc.dest.addr, exc.dest.prefix),
-                    &exc.gateway.to_string(),
-                    &orig_iface_str,
+        // 2a. Server host-exceptions FIRST (primary + pre-authorized failover backups) via the
+        //     original gateway so encrypted tunnel packets and failover dials never loop back into
+        //     Wintun. Tracked in `installed_bypass` so rollback/teardown removes all physical-
+        //     gateway host routes cleanly.
+        for exc in plan.all_server_exceptions() {
+            let exc_idx = if exc.dest.addr.is_ipv4() {
+                orig_idx
+            } else {
+                None
+            };
+            let inserted = {
+                let mut list = installed_bypass.lock().unwrap_or_else(|e| e.into_inner());
+                if list.contains(&exc.dest) {
+                    false
+                } else {
+                    list.push(exc.dest);
+                    true
+                }
+            };
+            let exc_route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, exc_idx);
+            let exc_res = match handle.add(&exc_route).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = handle.delete(&exc_route).await;
+                    handle.add(&exc_route).await
+                }
+                Err(e) if exc.dest.addr.is_ipv4() && !orig_iface_str.is_empty() => {
+                    let args = cmd::win_route_add_via_gateway_args(
+                        &format!("{}/{}", exc.dest.addr, exc.dest.prefix),
+                        &exc.gateway.to_string(),
+                        &orig_iface_str,
+                    );
+                    cmd::run(NETSH, &as_argv(&args)).map_err(|fallback_err| {
+                        std::io::Error::other(format!(
+                            "net_route ({e}) and netsh fallback ({fallback_err}) both failed"
+                        ))
+                    })
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = exc_res {
+                if inserted {
+                    installed_bypass
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|c| c != &exc.dest);
+                }
+                if policy.must_fail_server_exception() {
+                    return Err(std::io::Error::other(format!(
+                        "failed to install mandatory server exception route {} via {}: {e}",
+                        exc.dest, exc.gateway
+                    )));
+                }
+                tracing::warn!(
+                    dest = %exc.dest,
+                    gateway = %exc.gateway,
+                    "server exception route install failed (KillSwitchMode::Off): {e}"
                 );
-                cmd::run(NETSH, &as_argv(&args)).map_err(|fallback_err| {
-                    std::io::Error::other(format!(
-                        "net_route ({e}) and netsh fallback ({fallback_err}) both failed"
-                    ))
-                })
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = exc_res {
-            installed_bypass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|c| c != &exc.dest);
-            if policy.must_fail_server_exception() {
-                return Err(std::io::Error::other(format!(
-                    "failed to install mandatory server exception route {} via {}: {e}",
-                    exc.dest, exc.gateway
-                )));
-            }
-            tracing::warn!(
-                dest = %exc.dest,
-                gateway = %exc.gateway,
-                "server exception route install failed (KillSwitchMode::Off): {e}"
-            );
         }
 
         // 2b. via_tun routes (default override halves + split includes) via net_route (IP Helper API).
@@ -357,10 +372,11 @@ impl PrivilegedOps for WindowsOps {
         // 5. Windows Firewall / WFP kill-switch when `plan.block_non_tunnel` is true
         //    (`KillSwitchMode::AlwaysOn` / `Strict`). Persists across app/helper crashes until
         //    explicitly torn down or restored via `emergency_restore_network()`.
+        let initial_server_ips = plan.all_server_ips();
         if plan.block_non_tunnel {
             let script = cmd::win_killswitch_enable_script(
                 &iface,
-                plan.server_exception.dest.addr,
+                &initial_server_ips,
                 plan.allow_lan_bypass,
             );
             let args = cmd::win_powershell_command_args(script);
@@ -377,8 +393,14 @@ impl PrivilegedOps for WindowsOps {
             }
         }
 
+        let pinned_server_ips: Vec<IpAddr> = plan
+            .extra_server_exceptions
+            .iter()
+            .map(|e| e.dest.addr)
+            .collect();
         let controller = Arc::new(WindowsController {
             handle: Handle::new()?,
+            tun_iface: iface,
             tun_idx,
             tun_addr: tun4,
             gateway4: plan.orig_gateway4,
@@ -388,6 +410,9 @@ impl PrivilegedOps for WindowsOps {
             carry_v6,
             installed_bypass,
             killswitch_active: plan.block_non_tunnel,
+            allow_lan_bypass: plan.allow_lan_bypass,
+            allowed_server_ips: Mutex::new(initial_server_ips),
+            pinned_server_ips,
         });
         Ok(TunSession {
             device,
@@ -398,10 +423,12 @@ impl PrivilegedOps for WindowsOps {
 }
 
 /// Live runtime route control for the Windows session via the net_route `Handle` (IP Helper
-/// API) plus live server-IP reconnect synchronization (including Windows Firewall server rule
-/// updates).
+/// API) plus live server-IP reconnect synchronization (including Windows Firewall server allowlist
+/// and explicit non-TUN complement block rule updates).
 struct WindowsController {
     handle: Handle,
+    /// Wintun adapter alias used when updating Windows Firewall kill-switch rules.
+    tun_iface: String,
     tun_idx: Option<u32>,
     tun_addr: std::net::Ipv4Addr,
     gateway4: Option<IpAddr>,
@@ -415,6 +442,12 @@ struct WindowsController {
     installed_bypass: Arc<Mutex<Vec<Cidr>>>,
     /// Whether Windows Firewall kill-switch group `Leshiy-AEGIS-KillSwitch` is active.
     killswitch_active: bool,
+    /// Whether LAN CIDRs remain excluded from the explicit non-TUN block rules (`AlwaysOn` vs `Strict`).
+    allow_lan_bypass: bool,
+    /// Live set of server IPs currently permitted by Windows Firewall and host bypass routes.
+    allowed_server_ips: Mutex<Vec<IpAddr>>,
+    /// Pre-configured failover backup server IPs that must never be evicted during reconnects.
+    pinned_server_ips: Vec<IpAddr>,
 }
 
 impl WindowsController {
@@ -451,10 +484,18 @@ impl WindowsController {
         } else {
             None
         };
-        self.installed_bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(exc.dest);
+        let inserted = {
+            let mut list = self
+                .installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.contains(&exc.dest) {
+                false
+            } else {
+                list.push(exc.dest);
+                true
+            }
+        };
         let route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, idx);
         let res = match self.handle.add(&route).await {
             Ok(()) => Ok(()),
@@ -472,7 +513,7 @@ impl WindowsController {
             }
             Err(e) => Err(e),
         };
-        if res.is_err() {
+        if res.is_err() && inserted {
             self.installed_bypass
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -606,6 +647,44 @@ impl RouteController for WindowsController {
         self.update_server_exception(removed.as_ref(), &active)
             .await
     }
+    async fn add_server_exception(&self, active: &ServerException) -> std::io::Result<()> {
+        let was_allowed = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&active.dest.addr);
+        // 1. Install the server host bypass route FIRST.
+        self.add_server_route(active).await?;
+        // 2. Add the IP to the active Windows Firewall allowlist and remove it from the explicit
+        //    non-TUN complement block rules WITHOUT removing existing server IPs.
+        let mut next_ips = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !next_ips.contains(&active.dest.addr) {
+            next_ips.push(active.dest.addr);
+        }
+        if self.killswitch_active {
+            let script = cmd::win_killswitch_update_servers_script(
+                &self.tun_iface,
+                &next_ips,
+                self.allow_lan_bypass,
+            );
+            let args = cmd::win_powershell_command_args(script);
+            if let Err(e) = cmd::run(POWERSHELL, &as_argv(&args)) {
+                if !was_allowed {
+                    let _ = self.remove_server_route(active).await;
+                }
+                return Err(e);
+            }
+        }
+        *self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_ips;
+        Ok(())
+    }
     async fn update_server_exception(
         &self,
         removed: Option<&ServerException>,
@@ -614,22 +693,56 @@ impl RouteController for WindowsController {
         if removed == Some(active) {
             return Ok(());
         }
+        let was_allowed = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&active.dest.addr);
         // 1. Install the new server host bypass route FIRST.
         self.add_server_route(active).await?;
-        // 2. If Windows Firewall kill-switch is active, update the server allowlist rule to
-        //    permit the new IP before removing the old bypass route.
+        // 2. Compute next allowed server set: preserve all pinned failover backup IPs, add
+        //    `active`, and drop `removed` only if it is neither `active` nor a pinned backup.
+        let mut next_ips = self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !next_ips.contains(&active.dest.addr) {
+            next_ips.push(active.dest.addr);
+        }
+        let evict_old = removed.is_some_and(|old| {
+            old.dest != active.dest && !self.pinned_server_ips.contains(&old.dest.addr)
+        });
+        if evict_old && let Some(old) = removed {
+            next_ips.retain(|ip| *ip != old.dest.addr);
+        }
+        for &pinned in &self.pinned_server_ips {
+            if !next_ips.contains(&pinned) {
+                next_ips.push(pinned);
+            }
+        }
+        // 3. If Windows Firewall kill-switch is active, atomically update both Allow Server and
+        //    explicit non-TUN Block complement ranges before removing the stale bypass route.
         if self.killswitch_active {
-            let script = cmd::win_killswitch_update_server_script(active.dest.addr);
+            let script = cmd::win_killswitch_update_servers_script(
+                &self.tun_iface,
+                &next_ips,
+                self.allow_lan_bypass,
+            );
             let args = cmd::win_powershell_command_args(script);
             if let Err(e) = cmd::run(POWERSHELL, &as_argv(&args)) {
-                let _ = self.remove_server_route(active).await;
+                if !was_allowed {
+                    let _ = self.remove_server_route(active).await;
+                }
                 return Err(e);
             }
         }
-        // 3. Remove the stale server host bypass route.
-        if let Some(old) = removed
-            && old.dest != active.dest
-        {
+        *self
+            .allowed_server_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_ips;
+        // 4. Remove the stale non-pinned server host bypass route.
+        if evict_old && let Some(old) = removed {
             let _ = self.remove_server_route(old).await;
         }
         Ok(())

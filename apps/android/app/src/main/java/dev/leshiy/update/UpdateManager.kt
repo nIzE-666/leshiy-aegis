@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import uniffi.leshiy_mobile.isReleaseSigningConfigured
 import uniffi.leshiy_mobile.verifyReleaseChecksums
 import java.io.File
 import java.io.IOException
@@ -216,6 +217,7 @@ object UpdateManager {
                     deleteRecursively() // drop stale APKs from earlier update rounds
                     mkdirs()
                 }
+                if (!isReleaseSigningConfigured()) error("AEGIS release signing key not configured in this build")
                 val sumsUrl = candidate.sumsUrl ?: error("release has no SHA256SUMS")
                 val sigUrl = candidate.sigUrl ?: error("release has no SHA256SUMS signature")
                 val sumsBytes = fetchBytes(sumsUrl, token)

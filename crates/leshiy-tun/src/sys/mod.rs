@@ -49,8 +49,10 @@ mod cleanup;
 mod cmd;
 #[cfg(any(target_os = "windows", test))]
 pub use cmd::{
-    WIN_KILLSWITCH_GROUP, WIN_KILLSWITCH_SERVER_RULE, win_killswitch_disable_script,
-    win_killswitch_enable_script, win_killswitch_update_server_script,
+    WIN_KILLSWITCH_BACKUP_PATH, WIN_KILLSWITCH_BLOCK_V4_RULE, WIN_KILLSWITCH_BLOCK_V6_RULE,
+    WIN_KILLSWITCH_GROUP, WIN_KILLSWITCH_SERVER_RULE, compute_ipv4_block_ranges,
+    compute_ipv6_block_ranges, win_killswitch_disable_script, win_killswitch_enable_script,
+    win_killswitch_update_server_script, win_killswitch_update_servers_script,
 };
 
 #[cfg(not(any(
@@ -72,8 +74,10 @@ pub use stub::StubOps as PlatformOps;
 /// routing left behind if the app or privileged helper crashed without running normal teardown:
 /// - **Linux:** deletes `table inet leshiy_aegis_ks` (if present) and clears stale policy rules /
 ///   private routing table `51821`.
-/// - **Windows:** restores Windows Firewall default outbound action to `Allow` and removes all
-///   rules in `-Group 'Leshiy-AEGIS-KillSwitch'`.
+/// - **Windows:** restores each Windows Firewall profile (`Domain`, `Private`, `Public`)
+///   individually from `%ProgramData%\Leshiy-AEGIS\firewall-profiles-backup.json` (or resets to
+///   `NotConfigured` if the backup is missing while AEGIS rules remain) and removes all rules in
+///   `-Group 'Leshiy-AEGIS-KillSwitch'`.
 /// - **Other platforms:** safe no-op returning `Ok(())`.
 pub fn emergency_restore_network() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
@@ -180,6 +184,13 @@ pub trait RouteController: Send + Sync {
         Ok(())
     }
 
+    /// Install an additional server host bypass route and add its IP to any active OS kill-switch
+    /// server allowlist WITHOUT removing existing allowed server IPs or bypass routes (used for
+    /// pre-dial failover authorization so active and backup servers stay reachable).
+    async fn add_server_exception(&self, active: &ServerException) -> std::io::Result<()> {
+        self.add_bypass(&active.dest).await
+    }
+
     /// Synchronize the live server bypass route and any active OS kill-switch server allowlist
     /// rule from a [`RoutePlan::update_server_ip`] diff (`removed`, `active`), carrying the exact
     /// per-family gateways.
@@ -190,7 +201,7 @@ pub trait RouteController: Send + Sync {
     ) -> std::io::Result<()> {
         match removed {
             Some(old) => self.update_server_bypass(&old.dest, &active.dest).await,
-            None => Ok(()),
+            None => self.add_server_exception(active).await,
         }
     }
 }

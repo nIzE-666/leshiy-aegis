@@ -48,6 +48,11 @@ pub struct TunConfig {
     pub tun_addr6: Option<IpAddr>,
     /// The VPN server's own IP (excepted from the tunnel to avoid a routing loop).
     pub server_ip: IpAddr,
+    /// Additional pre-configured failover / backup VPN server IPs that must be pre-authorized in
+    /// the OS routing table (host bypass via original gateway) and active kill-switch allowlist
+    /// so failover dials succeed even under `KillSwitchMode::Strict` / `AlwaysOn`. Defaults to
+    /// empty (`Vec::new()`).
+    pub extra_server_ips: Vec<IpAddr>,
     /// The original default gateway (server-family), captured before routes are changed.
     pub orig_gateway: IpAddr,
     /// The original IPv6 default gateway, for routing IPv6 split-tunnel excludes (bypass) around
@@ -85,6 +90,7 @@ impl Default for TunConfig {
             // callers that know their server carries v6 opt in explicitly.
             tun_addr6: None,
             server_ip: "0.0.0.0".parse().unwrap(),
+            extra_server_ips: Vec::new(),
             orig_gateway: "0.0.0.0".parse().unwrap(),
             orig_gateway6: None,
             dns: vec!["1.1.1.1".parse().unwrap()],
@@ -149,6 +155,13 @@ impl TunConfig {
     #[must_use]
     pub fn with_kill_switch(mut self, mode: KillSwitchMode) -> Self {
         self.kill_switch = mode;
+        self
+    }
+
+    /// Pre-authorize additional failover / backup VPN server IPs.
+    #[must_use]
+    pub fn with_extra_server_ips(mut self, extra_server_ips: Vec<IpAddr>) -> Self {
+        self.extra_server_ips = extra_server_ips;
         self
     }
 
@@ -320,10 +333,17 @@ fn effective_resolver_domains(
     }
 }
 
-/// Apply one live `server_ip` change transactionally: computes the [`RoutePlan`] diff on a
-/// candidate clone, synchronizes the OS bypass route and active kill-switch server allowlist rule
-/// via `controller`, strips any conflicting `via_tun` host route, and commits `plan` ONLY on
-/// success so failed updates never drift from OS state or leak routes.
+/// Apply one live `server_ip` change transactionally:
+/// - If `new_ip` is already the active primary `plan.server_exception`, returns `Ok(false)`.
+/// - If `new_ip` is ALREADY in `plan.all_server_ips()` (i.e. pre-authorized in
+///   `plan.extra_server_exceptions`), updates `plan.server_exception` to `new_ip` and retains
+///   the previous active exception in `plan.extra_server_exceptions` WITHOUT tearing down any
+///   backup route or churning the OS kill-switch.
+/// - If `new_ip` is NOT yet in `plan.all_server_ips()` (e.g. DNS rotated to a new IP), computes
+///   the [`RoutePlan`] diff on a candidate clone, installs the new bypass route + kill-switch
+///   allowlist entry via `controller` (before tearing down any stale non-extra IP), strips any
+///   conflicting `via_tun` host route, and commits `plan` ONLY on success so failed updates never
+///   drift from OS state or leak routes.
 ///
 /// Returns `Ok(true)` if the active server IP changed and was synchronized, `Ok(false)` if
 /// `new_ip` already matched `plan.server_exception.dest.addr`.
@@ -335,17 +355,43 @@ async fn apply_server_ip_change(
     if new_ip == plan.server_exception.dest.addr {
         return Ok(false);
     }
+    // Pre-authorized failover server: bypass route + kill-switch allow entry are ALREADY active.
+    // Switch `plan.server_exception` in-place while preserving both the previous active server
+    // and all configured backups so failback remains seamless with zero route/firewall churn.
+    if let Some(existing) = plan
+        .extra_server_exceptions
+        .iter()
+        .find(|e| e.dest.addr == new_ip)
+        .cloned()
+    {
+        let had_conflicting_via_tun = plan.via_tun.contains(&existing.dest);
+        if had_conflicting_via_tun {
+            let _ = controller.remove_via_tun(&existing.dest).await;
+            plan.via_tun.retain(|c| *c != existing.dest);
+        }
+        let prev = std::mem::replace(&mut plan.server_exception, existing);
+        if !plan
+            .extra_server_exceptions
+            .iter()
+            .any(|e| e.dest == prev.dest)
+        {
+            plan.extra_server_exceptions.push(prev);
+        }
+        return Ok(true);
+    }
+
     let mut candidate = plan.clone();
     let update = candidate
         .update_server_ip(new_ip)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    if update.removed.is_none() {
-        return Ok(false);
-    }
     let had_conflicting_via_tun = plan.via_tun.contains(&update.active.dest);
-    controller
-        .update_server_exception(update.removed.as_ref(), &update.active)
-        .await?;
+    if update.removed.is_some() {
+        controller
+            .update_server_exception(update.removed.as_ref(), &update.active)
+            .await?;
+    } else {
+        controller.add_server_exception(&update.active).await?;
+    }
     if had_conflicting_via_tun {
         let _ = controller.remove_via_tun(&update.active.dest).await;
     }
@@ -558,7 +604,8 @@ impl TunEngine {
             effective_ipv6_policy,
             cfg.kill_switch,
         )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
+        .with_extra_server_ips(&cfg.extra_server_ips);
         let suppress_aaaa = cfg.suppress_aaaa_when_v4_only && plan.tun_addr6.is_none();
         let (resolver_include_domains, resolver_exclude_domains) =
             effective_resolver_domains(plan.kill_switch, eff_include.domains, eff_exclude.domains);
@@ -1587,6 +1634,7 @@ mod tests {
                 crate::route_plan::ServerException,
             )>,
         >,
+        added_servers: Mutex<Vec<crate::route_plan::ServerException>>,
         via_tun_removed: Mutex<Vec<crate::route_plan::Cidr>>,
         fail_updates: std::sync::atomic::AtomicBool,
     }
@@ -1604,6 +1652,16 @@ mod tests {
         }
         async fn remove_via_tun(&self, cidr: &crate::route_plan::Cidr) -> std::io::Result<()> {
             self.via_tun_removed.lock().unwrap().push(*cidr);
+            Ok(())
+        }
+        async fn add_server_exception(
+            &self,
+            active: &crate::route_plan::ServerException,
+        ) -> std::io::Result<()> {
+            if self.fail_updates.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected controller sync failure"));
+            }
+            self.added_servers.lock().unwrap().push(active.clone());
             Ok(())
         }
         async fn update_server_exception(
@@ -1846,5 +1904,129 @@ mod tests {
         );
         assert!(inc_ao.is_empty());
         assert_eq!(exc_ao, vec!["lan.local", "bank.example"]);
+    }
+
+    #[test]
+    fn tun_config_extra_server_ips_defaults_empty_and_builder_sets_backups() {
+        let def = TunConfig::default();
+        assert!(def.extra_server_ips.is_empty());
+        let backup: IpAddr = "203.0.113.20".parse().unwrap();
+        let cfg = TunConfig {
+            server_ip: "198.51.100.10".parse().unwrap(),
+            ..TunConfig::default()
+        }
+        .with_extra_server_ips(vec![backup]);
+        assert_eq!(cfg.extra_server_ips, vec![backup]);
+    }
+
+    #[tokio::test]
+    async fn server_ip_sync_preserves_preauthorized_failover_servers_and_handles_dns_rotation() {
+        use leshiy_client::SplitMode;
+
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let rotated_c: IpAddr = "198.51.100.99".parse().unwrap();
+        let rotated_d: IpAddr = "198.51.100.100".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let mut plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server_a,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap()
+        .with_extra_server_ips(&[server_b]);
+
+        let ctrl = RecordingServerSyncController::default();
+
+        // 1. Failover to pre-authorized backup Server B: already bypassed & allowed in OS, so
+        //    ZERO route/firewall churn; both A and B stay in plan.all_server_ips().
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, server_b)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plan.server_exception.dest.addr, server_b);
+        assert!(plan.all_server_ips().contains(&server_a));
+        assert!(plan.all_server_ips().contains(&server_b));
+        assert!(ctrl.server_updates.lock().unwrap().is_empty());
+        assert!(ctrl.added_servers.lock().unwrap().is_empty());
+
+        // 2. Failback to Server A: still already authorized -> zero route/firewall churn.
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, server_a)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plan.server_exception.dest.addr, server_a);
+        assert!(ctrl.server_updates.lock().unwrap().is_empty());
+        assert!(ctrl.added_servers.lock().unwrap().is_empty());
+
+        // 3. DNS rotates to brand-new Server C (not in all_server_ips): invokes
+        //    add_server_exception(C) WITHOUT tearing down protected A or B.
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, rotated_c)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plan.server_exception.dest.addr, rotated_c);
+        assert!(plan.all_server_ips().contains(&server_a));
+        assert!(plan.all_server_ips().contains(&server_b));
+        assert!(plan.all_server_ips().contains(&rotated_c));
+        assert_eq!(ctrl.added_servers.lock().unwrap().len(), 1);
+        assert_eq!(ctrl.added_servers.lock().unwrap()[0].dest.addr, rotated_c);
+        assert!(ctrl.server_updates.lock().unwrap().is_empty());
+
+        // 4. DNS rotates again from non-extra C to brand-new Server D: invokes
+        //    update_server_exception(Some(C), D) to replace stale C while keeping A & B intact.
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, rotated_d)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plan.server_exception.dest.addr, rotated_d);
+        assert!(plan.all_server_ips().contains(&server_a));
+        assert!(plan.all_server_ips().contains(&server_b));
+        assert!(plan.all_server_ips().contains(&rotated_d));
+        assert!(!plan.all_server_ips().contains(&rotated_c));
+        let updates = ctrl.server_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.as_ref().map(|e| e.dest.addr), Some(rotated_c));
+        assert_eq!(updates[0].1.dest.addr, rotated_d);
+    }
+
+    #[tokio::test]
+    async fn server_ip_sync_dns_rotation_from_initial_primary_preserves_configured_backups() {
+        let server_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let server_b: IpAddr = "203.0.113.20".parse().unwrap();
+        let rotated_c: IpAddr = "198.51.100.99".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let mut plan = RoutePlan::full_tunnel(server_a, gw4, tun4)
+            .unwrap()
+            .with_extra_server_ips(&[server_b]);
+        let ctrl = RecordingServerSyncController::default();
+
+        let (tx, mut rx) = tokio::sync::watch::channel(Some(server_a));
+        tx.send(Some(rotated_c)).unwrap();
+        drop(tx);
+
+        sync_server_ip_loop(&mut plan, &ctrl, &mut rx).await;
+
+        assert_eq!(plan.server_exception.dest.addr, rotated_c);
+        assert_eq!(plan.all_server_ips(), vec![rotated_c, server_b]);
+        let updates = ctrl.server_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.as_ref().map(|e| e.dest.addr), Some(server_a));
+        assert_eq!(updates[0].1.dest.addr, rotated_c);
     }
 }

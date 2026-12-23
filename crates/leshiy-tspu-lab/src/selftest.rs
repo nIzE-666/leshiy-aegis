@@ -1812,6 +1812,7 @@ async fn scenario_live_cm_race_failover() -> Result<(String, TspuStatsSnapshot),
     .await?;
 
     // Kill Server A -> ReconnectingTunnel + EndpointSelector auto-fails over to Server B!
+    // server_ip_rx announces Server B pre-dial to unblock Strict Kill Switch routes first.
     server_a.kill().await;
     tokio::time::timeout(
         Duration::from_secs(6),
@@ -1821,11 +1822,19 @@ async fn scenario_live_cm_race_failover() -> Result<(String, TspuStatsSnapshot),
     .map_err(|_| "timed out awaiting failover IP update to Server B".to_string())?
     .map_err(|_| "server_ip watch channel closed unexpectedly".to_string())?;
 
-    if tunnel.active_server_id().as_deref() != Some("tokyo") {
-        return Err(format!(
-            "expected active_server_id='tokyo', got {:?}",
-            tunnel.active_server_id()
-        ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tunnel.active_server_id().as_deref() != Some("tokyo")
+        || tunnel.remote_addr() != Some(server_b.addr)
+    {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "expected active_server_id='tokyo' (remote={}), got {:?} ({:?})",
+                server_b.addr,
+                tunnel.active_server_id(),
+                tunnel.remote_addr()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     tunnel_echo_check(
