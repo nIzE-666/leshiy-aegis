@@ -11,10 +11,10 @@ use crate::version::{
 };
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// Maximum consecutive VIP frames sent before yielding one slot to a pending bulk frame
 /// (prevents bulk TCP starvation under heavy VIP/UDP/DNS load).
@@ -280,6 +280,11 @@ fn new_stream(
         id,
         tx: cmd_tx,
         is_vip,
+        send_gate: tokio::sync::Mutex::new(SendState {
+            closing: false,
+            close_sent: false,
+        }),
+        aborted: AtomicBool::new(false),
         receive: tokio::sync::Mutex::new(ReceiveState {
             rx,
             consumed: 0,
@@ -290,6 +295,13 @@ fn new_stream(
         diag,
     };
     (stream, sink)
+}
+
+struct SendState {
+    /// Set as soon as graceful `close()` begins so no new `send()` can enqueue `DATA` after it.
+    closing: bool,
+    /// Set once a `CLOSE` frame has actually been committed to the writer queue (idempotent close).
+    close_sent: bool,
 }
 
 /// A logical stream inside a [`Mux`].
@@ -303,6 +315,12 @@ pub struct Stream {
     /// Whether payloads on this stream route through the VIP QoS queue (UDP, ICMP, or DNS
     /// `:53`/`:853` TCP).
     is_vip: bool,
+    /// Serializes `send()` and graceful `close()` on this stream (independent of `receive`, so
+    /// upload and download remain full-duplex concurrent and the shared stream map mutex is never
+    /// held across I/O).
+    send_gate: tokio::sync::Mutex<SendState>,
+    /// Set immediately by urgent [`Stream::reset`] so abort never waits on `send_gate`.
+    aborted: AtomicBool,
     receive: tokio::sync::Mutex<ReceiveState>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
     /// reader, which increments it and enforces [`MAX_BUFFERED`].
@@ -336,36 +354,68 @@ impl Stream {
         self.buffered.load(Ordering::Relaxed)
     }
 
+    /// Single source of truth for this stream's ordered FIFO writer queue.
+    ///
+    /// VIP streams (UDP, ICMP, DNS `:53`/`:853` TCP) route both payloads and graceful `CLOSE`
+    /// through `vip`. Regular TCP streams route both `DATA` and graceful `CLOSE` through `bulk`
+    /// so a graceful `CLOSE` can never overtake previously accepted `DATA` frames of the same
+    /// stream while `vip` keeps bypassing congested bulk traffic for other streams.
+    #[inline]
+    fn ordered_tx(&self) -> &mpsc::Sender<Command> {
+        if self.is_vip {
+            &self.tx.vip
+        } else {
+            &self.tx.bulk
+        }
+    }
+
     /// Send payload bytes. TCP streams chunk into `Data` frames; UDP streams send the
     /// whole datagram in one `Datagram` frame (oversized datagrams are rejected).
+    ///
+    /// Invariant: once `send` returns `Ok(())`, every accepted byte is already committed to this
+    /// stream's FIFO writer queue ahead of any subsequent graceful [`Self::close`]. If `send` is
+    /// cancelled while waiting for credit or writer queue capacity, any acquired send credit is
+    /// automatically refunded (zero leaked permits).
     ///
     /// Each plaintext frame = 5-byte header + payload. Cap the payload at
     /// [`MAX_FRAME_PAYLOAD`] so the sealed frame fits ONE TLS 1.3 record on the
     /// REALITY transport (the most size-restrictive path); larger frames are
     /// writable but unreadable there, deadlocking the stream.
     pub async fn send(&self, data: Bytes) -> Result<()> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let state = self.send_gate.lock().await;
+        if state.closing || self.aborted.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let tx = self.ordered_tx();
         match self.kind {
             StreamKind::Tcp => {
                 // Chunk via zero-copy `split_to` — each chunk is a refcounted slice
                 // of `data`, not a fresh copy.
                 let mut data = data;
-                let tx = if self.is_vip {
-                    &self.tx.vip
-                } else {
-                    &self.tx.bulk
-                };
                 while !data.is_empty() {
+                    if self.aborted.load(Ordering::Acquire) {
+                        return Err(Error::Closed);
+                    }
                     let n = data.len().min(MAX_FRAME_PAYLOAD);
                     let chunk = data.split_to(n);
-                    self.acquire_credit(n).await?;
+                    let credit_permit = self.acquire_credit_permit(n).await?;
                     let wait_start = Instant::now();
-                    tx.send(Command::Write(Frame {
+                    let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
+                    if self.aborted.load(Ordering::Acquire) {
+                        // Drop `slot` and `credit_permit` (refunding permits).
+                        return Err(Error::Closed);
+                    }
+                    slot.send(Command::Write(Frame {
                         stream_id: self.id,
                         ftype: FrameType::Data as u8,
                         payload: chunk,
-                    }))
-                    .await
-                    .map_err(|_| Error::Closed)?;
+                    }));
+                    if let Some(p) = credit_permit {
+                        p.forget();
+                    }
                     let wait_us = wait_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                     if wait_us > 0 {
                         self.diag.note_writer_queue_wait(wait_us);
@@ -382,16 +432,19 @@ impl Stream {
                     return Err(Error::Protocol("datagram exceeds max frame payload".into()));
                 }
                 let n = data.len();
-                self.acquire_credit(n).await?;
-                self.tx
-                    .vip
-                    .send(Command::Write(Frame {
-                        stream_id: self.id,
-                        ftype: FrameType::Datagram as u8,
-                        payload: data,
-                    }))
-                    .await
-                    .map_err(|_| Error::Closed)?;
+                let credit_permit = self.acquire_credit_permit(n).await?;
+                let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
+                if self.aborted.load(Ordering::Acquire) {
+                    return Err(Error::Closed);
+                }
+                slot.send(Command::Write(Frame {
+                    stream_id: self.id,
+                    ftype: FrameType::Datagram as u8,
+                    payload: data,
+                }));
+                if let Some(p) = credit_permit {
+                    p.forget();
+                }
                 self.diag
                     .note_data_queued(self.id, n, self.available_credit().unwrap_or(0));
                 Ok(())
@@ -399,31 +452,30 @@ impl Stream {
         }
     }
 
-    /// Block until we hold `n` bytes of send credit for this stream (flow control on), consuming
-    /// them. No-op when flow control isn't negotiated. This is where backpressure propagates back
-    /// to the data origin (the tun relay / SOCKS client) when the peer's consumer is slow — instead
-    /// of the slow stream stalling the shared reader for everyone. A closed window (peer reset the
-    /// stream / tunnel died) surfaces as [`Error::Closed`].
-    async fn acquire_credit(&self, n: usize) -> Result<()> {
+    /// Block until we hold `n` bytes of send credit for this stream (flow control on), returning
+    /// the [`OwnedSemaphorePermit`] so the caller only commits (`forget()`) it once the frame is
+    /// actually queued into the writer channel. Dropping the permit on cancellation refunds all
+    /// `n` bytes automatically.
+    async fn acquire_credit_permit(&self, n: usize) -> Result<Option<OwnedSemaphorePermit>> {
         if let Some(sem) = &self.send_window {
             let avail_before = sem.available_permits();
             if avail_before >= n
-                && let Ok(permit) = sem.try_acquire_many(n as u32)
+                && let Ok(permit) = Arc::clone(sem).try_acquire_many_owned(n as u32)
             {
-                permit.forget();
-                return Ok(());
+                return Ok(Some(permit));
             }
             self.diag.note_credit_wait_start(self.id, n, avail_before);
             let t0 = Instant::now();
-            sem.acquire_many(n as u32)
+            let permit = Arc::clone(sem)
+                .acquire_many_owned(n as u32)
                 .await
-                .map_err(|_| Error::Closed)?
-                .forget();
+                .map_err(|_| Error::Closed)?;
             let wait_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.diag
                 .note_credit_wait_done(self.id, n, wait_us, sem.available_permits());
+            return Ok(Some(permit));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Receive the next payload chunk from the peer.
@@ -452,8 +504,48 @@ impl Stream {
         Ok(receive.pending.take().expect("pending receive chunk"))
     }
 
-    /// Send a CLOSE frame and remove the stream from the registry.
+    /// Gracefully close the stream in FIFO order after every previously accepted `DATA` frame.
+    ///
+    /// Rejects any subsequent [`Self::send`] calls, emits at most one `CLOSE` frame (double close
+    /// is idempotent), and enqueues `CLOSE` into [`Self::ordered_tx`] so regular TCP close can
+    /// never overtake queued bulk `DATA`. For urgent aborts (revocation, quota exhaustion,
+    /// cancellation, or fatal errors), use [`Self::reset`] instead.
     pub async fn close(&self) -> Result<()> {
+        let mut state = self.send_gate.lock().await;
+        state.closing = true;
+        if state.close_sent || self.aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let tx = self.ordered_tx();
+        let queued_approx = tx.max_capacity().saturating_sub(tx.capacity());
+        let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
+        if self.aborted.load(Ordering::Acquire) {
+            state.close_sent = true;
+            return Ok(());
+        }
+        self.diag.note_close_queued(self.id, queued_approx);
+        slot.send(Command::Write(Frame {
+            stream_id: self.id,
+            ftype: FrameType::Close as u8,
+            payload: Bytes::new(),
+        }));
+        state.close_sent = true;
+        Ok(())
+    }
+
+    /// Urgently abort/reset the stream via the VIP control queue without waiting behind congested
+    /// bulk data or blocked send credit.
+    ///
+    /// Use for revocation, quota exhaustion, explicit reset, cancellation, or transport errors.
+    pub async fn reset(&self) -> Result<()> {
+        let already = self.aborted.swap(true, Ordering::AcqRel);
+        if let Some(sem) = &self.send_window {
+            sem.close();
+        }
+        self.diag.note_cancel_or_abort(self.id);
+        if already {
+            return Ok(());
+        }
         let queued_approx = self
             .tx
             .bulk
@@ -2742,5 +2834,500 @@ mod tests {
             pings.load(Ordering::Relaxed)
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_close_preserves_queued_data_with_vip() {
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL;
+        let h = Hello::new(1, 1, caps);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut mux = Mux::start_with_options(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(h)].into(),
+            },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+            MuxOptions::default().with_diag_events(true),
+        )
+        .await
+        .unwrap();
+
+        let stream = mux.open("target.test:443").await.unwrap();
+        let sid = stream.id();
+
+        // Wait until HELLO + OPEN have flushed through the writer.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.stream_id == sid && base_type(f.ftype) == FrameType::Open as u8)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("OPEN frame must flush");
+
+        // Pause the writer deterministically on the first small DATA frame.
+        let head = Bytes::from_static(b"first-data-head!");
+        arm_pause.store(true, Ordering::Release);
+        stream.send(head.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), paused.notified())
+            .await
+            .expect("writer must pause on first DATA");
+
+        // While the writer is blocked, queue exactly 128 KiB of distinguishable payload
+        // (total 16 + 131_072 = 131_088 B < 256 KiB INIT_WINDOW), then close gracefully.
+        const TAIL_LEN: usize = 128 * 1024;
+        let tail: Vec<u8> = (0..TAIL_LEN)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+        stream.send(Bytes::from(tail.clone())).await.unwrap();
+        stream.close().await.unwrap();
+
+        // Expected frame count for this stream:
+        // 1 Open + 1 head Data + ceil(131_072 / 16_378) = 9 tail Data + 1 Close = 12 frames.
+        let expected_data_frames = 1 + TAIL_LEN.div_ceil(MAX_FRAME_PAYLOAD);
+        let expected_stream_frames = 1 + expected_data_frames + 1;
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| f.stream_id == sid)
+                    .count();
+                if count >= expected_stream_frames {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("all queued DATA and CLOSE frames must drain");
+
+        let frames: Vec<Frame> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.stream_id == sid)
+            .cloned()
+            .collect();
+
+        let close_positions: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| base_type(f.ftype) == FrameType::Close as u8)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            close_positions.len(),
+            1,
+            "expected exactly one CLOSE frame, got {:?}",
+            close_positions
+        );
+        let close_pos = close_positions[0];
+
+        let late_data_frames: Vec<&Frame> = frames[close_pos + 1..]
+            .iter()
+            .filter(|f| base_type(f.ftype) == FrameType::Data as u8)
+            .collect();
+        let late_data_bytes: usize = late_data_frames.iter().map(|f| f.payload.len()).sum();
+        assert!(
+            late_data_frames.is_empty(),
+            "CLOSE overtook {} queued DATA frames ({} bytes lost after CLOSE!)",
+            late_data_frames.len(),
+            late_data_bytes
+        );
+
+        let mut received_before_close = Vec::with_capacity(head.len() + tail.len());
+        for f in &frames[..close_pos] {
+            if base_type(f.ftype) == FrameType::Data as u8 {
+                received_before_close.extend_from_slice(&f.payload);
+            }
+        }
+        let mut expected = Vec::with_capacity(head.len() + tail.len());
+        expected.extend_from_slice(&head);
+        expected.extend_from_slice(&tail);
+        assert_eq!(
+            received_before_close.len(),
+            expected.len(),
+            "reconstructed byte count before CLOSE mismatch"
+        );
+        assert_eq!(
+            received_before_close, expected,
+            "reconstructed byte payload before CLOSE mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_mux_close_preserves_tail_both_directions_with_vip_and_concurrent_stream() {
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | crate::version::CAP_DATAGRAM;
+        let h = Hello::new(1, 1, caps);
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        // Tight duplex buffer to maximize writer backpressure and bulk queue buildup.
+        let (c_io, s_io) = tokio::io::duplex(8 * 1024);
+
+        const PAYLOAD_LEN: usize = 384 * 1024 + 37;
+        let client_payload: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let server_payload: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 9) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let expected_c = client_payload.clone();
+        let expected_s = server_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::start_with_options(
+                r,
+                w,
+                h,
+                Role::Server,
+                MuxOptions::default().with_diag_events(true),
+            )
+            .await
+            .unwrap();
+            let s_diag = mux.diagnostics();
+
+            let s_up = mux.accept().await.unwrap();
+            let s_down = mux.accept().await.unwrap();
+            let s_neighbor = mux.accept().await.unwrap();
+            let s_vip = mux.accept().await.unwrap();
+
+            // Neighbor bulk stream runs concurrently.
+            let neighbor_task = tokio::spawn(async move {
+                let mut total = 0usize;
+                while let Ok(b) = s_neighbor.recv().await {
+                    total += b.len();
+                }
+                total
+            });
+
+            // VIP UDP stream echoes immediately despite bulk load.
+            let vip_task = tokio::spawn(async move {
+                let pkt = s_vip.recv().await.unwrap();
+                s_vip.send(pkt).await.unwrap();
+                s_vip.close().await.unwrap();
+            });
+
+            // Direction 1: client sends 384 KiB + 37 B and closes immediately; server must
+            // receive every single byte before EOF.
+            let up_task = tokio::spawn(async move {
+                let mut got = Vec::with_capacity(PAYLOAD_LEN);
+                while let Ok(chunk) = s_up.recv().await {
+                    got.extend_from_slice(&chunk);
+                }
+                got
+            });
+
+            // Direction 2: server sends 384 KiB + 37 B and closes immediately; client must
+            // receive every single byte before EOF.
+            let down_task = tokio::spawn(async move {
+                s_down.send(Bytes::from(expected_s)).await.unwrap();
+                s_down.close().await.unwrap();
+            });
+
+            let got_up = up_task.await.unwrap();
+            down_task.await.unwrap();
+            let neighbor_bytes = neighbor_task.await.unwrap();
+            vip_task.await.unwrap();
+            (got_up, neighbor_bytes, s_diag.snapshot())
+        });
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (r, w) = sess.into_halves();
+        let mut mux = Mux::start_with_options(
+            r,
+            w,
+            h,
+            Role::Client,
+            MuxOptions::default().with_diag_events(true),
+        )
+        .await
+        .unwrap();
+        let c_diag = mux.diagnostics();
+
+        let c_up = mux.open("upload.test:443").await.unwrap();
+        let c_down = mux.open("download.test:443").await.unwrap();
+        let c_neighbor = mux.open("neighbor.test:443").await.unwrap();
+        let c_vip = mux.open_datagram("198.51.100.1:53").await.unwrap();
+
+        let neighbor_send = tokio::spawn(async move {
+            let chunk = Bytes::from(vec![0x33u8; 32 * 1024]);
+            for _ in 0..8 {
+                c_neighbor.send(chunk.clone()).await.unwrap();
+            }
+            c_neighbor.close().await.unwrap();
+        });
+
+        let up_send = tokio::spawn(async move {
+            c_up.send(Bytes::from(client_payload)).await.unwrap();
+            c_up.close().await.unwrap();
+        });
+
+        let vip_check = tokio::spawn(async move {
+            c_vip.send(Bytes::from_static(b"vip-ping")).await.unwrap();
+            let echoed = c_vip.recv().await.unwrap();
+            assert_eq!(echoed.as_ref(), b"vip-ping");
+        });
+
+        let mut got_down = Vec::with_capacity(PAYLOAD_LEN);
+        while let Ok(chunk) = c_down.recv().await {
+            got_down.extend_from_slice(&chunk);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            up_send.await.unwrap();
+            neighbor_send.await.unwrap();
+            vip_check.await.unwrap();
+        })
+        .await
+        .expect("all client tasks must finish promptly");
+
+        let (got_up, neighbor_bytes, s_snap) = tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("server must finish promptly")
+            .unwrap();
+        let c_snap = c_diag.snapshot();
+
+        assert_eq!(got_up.len(), expected_c.len());
+        assert_eq!(got_up, expected_c);
+        assert_eq!(got_down.len(), server_payload.len());
+        assert_eq!(got_down, server_payload);
+        assert_eq!(neighbor_bytes, 8 * 32 * 1024);
+        assert_eq!(
+            s_snap.late_data_after_close_dropped, 0,
+            "server must drop zero late DATA frames"
+        );
+        assert_eq!(
+            c_snap.late_data_after_close_dropped, 0,
+            "client must drop zero late DATA frames"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_close_preserves_data_without_qos_and_without_flow_control() {
+        for (qos_cap, fc_cap) in [(false, true), (true, false), (false, false)] {
+            let mut caps = 0u64;
+            if qos_cap {
+                caps |= CAP_QOS_VIP;
+            }
+            if fc_cap {
+                caps |= CAP_FLOWCONTROL;
+            }
+            let h = Hello::new(1, 1, caps);
+            let server_kp = generate_keypair().unwrap();
+            let server_pub = server_kp.public.clone();
+            let server_priv = server_kp.private.clone();
+            let (c_io, s_io) = tokio::io::duplex(8 * 1024);
+
+            const LEN: usize = 192 * 1024 + 13;
+            let payload: Vec<u8> = (0..LEN).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+            let expected = payload.clone();
+
+            let srv = tokio::spawn(async move {
+                let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                    .await
+                    .unwrap();
+                let (r, w) = sess.into_halves();
+                let mut mux = Mux::start(r, w, h, Role::Server).await.unwrap();
+                let s = mux.accept().await.unwrap();
+                let mut got = Vec::with_capacity(LEN);
+                while let Ok(b) = s.recv().await {
+                    got.extend_from_slice(&b);
+                }
+                (got, mux.diagnostics().snapshot())
+            });
+
+            let client_kp = generate_keypair().unwrap();
+            let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::start(r, w, h, Role::Client).await.unwrap();
+            let s = mux.open("compat.test:443").await.unwrap();
+            s.send(Bytes::from(payload)).await.unwrap();
+            s.close().await.unwrap();
+
+            let (got, snap) = tokio::time::timeout(Duration::from_secs(5), srv)
+                .await
+                .expect("transfer must complete within deadline")
+                .unwrap();
+            assert_eq!(got, expected, "mismatch for qos={qos_cap} fc={fc_cap}");
+            assert_eq!(snap.late_data_after_close_dropped, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_after_close_rejected_double_close_idempotent_reset_bypasses_bulk_and_cancel_refunds_credit()
+     {
+        // Part 1: send-after-close, double-close, and urgent reset bypassing congested bulk queue.
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL;
+        let h = Hello::new(1, 1, caps);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(h)].into(),
+            },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+
+        let s1 = mux.open("graceful.test:443").await.unwrap();
+        let s2 = mux.open("abort.test:443").await.unwrap();
+        let s1_id = s1.id();
+        let s2_id = s2.id();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Pause writer on first DATA, congest bulk queue on s1, then close s1 twice + try send.
+        arm_pause.store(true, Ordering::Release);
+        s1.send(Bytes::from_static(b"s1-head")).await.unwrap();
+        paused.notified().await;
+
+        for i in 0..10u8 {
+            s1.send(Bytes::from(vec![i; 4096])).await.unwrap();
+        }
+        s1.close().await.unwrap();
+        // Double close must be idempotent and never emit a second CLOSE.
+        s1.close().await.unwrap();
+        // Sending after graceful close must immediately fail.
+        assert!(matches!(
+            s1.send(Bytes::from_static(b"too-late")).await,
+            Err(Error::Closed)
+        ));
+
+        // Urgent reset on s2 must route over VIP and overtake s1's congested bulk frames!
+        s2.reset().await.unwrap();
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let frames = sent.lock().unwrap();
+                    let s1_closed = frames.iter().any(|f| {
+                        f.stream_id == s1_id && base_type(f.ftype) == FrameType::Close as u8
+                    });
+                    let s2_closed = frames.iter().any(|f| {
+                        f.stream_id == s2_id && base_type(f.ftype) == FrameType::Close as u8
+                    });
+                    s1_closed && s2_closed
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let frames = sent.lock().unwrap().clone();
+        let s1_closes = frames
+            .iter()
+            .filter(|f| f.stream_id == s1_id && base_type(f.ftype) == FrameType::Close as u8)
+            .count();
+        assert_eq!(s1_closes, 1, "double close must emit exactly one CLOSE");
+        assert!(
+            !frames.iter().any(|f| f.payload.as_ref() == b"too-late"),
+            "rejected send after close must never hit the wire"
+        );
+        let pos_s2_reset = frames
+            .iter()
+            .position(|f| f.stream_id == s2_id && base_type(f.ftype) == FrameType::Close as u8)
+            .unwrap();
+        let pos_s1_close = frames
+            .iter()
+            .position(|f| f.stream_id == s1_id && base_type(f.ftype) == FrameType::Close as u8)
+            .unwrap();
+        assert!(
+            pos_s2_reset < pos_s1_close,
+            "urgent VIP reset ({pos_s2_reset}) must bypass congested bulk queue ahead of s1 close ({pos_s1_close})"
+        );
+
+        // Part 2: Cancelling `send()` while writer queue is full must refund 100% of send credit.
+        let (vip_tx, _vip_rx) = mpsc::channel(1);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel(1);
+        let cmd_tx = CommandTx {
+            vip: vip_tx,
+            bulk: bulk_tx,
+        };
+        let (stream, _sink) = new_stream(
+            77,
+            "cancel.test:443".into(),
+            StreamKind::Tcp,
+            cmd_tx,
+            true,
+            Arc::new(MuxDiagnostics::new(false)),
+        );
+        // Fill the 1-slot bulk queue with 1000 bytes.
+        stream.send(Bytes::from(vec![1u8; 1000])).await.unwrap();
+        let credit_after_first = stream.available_credit().unwrap();
+        assert_eq!(credit_after_first, INIT_WINDOW - 1000);
+
+        // Second send acquires 4096 bytes of credit then blocks on full bulk_tx. Cancel it!
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            stream.send(Bytes::from(vec![2u8; 4096])),
+        )
+        .await;
+        assert!(cancelled.is_err(), "send must block on full writer channel");
+        assert_eq!(
+            stream.available_credit().unwrap(),
+            credit_after_first,
+            "cancelled send must refund 100% of acquired credit (zero permit leak)"
+        );
+
+        // Drain the first frame and verify subsequent send succeeds cleanly.
+        let _ = bulk_rx.recv().await.unwrap();
+        stream.send(Bytes::from(vec![3u8; 512])).await.unwrap();
+        assert_eq!(stream.available_credit().unwrap(), credit_after_first - 512);
     }
 }
