@@ -60,22 +60,25 @@
   },
   "analytical_models": {
     "source": "analytical_model",
+    "formula_note": "Analytical model formula fix: recomputed all L2 MUX and L1 QUIC analytical ceilings from a single consistent rtt_ms parameter (200.0 ms for L2 MUX, 210.0 ms for L1 QUIC); measured lab_measured numbers and owner_wan_baseline_ref were NOT altered.",
     "l2_mux_256kib_at_200ms_rtt": {
       "window_bytes": 262144,
       "rtt_ms": 200,
+      "formula": "floor(window_bytes / (ceil(threshold_bytes / frame_payload) * frame_payload)) * (ceil(threshold_bytes / frame_payload) * frame_payload) * 8 / (rtt_ms * 1000)",
       "frame_payload_16378b": {
-        "threshold_128kib_mbps": 5.926,
-        "threshold_64kib_mbps": 9.876
+        "threshold_128kib_mbps": 5.896,
+        "threshold_64kib_mbps": 9.827
       },
       "frame_payload_1400b": {
-        "threshold_128kib_mbps": 5.29,
-        "threshold_64kib_mbps": 7.936
+        "threshold_128kib_mbps": 5.264,
+        "threshold_64kib_mbps": 7.896
       }
     },
     "l1_quic_single_stream_at_210ms_rtt": {
       "rtt_ms": 210,
-      "stream_window_1_25mb_mbps": 47.62,
-      "stream_window_2mib_mbps": 79.9
+      "formula": "stream_window_bytes * 8 / (rtt_ms * 1000)",
+      "stream_window_1_25mb_mbps": 47.619,
+      "stream_window_2mib_mbps": 79.892
     }
   },
   "lab_measured": {

@@ -64,6 +64,109 @@ const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
 const STREAM_CHUNK: usize = 64 * KIB;
 
+/// Exact credit-batched steady-state L2 MUX analytical ceiling (Mbps) for fixed `window_bytes`,
+/// `frame_payload`, `threshold_bytes`, and `rtt_ms`.
+///
+/// The receiver emits a `WINDOW_UPDATE` once unacknowledged consumed bytes reach
+/// `threshold_bytes`, which requires `k = ceil(threshold_bytes / frame_payload)` full frames
+/// (`batch = k * frame_payload`). Within one `window_bytes` flight, `floor(window_bytes / batch)`
+/// complete updates are triggered per RTT.
+fn analytical_l2_mux_mbps(
+    window_bytes: u64,
+    frame_payload: u64,
+    threshold_bytes: u64,
+    rtt_ms: f64,
+) -> f64 {
+    let frames_per_update = threshold_bytes.div_ceil(frame_payload);
+    let batch_bytes = frames_per_update * frame_payload;
+    let batches_per_rtt = window_bytes / batch_bytes;
+    let bytes_per_rtt = batches_per_rtt * batch_bytes;
+    (bytes_per_rtt as f64 * 8.0) / ((rtt_ms / 1000.0) * 1_000_000.0)
+}
+
+/// Exact single-stream BDP analytical ceiling (Mbps) for `window_bytes` at `rtt_ms`.
+fn analytical_bdp_mbps(window_bytes: u64, rtt_ms: f64) -> f64 {
+    (window_bytes as f64 * 8.0) / ((rtt_ms / 1000.0) * 1_000_000.0)
+}
+
+#[test]
+fn phase10_synthetic_benchmark_json_analytical_models_match_rtt_formula() {
+    let json_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/benchmarks/aegis-lab-results-synthetic.json");
+    let raw = std::fs::read_to_string(&json_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", json_path.display()));
+    let root: serde_json::Value =
+        serde_json::from_str(&raw).expect("synthetic benchmark JSON must be valid JSON");
+
+    let l2 = &root["analytical_models"]["l2_mux_256kib_at_200ms_rtt"];
+    let window_bytes = l2["window_bytes"]
+        .as_u64()
+        .expect("l2_mux_256kib_at_200ms_rtt.window_bytes");
+    let l2_rtt_ms = l2["rtt_ms"]
+        .as_f64()
+        .expect("l2_mux_256kib_at_200ms_rtt.rtt_ms");
+    assert_eq!(window_bytes, 262_144);
+    assert!((l2_rtt_ms - 200.0).abs() < f64::EPSILON);
+
+    let l2_checks = [
+        (
+            "frame_payload_16378b.threshold_128kib_mbps",
+            l2["frame_payload_16378b"]["threshold_128kib_mbps"].as_f64(),
+            analytical_l2_mux_mbps(window_bytes, 16_378, 131_072, l2_rtt_ms),
+        ),
+        (
+            "frame_payload_16378b.threshold_64kib_mbps",
+            l2["frame_payload_16378b"]["threshold_64kib_mbps"].as_f64(),
+            analytical_l2_mux_mbps(window_bytes, 16_378, 65_536, l2_rtt_ms),
+        ),
+        (
+            "frame_payload_1400b.threshold_128kib_mbps",
+            l2["frame_payload_1400b"]["threshold_128kib_mbps"].as_f64(),
+            analytical_l2_mux_mbps(window_bytes, 1_400, 131_072, l2_rtt_ms),
+        ),
+        (
+            "frame_payload_1400b.threshold_64kib_mbps",
+            l2["frame_payload_1400b"]["threshold_64kib_mbps"].as_f64(),
+            analytical_l2_mux_mbps(window_bytes, 1_400, 65_536, l2_rtt_ms),
+        ),
+    ];
+
+    for (name, recorded_opt, expected) in l2_checks {
+        let recorded = recorded_opt.unwrap_or_else(|| panic!("missing {name}"));
+        let diff = (recorded - expected).abs();
+        assert!(
+            diff <= 0.005,
+            "{name}: recorded {recorded:.3} Mbps differs from exact {l2_rtt_ms} ms formula {expected:.3} Mbps by {diff:.4} Mbps (> 0.005)"
+        );
+    }
+
+    let l1 = &root["analytical_models"]["l1_quic_single_stream_at_210ms_rtt"];
+    let l1_rtt_ms = l1["rtt_ms"]
+        .as_f64()
+        .expect("l1_quic_single_stream_at_210ms_rtt.rtt_ms");
+    let l1_checks = [
+        (
+            "stream_window_1_25mb_mbps",
+            l1["stream_window_1_25mb_mbps"].as_f64(),
+            analytical_bdp_mbps(1_250_000, l1_rtt_ms),
+        ),
+        (
+            "stream_window_2mib_mbps",
+            l1["stream_window_2mib_mbps"].as_f64(),
+            analytical_bdp_mbps(2 * 1024 * 1024, l1_rtt_ms),
+        ),
+    ];
+
+    for (name, recorded_opt, expected) in l1_checks {
+        let recorded = recorded_opt.unwrap_or_else(|| panic!("missing {name}"));
+        let diff = (recorded - expected).abs();
+        assert!(
+            diff <= 0.005,
+            "{name}: recorded {recorded:.3} Mbps differs from exact {l1_rtt_ms} ms formula {expected:.3} Mbps by {diff:.4} Mbps (> 0.005)"
+        );
+    }
+}
+
 fn hello_extended() -> Hello {
     Hello::new(
         PROTOCOL_MAJOR,
