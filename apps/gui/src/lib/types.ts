@@ -79,6 +79,10 @@ export interface StatusTelemetry {
   backup_state?: string | null;
   udp_mark_kind?: string | null;
   udp_mark_expires_in_secs?: number | null;
+  active_transport_tier?: string | null;
+  dial_generation?: number | null;
+  transport_history_samples?: number | null;
+  transport_history_age_secs?: number | null;
 }
 
 export interface GuiStatusSnapshot {

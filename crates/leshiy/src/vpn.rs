@@ -599,6 +599,10 @@ mod tests {
                 backup_state: Some("active".into()),
                 udp_mark_kind: Some("uncertain".into()),
                 udp_mark_expires_in_secs: Some(38),
+                active_transport_tier: Some("reality".into()),
+                dial_generation: Some(2),
+                transport_history_samples: Some(4),
+                transport_history_age_secs: Some(12),
             },
         };
         let rendered = render_vpn_status(&status);

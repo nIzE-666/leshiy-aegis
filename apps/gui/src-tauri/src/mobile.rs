@@ -413,7 +413,7 @@ async fn run_session_with_reconnect(
                 if actual_transport.as_deref() == Some("tcp") {
                     "active"
                 } else {
-                    "ready"
+                    "configured"
                 }
             } else {
                 "manual"
@@ -443,6 +443,10 @@ async fn run_session_with_reconnect(
                 backup_state: backup_state.clone(),
                 udp_mark_kind: None,
                 udp_mark_expires_in_secs: None,
+                active_transport_tier: None,
+                dial_generation: None,
+                transport_history_samples: None,
+                transport_history_age_secs: None,
             };
         });
 
