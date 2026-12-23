@@ -79,6 +79,10 @@ pub struct ReconnectingTunnel {
     /// The current live tunnel, or `None` while a re-dial is in flight. Republished by the
     /// background supervisor task; `open`/`open_datagram` read it and await changes.
     current: watch::Receiver<Option<Arc<dyn Tunnel>>>,
+    /// Shared sender so synchronous callers such as [`Self::notify_network_change`] can
+    /// immediately publish `None` before waking the supervisor, preventing new `open()` calls
+    /// from racing onto a dying old-network tunnel before `supervise` swaps it out.
+    current_tx: Arc<watch::Sender<Option<Arc<dyn Tunnel>>>>,
     /// Live connected upstream server IP (derived from `Tunnel::remote_addr().ip()`), updated
     /// on every reconnect/failover so TUN engines can refresh host bypass routes dynamically.
     server_ip: watch::Receiver<Option<IpAddr>>,
@@ -124,6 +128,7 @@ impl ReconnectingTunnel {
     ) -> Arc<Self> {
         let initial_ip = seed.remote_addr().map(|a| a.ip());
         let (tx, rx) = watch::channel(Some(seed.clone()));
+        let tx = Arc::new(tx);
         let (ip_tx, ip_rx) = watch::channel(initial_ip);
         let uri = uri.into();
         let kick_for_task = Arc::clone(&kick);
@@ -133,12 +138,13 @@ impl ReconnectingTunnel {
             pref,
             seed,
             params,
-            tx,
+            Arc::clone(&tx),
             ip_tx,
             kick_for_task,
         ));
         Arc::new(ReconnectingTunnel {
             current: rx,
+            current_tx: tx,
             server_ip: ip_rx,
             active_server: Arc::new(Mutex::new(None)),
             failover: None,
@@ -176,6 +182,7 @@ impl ReconnectingTunnel {
         pool.set_active_server(&seed_id);
         let initial_ip = seed_tunnel.remote_addr().map(|a| a.ip());
         let (tx, rx) = watch::channel(Some(seed_tunnel.clone()));
+        let tx = Arc::new(tx);
         let (ip_tx, ip_rx) = watch::channel(initial_ip);
         let active_server = Arc::new(Mutex::new(Some(seed_id.clone())));
         let task = tokio::spawn(supervise_failover(
@@ -185,13 +192,14 @@ impl ReconnectingTunnel {
             seed_id,
             seed_tunnel,
             params,
-            tx,
+            Arc::clone(&tx),
             ip_tx,
             Arc::clone(&active_server),
             Arc::clone(&kick),
         ));
         Arc::new(ReconnectingTunnel {
             current: rx,
+            current_tx: tx,
             server_ip: ip_rx,
             active_server,
             failover: Some(pool),
@@ -228,11 +236,13 @@ impl ReconnectingTunnel {
 
     /// Notify that the active OS network changed to `fp`: updates BOTH
     /// [`crate::NetworkProfileCache`] and [`crate::EndpointSelector`] (when a [`FailoverPool`]
-    /// is attached) and kicks an immediate reconnect on the new network.
+    /// is attached), synchronously invalidates the stale old-network tunnel so new `open()` calls
+    /// hold cleanly for the re-dialed tunnel, and kicks an immediate reconnect on the new network.
     pub fn notify_network_change(&self, fp: NetworkFingerprint) {
         if let Some(ref pool) = self.failover {
             pool.on_network_changed(fp);
         }
+        let _ = self.current_tx.send(None);
         self.kick.notify_one();
     }
 }
@@ -291,7 +301,7 @@ async fn supervise<T: Transport>(
     pref: TransportPref,
     seed: Arc<dyn Tunnel>,
     params: ReconnectParams,
-    tx: watch::Sender<Option<Arc<dyn Tunnel>>>,
+    tx: Arc<watch::Sender<Option<Arc<dyn Tunnel>>>>,
     ip_tx: watch::Sender<Option<IpAddr>>,
     kick: Arc<Notify>,
 ) {
@@ -355,7 +365,7 @@ async fn supervise_failover<T: Transport>(
     seed_id: String,
     seed: Arc<dyn Tunnel>,
     params: ReconnectParams,
-    tx: watch::Sender<Option<Arc<dyn Tunnel>>>,
+    tx: Arc<watch::Sender<Option<Arc<dyn Tunnel>>>>,
     ip_tx: watch::Sender<Option<IpAddr>>,
     active_server: Arc<Mutex<Option<String>>>,
     kick: Arc<Notify>,
