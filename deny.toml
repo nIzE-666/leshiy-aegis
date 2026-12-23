@@ -42,6 +42,14 @@ ignore = [
     # shortcut: accept maintenance risk temporarily; remove this exception when
     # UniFFI/Askama replaces basic-toml. No patched release is available.
     "RUSTSEC-2026-0374",
+    # curve25519-dalek 4.1.3 — AVX-512 backend scalar multiplication bug
+    # (RUSTSEC-2026-0620). Transitive via ed25519-dalek 2.2, x25519-dalek 2.0,
+    # and snow 0.9, all of which require `^4` (4.1.3 is the latest 4.x release;
+    # the 5.x tree via russh 0.67 is already upgraded to 5.1.0). Per the
+    # advisory, `4.0.0–4.1.3` only enables the AVX-512 backend on nightly
+    # rustc, and `x25519-dalek` is unaffected. All builds and CI use stable
+    # rustc without AVX-512 cfg flags. Remove once ed25519-dalek/snow adopt 5.1+.
+    "RUSTSEC-2026-0620",
 ]
 
 [bans]

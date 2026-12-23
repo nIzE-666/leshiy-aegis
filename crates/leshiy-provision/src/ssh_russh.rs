@@ -26,19 +26,20 @@ struct Handler {
     expected_fp: Option<String>,
 }
 
-// russh 0.61's `Handler` uses native async-trait methods, so this impl must NOT
+// russh 0.67's `Handler` uses native async-trait methods, so this impl must NOT
 // carry `#[async_trait]` (unlike our own `Transport` trait below, which does).
 impl russh::client::Handler for Handler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
         // Compute the OpenSSH SHA-256 fingerprint through the unit-tested helper
         // so the tested seam is the live production path. `Fingerprint::sha256`
         // yields the raw 32-byte digest OpenSSH renders as "SHA256:…".
         let digest = server_public_key
+            .public_key()
             .fingerprint(russh::keys::HashAlg::Sha256)
             .sha256()
             .unwrap_or([0u8; 32]);
@@ -254,7 +255,7 @@ mod tests {
             captured_fp: std::sync::Arc::new(std::sync::Mutex::new(None)),
             expected_fp: Some("SHA256:wrong".into()),
         };
-        assert!(!handler.check_server_key(&key).await.unwrap());
+        assert!(!handler.check_server_key(&key.into()).await.unwrap());
     }
 
     #[test]
