@@ -3549,7 +3549,7 @@ mod tests {
         );
         let mut a = a.unwrap();
         let mut b = b.unwrap();
-        let _cli = a.open_datagram("1.1.1.1:53").await.unwrap();
+        let _cli = a.open_datagram("198.51.100.53:53").await.unwrap();
         let mut srv = b.accept().await.unwrap();
 
         let st = store.clone();
