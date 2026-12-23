@@ -14,6 +14,7 @@ pub mod adapter;
 pub mod blockcheck;
 pub mod connection_manager;
 pub mod error;
+pub mod failover;
 pub mod failure;
 pub mod health;
 pub mod ladder;
@@ -31,7 +32,9 @@ pub mod supervisor;
 pub mod sysproxy;
 pub mod transport;
 
-pub use adapter::{DnsTunnel, FreezeDetectingTunnel, QuicTunnel, RealTransport, RealityTunnel};
+pub use adapter::{
+    DnsTunnel, FreezeDetectingTunnel, MicroPoolTunnel, QuicTunnel, RealTransport, RealityTunnel,
+};
 pub use blockcheck::{
     AUTO_TUNNEL_TTL, AutoTunnelEntry, BlockTrigger, MiniBlockcheck, NEVER_AUTO_TUNNEL,
     is_never_auto_tunnel,
@@ -42,6 +45,7 @@ pub use connection_manager::{
     TransportCandidate,
 };
 pub use error::{ClientError, Result};
+pub use failover::{FailoverCandidate, FailoverPool};
 pub use failure::{ConnectionFailure, classify_client_error, classify_error, classify_message};
 pub use health::{
     CandidateState, CooldownConfig, CooldownState, CooldownTable, DecisionEvent, DecisionLog,
@@ -66,12 +70,15 @@ pub use listener::{
     socks5_read_request_with_auth, socks5_reply_code, socks5_reply_code_from_io, socks5_send_reply,
 };
 pub use profile::{
-    Profile, ProfileMetadata, ProfileMetadataFile, ProfileSecretsFile, ProfileStore,
-    SecretEnvelope, redact_uri,
+    LEGACY_PROFILES_FILENAME, LOCAL_PROFILE_KEY_FILENAME, Profile, ProfileMetadata,
+    ProfileMetadataFile, ProfileSecretsFile, ProfileStore, SPLIT_META_FILENAME,
+    SPLIT_SECRETS_FILENAME, SecretEnvelope, redact_uri,
 };
 pub use pump::pump;
 pub use reconnect::{ReconnectParams, ReconnectingTunnel};
-pub use runtime::{SupervisorConfig, SupervisorHandle, spawn_supervisor};
+pub use runtime::{
+    SupervisorConfig, SupervisorHandle, spawn_supervisor, spawn_supervisor_with_failover,
+};
 pub use settings::{
     CloseBehavior, Mode, PerAppMode, PerAppRules, Settings, SocksAuth, TransportPref,
 };

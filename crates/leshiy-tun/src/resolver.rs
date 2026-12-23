@@ -8,7 +8,7 @@
 //! small or location-specific subset, so traffic to other edge/anycast IPs of the same service
 //! is NOT split-routed; resolved IPs can also be stale between refreshes (up to [`REFRESH`]).
 //! Precise per-flow domain routing would need DNS-packet sniffing, which is out of scope here.
-use crate::route_plan::Cidr;
+use crate::route_plan::{Cidr, KillSwitchMode};
 use crate::sys::RouteController;
 use leshiy_client::SplitMode;
 use std::collections::BTreeSet;
@@ -43,8 +43,8 @@ pub struct CidrDiff {
 /// Set difference both ways: what's newly present, and what's gone.
 pub fn diff(old: &BTreeSet<Cidr>, new: &BTreeSet<Cidr>) -> CidrDiff {
     CidrDiff {
-        added: new.difference(old).cloned().collect(),
-        removed: old.difference(new).cloned().collect(),
+        added: new.difference(old).copied().collect(),
+        removed: old.difference(new).copied().collect(),
     }
 }
 
@@ -60,16 +60,70 @@ impl ResolverState {
     }
 }
 
-/// Apply one resolution snapshot: install newly-resolved CIDRs and remove stale ones via the
-/// controller, remembering only successful changes so failures retry on the next snapshot.
-/// Exclude mutates `bypass` routes; Include mutates `via_tun` routes. Controller errors are
-/// logged, not fatal.
+/// Filter dynamically resolved CIDRs according to split direction and [`KillSwitchMode`].
+///
+/// For [`SplitMode::Exclude`], every CIDR is checked against
+/// [`KillSwitchMode::allows_bypass_cidr`]:
+/// - `Off` / `Session`: all resolved CIDRs are permitted.
+/// - `AlwaysOn`: only LAN CIDRs (`Cidr::is_lan`) are permitted; public Internet IPs are blocked.
+/// - `Strict`: returns an empty set (zero dynamic bypasses permitted).
+///
+/// For [`SplitMode::Include`], all resolved CIDRs are permitted (routing into the TUN is safe).
+pub fn filter_resolved_cidrs(
+    mode: SplitMode,
+    kill_switch: KillSwitchMode,
+    resolved: BTreeSet<Cidr>,
+) -> BTreeSet<Cidr> {
+    match mode {
+        SplitMode::Include => resolved,
+        SplitMode::Exclude => {
+            if kill_switch == KillSwitchMode::Strict {
+                return BTreeSet::new();
+            }
+            resolved
+                .into_iter()
+                .filter(|c| kill_switch.allows_bypass_cidr(*c))
+                .collect()
+        }
+    }
+}
+
+/// Apply one resolution snapshot with default [`KillSwitchMode::Session`]: install
+/// newly-resolved CIDRs and remove stale ones via the controller, remembering only successful
+/// changes so failures retry on the next snapshot. Exclude mutates `bypass` routes; Include
+/// mutates `via_tun` routes. Controller errors are logged, not fatal.
 pub async fn apply_resolution(
     ctrl: &dyn RouteController,
     mode: SplitMode,
     state: &mut ResolverState,
     resolved: BTreeSet<Cidr>,
 ) {
+    apply_resolution_with_kill_switch(ctrl, mode, KillSwitchMode::Session, state, resolved).await;
+}
+
+/// Like [`apply_resolution`], enforcing `kill_switch` on dynamically resolved bypass routes.
+///
+/// - Under [`KillSwitchMode::Strict`], `SplitMode::Exclude` installs ZERO bypass routes (and
+///   removes any previously installed ones).
+/// - Under [`KillSwitchMode::AlwaysOn`], `SplitMode::Exclude` installs ONLY LAN CIDRs and
+///   blocks all public Internet IPs.
+pub async fn apply_resolution_with_kill_switch(
+    ctrl: &dyn RouteController,
+    mode: SplitMode,
+    kill_switch: KillSwitchMode,
+    state: &mut ResolverState,
+    resolved: BTreeSet<Cidr>,
+) {
+    let raw_count = resolved.len();
+    let resolved = filter_resolved_cidrs(mode, kill_switch, resolved);
+    if mode == SplitMode::Exclude && resolved.len() < raw_count {
+        tracing::info!(
+            blocked = raw_count - resolved.len(),
+            allowed = resolved.len(),
+            ?kill_switch,
+            "kill-switch blocked dynamic domain bypass CIDRs"
+        );
+    }
     // Domain resolution can fan a modest domain list into a large route set; surface that here,
     // since the engine's static-plan route-count warning can't account for these routes (M12).
     if resolved.len() > RESOLVED_ROUTE_WARN_THRESHOLD {
@@ -92,7 +146,7 @@ pub async fn apply_resolution(
         if let Err(e) = r {
             tracing::warn!(cidr = %c, "split-tunnel: add resolved route failed: {e}");
         } else {
-            state.current.insert(c.clone());
+            state.current.insert(*c);
         }
     }
     for c in &d.removed {
@@ -180,22 +234,76 @@ async fn resolve_one(domain: &str) -> Vec<Cidr> {
 /// domains become via-tun routes, exclude domains become bypass routes; each direction keeps
 /// its own diff baseline. The dynamic routes are cleaned up by the session teardown guard, so
 /// abort is safe.
+///
+/// Uses default [`KillSwitchMode::Session`]; see [`run_resolver_with_kill_switch`] for
+/// policy-enforced resolution.
 pub async fn run_resolver(
     ctrl: Arc<dyn RouteController>,
     include_domains: Vec<String>,
     exclude_domains: Vec<String>,
     interval: Duration,
 ) {
+    run_resolver_with_kill_switch(
+        ctrl,
+        include_domains,
+        exclude_domains,
+        KillSwitchMode::Session,
+        interval,
+    )
+    .await;
+}
+
+/// Like [`run_resolver`], enforcing `kill_switch` on every resolution cycle:
+/// - Under [`KillSwitchMode::Strict`], `exclude_domains` are NEVER resolved and ZERO bypass
+///   routes are installed. If `include_domains` is also empty, this returns immediately.
+/// - Under [`KillSwitchMode::AlwaysOn`], `exclude_domains` are filtered through
+///   [`KillSwitchMode::allows_bypass_cidr`] so only LAN CIDRs bypass while all public Internet
+///   IPs remain forced through the tunnel.
+pub async fn run_resolver_with_kill_switch(
+    ctrl: Arc<dyn RouteController>,
+    include_domains: Vec<String>,
+    exclude_domains: Vec<String>,
+    kill_switch: KillSwitchMode,
+    interval: Duration,
+) {
+    let active_exclude = if kill_switch == KillSwitchMode::Strict {
+        if !exclude_domains.is_empty() {
+            tracing::info!(
+                blocked_domains = exclude_domains.len(),
+                "kill-switch Strict: blocking all dynamic exclude-domain bypass resolution"
+            );
+        }
+        Vec::new()
+    } else {
+        exclude_domains
+    };
+    if include_domains.is_empty() && active_exclude.is_empty() {
+        return;
+    }
     let mut inc_state = ResolverState::new();
     let mut exc_state = ResolverState::new();
     loop {
         if !include_domains.is_empty() {
             let resolved = resolve_domains(&include_domains).await;
-            apply_resolution(&*ctrl, SplitMode::Include, &mut inc_state, resolved).await;
+            apply_resolution_with_kill_switch(
+                &*ctrl,
+                SplitMode::Include,
+                kill_switch,
+                &mut inc_state,
+                resolved,
+            )
+            .await;
         }
-        if !exclude_domains.is_empty() {
-            let resolved = resolve_domains(&exclude_domains).await;
-            apply_resolution(&*ctrl, SplitMode::Exclude, &mut exc_state, resolved).await;
+        if !active_exclude.is_empty() {
+            let resolved = resolve_domains(&active_exclude).await;
+            apply_resolution_with_kill_switch(
+                &*ctrl,
+                SplitMode::Exclude,
+                kill_switch,
+                &mut exc_state,
+                resolved,
+            )
+            .await;
         }
         tokio::time::sleep(interval).await;
     }
@@ -312,19 +420,19 @@ mod tests {
     #[async_trait]
     impl RouteController for RecordingController {
         async fn add_bypass(&self, c: &Cidr) -> std::io::Result<()> {
-            self.bypass_added.lock().unwrap().push(c.clone());
+            self.bypass_added.lock().unwrap().push(*c);
             self.result()
         }
         async fn remove_bypass(&self, c: &Cidr) -> std::io::Result<()> {
-            self.bypass_removed.lock().unwrap().push(c.clone());
+            self.bypass_removed.lock().unwrap().push(*c);
             self.result()
         }
         async fn add_via_tun(&self, c: &Cidr) -> std::io::Result<()> {
-            self.via_tun_added.lock().unwrap().push(c.clone());
+            self.via_tun_added.lock().unwrap().push(*c);
             self.result()
         }
         async fn remove_via_tun(&self, c: &Cidr) -> std::io::Result<()> {
-            self.via_tun_removed.lock().unwrap().push(c.clone());
+            self.via_tun_removed.lock().unwrap().push(*c);
             self.result()
         }
     }
@@ -367,5 +475,137 @@ mod tests {
         .await;
         assert_eq!(*ctrl.via_tun_added.lock().unwrap(), vec![host("3.3.3.3")]);
         assert!(ctrl.bypass_added.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_kill_switch_blocks_all_dynamic_domain_exclusions() {
+        let ctrl = Arc::new(RecordingController::default());
+        let mut state = ResolverState::new();
+        let mixed: BTreeSet<Cidr> = [
+            host("1.1.1.1"),
+            host("93.184.216.34"),
+            host("192.168.1.50"),
+            host("10.0.0.1"),
+            host("127.0.0.1"),
+            host6("2001:db8::1"),
+            host6("fe80::1"),
+            host6("fd00:71::1"),
+        ]
+        .into();
+
+        apply_resolution_with_kill_switch(
+            &*ctrl,
+            SplitMode::Exclude,
+            KillSwitchMode::Strict,
+            &mut state,
+            mixed,
+        )
+        .await;
+
+        assert!(
+            ctrl.bypass_added.lock().unwrap().is_empty(),
+            "Strict kill-switch must block EVERY dynamic domain bypass (both public and LAN)"
+        );
+        assert!(state.current.is_empty());
+
+        // `run_resolver_with_kill_switch` with only exclude domains under Strict must return
+        // immediately without installing any bypass routes.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_resolver_with_kill_switch(
+                ctrl.clone(),
+                Vec::new(),
+                vec!["1.1.1.1".into(), "192.168.1.10".into(), "127.0.0.1".into()],
+                KillSwitchMode::Strict,
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .expect("Strict resolver with only exclude domains must return immediately");
+        assert!(ctrl.bypass_added.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn always_on_kill_switch_blocks_public_dynamic_exclusions_and_allows_lan() {
+        let ctrl = Arc::new(RecordingController::default());
+        let mut state = ResolverState::new();
+        let mixed: BTreeSet<Cidr> = [
+            host("1.1.1.1"),
+            host("93.184.216.34"),
+            host("192.168.1.50"),
+            host("10.0.0.5"),
+            host("172.16.0.10"),
+            host6("2001:db8::1"),
+            host6("fe80::1"),
+            host6("fd00::1"),
+        ]
+        .into();
+
+        apply_resolution_with_kill_switch(
+            &*ctrl,
+            SplitMode::Exclude,
+            KillSwitchMode::AlwaysOn,
+            &mut state,
+            mixed,
+        )
+        .await;
+
+        let added: BTreeSet<Cidr> = ctrl.bypass_added.lock().unwrap().iter().copied().collect();
+        let expected_lan: BTreeSet<Cidr> = [
+            host("192.168.1.50"),
+            host("10.0.0.5"),
+            host("172.16.0.10"),
+            host6("fe80::1"),
+            host6("fd00::1"),
+        ]
+        .into();
+        assert_eq!(
+            added, expected_lan,
+            "AlwaysOn must allow ONLY LAN CIDRs and block all public-Internet dynamic bypasses"
+        );
+        assert_eq!(state.current, expected_lan);
+
+        // Also exercise the live resolver loop end-to-end with offline IP literals.
+        let loop_ctrl = Arc::new(RecordingController::default());
+        let handle = tokio::spawn(run_resolver_with_kill_switch(
+            loop_ctrl.clone(),
+            Vec::new(),
+            vec!["1.1.1.1".into(), "192.168.1.42".into(), "8.8.8.8".into()],
+            KillSwitchMode::AlwaysOn,
+            Duration::from_secs(3600),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while loop_ctrl.bypass_added.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AlwaysOn resolver should install the LAN literal bypass");
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            *loop_ctrl.bypass_added.lock().unwrap(),
+            vec![host("192.168.1.42")],
+            "public IP literals must never be bypassed under AlwaysOn"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_and_always_on_still_allow_dynamic_include_via_tun() {
+        for mode in [KillSwitchMode::AlwaysOn, KillSwitchMode::Strict] {
+            let ctrl = RecordingController::default();
+            let mut state = ResolverState::new();
+            apply_resolution_with_kill_switch(
+                &ctrl,
+                SplitMode::Include,
+                mode,
+                &mut state,
+                [host("1.1.1.1")].into(),
+            )
+            .await;
+            assert_eq!(*ctrl.via_tun_added.lock().unwrap(), vec![host("1.1.1.1")]);
+            assert!(ctrl.bypass_added.lock().unwrap().is_empty());
+        }
     }
 }

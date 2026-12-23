@@ -40,6 +40,18 @@ pub struct StartParams {
     /// Omitted by older callers → `false`.
     #[serde(default)]
     pub suppress_aaaa: bool,
+    /// Additional saved server URIs for automatic TiredVPN `EndpointSelector` failover.
+    /// Omitted by older callers → empty (single-server mode).
+    #[serde(default)]
+    pub failover_uris: Vec<String>,
+    /// Endpoint selector mode (`"auto"`, `"manual"`, `"disabled"`). Omitted by older callers →
+    /// `None` (treated as `"auto"`).
+    #[serde(default)]
+    pub selector_mode: Option<String>,
+    /// Optimization usage profile (`"auto"`, `"gaming"`, `"video"`, `"work"`, `"battery-saver"`).
+    /// Omitted by older callers → `None` (treated as `"auto"`).
+    #[serde(default)]
+    pub usage_profile: Option<String>,
 }
 
 impl StartParams {
@@ -101,11 +113,19 @@ pub struct StatusTelemetry {
     pub reconnect_count: u32,
     #[serde(default)]
     pub last_reason: Option<String>,
+    /// Human-readable label of the currently active failover server candidate, if known.
+    #[serde(default)]
+    pub active_server_label: Option<String>,
+    /// Tail of up to 10 most recent human-readable automatic selection/failover decision
+    /// summaries from `DecisionLog`.
+    #[serde(default)]
+    pub decision_log_tail: Vec<String>,
 }
 
 /// A request from the caller to the helper. One JSON object per line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Build the tunnel + bring up the TUN device (idempotent guard: errors if running).
     StartVpn(StartParams),
@@ -120,6 +140,16 @@ pub enum Request {
     /// Stream `Event` frames (one JSON line each) as state/stats change, until the
     /// connection is closed by the caller.
     Subscribe,
+    /// Notify the helper that the host network changed (using anonymized components only; never
+    /// raw SSIDs). Updates per-network route/health caches and triggers a clean reconnect.
+    NotifyNetworkChange {
+        interface_type: String,
+        gateway_hash: String,
+        has_v4: bool,
+        has_v6: bool,
+    },
+    /// Emergency recovery: clean up stale OS kill-switch firewall rules and policy routing.
+    RestoreNetwork,
 }
 
 /// A one-shot status snapshot.
@@ -145,7 +175,8 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "resp", rename_all = "kebab-case")]
 pub enum Response {
-    /// Acknowledgement for `StartVpn` / `Stop`.
+    /// Acknowledgement for `StartVpn` / `Stop` / `Shutdown` / `NotifyNetworkChange` /
+    /// `RestoreNetwork`.
     Ok,
     /// Reply to `GetStatus`.
     Status { status: Status },
@@ -175,13 +206,16 @@ mod tests {
             kill_switch: KillSwitchMode::default(),
             ipv6_policy: Ipv6Policy::default(),
             suppress_aaaa: false,
+            failover_uris: Vec::new(),
+            selector_mode: None,
+            usage_profile: None,
         }
     }
 
     #[test]
     fn start_params_without_new_fields_defaults_backward_compatibly() {
-        // An old caller's StartVpn (no split_tunnel, ipv6, kill_switch, ipv6_policy, suppress_aaaa)
-        // deserializes cleanly with safe defaults.
+        // An old caller's StartVpn (no split_tunnel, ipv6, kill_switch, ipv6_policy, suppress_aaaa,
+        // failover_uris, selector_mode, usage_profile) deserializes cleanly with safe defaults.
         let line = r#"{"cmd":"start-vpn","uri":"leshiy://abc@1.2.3.4:443?sni=x&sid=0102030400000000","transport":"tcp","mtu":1400,"tun_name":"leshiy0","dns":"1.1.1.1"}"#;
         let req: Request = serde_json::from_str(line).unwrap();
         let Request::StartVpn(p) = req else {
@@ -193,6 +227,9 @@ mod tests {
         assert_eq!(p.ipv6_policy, Ipv6Policy::Ipv4Only);
         assert_eq!(p.effective_ipv6_policy(), Ipv6Policy::Ipv4Only);
         assert!(!p.suppress_aaaa);
+        assert!(p.failover_uris.is_empty());
+        assert_eq!(p.selector_mode, None);
+        assert_eq!(p.usage_profile, None);
 
         // Legacy ipv6=true without explicit ipv6_policy resolves to DualStackVpn.
         let legacy_v6 = r#"{"cmd":"start-vpn","uri":"leshiy://abc@1.2.3.4:443?sni=x&sid=0102030400000000","transport":"tcp","mtu":1340,"tun_name":"leshiy0","dns":"1.1.1.1","ipv6":true}"#;
@@ -201,6 +238,27 @@ mod tests {
         };
         assert!(p6.ipv6);
         assert_eq!(p6.effective_ipv6_policy(), Ipv6Policy::DualStackVpn);
+        assert!(p6.failover_uris.is_empty());
+        assert_eq!(p6.selector_mode, None);
+        assert_eq!(p6.usage_profile, None);
+    }
+
+    #[test]
+    fn start_params_round_trips_with_failover_and_selector_fields() {
+        let mut p = sample_params();
+        p.failover_uris = vec![
+            "leshiy://def@5.6.7.8:443?sni=y&sid=0102030400000000#Frankfurt".into(),
+            "leshiy://ghi@9.10.11.12:443?sni=z&sid=0102030400000000#Tokyo".into(),
+        ];
+        p.selector_mode = Some("auto".into());
+        p.usage_profile = Some("gaming".into());
+
+        let json = serde_json::to_string(&Request::StartVpn(p.clone())).unwrap();
+        assert!(json.contains("\"failover_uris\""));
+        assert!(json.contains("\"selector_mode\":\"auto\""));
+        assert!(json.contains("\"usage_profile\":\"gaming\""));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Request::StartVpn(p));
     }
 
     #[test]
@@ -246,11 +304,45 @@ mod tests {
             Request::Shutdown,
             Request::GetStatus,
             Request::Subscribe,
+            Request::NotifyNetworkChange {
+                interface_type: "wifi".into(),
+                gateway_hash: "a1b2c3d4".into(),
+                has_v4: true,
+                has_v6: false,
+            },
+            Request::RestoreNetwork,
         ] {
             let line = serde_json::to_string(&req).unwrap();
             let back: Request = serde_json::from_str(&line).unwrap();
             assert_eq!(back, req);
         }
+    }
+
+    #[test]
+    fn notify_network_change_and_restore_network_wire_format() {
+        let notify = Request::NotifyNetworkChange {
+            interface_type: "cellular".into(),
+            gateway_hash: "deadbeef".into(),
+            has_v4: true,
+            has_v6: true,
+        };
+        let notify_json = serde_json::to_string(&notify).unwrap();
+        assert!(notify_json.contains("\"cmd\":\"notify-network-change\""));
+        assert!(notify_json.contains("\"interface_type\":\"cellular\""));
+        assert!(notify_json.contains("\"gateway_hash\":\"deadbeef\""));
+        assert!(notify_json.contains("\"has_v4\":true"));
+        assert!(notify_json.contains("\"has_v6\":true"));
+        assert_eq!(
+            serde_json::from_str::<Request>(&notify_json).unwrap(),
+            notify
+        );
+
+        let restore_json = serde_json::to_string(&Request::RestoreNetwork).unwrap();
+        assert_eq!(restore_json, r#"{"cmd":"restore-network"}"#);
+        assert_eq!(
+            serde_json::from_str::<Request>(&restore_json).unwrap(),
+            Request::RestoreNetwork
+        );
     }
 
     #[test]
@@ -274,6 +366,8 @@ mod tests {
             rtt_ms: Some(42),
             reconnect_count: 1,
             last_reason: None,
+            active_server_label: Some("Tokyo".into()),
+            decision_log_tail: vec!["Connected to Tokyo (tcp): RTT 42 ms".into()],
         };
         let status = Response::Status {
             status: Status {
@@ -303,6 +397,18 @@ mod tests {
         assert_eq!(parsed.state, State::Connected);
         assert_eq!(parsed.telemetry, StatusTelemetry::default());
         assert_eq!(parsed.telemetry.phase, HelperPhase::Disconnected);
+        assert_eq!(parsed.telemetry.active_server_label, None);
+        assert!(parsed.telemetry.decision_log_tail.is_empty());
+
+        // Older StatusTelemetry JSON without `active_server_label`/`decision_log_tail` still parses.
+        let pre_wave4_telemetry =
+            r#"{"phase":"connected","active_server_ip":"203.0.113.7","rtt_ms":30}"#;
+        let parsed_t: StatusTelemetry = serde_json::from_str(pre_wave4_telemetry).unwrap();
+        assert_eq!(parsed_t.phase, HelperPhase::Connected);
+        assert_eq!(parsed_t.active_server_ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(parsed_t.rtt_ms, Some(30));
+        assert_eq!(parsed_t.active_server_label, None);
+        assert!(parsed_t.decision_log_tail.is_empty());
 
         let legacy_event = r#"{"resp":"event","state":"Connecting","rates":null}"#;
         let Response::Event(parsed_evt) = serde_json::from_str(legacy_event).unwrap() else {

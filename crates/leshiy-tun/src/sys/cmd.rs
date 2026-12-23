@@ -218,6 +218,145 @@ pub(crate) fn win_route_del_via_gateway_args(
     ]
 }
 
+/// `netsh interface ipv6 delete route <dest_cidr> <iface> <gateway>` — remove an IPv6 bypass
+/// route on teardown.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_route_del_via_gateway_v6_args(
+    dest_cidr: &str,
+    gateway: &str,
+    orig_iface: &str,
+) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv6".into(),
+        "delete".into(),
+        "route".into(),
+        dest_cidr.to_string(),
+        orig_iface.to_string(),
+        gateway.to_string(),
+    ]
+}
+
+/// Windows Firewall / WFP rule group tag shared by all AEGIS kill-switch rules so clean teardown
+/// and [`crate::emergency_restore_network`] can remove them cleanly without touching unrelated
+/// rules.
+#[cfg(any(target_os = "windows", test))]
+pub const WIN_KILLSWITCH_GROUP: &str = "Leshiy-AEGIS-KillSwitch";
+
+/// Display name of the VPN server allowlist rule so live `server_ip` updates modify its
+/// `-RemoteAddress` atomically in place.
+#[cfg(any(target_os = "windows", test))]
+pub const WIN_KILLSWITCH_SERVER_RULE: &str = "Leshiy AEGIS KillSwitch Allow Server";
+
+/// Escape a string for safe embedding inside a PowerShell single-quoted literal (`'...'`).
+/// Strips control characters (newlines/NUL) and doubles single quotes — the only metacharacter
+/// inside single-quoted PowerShell strings.
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_ps_single_quoted(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .flat_map(|c| {
+            if c == '\'' {
+                ['\'', '\''].into_iter().take(2)
+            } else {
+                [c, '\0'].into_iter().take(1)
+            }
+        })
+        .collect()
+}
+
+/// Wrap a PowerShell script with `-NoProfile -NonInteractive -Command <script>`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_powershell_command_args(script: String) -> Vec<String> {
+    let mut v = powershell_prefix();
+    v.push(script);
+    v
+}
+
+/// Build the PowerShell script that enables the Windows Firewall / WFP kill-switch for
+/// `KillSwitchMode::AlwaysOn` / `Strict` (`plan.block_non_tunnel == true`).
+///
+/// Installs outbound `Allow` rules in `-Group 'Leshiy-AEGIS-KillSwitch'` FIRST (loopback,
+/// Wintun `InterfaceAlias`, exact VPN `server_ip`, DHCP UDP 67/68, and RFC1918/link-local LAN
+/// CIDRs ONLY when `allow_lan_bypass == true`), THEN switches all Windows Firewall profiles to
+/// `-DefaultOutboundAction Block` so non-tunnel traffic is blocked at the WFP layer and survives
+/// app/helper crashes until explicitly torn down or restored via
+/// [`crate::emergency_restore_network`].
+#[cfg(any(target_os = "windows", test))]
+pub fn win_killswitch_enable_script(
+    tun_alias: &str,
+    server_ip: std::net::IpAddr,
+    allow_lan_bypass: bool,
+) -> String {
+    let safe_alias = sanitize_ps_single_quoted(tun_alias);
+    let mut stmts = vec![
+        "$ErrorActionPreference = 'Stop'".to_string(),
+        format!(
+            "Remove-NetFirewallRule -Group '{WIN_KILLSWITCH_GROUP}' -ErrorAction SilentlyContinue"
+        ),
+        format!(
+            "New-NetFirewallRule -DisplayName 'Leshiy AEGIS KillSwitch Allow Loopback' \
+             -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any \
+             -RemoteAddress @('127.0.0.0/8','::1/128') | Out-Null"
+        ),
+        format!(
+            "New-NetFirewallRule -DisplayName 'Leshiy AEGIS KillSwitch Allow Tunnel' \
+             -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any \
+             -InterfaceAlias '{safe_alias}' | Out-Null"
+        ),
+        format!(
+            "New-NetFirewallRule -DisplayName '{WIN_KILLSWITCH_SERVER_RULE}' \
+             -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any \
+             -RemoteAddress '{server_ip}' | Out-Null"
+        ),
+        format!(
+            "New-NetFirewallRule -DisplayName 'Leshiy AEGIS KillSwitch Allow DHCP' \
+             -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any \
+             -Protocol UDP -RemotePort 67,68 | Out-Null"
+        ),
+    ];
+    if allow_lan_bypass {
+        stmts.push(format!(
+            "New-NetFirewallRule -DisplayName 'Leshiy AEGIS KillSwitch Allow LAN' \
+             -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any \
+             -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','fe80::/10','fc00::/7') | Out-Null"
+        ));
+    }
+    // Flip default outbound policy to Block AFTER all allow rules are active so the dialed tunnel
+    // socket and Wintun adapter experience zero transient blockage.
+    stmts.push(
+        "Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultOutboundAction Block"
+            .to_string(),
+    );
+    stmts.join("; ")
+}
+
+/// Build the PowerShell script that atomically updates the allowed VPN server IP in the active
+/// `Leshiy-AEGIS-KillSwitch` Windows Firewall group when the dialer reconnects to a new server IP.
+#[cfg(any(target_os = "windows", test))]
+pub fn win_killswitch_update_server_script(server_ip: std::net::IpAddr) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         if (Get-NetFirewallRule -DisplayName '{WIN_KILLSWITCH_SERVER_RULE}' -Group '{WIN_KILLSWITCH_GROUP}' -ErrorAction SilentlyContinue) {{ \
+             Set-NetFirewallRule -DisplayName '{WIN_KILLSWITCH_SERVER_RULE}' -Group '{WIN_KILLSWITCH_GROUP}' -RemoteAddress '{server_ip}' | Out-Null \
+         }} else {{ \
+             New-NetFirewallRule -DisplayName '{WIN_KILLSWITCH_SERVER_RULE}' -Group '{WIN_KILLSWITCH_GROUP}' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '{server_ip}' | Out-Null \
+         }}"
+    )
+}
+
+/// Build the PowerShell script that disables the Windows Firewall / WFP kill-switch and removes
+/// all rules in `-Group 'Leshiy-AEGIS-KillSwitch'`. Idempotent: safe to run on a clean host via
+/// [`crate::emergency_restore_network`].
+#[cfg(any(target_os = "windows", test))]
+pub fn win_killswitch_disable_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow; \
+         Remove-NetFirewallRule -Group '{WIN_KILLSWITCH_GROUP}' -ErrorAction SilentlyContinue"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // macOS `networksetup` / BSD `route` argument builders (pure; host-testable).
 // `mac_`-prefixed to coexist with the `win_*` builders in this shared module.
@@ -565,5 +704,82 @@ Idx     Met         MTU          State                Name
             args,
             vec!["utun7", "inet6", "fd00:71::2", "prefixlen", "64", "alias"]
         );
+    }
+
+    #[test]
+    fn win_killswitch_enable_script_strict_blocks_lan_and_allows_tunnel_and_server() {
+        let script = win_killswitch_enable_script("leshiy0", "203.0.113.7".parse().unwrap(), false);
+        assert!(script.starts_with("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("Remove-NetFirewallRule -Group 'Leshiy-AEGIS-KillSwitch'"));
+        assert!(script.contains("-Group 'Leshiy-AEGIS-KillSwitch'"));
+        assert!(script.contains("-InterfaceAlias 'leshiy0'"));
+        assert!(script.contains("-RemoteAddress '203.0.113.7'"));
+        assert!(script.contains("-RemoteAddress @('127.0.0.0/8','::1/128')"));
+        assert!(script.contains("-Protocol UDP -RemotePort 67,68"));
+        assert!(!script.contains("Allow LAN"));
+        assert!(!script.contains("192.168.0.0/16"));
+        assert!(!script.contains("10.0.0.0/8"));
+        // DefaultOutboundAction Block must come AFTER the Allow rules so active tunnel traffic
+        // is never transiently dropped during enable.
+        let allow_server_idx = script.find("Allow Server").unwrap();
+        let block_idx = script.find("-DefaultOutboundAction Block").unwrap();
+        assert!(
+            allow_server_idx < block_idx,
+            "allow rules must be installed before flipping DefaultOutboundAction Block"
+        );
+    }
+
+    #[test]
+    fn win_killswitch_enable_script_always_on_allows_lan() {
+        let script = win_killswitch_enable_script("leshiy0", "203.0.113.7".parse().unwrap(), true);
+        assert!(script.contains("Allow LAN"));
+        assert!(script.contains("10.0.0.0/8"));
+        assert!(script.contains("172.16.0.0/12"));
+        assert!(script.contains("192.168.0.0/16"));
+        assert!(script.contains("169.254.0.0/16"));
+        assert!(script.contains("fe80::/10"));
+        assert!(script.contains("fc00::/7"));
+        assert!(script.contains("-DefaultOutboundAction Block"));
+    }
+
+    #[test]
+    fn win_killswitch_enable_script_handles_ipv6_server_and_escapes_alias() {
+        let script = win_killswitch_enable_script(
+            "leshiy'0\r\n; calc.exe",
+            "2001:db8::42".parse().unwrap(),
+            false,
+        );
+        assert!(script.contains("-RemoteAddress '2001:db8::42'"));
+        assert!(script.contains("-InterfaceAlias 'leshiy''0; calc.exe'"));
+        assert!(!script.contains('\n'));
+        assert!(!script.contains('\r'));
+    }
+
+    #[test]
+    fn win_killswitch_update_server_script_updates_exact_rule() {
+        for ip in ["198.51.100.99", "2001:db8::99"] {
+            let script = win_killswitch_update_server_script(ip.parse().unwrap());
+            assert!(script.starts_with("$ErrorActionPreference = 'Stop'"));
+            assert!(script.contains(WIN_KILLSWITCH_SERVER_RULE));
+            assert!(script.contains(WIN_KILLSWITCH_GROUP));
+            assert!(script.contains("Set-NetFirewallRule"));
+            assert!(script.contains(&format!("-RemoteAddress '{ip}'")));
+        }
+    }
+
+    #[test]
+    fn win_killswitch_disable_script_restores_outbound_allow_and_removes_group() {
+        let script = win_killswitch_disable_script();
+        assert!(script.starts_with("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains(
+            "Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow"
+        ));
+        assert!(script.contains(
+            "Remove-NetFirewallRule -Group 'Leshiy-AEGIS-KillSwitch' -ErrorAction SilentlyContinue"
+        ));
+        let args = win_powershell_command_args(script);
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[2], "-Command");
     }
 }

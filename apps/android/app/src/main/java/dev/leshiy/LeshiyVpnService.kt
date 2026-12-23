@@ -13,7 +13,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.IpPrefix
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -364,15 +366,17 @@ class LeshiyVpnService : VpnService() {
     private var screenOffAtElapsedMs = 0L
 
     private suspend fun buildAndStart(uri: String) {
+        val initialFingerprint = currentActiveNetworkFingerprint()
         try {
             // Domain rules resolve through the tunnel, so there is nothing to resolve them with
             // yet: start without them and let [startDomainRefresh] bake them in once connected.
             domainRoutes = emptySet()
             val mtu = AppPrefs.tunnelMtu(applicationContext)
+            val failoverUris = savedFailoverUris(uri)
             // Null means consent was revoked in the meantime; the Builder can also throw
             // (IllegalState / Security) when another app holds always-on VPN.
             val tun = establish(domainRoutes, mtu) ?: error("VPN permission not granted")
-            startBridge(tun, uri, mtu)
+            startBridge(tun, uri, mtu, failoverUris, initialFingerprint)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -386,10 +390,31 @@ class LeshiyVpnService : VpnService() {
         LeshiyWidgetProvider.requestUpdate(applicationContext)
         KeepalivePingReceiver.resetIdleState()
         startDomainRefresh()
-        startNetworkWatch()
+        startNetworkWatch(initialFingerprint)
         startScreenWatch()
         startNotificationUpdates()
         scheduleKeepaliveAlarm(applicationContext)
+    }
+
+    /**
+     * Collect all saved profile URIs (excluding the active primary [primaryUri]) so the Rust
+     * `FailoverPool` can automatically fail over to healthy secondary servers.
+     */
+    private fun savedFailoverUris(primaryUri: String): List<String> =
+        runCatching {
+            dev.leshiy.data.Profiles.manager(applicationContext)
+                .list()
+                .map { it.uri }
+                .filter { it.isNotBlank() && it != primaryUri }
+        }.getOrDefault(emptyList())
+
+    /** Extract the anonymized fingerprint of the current system default network, if available. */
+    private fun currentActiveNetworkFingerprint(): NetworkFingerprintInfo? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        val active = runCatching { cm.activeNetwork }.getOrNull() ?: return null
+        val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull()
+        val lp = runCatching { cm.getLinkProperties(active) }.getOrNull()
+        return NetworkFingerprintHelper.fromAndroidNetwork(caps, lp)
     }
 
     /**
@@ -397,11 +422,21 @@ class LeshiyVpnService : VpnService() {
      * winding down. Ownership of the fd passes to native code, which closes it on stop; if the
      * hand-off never happens, the fd is closed here; native code also owns rejected descriptors.
      */
-    private suspend fun startBridge(tun: ParcelFileDescriptor, uri: String, mtu: Int) {
+    private suspend fun startBridge(
+        tun: ParcelFileDescriptor,
+        uri: String,
+        mtu: Int,
+        failoverUris: List<String>,
+        initialFingerprint: NetworkFingerprintInfo?,
+    ) {
         var handedOff = false
         try {
             withContext(bridgeDispatcher) {
                 bridge.setTunMtu(mtu.toUShort())
+                bridge.setFailoverUris(failoverUris)
+                initialFingerprint?.let { fp ->
+                    bridge.notifyNetworkChange(fp.interfaceType, fp.gatewayHash, fp.hasV4, fp.hasV6)
+                }
                 val fd = tun.detachFd()
                 handedOff = true
                 // Native PendingTunFd closes on rejection too; never close the detached fd twice.
@@ -419,6 +454,7 @@ class LeshiyVpnService : VpnService() {
                 connectedSince = SystemClock.elapsedRealtime()
             }
             TunnelRepository.onStatus(status)
+            runCatching { bridge.recentDecisions() }.getOrNull()?.let(TunnelRepository::onDecisions)
         }
     }
 
@@ -570,25 +606,72 @@ class LeshiyVpnService : VpnService() {
      *
      * Each watch owns callback-thread-confined recovery state, independent of previous sessions.
      */
-    private fun startNetworkWatch() {
+    private fun startNetworkWatch(initialFingerprint: NetworkFingerprintInfo? = null) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
-            private val recovery = NetworkRecovery<Network>()
+            private val tracker = NetworkChangeTracker<Network>(initialFingerprint)
+            private val capsByNetwork = HashMap<Network, NetworkCapabilities>()
+            private val linkPropsByNetwork = HashMap<Network, LinkProperties>()
+
+            private fun notifyBridge(fp: NetworkFingerprintInfo, reason: String) {
+                Log.i(
+                    TAG,
+                    "$reason (iface=${fp.interfaceType}, v4=${fp.hasV4}, v6=${fp.hasV6}); notifying bridge",
+                )
+                KeepalivePingReceiver.resetIdleState()
+                scheduleKeepaliveAlarm(applicationContext)
+                runCatching {
+                    bridge.notifyNetworkChange(fp.interfaceType, fp.gatewayHash, fp.hasV4, fp.hasV6)
+                }.onFailure { Log.w(TAG, "notifyNetworkChange failed: $it") }
+            }
 
             override fun onAvailable(network: Network) {
                 runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                // Skip only initial registration and duplicates, not availability after a loss.
-                if (recovery.available(network)) {
-                    Log.i(TAG, "default network changed; forcing reconnect")
-                    KeepalivePingReceiver.resetIdleState()
-                    scheduleKeepaliveAlarm(applicationContext)
-                    runCatching { bridge.networkChanged() }
-                        .onFailure { Log.w(TAG, "networkChanged failed: $it") }
+                val caps = capsByNetwork[network]
+                    ?: runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                        ?.also { capsByNetwork[network] = it }
+                val lp = linkPropsByNetwork[network]
+                    ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
+                        ?.also { linkPropsByNetwork[network] = it }
+                val fp = NetworkFingerprintHelper.fromAndroidNetwork(caps, lp)
+                // Skip only initial registration and duplicates, not switches or recovery after a loss.
+                tracker.onAvailable(network, fp)?.let { changed ->
+                    notifyBridge(changed, "default network changed")
+                }
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                capsByNetwork[network] = networkCapabilities
+                val lp = linkPropsByNetwork[network]
+                    ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
+                        ?.also { linkPropsByNetwork[network] = it }
+                val fp = NetworkFingerprintHelper.fromAndroidNetwork(networkCapabilities, lp)
+                tracker.onPropertiesUpdated(network, fp)?.let { changed ->
+                    notifyBridge(changed, "network capabilities changed")
+                }
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: LinkProperties,
+            ) {
+                linkPropsByNetwork[network] = linkProperties
+                val caps = capsByNetwork[network]
+                    ?: runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                        ?.also { capsByNetwork[network] = it }
+                val fp = NetworkFingerprintHelper.fromAndroidNetwork(caps, linkProperties)
+                tracker.onPropertiesUpdated(network, fp)?.let { changed ->
+                    notifyBridge(changed, "network link properties changed")
                 }
             }
 
             override fun onLost(network: Network) {
-                recovery.lost(network)
+                tracker.onLost(network)
+                capsByNetwork.remove(network)
+                linkPropsByNetwork.remove(network)
             }
         }
         runCatching { cm.registerDefaultNetworkCallback(cb) }
@@ -636,8 +719,14 @@ class LeshiyVpnService : VpnService() {
                         val connected = TunnelRepository.status.value?.state == ConnState.CONNECTED
                         if (KeepalivePolicy.shouldRecheckOnScreenWake(connected, hadSkipped, sleptMs)) {
                             Log.i(TAG, "screen wake re-check (connected=$connected, skipped=$hadSkipped, sleptMs=$sleptMs)")
-                            runCatching { bridge.networkChanged() }
-                                .onFailure { Log.w(TAG, "screen-wake networkChanged failed: $it") }
+                            val fp = currentActiveNetworkFingerprint()
+                            runCatching {
+                                if (fp != null) {
+                                    bridge.notifyNetworkChange(fp.interfaceType, fp.gatewayHash, fp.hasV4, fp.hasV6)
+                                } else {
+                                    bridge.networkChanged()
+                                }
+                            }.onFailure { Log.w(TAG, "screen-wake notifyNetworkChange failed: $it") }
                         }
                     }
                 }

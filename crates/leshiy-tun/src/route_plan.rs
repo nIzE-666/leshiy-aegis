@@ -28,6 +28,25 @@ pub enum KillSwitchMode {
     Strict,
 }
 
+impl KillSwitchMode {
+    /// Whether a split-tunnel bypass route for `cidr` is permitted under this kill-switch mode.
+    ///
+    /// Shared by static route planning ([`RoutePlan::from_split_with_policy`]) and dynamic
+    /// split-tunnel domain resolution ([`crate::resolver`]):
+    /// - [`Off`](Self::Off) | [`Session`](Self::Session): `true` (normal exclusions allowed).
+    /// - [`AlwaysOn`](Self::AlwaysOn): `cidr.is_lan()` ONLY (blocks external non-tunnel
+    ///   domain/CIDR bypasses while preserving local LAN bypasses).
+    /// - [`Strict`](Self::Strict): `false` (zero bypass routes allowed — neither static nor
+    ///   dynamic domain exclusions).
+    pub fn allows_bypass_cidr(self, cidr: Cidr) -> bool {
+        match self {
+            KillSwitchMode::Off | KillSwitchMode::Session => true,
+            KillSwitchMode::AlwaysOn => cidr.is_lan(),
+            KillSwitchMode::Strict => false,
+        }
+    }
+}
+
 /// IPv6 handling policy for a TUN session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -54,7 +73,7 @@ pub enum RoutePlanError {
 }
 
 /// A CIDR route to send through the TUN.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cidr {
     pub addr: IpAddr,
     pub prefix: u8,
@@ -397,41 +416,31 @@ impl RoutePlan {
             if *c == server_exception.dest {
                 continue;
             }
-            via_tun.push(c.clone());
+            via_tun.push(*c);
         }
 
         // Bypass routes escape via the original gateway of their OWN address family.
+        // Static and dynamic bypass filtering share `KillSwitchMode::allows_bypass_cidr`:
         // - Strict: no bypass routes at all (only `server_exception` escapes).
         // - AlwaysOn: only LAN CIDRs may bypass; non-LAN excludes are dropped.
         // - Off / Session: all configured excludes bypass via their family's gateway.
-        let bypass = match kill_switch {
-            KillSwitchMode::Strict => Vec::new(),
-            KillSwitchMode::AlwaysOn | KillSwitchMode::Session | KillSwitchMode::Off => {
-                exclude_cidrs
-                    .iter()
-                    .filter(|c| {
-                        if ipv6_policy == Ipv6Policy::BlockIpv6 && c.addr.is_ipv6() {
-                            return false;
-                        }
-                        if kill_switch == KillSwitchMode::AlwaysOn {
-                            return c.is_lan();
-                        }
-                        true
-                    })
-                    .filter_map(|c| {
-                        let gw = if c.addr.is_ipv4() {
-                            orig_gateway4
-                        } else {
-                            v6_gateway
-                        };
-                        gw.map(|gateway| ServerException {
-                            dest: c.clone(),
-                            gateway,
-                        })
-                    })
-                    .collect()
-            }
-        };
+        let bypass = exclude_cidrs
+            .iter()
+            .filter(|c| {
+                if ipv6_policy == Ipv6Policy::BlockIpv6 && c.addr.is_ipv6() {
+                    return false;
+                }
+                kill_switch.allows_bypass_cidr(**c)
+            })
+            .filter_map(|c| {
+                let gw = if c.addr.is_ipv4() {
+                    orig_gateway4
+                } else {
+                    v6_gateway
+                };
+                gw.map(|gateway| ServerException { dest: *c, gateway })
+            })
+            .collect();
 
         Ok(RoutePlan {
             tun_addr,
@@ -1037,7 +1046,7 @@ mod tests {
             addr: "198.51.100.0".parse().unwrap(),
             prefix: 24,
         };
-        let excludes = [lan_cidr.clone(), public_cidr.clone()];
+        let excludes = [lan_cidr, public_cidr];
 
         // 1. Off: no non-tunnel block, honors Include mode and all excludes.
         let off = RoutePlan::from_split_with_policy(
@@ -1211,5 +1220,63 @@ mod tests {
             v4_only_plan.server_exception.dest.to_string(),
             "203.0.113.7/32"
         );
+    }
+
+    #[test]
+    fn kill_switch_allows_bypass_cidr_policy() {
+        let parse = |s: &str| {
+            let (addr, prefix) = s.split_once('/').unwrap();
+            Cidr {
+                addr: addr.parse().unwrap(),
+                prefix: prefix.parse().unwrap(),
+            }
+        };
+        let lan_cidrs = [
+            parse("10.0.0.1/32"),
+            parse("172.16.5.0/24"),
+            parse("192.168.1.42/32"),
+            parse("169.254.10.1/32"),
+            parse("127.0.0.1/32"),
+            parse("fe80::1/128"),
+            parse("fd00:71::1/128"),
+            parse("::1/128"),
+        ];
+        let public_cidrs = [
+            parse("1.1.1.1/32"),
+            parse("8.8.8.8/32"),
+            parse("198.51.100.0/24"),
+            parse("2001:db8::1/128"),
+            parse("10.0.0.0/7"), // widened non-LAN prefix must not pass
+        ];
+
+        for c in lan_cidrs {
+            assert!(KillSwitchMode::Off.allows_bypass_cidr(c));
+            assert!(KillSwitchMode::Session.allows_bypass_cidr(c));
+            assert!(
+                KillSwitchMode::AlwaysOn.allows_bypass_cidr(c),
+                "AlwaysOn must allow LAN CIDR {c}"
+            );
+            assert!(
+                !KillSwitchMode::Strict.allows_bypass_cidr(c),
+                "Strict must block even LAN CIDR {c}"
+            );
+            assert!(!KillSwitchMode::allows_bypass_cidr(
+                KillSwitchMode::Strict,
+                c
+            ));
+        }
+
+        for c in public_cidrs {
+            assert!(KillSwitchMode::Off.allows_bypass_cidr(c));
+            assert!(KillSwitchMode::Session.allows_bypass_cidr(c));
+            assert!(
+                !KillSwitchMode::AlwaysOn.allows_bypass_cidr(c),
+                "AlwaysOn must block public CIDR {c}"
+            );
+            assert!(
+                !KillSwitchMode::Strict.allows_bypass_cidr(c),
+                "Strict must block public CIDR {c}"
+            );
+        }
     }
 }

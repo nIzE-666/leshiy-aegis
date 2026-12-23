@@ -11,7 +11,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use super::cmd;
 use super::{PrivilegedOps, RouteController, TunSession};
-use crate::route_plan::{Cidr, RoutePlan};
+use crate::route_plan::{Cidr, RoutePlan, ServerException};
 use net_route::{Handle, Route};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -104,7 +104,7 @@ impl PrivilegedOps for MacOsOps {
                 installed_bypass
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(exc.dest.clone());
+                    .push(exc.dest);
             }
         }
         // via_tun + bypass go through the net_route `Handle` (PF_ROUTE socket) — thousands of
@@ -169,7 +169,7 @@ impl PrivilegedOps for MacOsOps {
             installed_bypass
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(b.dest.clone());
+                .push(b.dest);
             let _ = handle
                 .add(&gateway_route(b.dest.addr, b.dest.prefix, b.gateway, idx))
                 .await; // recorded before await so cancellation retains rollback ownership
@@ -270,7 +270,7 @@ impl RouteController for MacOsController {
         self.installed_bypass
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(c.clone());
+            .push(*c);
         self.handle
             .add(&gateway_route(c.addr, c.prefix, gw, self.orig_idx))
             .await?;
@@ -315,6 +315,65 @@ impl RouteController for MacOsController {
             self.remove_bypass(&c).await
         })
         .await;
+    }
+    async fn update_server_exception(
+        &self,
+        removed: Option<&ServerException>,
+        active: &ServerException,
+    ) -> std::io::Result<()> {
+        if removed == Some(active) {
+            return Ok(());
+        }
+        let Some(args) = exception_add_args(&active.dest, active.gateway) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "server exception address family mismatch",
+            ));
+        };
+        self.installed_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(active.dest);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Err(e) = cmd::run(ROUTE, &argv) {
+            let idx = if active.dest.addr.is_ipv4() {
+                self.orig_idx
+            } else {
+                None
+            };
+            if self
+                .handle
+                .add(&gateway_route(
+                    active.dest.addr,
+                    active.dest.prefix,
+                    active.gateway,
+                    idx,
+                ))
+                .await
+                .is_err()
+            {
+                self.installed_bypass
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|x| x != &active.dest);
+                return Err(e);
+            }
+        }
+        if let Some(old) = removed
+            && old.dest != active.dest
+        {
+            let mut del_args = cmd::mac_route_del_args(&old.dest.addr.to_string(), old.dest.prefix);
+            if old.dest.addr.is_ipv6() {
+                del_args.insert(2, "-inet6".into());
+            }
+            let del_argv: Vec<&str> = del_args.iter().map(String::as_str).collect();
+            let _ = cmd::run(ROUTE, &del_argv);
+            self.installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|x| x != &old.dest);
+        }
+        Ok(())
     }
 }
 

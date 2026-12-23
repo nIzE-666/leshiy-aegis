@@ -318,6 +318,57 @@ impl ServerMetrics {
     }
 }
 
+impl leshiy_reality::MetricsSink for ServerMetrics {
+    #[inline]
+    fn on_connection_attempt(&self) {
+        self.record_connection_attempt();
+    }
+
+    #[inline]
+    fn on_connection_success(&self) {
+        self.record_connection_success();
+    }
+
+    #[inline]
+    fn on_connection_failure(&self) {
+        self.record_connection_failure();
+    }
+
+    #[inline]
+    fn on_stream_open(&self) {
+        self.inc_active_streams();
+    }
+
+    #[inline]
+    fn on_stream_close(&self) {
+        self.dec_active_streams();
+    }
+
+    #[inline]
+    fn on_bytes_transferred(&self, uploaded: u64, downloaded: u64) {
+        if uploaded > 0 {
+            self.add_bytes_uploaded(uploaded);
+        }
+        if downloaded > 0 {
+            self.add_bytes_downloaded(downloaded);
+        }
+    }
+
+    #[inline]
+    fn on_reconnect(&self) {
+        self.record_reconnect();
+    }
+
+    #[inline]
+    fn on_resume_attempt(&self, succeeded: bool) {
+        if succeeded {
+            self.record_resume_success();
+        } else {
+            self.record_resume_failure();
+        }
+    }
+}
+
 /// Validate `--metrics-listen` address: MUST be a loopback literal (`127.0.0.1` or `::1`)
 /// so metrics are never accidentally exposed to public internet scanners.
 pub fn validate_metrics_listen_addr(raw: &str) -> Result<SocketAddr> {
@@ -545,5 +596,56 @@ mod tests {
         assert!(resp3.ends_with("\r\n\r\nready\n"));
 
         task.abort();
+    }
+
+    #[test]
+    fn metrics_sink_trait_updates_all_counters_and_saturates_streams() {
+        use leshiy_reality::MetricsSink;
+
+        let metrics = Arc::new(ServerMetrics::new());
+        let sink: Arc<dyn MetricsSink> = metrics.clone();
+
+        // Closing before opening saturates cleanly at 0 (no underflow).
+        sink.on_stream_close();
+        assert_eq!(metrics.snapshot().active_streams, 0);
+
+        sink.on_connection_attempt();
+        sink.on_connection_attempt();
+        sink.on_connection_success();
+        sink.on_connection_failure();
+        sink.on_stream_open();
+        sink.on_stream_open();
+        sink.on_bytes_transferred(1024, 2048);
+        sink.on_bytes_transferred(0, 512);
+        sink.on_stream_close();
+        sink.on_reconnect();
+        sink.on_resume_attempt(true);
+        sink.on_resume_attempt(false);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.connection_attempts, 2);
+        assert_eq!(snap.successful_connections, 1);
+        assert_eq!(snap.failed_connections, 1);
+        assert_eq!(snap.active_streams, 1);
+        assert_eq!(snap.bytes_uploaded, 1024);
+        assert_eq!(snap.bytes_downloaded, 2560);
+        assert_eq!(snap.reconnect_total, 1);
+        assert_eq!(snap.resume_success_total, 1);
+        assert_eq!(snap.resume_failed_total, 1);
+
+        sink.on_stream_close();
+        sink.on_stream_close(); // extra close saturates at 0
+        assert_eq!(metrics.snapshot().active_streams, 0);
+
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("leshiy_connection_attempts_total 2\n"));
+        assert!(prom.contains("leshiy_successful_connections_total 1\n"));
+        assert!(prom.contains("leshiy_failed_connections_total 1\n"));
+        assert!(prom.contains("leshiy_active_streams 0\n"));
+        assert!(prom.contains("leshiy_bytes_uploaded_total 1024\n"));
+        assert!(prom.contains("leshiy_bytes_downloaded_total 2560\n"));
+        assert!(prom.contains("leshiy_reconnect_total 1\n"));
+        assert!(prom.contains("leshiy_resume_success_total 1\n"));
+        assert!(prom.contains("leshiy_resume_failed_total 1\n"));
     }
 }

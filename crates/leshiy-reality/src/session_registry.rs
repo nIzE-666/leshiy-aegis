@@ -1,17 +1,28 @@
-//! Bounded server-side [`SessionRegistry`] for AEGIS Session Continuity (Stage 4.3).
+//! Bounded server-side [`SessionRegistry`] for AEGIS Session Continuity (Stage 4.3 + Wave 3).
 //!
-//! Enforces strict memory and concurrency caps so a 2 GB VPS cannot be exhausted by
-//! orphaned continuity sessions, single-user session floods, or unbounded retransmit rings:
+//! Backed directly by Qeli's formal [`SessionLifecycle`] state machine, generation-stamped
+//! [`ReapTicket`]s, exclusive [`ResumeReservation`]s, and affine [`OrphanLimiter`] /
+//! [`OrphanLease`] admission control so a 2 GB VPS cannot be exhausted by orphaned continuity
+//! sessions, concurrent double-resume races, stale reap timers, or revoked-user resumes:
 //!
 //! - Global session limit (`max_sessions`)
 //! - Per-user session limit (`max_sessions_per_user`)
 //! - Aggregate retransmit/session buffer budget (`max_total_buffer_bytes`)
-//! - Orphaned session cap & TTL (`max_orphaned_sessions`, `orphan_ttl`)
-//! - Instant per-user revocation (`revoke_user`) that evicts and closes every session
-//!   belonging to a revoked `short_id`
+//! - Orphaned session total, per-user, buffer-byte, and TTL bounds via [`OrphanLimiter`]
+//! - Generation-guarded reaping via [`ReapTicket`] (`try_reap_session`)
+//! - Exclusive resume reservations via [`ResumeReservation`] (`begin_resume_session` /
+//!   `commit_resume_session` / `abort_resume_session`)
+//! - Instant sticky per-user revocation (`revoke_user`) that revokes every [`SessionLifecycle`]
+//!   (whether `Active`, `Detached`, or `Resuming`), frees orphan leases immediately, and closes
+//!   every [`ContinuityController`] belonging to the revoked `short_id`
 
+use leshiy_core::ResourceProfile;
 use leshiy_core::continuity::{ContinuityController, ContinuityState, SessionId};
-use std::collections::HashMap;
+pub use leshiy_core::session_lifecycle::{
+    LifecycleError, OrphanLease, OrphanLimiter, ReapTicket, ResumeReservation, SessionLifecycle,
+    SessionState,
+};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -23,6 +34,11 @@ pub const DEFAULT_MAX_SESSIONS: usize = 128;
 /// 512 KiB [`leshiy_core::continuity::RetransmitRing`] + mux/channel queue headroom).
 pub const DEFAULT_SESSION_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// Minimum bounded capacity for terminal-state tombstones (revoked / expired / closed)
+/// so late `commit_resume_session` or `begin_resume_session` calls return exact
+/// [`LifecycleError::Revoked`] / [`LifecycleError::SessionExpired`] without unbounded growth.
+const MIN_TERMINAL_TOMBSTONES: usize = 1024;
+
 /// Memory and concurrency caps enforced by [`SessionRegistry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistryLimits {
@@ -32,10 +48,10 @@ pub struct RegistryLimits {
     pub max_total_buffer_bytes: usize,
     /// Maximum concurrent continuity sessions owned by a single `short_id`.
     pub max_sessions_per_user: usize,
-    /// Maximum concurrent orphaned sessions (`ContinuityState::WaitingForCarrier`) retained
-    /// simultaneously before oldest orphans are evicted and closed.
+    /// Maximum concurrent orphaned sessions (`Detached` / `WaitingForCarrier`) retained
+    /// simultaneously across all users.
     pub max_orphaned_sessions: usize,
-    /// Maximum time a session may remain orphaned (`WaitingForCarrier`) before eviction.
+    /// Maximum time a session may remain orphaned before reaping/eviction.
     pub orphan_ttl: Duration,
 }
 
@@ -75,6 +91,54 @@ impl RegistryLimits {
             orphan_ttl: Duration::from_secs(90),
         }
     }
+
+    /// Map a [`leshiy_core::ResourceProfile`] directly into concrete [`RegistryLimits`].
+    pub const fn from_resource_profile(profile: ResourceProfile) -> Self {
+        let lim = profile.limits();
+        Self {
+            max_sessions: lim.max_logical_sessions,
+            max_total_buffer_bytes: lim.max_total_buffer_bytes,
+            max_sessions_per_user: lim.max_sessions_per_user,
+            max_orphaned_sessions: lim.max_orphaned_sessions,
+            orphan_ttl: lim.orphan_ttl,
+        }
+    }
+
+    /// Build a matching [`OrphanLimiter`] configured from these [`RegistryLimits`].
+    ///
+    /// When `self` matches one of the canonical [`ResourceProfile`] presets (`SmallVps`,
+    /// `StandardVps`, `PerformanceVps`), uses the exact profile's [`OrphanLimiter`] caps
+    /// (including `max_orphaned_per_user` and `max_orphan_buffer_bytes`). For custom
+    /// [`RegistryLimits`], bounds per-user orphans by `min(max_sessions_per_user, max_orphaned_sessions)`
+    /// and orphan buffer bytes by `min(max_orphaned_sessions * DEFAULT_SESSION_BUFFER_BYTES, max_total_buffer_bytes)`.
+    pub fn orphan_limiter(&self) -> OrphanLimiter {
+        for profile in [
+            ResourceProfile::SmallVps,
+            ResourceProfile::StandardVps,
+            ResourceProfile::PerformanceVps,
+        ] {
+            if *self == Self::from_resource_profile(profile) {
+                return profile.limits().orphan_limiter();
+            }
+        }
+        let max_orphaned_per_user = if self.max_orphaned_sessions == 0 {
+            0
+        } else {
+            self.max_sessions_per_user
+                .min(self.max_orphaned_sessions)
+                .max(1)
+        };
+        let max_orphan_buffer_bytes = self
+            .max_orphaned_sessions
+            .saturating_mul(DEFAULT_SESSION_BUFFER_BYTES)
+            .min(self.max_total_buffer_bytes);
+        OrphanLimiter::new(
+            self.max_orphaned_sessions,
+            max_orphaned_per_user,
+            max_orphan_buffer_bytes,
+            self.orphan_ttl,
+        )
+    }
 }
 
 impl Default for RegistryLimits {
@@ -101,19 +165,72 @@ pub enum RegisterError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TerminalRecord {
+    state: SessionState,
+    revoked: bool,
+}
+
 struct SessionEntry {
     short_id: [u8; 8],
     controller: ContinuityController,
     buffer_bytes: usize,
-    orphaned_since: Option<Instant>,
+    lifecycle: SessionLifecycle,
+    orphan_lease: Option<OrphanLease>,
+    reap_ticket: Option<ReapTicket>,
 }
 
-/// Thread-safe server registry mapping live [`SessionId`]s to their [`ContinuityController`]s,
-/// enforcing global caps, per-user caps, aggregate buffer memory budgets, orphan TTL eviction,
-/// and instant per-user revocation.
+struct RegistryState {
+    sessions: HashMap<SessionId, SessionEntry>,
+    terminal_states: HashMap<SessionId, TerminalRecord>,
+    terminal_order: VecDeque<SessionId>,
+    max_tombstones: usize,
+}
+
+impl RegistryState {
+    fn new(max_sessions: usize) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            terminal_states: HashMap::new(),
+            terminal_order: VecDeque::new(),
+            max_tombstones: max_sessions.saturating_mul(8).max(MIN_TERMINAL_TOMBSTONES),
+        }
+    }
+
+    fn record_terminal(&mut self, sid: SessionId, state: SessionState, revoked: bool) {
+        if let Some(existing) = self.terminal_states.get_mut(&sid) {
+            existing.state = state;
+            existing.revoked |= revoked;
+            return;
+        }
+        while self.terminal_states.len() >= self.max_tombstones {
+            let Some(oldest) = self.terminal_order.pop_front() else {
+                break;
+            };
+            self.terminal_states.remove(&oldest);
+        }
+        self.terminal_states
+            .insert(sid, TerminalRecord { state, revoked });
+        self.terminal_order.push_back(sid);
+    }
+
+    fn missing_session_error(&self, sid: &SessionId) -> LifecycleError {
+        match self.terminal_states.get(sid) {
+            Some(rec) if rec.revoked => LifecycleError::Revoked,
+            Some(rec) if rec.state == SessionState::Expired => LifecycleError::SessionExpired,
+            _ => LifecycleError::SessionClosed,
+        }
+    }
+}
+
+/// Thread-safe server registry mapping live [`SessionId`]s to their [`ContinuityController`]s
+/// and formal [`SessionLifecycle`] state machines, enforcing global caps, per-user caps,
+/// aggregate buffer memory budgets, [`OrphanLimiter`] admission + TTL reaping, exclusive
+/// [`ResumeReservation`] handovers, and instant sticky per-user revocation.
 #[derive(Clone)]
 pub struct SessionRegistry {
-    inner: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
+    inner: Arc<Mutex<RegistryState>>,
+    orphan_limiter: OrphanLimiter,
     limits: RegistryLimits,
 }
 
@@ -142,10 +259,29 @@ impl SessionRegistry {
         Self::with_limits(RegistryLimits::default())
     }
 
-    /// Create a registry enforcing the provided [`RegistryLimits`].
+    /// Create a registry directly from a [`leshiy_core::ResourceProfile`], wiring both
+    /// [`RegistryLimits`] and the exact profile-derived [`OrphanLimiter`].
+    pub fn from_resource_profile(profile: ResourceProfile) -> Self {
+        let limits = RegistryLimits::from_resource_profile(profile);
+        let orphan_limiter = profile.limits().orphan_limiter();
+        Self::with_limits_and_orphan_limiter(limits, orphan_limiter)
+    }
+
+    /// Create a registry enforcing the provided [`RegistryLimits`] and a matching
+    /// [`OrphanLimiter`].
     pub fn with_limits(limits: RegistryLimits) -> Self {
+        let orphan_limiter = limits.orphan_limiter();
+        Self::with_limits_and_orphan_limiter(limits, orphan_limiter)
+    }
+
+    /// Create a registry with explicit [`RegistryLimits`] and an explicit [`OrphanLimiter`].
+    pub fn with_limits_and_orphan_limiter(
+        limits: RegistryLimits,
+        orphan_limiter: OrphanLimiter,
+    ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(RegistryState::new(limits.max_sessions))),
+            orphan_limiter,
             limits,
         }
     }
@@ -170,50 +306,190 @@ impl SessionRegistry {
         self.limits
     }
 
-    /// Prune closed sessions, expire orphans past `orphan_ttl`, and evict oldest excess orphans
-    /// above `max_orphaned_sessions`. Returns evicted controllers to close outside the lock.
-    fn prune_locked(
-        map: &mut HashMap<SessionId, SessionEntry>,
-        limits: RegistryLimits,
-        now: Instant,
-    ) -> Vec<ContinuityController> {
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
+    /// Return a reference to the underlying [`OrphanLimiter`].
+    pub fn orphan_limiter(&self) -> &OrphanLimiter {
+        &self.orphan_limiter
+    }
 
-        let mut to_close = Vec::new();
-        let mut expired_ids = Vec::new();
-        let mut live_orphans: Vec<(SessionId, Instant)> = Vec::new();
-
-        for (&sid, entry) in map.iter_mut() {
-            match entry.controller.state() {
-                ContinuityState::WaitingForCarrier { .. } => {
-                    let since = *entry.orphaned_since.get_or_insert(now);
-                    if now.saturating_duration_since(since) >= limits.orphan_ttl {
-                        expired_ids.push(sid);
-                    } else {
-                        live_orphans.push((sid, since));
-                    }
+    /// Remove all entries whose [`ContinuityController`] has reached [`ContinuityState::Closed`],
+    /// closing their [`SessionLifecycle`] and releasing any held [`OrphanLease`]s.
+    fn prune_closed_locked(state: &mut RegistryState) -> usize {
+        let closed_ids: Vec<SessionId> = state
+            .sessions
+            .iter()
+            .filter(|(_, entry)| {
+                entry.controller.state() == ContinuityState::Closed || entry.lifecycle.is_terminal()
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+        let count = closed_ids.len();
+        for sid in closed_ids {
+            if let Some(mut entry) = state.sessions.remove(&sid) {
+                let revoked = entry.lifecycle.is_revoked();
+                if !entry.lifecycle.is_terminal() {
+                    let _ = entry.lifecycle.close();
                 }
-                ContinuityState::Connected { .. } => {
-                    entry.orphaned_since = None;
-                }
-                ContinuityState::Closed => {
-                    expired_ids.push(sid);
-                }
+                let final_state = entry.lifecycle.state();
+                drop(entry.orphan_lease);
+                state.record_terminal(sid, final_state, revoked);
             }
         }
+        count
+    }
 
-        for sid in expired_ids {
-            if let Some(entry) = map.remove(&sid) {
+    /// Evict all closed entries and all `Detached` entries whose `reap_deadline` has elapsed
+    /// at `now`. Returns evicted controllers to close outside the lock.
+    fn prune_expired_locked(state: &mut RegistryState, now: Instant) -> Vec<ContinuityController> {
+        Self::prune_closed_locked(state);
+
+        let due_tickets: Vec<ReapTicket> = state
+            .sessions
+            .values()
+            .filter_map(|entry| {
+                if entry.lifecycle.is_reap_due(now) {
+                    entry
+                        .reap_ticket
+                        .or_else(|| entry.lifecycle.current_reap_ticket())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut to_close = Vec::with_capacity(due_tickets.len());
+        for ticket in due_tickets {
+            let reaped = state
+                .sessions
+                .get_mut(&ticket.session_id)
+                .is_some_and(|entry| entry.lifecycle.try_reap_if_due(ticket, now));
+            if reaped && let Some(entry) = state.sessions.remove(&ticket.session_id) {
+                drop(entry.orphan_lease);
+                state.record_terminal(ticket.session_id, SessionState::Expired, false);
                 to_close.push(entry.controller);
             }
         }
+        to_close
+    }
 
-        if live_orphans.len() > limits.max_orphaned_sessions {
-            live_orphans.sort_by_key(|(_, since)| *since);
-            let excess = live_orphans.len() - limits.max_orphaned_sessions;
-            for (sid, _) in live_orphans.into_iter().take(excess) {
-                if let Some(entry) = map.remove(&sid) {
-                    to_close.push(entry.controller);
+    /// Find and reap the oldest `Detached` session (optionally restricted to `only_user`) to
+    /// make room in [`OrphanLimiter`] during automatic `WaitingForCarrier` synchronization.
+    fn evict_oldest_detached_locked(
+        state: &mut RegistryState,
+        only_user: Option<[u8; 8]>,
+    ) -> Option<ContinuityController> {
+        let victim_ticket = state
+            .sessions
+            .values()
+            .filter(|entry| {
+                entry.lifecycle.state() == SessionState::Detached
+                    && only_user.is_none_or(|u| entry.short_id == u)
+            })
+            .min_by_key(|entry| {
+                entry
+                    .lifecycle
+                    .reap_deadline()
+                    .unwrap_or_else(|| entry.lifecycle.last_transition_at())
+            })
+            .and_then(|entry| {
+                entry
+                    .reap_ticket
+                    .or_else(|| entry.lifecycle.current_reap_ticket())
+            })?;
+
+        let reaped = state
+            .sessions
+            .get_mut(&victim_ticket.session_id)
+            .is_some_and(|entry| entry.lifecycle.try_reap(victim_ticket));
+        if reaped && let Some(entry) = state.sessions.remove(&victim_ticket.session_id) {
+            drop(entry.orphan_lease);
+            state.record_terminal(victim_ticket.session_id, SessionState::Expired, false);
+            return Some(entry.controller);
+        }
+        None
+    }
+
+    /// Prune closed sessions, expire orphans past `orphan_ttl`, sync any newly
+    /// `WaitingForCarrier` controllers into `Detached` via [`OrphanLimiter`], and evict oldest
+    /// excess orphans when `OrphanLimiter` is at capacity. Returns evicted controllers to close
+    /// outside the lock.
+    fn prune_locked(
+        state: &mut RegistryState,
+        limits: RegistryLimits,
+        orphan_limiter: &OrphanLimiter,
+        now: Instant,
+    ) -> Vec<ContinuityController> {
+        let mut to_close = Self::prune_expired_locked(state, now);
+
+        // Identify Active sessions whose ContinuityController has transitioned to WaitingForCarrier.
+        let newly_waiting: Vec<(SessionId, [u8; 8], usize)> = state
+            .sessions
+            .iter()
+            .filter_map(|(&sid, entry)| {
+                if entry.lifecycle.state() == SessionState::Active
+                    && matches!(
+                        entry.controller.state(),
+                        ContinuityState::WaitingForCarrier { .. }
+                    )
+                {
+                    let buffered = entry.controller.buffered_bytes().min(entry.buffer_bytes);
+                    Some((sid, entry.short_id, buffered))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (sid, short_id, buffered) in newly_waiting {
+            // Attempt admission into OrphanLimiter; if full, evict oldest Detached orphan(s)
+            // until admission succeeds or no older evictable orphan remains.
+            let admitted_lease = loop {
+                match orphan_limiter.try_admit(short_id, buffered) {
+                    Ok(lease) => break Some(lease),
+                    Err(LifecycleError::OrphanPerUserLimitExceeded { user_id, .. }) => {
+                        if let Some(ctrl) = Self::evict_oldest_detached_locked(state, Some(user_id))
+                        {
+                            to_close.push(ctrl);
+                        } else {
+                            break None;
+                        }
+                    }
+                    Err(
+                        LifecycleError::OrphanTotalLimitExceeded { .. }
+                        | LifecycleError::OrphanBufferLimitExceeded { .. },
+                    ) => {
+                        if let Some(ctrl) = Self::evict_oldest_detached_locked(state, None) {
+                            to_close.push(ctrl);
+                        } else {
+                            break None;
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+
+            match admitted_lease {
+                Some(lease) => {
+                    if let Some(entry) = state.sessions.get_mut(&sid) {
+                        let deadline = now + limits.orphan_ttl;
+                        if let Ok(ticket) = entry.lifecycle.detach(deadline) {
+                            entry.lifecycle.set_buffered_bytes(buffered);
+                            entry.orphan_lease = Some(lease);
+                            entry.reap_ticket = Some(ticket);
+                        } else {
+                            drop(lease);
+                        }
+                    } else {
+                        drop(lease);
+                    }
+                }
+                None => {
+                    // Cannot admit this orphaned session within OrphanLimiter caps: evict it.
+                    if let Some(mut entry) = state.sessions.remove(&sid) {
+                        let _ = entry.lifecycle.close();
+                        drop(entry.orphan_lease);
+                        state.record_terminal(sid, SessionState::Expired, false);
+                        to_close.push(entry.controller);
+                    }
                 }
             }
         }
@@ -224,6 +500,7 @@ impl SessionRegistry {
     /// Register a newly established continuity session owned by `short_id` using
     /// [`DEFAULT_SESSION_BUFFER_BYTES`] as its buffer reservation.
     ///
+    /// Creates a [`SessionLifecycle`] and transitions it `Connecting -> Active` at epoch `0`.
     /// Returns `false` if any limit (`max_sessions`, `max_sessions_per_user`,
     /// `max_total_buffer_bytes`) or duplicate `session_id` check rejects the registration.
     pub fn register(
@@ -272,23 +549,33 @@ impl SessionRegistry {
     ) -> Result<(), RegisterError> {
         let now = Instant::now();
         let (result, evicted) = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let evicted = Self::prune_locked(&mut map, self.limits, now);
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let evicted = Self::prune_locked(&mut state, self.limits, &self.orphan_limiter, now);
 
-            let res = if map.contains_key(&session_id) {
+            let res = if state.sessions.contains_key(&session_id)
+                || state
+                    .terminal_states
+                    .get(&session_id)
+                    .is_some_and(|r| r.revoked)
+            {
                 Err(RegisterError::DuplicateSession)
-            } else if map.len() >= self.limits.max_sessions {
+            } else if state.sessions.len() >= self.limits.max_sessions {
                 Err(RegisterError::MaxSessionsReached {
                     limit: self.limits.max_sessions,
                 })
             } else {
-                let user_count = map.values().filter(|e| e.short_id == short_id).count();
+                let user_count = state
+                    .sessions
+                    .values()
+                    .filter(|e| e.short_id == short_id)
+                    .count();
                 if user_count >= self.limits.max_sessions_per_user {
                     Err(RegisterError::MaxUserSessionsReached {
                         limit: self.limits.max_sessions_per_user,
                     })
                 } else {
-                    let used = map
+                    let used = state
+                        .sessions
                         .values()
                         .map(|e| e.buffer_bytes)
                         .fold(0usize, usize::saturating_add);
@@ -299,18 +586,40 @@ impl SessionRegistry {
                             limit: self.limits.max_total_buffer_bytes,
                         })
                     } else {
-                        let orphaned_since = matches!(
+                        let mut lifecycle = SessionLifecycle::new(session_id, short_id);
+                        let initial_epoch = u64::from(controller.epoch());
+                        let _ = lifecycle.activate(initial_epoch);
+
+                        let (orphan_lease, reap_ticket) = if matches!(
                             controller.state(),
                             ContinuityState::WaitingForCarrier { .. }
-                        )
-                        .then_some(now);
-                        map.insert(
+                        ) {
+                            let buffered = controller.buffered_bytes().min(buffer_bytes);
+                            if let Ok(lease) = self.orphan_limiter.try_admit(short_id, buffered) {
+                                let deadline = now + self.limits.orphan_ttl;
+                                if let Ok(ticket) = lifecycle.detach(deadline) {
+                                    lifecycle.set_buffered_bytes(buffered);
+                                    (Some(lease), Some(ticket))
+                                } else {
+                                    drop(lease);
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
+
+                        state.sessions.insert(
                             session_id,
                             SessionEntry {
                                 short_id,
                                 controller,
                                 buffer_bytes,
-                                orphaned_since,
+                                lifecycle,
+                                orphan_lease,
+                                reap_ticket,
                             },
                         );
                         Ok(())
@@ -323,17 +632,243 @@ impl SessionRegistry {
         result
     }
 
+    /// Transition an `Active` session to `Detached`, admitting it through [`OrphanLimiter`]
+    /// (automatically evicting expired orphans first!) and returning a generation-bound
+    /// [`ReapTicket`].
+    ///
+    /// On any [`OrphanLimiter`] cap error (`OrphanTotalLimitExceeded`,
+    /// `OrphanPerUserLimitExceeded`, `OrphanBufferLimitExceeded`), the session remains `Active`
+    /// and zero orphan accounting is leaked.
+    pub fn detach_session(
+        &self,
+        session_id: &SessionId,
+        buffered_bytes: usize,
+    ) -> Result<ReapTicket, LifecycleError> {
+        let now = Instant::now();
+        let (result, evicted) = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let evicted = Self::prune_expired_locked(&mut state, now);
+
+            let res = (|| {
+                let Some(entry) = state.sessions.get_mut(session_id) else {
+                    return Err(state.missing_session_error(session_id));
+                };
+
+                if entry.lifecycle.is_revoked() {
+                    return Err(LifecycleError::Revoked);
+                }
+                if entry.lifecycle.state() != SessionState::Active {
+                    return Err(LifecycleError::InvalidTransition {
+                        from: entry.lifecycle.state(),
+                        to: SessionState::Detached,
+                    });
+                }
+
+                let lease = self
+                    .orphan_limiter
+                    .try_admit(entry.short_id, buffered_bytes)?;
+                let deadline = lease.deadline();
+                let ticket = entry.lifecycle.detach(deadline)?;
+                entry.lifecycle.set_buffered_bytes(buffered_bytes);
+                entry.orphan_lease = Some(lease);
+                entry.reap_ticket = Some(ticket);
+                Ok(ticket)
+            })();
+            (res, evicted)
+        };
+        spawn_close_all(evicted);
+        result
+    }
+
+    /// Atomically begin resuming a session belonging to `short_id` at `next_epoch`, returning
+    /// an exclusive [`ResumeReservation`] and the session's [`ContinuityController`].
+    ///
+    /// Enforces all Qeli safety invariants:
+    /// - Rejects concurrent double-resume with [`LifecycleError::ResumeInProgress`].
+    /// - Rejects revoked sessions with [`LifecycleError::Revoked`].
+    /// - Rejects expired sessions with [`LifecycleError::SessionExpired`].
+    /// - Rejects cross-user hijack attempts (`short_id` mismatch) without mutating state.
+    /// - Rejects non-monotonic epochs with [`LifecycleError::StaleEpoch`].
+    /// - Supports proactive make-before-break migration from `Active` (validating epoch
+    ///   monotonicity first, then transitioning `Active -> Detached -> Resuming` atomically).
+    pub fn begin_resume_session(
+        &self,
+        session_id: &SessionId,
+        short_id: &[u8; 8],
+        next_epoch: u64,
+    ) -> Result<(ResumeReservation, ContinuityController), LifecycleError> {
+        let now = Instant::now();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sessions.get_mut(session_id) else {
+            return Err(state.missing_session_error(session_id));
+        };
+        if entry.lifecycle.is_revoked() {
+            return Err(LifecycleError::Revoked);
+        }
+        if &entry.short_id != short_id {
+            // Prevent cross-user session hijacking without leaking session existence.
+            return Err(LifecycleError::SessionClosed);
+        }
+        if entry.controller.state() == ContinuityState::Closed {
+            let mut removed = state.sessions.remove(session_id).unwrap();
+            let revoked = removed.lifecycle.is_revoked();
+            if !removed.lifecycle.is_terminal() {
+                let _ = removed.lifecycle.close();
+            }
+            drop(removed.orphan_lease);
+            state.record_terminal(*session_id, SessionState::Closed, revoked);
+            return Err(if revoked {
+                LifecycleError::Revoked
+            } else {
+                LifecycleError::SessionClosed
+            });
+        }
+
+        // Support proactive make-before-break carrier rotation (e.g. micro-pool rotation or
+        // Wi-Fi -> 4G handover) when the previous carrier is still Active. Validate epoch
+        // monotonicity before transitioning so stale/replayed epochs never disturb Active state.
+        if entry.lifecycle.state() == SessionState::Active {
+            if next_epoch <= entry.lifecycle.active_epoch() {
+                return Err(LifecycleError::StaleEpoch {
+                    current: entry.lifecycle.active_epoch(),
+                    provided: next_epoch,
+                });
+            }
+            let ticket = entry.lifecycle.detach(now + self.limits.orphan_ttl)?;
+            entry.reap_ticket = Some(ticket);
+        }
+
+        let reservation = entry.lifecycle.begin_resume(next_epoch)?;
+        Ok((reservation, entry.controller.clone()))
+    }
+
+    /// Commit an in-flight [`ResumeReservation`] (`Resuming -> Active`), bumping generation so
+    /// any pre-resume [`ReapTicket`] is permanently invalidated and releasing any held
+    /// [`OrphanLease`] exactly once.
+    ///
+    /// Returns [`LifecycleError::Revoked`] if the owning user was revoked while resume was
+    /// in flight.
+    pub fn commit_resume_session(
+        &self,
+        reservation: ResumeReservation,
+    ) -> Result<(), LifecycleError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
+            return Err(state.missing_session_error(&reservation.session_id));
+        };
+        entry.lifecycle.commit_resume(reservation)?;
+        // Release the affine OrphanLease exactly once on transition back to Active.
+        entry.orphan_lease.take();
+        entry.reap_ticket = None;
+        entry.lifecycle.set_buffered_bytes(0);
+        Ok(())
+    }
+
+    /// Abort a failed [`ResumeReservation`] (`Resuming -> Detached`), releasing the reservation
+    /// cleanly so a subsequent retry or reap can proceed.
+    ///
+    /// A duplicate or stale abort returns [`LifecycleError::StaleReservation`] without altering
+    /// state or orphan counters. Returns [`LifecycleError::Revoked`] if the owning user was
+    /// revoked while resume was in flight.
+    pub fn abort_resume_session(
+        &self,
+        reservation: ResumeReservation,
+    ) -> Result<(), LifecycleError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
+            return Err(state.missing_session_error(&reservation.session_id));
+        };
+        entry.lifecycle.abort_resume(reservation)?;
+        entry.reap_ticket = entry.lifecycle.current_reap_ticket();
+        Ok(())
+    }
+
+    /// Attempt to reap a detached session using a generation-stamped [`ReapTicket`].
+    ///
+    /// Returns `true` and evicts + closes the session **only** if the session is still in
+    /// [`SessionState::Detached`] at the exact generation carried by `ticket`. Stale tickets
+    /// from before a resume or re-detach return `false` without disturbing the live session.
+    pub fn try_reap_session(&self, ticket: ReapTicket) -> bool {
+        let evicted = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state.sessions.get_mut(&ticket.session_id) else {
+                return false;
+            };
+            if !entry.lifecycle.try_reap(ticket) {
+                return false;
+            }
+            let entry = state.sessions.remove(&ticket.session_id).unwrap();
+            // Dropping `entry.orphan_lease` releases the OrphanLimiter lease exactly once.
+            drop(entry.orphan_lease);
+            state.record_terminal(ticket.session_id, SessionState::Expired, false);
+            entry.controller
+        };
+        spawn_close_all(vec![evicted]);
+        true
+    }
+
+    /// Return the current [`SessionState`] of `session_id` (including recently recorded
+    /// terminal states such as `Expired` or revoked `Closed`), or `None` if unknown.
+    pub fn lifecycle_state(&self, session_id: &SessionId) -> Option<SessionState> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.sessions.get(session_id) {
+            if entry.controller.state() == ContinuityState::Closed {
+                let mut removed = state.sessions.remove(session_id).unwrap();
+                let revoked = removed.lifecycle.is_revoked();
+                if !removed.lifecycle.is_terminal() {
+                    let _ = removed.lifecycle.close();
+                }
+                let final_state = removed.lifecycle.state();
+                drop(removed.orphan_lease);
+                state.record_terminal(*session_id, final_state, revoked);
+                return Some(final_state);
+            }
+            return Some(entry.lifecycle.state());
+        }
+        state.terminal_states.get(session_id).map(|rec| rec.state)
+    }
+
+    /// Current number of active orphaned sessions tracked by [`OrphanLimiter`]
+    /// (pruning closed controllers first so their leases are released promptly).
+    pub fn active_orphans(&self) -> usize {
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_closed_locked(&mut state);
+        }
+        self.orphan_limiter.active_orphans()
+    }
+
+    /// Aggregate buffered bytes currently reserved across active orphaned sessions in
+    /// [`OrphanLimiter`] (pruning closed controllers first).
+    pub fn orphan_buffer_bytes(&self) -> usize {
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_closed_locked(&mut state);
+        }
+        self.orphan_limiter.active_buffer_bytes()
+    }
+
     /// Look up a live session's [`ContinuityController`], verifying that it belongs to
-    /// `short_id` (prevents cross-user session hijacking). Closed entries are pruned on hit.
+    /// `short_id` (prevents cross-user session hijacking). Closed/revoked entries are pruned.
     pub fn get_for_user(
         &self,
         session_id: &SessionId,
         short_id: &[u8; 8],
     ) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(session_id)?;
-        if entry.controller.state() == ContinuityState::Closed {
-            map.remove(session_id);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.sessions.get(session_id)?;
+        if entry.controller.state() == ContinuityState::Closed
+            || entry.lifecycle.is_revoked()
+            || entry.lifecycle.is_terminal()
+        {
+            let mut removed = state.sessions.remove(session_id).unwrap();
+            let revoked = removed.lifecycle.is_revoked();
+            if !removed.lifecycle.is_terminal() {
+                let _ = removed.lifecycle.close();
+            }
+            let final_state = removed.lifecycle.state();
+            drop(removed.orphan_lease);
+            state.record_terminal(*session_id, final_state, revoked);
             return None;
         }
         if &entry.short_id != short_id {
@@ -344,38 +879,64 @@ impl SessionRegistry {
 
     /// Look up a live session's [`ContinuityController`] by `session_id`.
     pub fn get(&self, session_id: &SessionId) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(session_id)?;
-        if entry.controller.state() == ContinuityState::Closed {
-            map.remove(session_id);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.sessions.get(session_id)?;
+        if entry.controller.state() == ContinuityState::Closed
+            || entry.lifecycle.is_revoked()
+            || entry.lifecycle.is_terminal()
+        {
+            let mut removed = state.sessions.remove(session_id).unwrap();
+            let revoked = removed.lifecycle.is_revoked();
+            if !removed.lifecycle.is_terminal() {
+                let _ = removed.lifecycle.close();
+            }
+            let final_state = removed.lifecycle.state();
+            drop(removed.orphan_lease);
+            state.record_terminal(*session_id, final_state, revoked);
             return None;
         }
         Some(entry.controller.clone())
     }
 
-    /// Remove a session from the registry.
+    /// Remove a session from the registry, closing its [`SessionLifecycle`] and releasing any
+    /// held [`OrphanLease`].
     pub fn remove(&self, session_id: &SessionId) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(session_id).map(|e| e.controller)
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.sessions.remove(session_id).map(|mut entry| {
+            let revoked = entry.lifecycle.is_revoked();
+            if !entry.lifecycle.is_terminal() {
+                let _ = entry.lifecycle.close();
+            }
+            let final_state = entry.lifecycle.state();
+            drop(entry.orphan_lease);
+            state.record_terminal(*session_id, final_state, revoked);
+            entry.controller
+        })
     }
 
-    /// Immediately evict and close every live continuity session belonging to `short_id`.
+    /// Immediately revoke, evict, and close EVERY live continuity session belonging to `short_id`
+    /// — regardless of whether each session is currently `Active`, `Detached`, or `Resuming`.
     ///
-    /// Returns the number of sessions evicted and scheduled for immediate shutdown. Any
-    /// subsequent `Resume` handshake for those sessions is rejected instantly because their
-    /// registry entries are removed synchronously before returning.
+    /// Calls [`SessionLifecycle::revoke`] on every matching session, releases any held
+    /// [`OrphanLease`]s immediately, records sticky revocation tombstones so any in-flight
+    /// [`ResumeReservation`] fails with [`LifecycleError::Revoked`], and schedules immediate
+    /// shutdown of every [`ContinuityController`].
     pub fn revoke_user(&self, short_id: [u8; 8]) -> usize {
         let evicted = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-            let sids: Vec<SessionId> = map
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_closed_locked(&mut state);
+            let sids: Vec<SessionId> = state
+                .sessions
                 .iter()
                 .filter(|(_, entry)| entry.short_id == short_id)
                 .map(|(&sid, _)| sid)
                 .collect();
             let mut controllers = Vec::with_capacity(sids.len());
             for sid in sids {
-                if let Some(entry) = map.remove(&sid) {
+                if let Some(mut entry) = state.sessions.remove(&sid) {
+                    entry.lifecycle.revoke();
+                    drop(entry.orphan_lease);
+                    state.record_terminal(sid, SessionState::Closed, true);
                     controllers.push(entry.controller);
                 }
             }
@@ -389,10 +950,8 @@ impl SessionRegistry {
     /// Drop all entries whose [`ContinuityController`] has reached [`ContinuityState::Closed`].
     /// Returns the number of pruned entries.
     pub fn prune_closed(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let before = map.len();
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        before - map.len()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_closed_locked(&mut state)
     }
 
     /// Prune closed sessions and evict/close orphaned sessions exceeding `orphan_ttl` or
@@ -403,8 +962,8 @@ impl SessionRegistry {
 
     fn prune_orphans_at(&self, now: Instant) -> usize {
         let evicted = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            Self::prune_locked(&mut map, self.limits, now)
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_locked(&mut state, self.limits, &self.orphan_limiter, now)
         };
         let count = evicted.len();
         spawn_close_all(evicted);
@@ -413,39 +972,49 @@ impl SessionRegistry {
 
     /// Total buffer memory currently reserved across all live registered sessions (bytes).
     pub fn total_buffer_bytes(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        map.values()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_closed_locked(&mut state);
+        state
+            .sessions
+            .values()
             .map(|e| e.buffer_bytes)
             .fold(0usize, usize::saturating_add)
     }
 
     /// Current number of live sessions owned by `short_id`.
     pub fn user_session_count(&self, short_id: &[u8; 8]) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        map.values().filter(|e| &e.short_id == short_id).count()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_closed_locked(&mut state);
+        state
+            .sessions
+            .values()
+            .filter(|e| &e.short_id == short_id)
+            .count()
     }
 
-    /// Current number of orphaned (`WaitingForCarrier`) sessions tracked in the registry.
+    /// Current number of orphaned (`Detached` or `WaitingForCarrier`) sessions tracked in the
+    /// registry.
     pub fn orphaned_count(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        map.values()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_closed_locked(&mut state);
+        state
+            .sessions
+            .values()
             .filter(|e| {
-                matches!(
-                    e.controller.state(),
-                    ContinuityState::WaitingForCarrier { .. }
-                )
+                e.lifecycle.state() == SessionState::Detached
+                    || matches!(
+                        e.controller.state(),
+                        ContinuityState::WaitingForCarrier { .. }
+                    )
             })
             .count()
     }
 
-    /// Current number of entries in the registry (pruning closed sessions first).
+    /// Current number of live entries in the registry (pruning closed sessions first).
     pub fn len(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        map.len()
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_closed_locked(&mut state);
+        state.sessions.len()
     }
 
     /// Returns `true` when no live sessions are registered.
@@ -518,6 +1087,48 @@ mod tests {
         assert!(perf.max_sessions_per_user > std_vps.max_sessions_per_user);
     }
 
+    #[test]
+    fn from_resource_profile_maps_limits_and_orphan_limiter() {
+        for profile in [
+            ResourceProfile::SmallVps,
+            ResourceProfile::StandardVps,
+            ResourceProfile::PerformanceVps,
+        ] {
+            let expected = profile.limits();
+            let reg_limits = RegistryLimits::from_resource_profile(profile);
+            assert_eq!(reg_limits.max_sessions, expected.max_logical_sessions);
+            assert_eq!(
+                reg_limits.max_total_buffer_bytes,
+                expected.max_total_buffer_bytes
+            );
+            assert_eq!(
+                reg_limits.max_sessions_per_user,
+                expected.max_sessions_per_user
+            );
+            assert_eq!(
+                reg_limits.max_orphaned_sessions,
+                expected.max_orphaned_sessions
+            );
+            assert_eq!(reg_limits.orphan_ttl, expected.orphan_ttl);
+
+            // Both `with_limits(from_resource_profile)` and `from_resource_profile` wire exact
+            // OrphanLimiter caps (including per-user orphan cap and orphan buffer byte budget).
+            for reg in [
+                SessionRegistry::with_limits(reg_limits),
+                SessionRegistry::from_resource_profile(profile),
+            ] {
+                let lim = reg.orphan_limiter();
+                assert_eq!(lim.max_orphaned_total(), expected.max_orphaned_sessions);
+                assert_eq!(lim.max_orphaned_per_user(), expected.max_orphaned_per_user);
+                assert_eq!(
+                    lim.max_orphan_buffer_bytes(),
+                    expected.max_orphan_buffer_bytes()
+                );
+                assert_eq!(lim.max_orphan_ttl(), expected.orphan_ttl);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn registry_enforces_per_user_cap_independently() {
         let limits = RegistryLimits {
@@ -539,6 +1150,7 @@ mod tests {
         assert_eq!(reg.try_register(s1, user_a, c1.clone()), Ok(()));
         assert_eq!(reg.try_register(s2, user_a, c2.clone()), Ok(()));
         assert_eq!(reg.user_session_count(&user_a), 2);
+        assert_eq!(reg.lifecycle_state(&s1), Some(SessionState::Active));
 
         // Third session for user_a is rejected by per-user cap.
         assert_eq!(
@@ -645,6 +1257,8 @@ mod tests {
         assert_eq!(reg.total_buffer_bytes(), DEFAULT_SESSION_BUFFER_BYTES);
         assert!(reg.get(&sa1).is_none());
         assert!(reg.get_for_user(&sa2, &revoked_user).is_none());
+        assert_eq!(reg.lifecycle_state(&sa1), Some(SessionState::Closed));
+        assert_eq!(reg.lifecycle_state(&sa2), Some(SessionState::Closed));
 
         // Both revoked controllers must transition promptly to ContinuityState::Closed.
         tokio::time::timeout(
@@ -665,6 +1279,7 @@ mod tests {
         // Innocent user's session remains completely live and accessible.
         assert!(reg.get_for_user(&sb1, &innocent_user).is_some());
         assert_eq!(cb1.state(), ContinuityState::Connected { epoch: 0 });
+        assert_eq!(reg.lifecycle_state(&sb1), Some(SessionState::Active));
         assert_eq!(reg.revoke_user(revoked_user), 0);
 
         cb1.close().await;
@@ -704,6 +1319,8 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(reg.prune_orphans_at(t0), 0);
         assert_eq!(reg.orphaned_count(), 1);
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.lifecycle_state(&s1), Some(SessionState::Detached));
 
         drop(tx2);
         tokio::time::timeout(
@@ -718,7 +1335,10 @@ mod tests {
         let t1 = t0 + Duration::from_secs(5);
         assert_eq!(reg.prune_orphans_at(t1), 1);
         assert!(reg.get(&s1).is_none());
+        assert_eq!(reg.lifecycle_state(&s1), Some(SessionState::Expired));
         assert!(reg.get(&s2).is_some());
+        assert_eq!(reg.lifecycle_state(&s2), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
         tokio::time::timeout(
             Duration::from_secs(2),
             st1.wait_for(|s| *s == ContinuityState::Closed),
@@ -731,6 +1351,9 @@ mod tests {
         let t2 = t1 + Duration::from_secs(31);
         assert_eq!(reg.prune_orphans_at(t2), 1);
         assert!(reg.get(&s2).is_none());
+        assert_eq!(reg.lifecycle_state(&s2), Some(SessionState::Expired));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
         tokio::time::timeout(
             Duration::from_secs(2),
             st2.wait_for(|s| *s == ContinuityState::Closed),
@@ -738,5 +1361,344 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    // --- Qeli SessionLifecycle + OrphanLimiter Race-Condition Tests (Problem #5) ----------------
+
+    /// Qeli Race #1: A stale `ReapTicket` minted before a live resume MUST NOT evict the
+    /// resumed `Active` session — nor even after the session detaches a second time at a newer
+    /// generation!
+    #[tokio::test]
+    async fn qeli_stale_reap_ticket_does_not_evict_resumed_session() {
+        let reg = SessionRegistry::from_resource_profile(ResourceProfile::SmallVps);
+        let user = [0x12u8; 8];
+        let (sid, _t, ctrl, _tx) = make_session();
+
+        reg.try_register(sid, user, ctrl.clone()).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+
+        // Detach #1 -> Detached + OrphanLease held.
+        let stale_ticket = reg.detach_session(&sid, 16 * 1024).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 16 * 1024);
+
+        // Begin resume -> Resuming. Reap ticket cannot fire while resume is in flight.
+        let (res, _) = reg.begin_resume_session(&sid, &user, 1).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+        assert!(!reg.try_reap_session(stale_ticket));
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+
+        // Commit resume -> Active at epoch 1; OrphanLease freed exactly once.
+        reg.commit_resume_session(res).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+
+        // Delayed reap timer fires with pre-resume ticket -> MUST NOT evict resumed session!
+        assert!(!reg.try_reap_session(stale_ticket));
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert!(reg.get_for_user(&sid, &user).is_some());
+        assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 0 });
+
+        // Detach #2 mints a newer generation ticket -> stale ticket STILL cannot reap!
+        let fresh_ticket = reg.detach_session(&sid, 8 * 1024).unwrap();
+        assert_ne!(fresh_ticket.generation, stale_ticket.generation);
+        assert!(!reg.try_reap_session(stale_ticket));
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 8 * 1024);
+
+        // Only the fresh ticket for the current generation can reap and release the lease.
+        let mut st = ctrl.state_receiver();
+        assert!(reg.try_reap_session(fresh_ticket));
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Expired));
+        assert!(reg.get(&sid).is_none());
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+        // Double reap is a clean no-op.
+        assert!(!reg.try_reap_session(fresh_ticket));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            st.wait_for(|s| *s == ContinuityState::Closed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    /// Qeli Race #2: Concurrent double-resume is rejected atomically with
+    /// `LifecycleError::ResumeInProgress`, and failed resume (`abort_resume_session`) releases
+    /// the reservation cleanly so a retry succeeds without leaking orphan leases.
+    #[tokio::test]
+    async fn qeli_concurrent_double_resume_rejected_and_abort_releases_cleanly() {
+        let reg = SessionRegistry::from_resource_profile(ResourceProfile::SmallVps);
+        let user = [0x34u8; 8];
+        let attacker = [0x99u8; 8];
+        let (sid, _t, ctrl, _tx) = make_session();
+
+        reg.try_register(sid, user, ctrl.clone()).unwrap();
+        let ticket = reg.detach_session(&sid, 32 * 1024).unwrap();
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 32 * 1024);
+
+        // Cross-user hijack rejected without disturbing Detached state.
+        assert_eq!(
+            reg.begin_resume_session(&sid, &attacker, 1).err(),
+            Some(LifecycleError::SessionClosed)
+        );
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+
+        // First caller acquires exclusive ResumeReservation.
+        let (res1, _) = reg.begin_resume_session(&sid, &user, 1).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+
+        // Concurrent second caller is rejected cleanly with ResumeInProgress.
+        assert_eq!(
+            reg.begin_resume_session(&sid, &user, 1).err(),
+            Some(LifecycleError::ResumeInProgress)
+        );
+        assert_eq!(
+            reg.begin_resume_session(&sid, &user, 2).err(),
+            Some(LifecycleError::ResumeInProgress)
+        );
+
+        // Failed resume aborts cleanly back to Detached, keeping orphan lease accounted.
+        reg.abort_resume_session(res1).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 32 * 1024);
+
+        // Double-abort is rejected with StaleReservation and never underflows counters.
+        assert_eq!(
+            reg.abort_resume_session(res1),
+            Err(LifecycleError::StaleReservation)
+        );
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 32 * 1024);
+
+        // Retry gets a fresh reservation_id; stale `res1` cannot interfere with `res2`.
+        let (res2, _) = reg.begin_resume_session(&sid, &user, 1).unwrap();
+        assert_ne!(res1.reservation_id(), res2.reservation_id());
+        assert_eq!(
+            reg.commit_resume_session(res1),
+            Err(LifecycleError::StaleReservation)
+        );
+        assert_eq!(
+            reg.abort_resume_session(res1),
+            Err(LifecycleError::StaleReservation)
+        );
+
+        // Committing `res2` promotes to Active and frees the OrphanLease exactly once.
+        reg.commit_resume_session(res2).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+        assert!(!reg.try_reap_session(ticket));
+
+        // Re-committing `res2` is rejected cleanly.
+        assert_eq!(
+            reg.commit_resume_session(res2),
+            Err(LifecycleError::StaleReservation)
+        );
+
+        ctrl.close().await;
+    }
+
+    /// Qeli Race #3: `revoke_user` revokes EVERY session of that user (Active, Detached, AND
+    /// Resuming), frees orphan leases immediately, closes controllers, and permanently prevents
+    /// an in-flight `ResumeReservation` from committing.
+    #[tokio::test]
+    async fn qeli_revoke_user_prevents_in_flight_resume_reservation_from_committing() {
+        let reg = SessionRegistry::from_resource_profile(ResourceProfile::SmallVps);
+        let user = [0x56u8; 8];
+        let innocent = [0x78u8; 8];
+
+        let (s_active, _ta, c_active, _txa) = make_session();
+        let (s_detached, _td, c_detached, _txd) = make_session();
+        let (s_resuming, _tr, c_resuming, _txr) = make_session();
+        let (s_innocent, _ti, c_innocent, _txi) = make_session();
+
+        reg.try_register(s_active, user, c_active.clone()).unwrap();
+        reg.try_register(s_detached, user, c_detached.clone())
+            .unwrap();
+        reg.try_register(s_resuming, user, c_resuming.clone())
+            .unwrap();
+        reg.try_register(s_innocent, innocent, c_innocent.clone())
+            .unwrap();
+
+        let detached_ticket = reg.detach_session(&s_detached, 12 * 1024).unwrap();
+        let resuming_ticket = reg.detach_session(&s_resuming, 20 * 1024).unwrap();
+        let (in_flight_res, _) = reg.begin_resume_session(&s_resuming, &user, 1).unwrap();
+        let innocent_ticket = reg.detach_session(&s_innocent, 4 * 1024).unwrap();
+
+        assert_eq!(reg.lifecycle_state(&s_active), Some(SessionState::Active));
+        assert_eq!(
+            reg.lifecycle_state(&s_detached),
+            Some(SessionState::Detached)
+        );
+        assert_eq!(
+            reg.lifecycle_state(&s_resuming),
+            Some(SessionState::Resuming)
+        );
+        assert_eq!(reg.active_orphans(), 3);
+        assert_eq!(reg.orphan_buffer_bytes(), 36 * 1024);
+
+        let st_a = c_active.state_receiver();
+        let st_d = c_detached.state_receiver();
+        let st_r = c_resuming.state_receiver();
+
+        // Admin revokes `user` while `s_resuming` holds an in-flight ResumeReservation!
+        assert_eq!(reg.revoke_user(user), 3);
+
+        // Orphan leases for `s_detached` and `s_resuming` are freed immediately; only innocent remains.
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 4 * 1024);
+        assert_eq!(reg.len(), 1);
+
+        // All three revoked sessions report Closed and NEVER allow commit/abort/resume/reap.
+        for sid in [s_active, s_detached, s_resuming] {
+            assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Closed));
+            assert!(reg.get(&sid).is_none());
+            assert_eq!(
+                reg.begin_resume_session(&sid, &user, 2).err(),
+                Some(LifecycleError::Revoked)
+            );
+        }
+        assert_eq!(
+            reg.commit_resume_session(in_flight_res),
+            Err(LifecycleError::Revoked)
+        );
+        assert_eq!(
+            reg.abort_resume_session(in_flight_res),
+            Err(LifecycleError::Revoked)
+        );
+        assert!(!reg.try_reap_session(detached_ticket));
+        assert!(!reg.try_reap_session(resuming_ticket));
+
+        // All three revoked ContinuityControllers shut down promptly.
+        for mut st in [st_a, st_d, st_r] {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                st.wait_for(|s| *s == ContinuityState::Closed),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        // Innocent user's detached session can still resume cleanly and free its lease once.
+        let (inn_res, _) = reg.begin_resume_session(&s_innocent, &innocent, 1).unwrap();
+        reg.commit_resume_session(inn_res).unwrap();
+        assert_eq!(reg.lifecycle_state(&s_innocent), Some(SessionState::Active));
+        assert!(!reg.try_reap_session(innocent_ticket));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+
+        c_innocent.close().await;
+    }
+
+    /// Qeli Race #4: `OrphanLimiter` bounds total orphans, per-user orphans, and aggregate
+    /// orphan buffer bytes, automatically evicts expired orphans before rejecting `detach_session`,
+    /// and frees leases exactly once on resume or reap.
+    #[tokio::test]
+    async fn qeli_orphan_limiter_bounds_orphans_evicts_expired_and_frees_leases_once() {
+        let orphan_limiter = OrphanLimiter::new(3, 2, 1000, Duration::from_millis(40));
+        let limits = RegistryLimits {
+            max_sessions: 16,
+            max_total_buffer_bytes: 16 * DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 8,
+            max_orphaned_sessions: 3,
+            orphan_ttl: Duration::from_millis(40),
+        };
+        let reg = SessionRegistry::with_limits_and_orphan_limiter(limits, orphan_limiter);
+        let u1 = [1u8; 8];
+        let u2 = [2u8; 8];
+        let u3 = [3u8; 8];
+
+        let (s1, _t1, c1, _tx1) = make_session();
+        let (s2, _t2, c2, _tx2) = make_session();
+        let (s3, _t3, c3, _tx3) = make_session();
+        let (s4, _t4, c4, _tx4) = make_session();
+        let (s5, _t5, c5, _tx5) = make_session();
+
+        for (sid, user, ctrl) in [
+            (s1, u1, c1.clone()),
+            (s2, u1, c2.clone()),
+            (s3, u1, c3.clone()),
+            (s4, u2, c4.clone()),
+            (s5, u3, c5.clone()),
+        ] {
+            reg.try_register(sid, user, ctrl).unwrap();
+        }
+
+        // Per-user orphan cap (2): u1's 3rd detach fails cleanly without mutating state or leaking.
+        let t1 = reg.detach_session(&s1, 300).unwrap();
+        let t2 = reg.detach_session(&s2, 300).unwrap();
+        assert_eq!(
+            reg.detach_session(&s3, 100),
+            Err(LifecycleError::OrphanPerUserLimitExceeded {
+                user_id: u1,
+                active: 2,
+                limit: 2,
+            })
+        );
+        assert_eq!(reg.lifecycle_state(&s3), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 2);
+        assert_eq!(reg.orphan_buffer_bytes(), 600);
+
+        // Buffer byte cap (1000): u2 requesting 401 bytes (600 + 401 > 1000) fails cleanly.
+        assert_eq!(
+            reg.detach_session(&s4, 401),
+            Err(LifecycleError::OrphanBufferLimitExceeded {
+                active: 600,
+                requested: 401,
+                limit: 1000,
+            })
+        );
+        assert_eq!(reg.lifecycle_state(&s4), Some(SessionState::Active));
+
+        // u2 requesting 400 bytes hits exact total cap (3) and buffer cap (1000).
+        let t4 = reg.detach_session(&s4, 400).unwrap();
+        assert_eq!(reg.active_orphans(), 3);
+        assert_eq!(reg.orphan_buffer_bytes(), 1000);
+
+        // Total orphan cap (3): u3 rejected cleanly while orphans are unexpired.
+        assert_eq!(
+            reg.detach_session(&s5, 0),
+            Err(LifecycleError::OrphanTotalLimitExceeded {
+                active: 3,
+                limit: 3,
+            })
+        );
+
+        // Reaping s1 frees exactly 1 orphan slot & 300 bytes; resuming s2 frees 1 slot & 300 bytes.
+        assert!(reg.try_reap_session(t1));
+        assert!(!reg.try_reap_session(t1)); // idempotent
+        assert_eq!(reg.active_orphans(), 2);
+        assert_eq!(reg.orphan_buffer_bytes(), 700);
+
+        let (res2, _) = reg.begin_resume_session(&s2, &u1, 1).unwrap();
+        reg.commit_resume_session(res2).unwrap();
+        assert!(!reg.try_reap_session(t2));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 400);
+
+        // Wait past orphan_ttl (40ms): detaching s5 automatically evicts expired s4 first!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let t5 = reg.detach_session(&s5, 900).unwrap();
+        assert_eq!(reg.lifecycle_state(&s4), Some(SessionState::Expired));
+        assert!(!reg.try_reap_session(t4));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 900);
+
+        assert!(reg.try_reap_session(t5));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+
+        for c in [c1, c2, c3, c4, c5] {
+            c.close().await;
+        }
     }
 }

@@ -20,8 +20,17 @@ object TunnelRepository {
     private val _routeApplyReport = MutableStateFlow<RouteApplyReport?>(null)
     val routeApplyReport: StateFlow<RouteApplyReport?> = _routeApplyReport.asStateFlow()
 
+    private val _decisions = MutableStateFlow<List<String>>(emptyList())
+    val decisions: StateFlow<List<String>> = _decisions.asStateFlow()
+
     fun onStatus(s: Status) {
         _status.value = s
+    }
+
+    fun onDecisions(entries: List<String>) {
+        if (_decisions.value != entries) {
+            _decisions.value = entries
+        }
     }
 
     fun onRouteApplyReport(report: RouteApplyReport) {

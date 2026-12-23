@@ -31,6 +31,15 @@ const ENVELOPE_ALG: &str = "chacha20poly1305-sha256";
 const ENVELOPE_KDF_DOMAIN: &[u8] = b"leshiy-secret-envelope-v1\0";
 const SPLIT_STORE_VERSION: u32 = 1;
 
+/// Legacy plaintext profile store filename (migrated automatically by [`ProfileStore::load_or_migrate_split`]).
+pub const LEGACY_PROFILES_FILENAME: &str = "profiles.json";
+/// Split store non-secret metadata filename (redacted URIs only).
+pub const SPLIT_META_FILENAME: &str = "profiles.meta.json";
+/// Split store ChaCha20-Poly1305 AEAD-encrypted secret URIs filename.
+pub const SPLIT_SECRETS_FILENAME: &str = "profiles.secrets.enc";
+/// Fallback local 256-bit key filename (`0o600` on Unix) used when no OS keystore key is supplied.
+pub const LOCAL_PROFILE_KEY_FILENAME: &str = ".aegis-profile.key";
+
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "sid",
     "short_id",
@@ -503,12 +512,21 @@ impl ProfileStore {
     }
 
     /// Load a split metadata + AEAD-encrypted secrets store. Returns empty ONLY if both files
-    /// are missing (`ErrorKind::NotFound`). Corrupt JSON files are backed up to
-    /// `<path>.corrupt.<epoch_secs>` and return an explicit error.
+    /// are missing (`ErrorKind::NotFound`). Corrupt JSON or malformed envelope files are backed
+    /// up to `<path>.corrupt.<epoch_secs>` and return an explicit error.
     pub fn load_split(metadata_path: &Path, secrets_path: &Path, key: &[u8; 32]) -> Result<Self> {
         let meta_bytes = match std::fs::read(metadata_path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if secrets_path.exists() {
+                    return Err(ClientError::Store(format!(
+                        "missing profile metadata file {} while encrypted secrets file {} exists",
+                        metadata_path.display(),
+                        secrets_path.display()
+                    )));
+                }
+                return Ok(Self::default());
+            }
             Err(e) => return Err(ClientError::Io(e)),
         };
         let meta_file: ProfileMetadataFile = match serde_json::from_slice(&meta_bytes) {
@@ -539,7 +557,21 @@ impl ProfileStore {
             let env = secrets_file.secrets.get(&m.id).ok_or_else(|| {
                 ClientError::Store(format!("missing secret URI for profile {}", m.id))
             })?;
-            let uri = env.open_str(key, m.id.as_bytes())?;
+            let uri = match env.open_str(key, m.id.as_bytes()) {
+                Ok(uri) => uri,
+                Err(ClientError::Store(msg))
+                    if msg.contains("invalid secret envelope")
+                        || msg.contains("unsupported secret envelope")
+                        || msg.contains("not valid UTF-8") =>
+                {
+                    let backup = backup_corrupt_file(secrets_path, &secrets_bytes);
+                    return Err(ClientError::Store(format!(
+                        "corrupt profile secrets backed up to {}: {msg}",
+                        backup.display()
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
             profiles.push(Profile {
                 id: m.id,
                 name: m.name,
@@ -555,6 +587,61 @@ impl ProfileStore {
         })
     }
 
+    /// Load the encrypted split profile store from `dir` (`profiles.meta.json` +
+    /// `profiles.secrets.enc`), automatically migrating a legacy plaintext `profiles.json`
+    /// when present.
+    ///
+    /// Returns `(store, migrated)` where `migrated == true` indicates that a legacy
+    /// `profiles.json` was atomically migrated to encrypted split storage, verified by
+    /// round-trip decryption, and then removed.
+    ///
+    /// Key resolution:
+    /// - Uses `external_key` (e.g. from OS Keychain / Keystore / DPAPI) when `Some`.
+    /// - Otherwise loads (or atomically generates with `0o600` Unix permissions during
+    ///   migration) a random 256-bit key in `dir/.aegis-profile.key`.
+    pub fn load_or_migrate_split(
+        dir: &Path,
+        external_key: Option<[u8; 32]>,
+    ) -> Result<(Self, bool)> {
+        let meta_path = dir.join(SPLIT_META_FILENAME);
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        let legacy_path = dir.join(LEGACY_PROFILES_FILENAME);
+
+        if meta_path.exists() || secrets_path.exists() {
+            let key = resolve_or_create_split_key(dir, external_key, false)?;
+            let store = Self::load_split(&meta_path, &secrets_path, &key)?;
+            return Ok((store, false));
+        }
+
+        if legacy_path.exists() {
+            let legacy = Self::load_strict(&legacy_path)?;
+            let key = resolve_or_create_split_key(dir, external_key, true)?;
+            legacy.save_split(&meta_path, &secrets_path, &key)?;
+            let verified = Self::load_split(&meta_path, &secrets_path, &key)?;
+            if verified.profiles != legacy.profiles || verified.active_id != legacy.active_id {
+                return Err(ClientError::Store(
+                    "split profile store migration verification failed".into(),
+                ));
+            }
+            std::fs::remove_file(&legacy_path)?;
+            return Ok((verified, true));
+        }
+
+        Ok((Self::default(), false))
+    }
+
+    /// Persist this store into `dir` using the standard split encrypted filenames
+    /// (`profiles.meta.json` + `profiles.secrets.enc`).
+    ///
+    /// Uses `external_key` if provided, or loads/atomically generates a 256-bit key in
+    /// `dir/.aegis-profile.key` with strict `0o600` Unix permissions.
+    pub fn save_split_default(&self, dir: &Path, external_key: Option<[u8; 32]>) -> Result<()> {
+        let key = resolve_or_create_split_key(dir, external_key, true)?;
+        let meta_path = dir.join(SPLIT_META_FILENAME);
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        self.save_split(&meta_path, &secrets_path, &key)
+    }
+
     /// Remove a profile. Clears the active pointer if it pointed at this one.
     /// Returns `false` if not found.
     pub fn remove(&mut self, id: &str) -> bool {
@@ -565,6 +652,53 @@ impl ProfileStore {
             self.active_id = None;
         }
         removed
+    }
+}
+
+fn resolve_or_create_split_key(
+    dir: &Path,
+    external_key: Option<[u8; 32]>,
+    create_if_missing: bool,
+) -> Result<[u8; 32]> {
+    if let Some(key) = external_key {
+        return Ok(key);
+    }
+
+    let key_path = dir.join(LOCAL_PROFILE_KEY_FILENAME);
+    match std::fs::read(&key_path) {
+        Ok(bytes) => {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Ok(decoded) = hex::decode(text.trim())
+                && decoded.len() == 32
+            {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&decoded);
+                return Ok(key);
+            }
+            let backup = backup_corrupt_file(&key_path, &bytes);
+            Err(ClientError::Store(format!(
+                "corrupt local profile key backed up to {}",
+                backup.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Err(ClientError::Store(format!(
+                    "missing profile encryption key at {}",
+                    key_path.display()
+                )));
+            }
+            let mut key = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut key);
+            write_atomic_private(&key_path, &key)?;
+            Ok(key)
+        }
+        Err(e) => Err(ClientError::Io(e)),
     }
 }
 
@@ -817,6 +951,167 @@ mod tests {
 
         // Wrong key must fail cleanly.
         assert!(ProfileStore::load_split(&meta_path, &secrets_path, &wrong_key).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_profiles_migrate_to_encrypted_split_store_and_remove_plaintext() {
+        let dir = temp_path("migrate-split");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join(LEGACY_PROFILES_FILENAME);
+        let meta_path = dir.join(SPLIT_META_FILENAME);
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        let key_path = dir.join(LOCAL_PROFILE_KEY_FILENAME);
+
+        let uri = full_aegis_sample_uri();
+        let mut legacy = ProfileStore::default();
+        let id = legacy.import(&uri, "Frankfurt-AEGIS").unwrap();
+        legacy.set_active(&id);
+        legacy.save(&legacy_path).unwrap();
+        assert!(legacy_path.exists());
+
+        // Migrate automatically with local auto-generated key (external_key = None).
+        let (migrated_store, migrated) = ProfileStore::load_or_migrate_split(&dir, None).unwrap();
+        assert!(migrated, "expected migrated == true on first load");
+        assert_eq!(migrated_store.list().len(), 1);
+        assert_eq!(migrated_store.list()[0].uri, uri);
+        assert_eq!(migrated_store.active().unwrap().id, id);
+
+        // Legacy plaintext file MUST be removed after verified atomic write.
+        assert!(
+            !legacy_path.exists(),
+            "legacy plaintext profiles.json must be removed after verified migration"
+        );
+        assert!(meta_path.exists());
+        assert!(secrets_path.exists());
+        assert!(key_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&meta_path, &secrets_path, &key_path] {
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "file {} must have 0o600 permissions",
+                    p.display()
+                );
+            }
+        }
+
+        // Plaintext URI and secrets MUST NOT appear anywhere in metadata or encrypted secrets!
+        let meta_text = std::fs::read_to_string(&meta_path).unwrap();
+        let secrets_text = std::fs::read_to_string(&secrets_path).unwrap();
+        for forbidden in ["deadbeef11223344", "abababab", &uri] {
+            assert!(
+                !meta_text.contains(forbidden),
+                "profiles.meta.json leaked secret substring {forbidden}"
+            );
+            assert!(
+                !secrets_text.contains(forbidden),
+                "profiles.secrets.enc leaked plaintext substring {forbidden}"
+            );
+        }
+        assert!(meta_text.contains("Frankfurt-AEGIS"));
+        assert!(!secrets_text.contains("edge.example.net"));
+
+        // Subsequent load reads encrypted split files with migrated == false.
+        let (reloaded, migrated_again) = ProfileStore::load_or_migrate_split(&dir, None).unwrap();
+        assert!(!migrated_again);
+        assert_eq!(reloaded.list(), migrated_store.list());
+        assert_eq!(reloaded.active().unwrap().id, id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_store_external_key_roundtrip_and_wrong_key_fails_without_wiping_data() {
+        let dir = temp_path("external-key-split");
+        let external_key = SecretEnvelope::derive_key(b"os-keychain-master-secret", b"aegis-v1");
+        let wrong_key = SecretEnvelope::derive_key(b"wrong-keychain-secret", b"aegis-v1");
+
+        // Empty directory returns empty store with migrated == false and creates no key file.
+        let (empty, migrated) =
+            ProfileStore::load_or_migrate_split(&dir, Some(external_key)).unwrap();
+        assert!(!migrated);
+        assert!(empty.list().is_empty());
+
+        let uri = full_aegis_sample_uri();
+        let mut store = ProfileStore::default();
+        let id = store.import(&uri, "Osaka").unwrap();
+        store.set_active(&id);
+        store.save_split_default(&dir, Some(external_key)).unwrap();
+
+        // External key must NOT write a local .aegis-profile.key file.
+        assert!(!dir.join(LOCAL_PROFILE_KEY_FILENAME).exists());
+
+        let meta_before = std::fs::read(dir.join(SPLIT_META_FILENAME)).unwrap();
+        let secrets_before = std::fs::read(dir.join(SPLIT_SECRETS_FILENAME)).unwrap();
+
+        // Wrong external key must fail explicitly WITHOUT wiping or altering on-disk files.
+        let err = ProfileStore::load_or_migrate_split(&dir, Some(wrong_key)).unwrap_err();
+        assert!(matches!(err, ClientError::Store(_)));
+        assert_eq!(
+            std::fs::read(dir.join(SPLIT_META_FILENAME)).unwrap(),
+            meta_before
+        );
+        assert_eq!(
+            std::fs::read(dir.join(SPLIT_SECRETS_FILENAME)).unwrap(),
+            secrets_before
+        );
+
+        // Correct external key still loads the intact store cleanly.
+        let (loaded, migrated2) =
+            ProfileStore::load_or_migrate_split(&dir, Some(external_key)).unwrap();
+        assert!(!migrated2);
+        assert_eq!(loaded.list().len(), 1);
+        assert_eq!(loaded.list()[0].uri, uri);
+        assert_eq!(loaded.active().unwrap().id, id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_encrypted_secrets_file_is_backed_up_and_returns_explicit_err() {
+        let dir = temp_path("corrupt-enc-split");
+        let key = SecretEnvelope::derive_key(b"corrupt-test-key", b"aegis-v1");
+
+        let mut store = ProfileStore::default();
+        let id = store.import(&full_aegis_sample_uri(), "Zurich").unwrap();
+        store.set_active(&id);
+        store.save_split_default(&dir, Some(key)).unwrap();
+
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        let corrupt_bytes = b"{ truncated corrupt encrypted secrets file";
+        std::fs::write(&secrets_path, corrupt_bytes).unwrap();
+
+        let err = ProfileStore::load_or_migrate_split(&dir, Some(key)).unwrap_err();
+        assert!(matches!(err, ClientError::Store(_)));
+
+        // Original corrupt file is preserved intact.
+        assert_eq!(std::fs::read(&secrets_path).unwrap(), corrupt_bytes);
+
+        // A `profiles.secrets.enc.corrupt.<ts>` backup exists with identical bytes and 0o600 mode.
+        let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("profiles.secrets.enc.corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one corrupt backup file");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -72,6 +72,7 @@ interface Strings {
     val snSwitchServer: String
     val snDismiss: String
     val updateFailedSnack: String
+    val updatePrivateRepoSnack: String
     val deployFailedSnack: String
     val batteryTitle: String
     val batterySub: String
@@ -317,6 +318,7 @@ interface Strings {
     val updDownloading: String
     val updVerifying: String
     val updInstall: String
+    val updPrivateRepo: String
     val updFailed: String
     val updCurrentFmt: String
     /** Localized role name for a wire role string. */
@@ -382,6 +384,8 @@ val EnStrings: Strings = object : Strings {
     override val snSwitchServer = "Switch server"
     override val snDismiss = "Dismiss"
     override val updateFailedSnack = "Update check failed. Check your connection and try again."
+    override val updatePrivateRepoSnack =
+        "Leshiy-AEGIS repository is private or requires GitHub authorization (HTTP 401/403/404). Configure a personal GitHub token or install updates manually."
     override val deployFailedSnack = "Deploy failed"
     override val batteryTitle = "Allow background activity"
     override val batterySub = "Let Leshiy run unrestricted so the tunnel survives sleep. Recommended if you use keep-alive."
@@ -614,6 +618,7 @@ val EnStrings: Strings = object : Strings {
     override val updDownloading = "Downloading…"
     override val updVerifying = "Verifying…"
     override val updInstall = "Install"
+    override val updPrivateRepo = "Private repository — configure a GitHub token to check updates"
     override val updFailed = "Couldn't reach GitHub"
     override val updCurrentFmt = "Current version %s"
 }
@@ -672,6 +677,8 @@ val RuStrings: Strings = object : Strings {
     override val snSwitchServer = "Сменить сервер"
     override val snDismiss = "Закрыть"
     override val updateFailedSnack = "Не удалось проверить обновления. Проверьте соединение и повторите."
+    override val updatePrivateRepoSnack =
+        "Репозиторий Leshiy-AEGIS приватный или требует авторизации GitHub (HTTP 401/403/404). Укажите персональный GitHub-токен или установите обновление вручную."
     override val deployFailedSnack = "Развёртывание не удалось"
     override val batteryTitle = "Разрешить работу в фоне"
     override val batterySub = "Позвольте Leshiy работать без ограничений, чтобы туннель переживал сон. Рекомендуется при использовании keep-alive."
@@ -902,6 +909,7 @@ val RuStrings: Strings = object : Strings {
     override val updDownloading = "Загрузка…"
     override val updVerifying = "Проверка файла…"
     override val updInstall = "Установить"
+    override val updPrivateRepo = "Приватный репозиторий — укажите GitHub-токен для проверки обновлений"
     override val updFailed = "Не удалось связаться с GitHub"
     override val updCurrentFmt = "Текущая версия %s"
 }

@@ -211,4 +211,119 @@ class UpdateCheckTest {
         )
         assertTrue(failedUrls.none { it.contains("bigunmd", ignoreCase = true) })
     }
+
+    // --- Independent Android applicationId & FileProvider authority (Problem #9) ---
+
+    @Test
+    fun `applicationId is dev_leshiy_aegis and fileprovider authority matches for side-by-side install`() {
+        assertEquals("dev.leshiy.aegis", BuildConfig.APPLICATION_ID)
+        assertEquals(
+            "dev.leshiy.aegis.fileprovider",
+            dev.leshiy.update.UpdateManager.FILE_PROVIDER_AUTHORITY,
+        )
+    }
+
+    // --- Private-repository update clarity & scoped token authorization (Problem #9) ---
+
+    @Test
+    fun `returns PrivateRepoAuthRequired on HTTP 401 403 404 without token`() {
+        for (code in listOf(401, 403, 404)) {
+            val capturedHeaders = mutableListOf<Map<String, String>>()
+            val res = dev.leshiy.update.UpdateManager.checkLatestRelease(
+                abis = listOf("arm64-v8a"),
+                githubToken = null,
+            ) { url, headers ->
+                assertEquals(dev.leshiy.update.UpdateManager.RELEASES_URL, url)
+                capturedHeaders += headers
+                dev.leshiy.update.HttpFetchResponse(statusCode = code, body = "")
+            }
+            assertEquals(
+                dev.leshiy.update.UpdateCheckResult.Failure(
+                    dev.leshiy.update.UpdateError.PrivateRepoAuthRequired(code),
+                ),
+                res,
+            )
+            assertFalse(
+                "unauthenticated check must not send Authorization header",
+                capturedHeaders.single().containsKey("Authorization"),
+            )
+        }
+
+        // Clear localized EN and RU messages must explain private-repo auth instead of generic failure.
+        assertTrue(dev.leshiy.ui.i18n.EnStrings.updPrivateRepo.contains("GitHub", ignoreCase = true))
+        assertTrue(dev.leshiy.ui.i18n.EnStrings.updatePrivateRepoSnack.contains("private", ignoreCase = true))
+        assertTrue(dev.leshiy.ui.i18n.RuStrings.updPrivateRepo.contains("GitHub", ignoreCase = true))
+        assertTrue(dev.leshiy.ui.i18n.RuStrings.updatePrivateRepoSnack.contains("приватн", ignoreCase = true))
+    }
+
+    @Test
+    fun `token-authorized fetch sends Bearer token to api_github_com and parses release`() {
+        val json = "[" + release("android-v1.19.0") + "]"
+        var seenUrl: String? = null
+        var seenHeaders: Map<String, String> = emptyMap()
+
+        val res = dev.leshiy.update.UpdateManager.checkLatestRelease(
+            abis = listOf("arm64-v8a"),
+            githubToken = "  ghp_test_token_12345  ",
+        ) { url, headers ->
+            seenUrl = url
+            seenHeaders = headers
+            dev.leshiy.update.HttpFetchResponse(statusCode = 200, body = json)
+        }
+
+        assertEquals(dev.leshiy.update.UpdateManager.RELEASES_URL, seenUrl)
+        assertEquals("Bearer ghp_test_token_12345", seenHeaders["Authorization"])
+        assertEquals("application/vnd.github+json", seenHeaders["Accept"])
+        assertTrue(res is dev.leshiy.update.UpdateCheckResult.ReleaseFound)
+        assertEquals(
+            "1.19.0",
+            (res as dev.leshiy.update.UpdateCheckResult.ReleaseFound).candidate.version,
+        )
+    }
+
+    @Test
+    fun `authorization header is sent strictly to https api_github_com only`() {
+        val token = "ghp_secret_value"
+        assertEquals(
+            "Bearer $token",
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases",
+                token,
+            ),
+        )
+        assertNull(
+            "must never send token over plaintext HTTP",
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "http://api.github.com/repos/nIzE-666/leshiy-aegis/releases",
+                token,
+            ),
+        )
+        assertNull(
+            "must never send token to github.com web host",
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "https://github.com/nIzE-666/leshiy-aegis/releases/download/android-v1.0.0/app.apk",
+                token,
+            ),
+        )
+        assertNull(
+            "must never send token to CDN asset host",
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "https://objects.githubusercontent.com/github-production-release-asset/123",
+                token,
+            ),
+        )
+        assertNull(
+            "must never send token to lookalike subdomain",
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "https://api.github.com.evil.example/repos/x",
+                token,
+            ),
+        )
+        assertNull(
+            dev.leshiy.update.UpdateManager.authorizationHeaderFor(
+                "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases",
+                "   ",
+            ),
+        )
+    }
 }

@@ -9,7 +9,7 @@ where
 {
     let snapshot = installed.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for route in snapshot {
-        if remove(route.clone()).await.is_ok() {
+        if remove(route).await.is_ok() {
             installed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

@@ -10,7 +10,7 @@
         android:shortcutLongLabel="@string/scut_connect">
         <intent
             android:action="dev.leshiy.SHORTCUT_CONNECT"
-            android:targetPackage="dev.leshiy"
+            android:targetPackage="dev.leshiy.aegis"
             android:targetClass="dev.leshiy.ShortcutActivity" />
     </shortcut>
     <shortcut
@@ -21,7 +21,7 @@
         android:shortcutLongLabel="@string/scut_disconnect">
         <intent
             android:action="dev.leshiy.SHORTCUT_DISCONNECT"
-            android:targetPackage="dev.leshiy"
+            android:targetPackage="dev.leshiy.aegis"
             android:targetClass="dev.leshiy.ShortcutActivity" />
     </shortcut>
 </shortcuts>

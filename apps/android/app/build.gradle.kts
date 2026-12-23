@@ -14,7 +14,7 @@ val leshiyVersion: String = run {
 }
 
 fun versionToCode(v: String): Int {
-    val p = v.split(".").map { it.trim().toIntOrNull() ?: 0 }
+    val p = v.substringBefore("-").split(".").map { it.trim().toIntOrNull() ?: 0 }
     return p.getOrElse(0) { 0 } * 10000 + p.getOrElse(1) { 0 } * 100 + p.getOrElse(2) { 0 }
 }
 
@@ -23,7 +23,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.leshiy"
+        applicationId = "dev.leshiy.aegis"
         minSdk = 26
         targetSdk = 35
         versionCode = versionToCode(leshiyVersion)

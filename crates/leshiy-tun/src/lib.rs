@@ -20,4 +20,7 @@ pub use dns_guard::{is_dns_aaaa_query, synthesize_empty_aaaa_response};
 pub use engine::{
     AEGIS_SAFE_MTU, MAX_TUN_MTU, MIN_TUN_MTU, TunConfig, TunEngine, TunReadyInfo, clamp_tun_mtu,
 };
-pub use route_plan::{Ipv6Policy, KillSwitchMode, RoutePlan, ServerIpUpdate};
+pub use route_plan::{
+    Cidr, Ipv6Policy, KillSwitchMode, RoutePlan, ServerException, ServerIpUpdate,
+};
+pub use sys::emergency_restore_network;

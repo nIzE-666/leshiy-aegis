@@ -33,6 +33,19 @@ pub trait Tunnel: Send + Sync {
     fn rtt_micros(&self) -> Option<u64> {
         None
     }
+
+    /// Remote peer socket address that this tunnel is connected to, if known.
+    ///
+    /// Used by TUN route managers to maintain host bypass routes dynamically across
+    /// DNS resolution, port hopping, and multi-server failover.
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// Underlying transport layer (`Tcp` or `Udp`) of this live tunnel, if known.
+    fn transport_kind(&self) -> Option<crate::health::TransportKind> {
+        None
+    }
 }
 
 /// Dials a `leshiy://` URI and returns a live tunnel, or `ClientError::ConnectFailed`.

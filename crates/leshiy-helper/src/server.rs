@@ -159,6 +159,8 @@ where
         Request::Shutdown => "shutdown",
         Request::GetStatus => "get-status",
         Request::Subscribe => "subscribe",
+        Request::NotifyNetworkChange { .. } => "notify-network-change",
+        Request::RestoreNetwork => "restore-network",
     };
     tracing::info!(request = name, "control request");
     match req {
@@ -196,6 +198,37 @@ where
         Request::Subscribe => {
             subscribe_loop(stream, runner).await?;
             Ok(Handled::Subscribe)
+        }
+        Request::NotifyNetworkChange {
+            interface_type,
+            gateway_hash,
+            has_v4,
+            has_v6,
+        } => {
+            let fp = crate::runner::build_network_fingerprint(
+                &interface_type,
+                &gateway_hash,
+                has_v4,
+                has_v6,
+            );
+            let resp = match runner.notify_network_change(fp).await {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Err {
+                    message: e.to_string(),
+                },
+            };
+            write_line(stream, &resp).await?;
+            Ok(Handled::Other)
+        }
+        Request::RestoreNetwork => {
+            let resp = match runner.restore_network().await {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Err {
+                    message: e.to_string(),
+                },
+            };
+            write_line(stream, &resp).await?;
+            Ok(Handled::Other)
         }
     }
 }
@@ -353,6 +386,9 @@ mod tests {
             kill_switch: leshiy_tun::KillSwitchMode::default(),
             ipv6_policy: leshiy_tun::Ipv6Policy::default(),
             suppress_aaaa: false,
+            failover_uris: Vec::new(),
+            selector_mode: None,
+            usage_profile: None,
         }
     }
 
@@ -455,6 +491,47 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Response>(resp.trim()).unwrap(),
             Response::Ok
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_network_change_and_restore_network_dispatch_for_allowed_uid() {
+        let (sock, runner) = spawn(me(), ServeMode::Persistent).await;
+
+        let resp = line(
+            &sock,
+            &Request::NotifyNetworkChange {
+                interface_type: "cellular".into(),
+                gateway_hash: "gw-lte-01".into(),
+                has_v4: true,
+                has_v6: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Response>(resp.trim()).unwrap(),
+            Response::Ok
+        );
+        let expected_fp = leshiy_client::NetworkFingerprint::from_components(
+            "cellular",
+            "gw-lte-01",
+            "dual_stack",
+        );
+        assert_eq!(
+            runner.network_changes.lock().unwrap().as_slice(),
+            &[expected_fp]
+        );
+
+        let resp = line(&sock, &Request::RestoreNetwork).await;
+        assert_eq!(
+            serde_json::from_str::<Response>(resp.trim()).unwrap(),
+            Response::Ok
+        );
+        assert_eq!(
+            runner
+                .restore_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 

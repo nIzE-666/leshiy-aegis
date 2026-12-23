@@ -1,6 +1,14 @@
 //! Host-mutation operations behind a trait, so lifecycle orchestration is unit-testable
-//! without root, systemd, or the network. `RealHostOps` shells out; tests use `MockHostOps`.
+//! without root, systemd, or the network. `RealHostOps` executes real host/network effects;
+//! tests use `MockHostOps`.
+use crate::lifecycle::{
+    VerificationMode, classify_github_http_status, curl_download_to_file, curl_fetch_to_bytes,
+    find_release_asset_api_url, github_token_from_env,
+};
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 pub trait HostOps {
     /// Is the systemd unit currently active?
@@ -11,12 +19,154 @@ pub trait HostOps {
     fn remove_path(&self, path: &str) -> Result<()>;
     /// Best-effort revoke of the 443 tcp/udp firewall rule.
     fn firewall_revoke(&self) -> Result<()>;
-    /// Download + verify (minisign + sha256) the release for `version` and atomically
-    /// install the `leshiy` binary to `dest`.
-    fn fetch_verified_binary(&self, repo: &str, version: &str, dest: &str) -> Result<()>;
+    /// Download + verify (minisign unless [`VerificationMode::UnsignedPrerelease`], plus SHA-256)
+    /// the release for `version` and atomically install the `leshiy` binary to `dest`.
+    fn fetch_verified_binary(
+        &self,
+        repo: &str,
+        version: &str,
+        dest: &str,
+        verification: &VerificationMode,
+    ) -> Result<()>;
 }
 
 pub struct RealHostOps;
+
+/// Temporary directory removed automatically when dropped.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create staging dir {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Staging file in the destination directory removed on error/drop unless persisted via rename.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn create_in(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create install directory {}", dir.display()))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!(".leshiy.new.{}-{nanos}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        opts.open(&path)
+            .with_context(|| format!("create staging file {}", path.display()))?;
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("staging file still active")
+    }
+
+    fn persist_rename(mut self, dest: &Path) -> Result<()> {
+        let src = self.0.take().expect("staging file still active");
+        if let Err(e) = std::fs::rename(&src, dest) {
+            let _ = std::fs::remove_file(&src);
+            return Err(e).with_context(|| {
+                format!("atomically install {} -> {}", src.display(), dest.display())
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Compute lowercase hex SHA-256 of a file and compare against the exact entry in `SHA256SUMS`.
+pub(crate) fn verify_sha256_manifest(
+    sums_text: &str,
+    filename: &str,
+    file_path: &Path,
+) -> Result<()> {
+    let expected = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == filename).then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| anyhow::anyhow!("SHA256SUMS has no entry for {filename}"))?;
+
+    let mut file =
+        std::fs::File::open(file_path).with_context(|| format!("open {}", file_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        anyhow::bail!("SHA-256 mismatch for {filename}: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+/// Download a release asset from GitHub, using the authenticated REST API asset URL when a
+/// `GITHUB_TOKEN`/`GH_TOKEN` is set (required for private repos; bearer tokens are strictly
+/// scoped to official GitHub HTTPS hosts and never forwarded on redirects).
+fn download_github_release_asset(
+    repo: &str,
+    version: &str,
+    asset: &str,
+    out_path: &Path,
+    token: Option<&str>,
+    release_json: Option<&str>,
+) -> Result<()> {
+    if let Some(tok) = token {
+        let json = release_json.ok_or_else(|| {
+            anyhow::anyhow!("internal error: release metadata missing for authenticated download")
+        })?;
+        let api_url = find_release_asset_api_url(json, asset)?;
+        let code =
+            curl_download_to_file(&api_url, "application/octet-stream", Some(tok), out_path)?;
+        classify_github_http_status(repo, code, &format!("asset {asset} ({version})"), true)?;
+        return Ok(());
+    }
+
+    let url = format!("https://github.com/{repo}/releases/download/{version}/{asset}");
+    let code = curl_download_to_file(&url, "application/octet-stream", None, out_path)?;
+    classify_github_http_status(repo, code, &format!("asset {asset} ({version})"), false)?;
+    Ok(())
+}
 
 impl HostOps for RealHostOps {
     fn service_active(&self, unit: &str) -> bool {
@@ -26,6 +176,7 @@ impl HostOps for RealHostOps {
             .map(|s| s.success())
             .unwrap_or(false)
     }
+
     fn systemctl(&self, args: &[&str]) -> Result<()> {
         let st = std::process::Command::new("systemctl")
             .args(args)
@@ -36,8 +187,9 @@ impl HostOps for RealHostOps {
         }
         Ok(())
     }
+
     fn remove_path(&self, path: &str) -> Result<()> {
-        let p = std::path::Path::new(path);
+        let p = Path::new(path);
         let res = if p.is_dir() {
             std::fs::remove_dir_all(p)
         } else {
@@ -49,6 +201,7 @@ impl HostOps for RealHostOps {
             Err(e) => Err(e).with_context(|| format!("remove {path}")),
         }
     }
+
     fn firewall_revoke(&self) -> Result<()> {
         // Best effort across ufw/firewalld; ignore failures (the rule may not exist).
         let sh = |program: &str, args: &[&str]| {
@@ -61,73 +214,156 @@ impl HostOps for RealHostOps {
         sh("firewall-cmd", &["--reload"]);
         Ok(())
     }
-    fn fetch_verified_binary(&self, repo: &str, version: &str, dest: &str) -> Result<()> {
-        let pubkey = MINISIGN_PUB
-            .lines()
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("embedded minisign pubkey missing"))?;
+
+    fn fetch_verified_binary(
+        &self,
+        repo: &str,
+        version: &str,
+        dest: &str,
+        verification: &VerificationMode,
+    ) -> Result<()> {
         let target = release_target(std::env::consts::OS, std::env::consts::ARCH)?;
-        // All dynamic values are passed as positional args ($1..$5) so none is interpolated
-        // into the shell program text — no command-injection surface.
-        //
-        // Two deliberate choices in the tail of this script:
-        //   * `awk '$2==f'` selects the checksum line by *exact filename field*. An
-        //     unanchored `grep` also matches sibling entries such as `<tarball>.minisig`,
-        //     which makes `sha256sum -c` check a nonexistent file and fail confusingly.
-        //   * The binary is staged inside the *destination* directory and moved with `mv`,
-        //     so the final step is a same-filesystem `rename(2)` — atomic, and safe over a
-        //     running executable. `install(1)` would unlink the destination first, leaving
-        //     a window in which there is no binary at all; staging under `/tmp` instead
-        //     would silently degrade `mv` to copy+unlink across filesystems and lose the
-        //     atomicity. Creating the staging file first also fails fast, before any
-        //     download, when the destination directory is not writable.
-        //   * All three assets are fetched in ONE curl invocation so DNS and the TLS
-        //     handshake are paid once, not three times. That is not micro-optimisation:
-        //     on a resolver answering in ~10s (observed under WSL2, whose DNS is the
-        //     Windows host) three separate calls added ~30s of pure lookup latency.
-        //     `--retry` matters for the same reason — the target users are on hostile
-        //     or degraded networks.
-        const SCRIPT: &str = r#"set -eu
-repo="$1"; version="$2"; target="$3"; dest="$4"; pubkey="$5"
-command -v minisign >/dev/null 2>&1 || {
-  echo "minisign is required to verify the release; install it and retry" >&2; exit 3; }
-destdir="$(dirname "$dest")"
-mkdir -p "$destdir"
-# Sweep staging files orphaned by a kill that outran the EXIT trap (SIGKILL is untrappable),
-# so a repeatedly-interrupted update cannot litter the install directory.
-find "$destdir" -maxdepth 1 -name '.leshiy.new.*' -type f -mmin +5 -delete 2>/dev/null || true
-tmp="$(mktemp -d)"
-new="$(mktemp "$destdir/.leshiy.new.XXXXXX")"
-trap 'rm -rf "$tmp"; rm -f "$new"' EXIT
-base="https://github.com/$repo/releases/download/$version"
-tarball="leshiy-$version-$target.tar.gz"
-curl -fsSL --retry 3 --retry-connrefused --connect-timeout 30 \
-  "$base/$tarball" -o "$tmp/$tarball" \
-  "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" \
-  "$base/SHA256SUMS.minisig" -o "$tmp/SHA256SUMS.minisig"
-minisign -Vm "$tmp/SHA256SUMS" -P "$pubkey" -x "$tmp/SHA256SUMS.minisig"
-if command -v sha256sum >/dev/null 2>&1; then sha256="sha256sum"; else sha256="shasum -a 256"; fi
-( cd "$tmp" && awk -v f="$tarball" '$2==f' SHA256SUMS | $sha256 -c - )
-tar -C "$tmp" -xzf "$tmp/$tarball"
-dd if="$tmp/leshiy" of="$new" bs=1M conv=fsync 2>/dev/null
-chmod 755 "$new"
-mv -f "$new" "$dest"
-"#;
-        let st = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(SCRIPT)
-            .arg("sh") // $0
-            .arg(repo)
-            .arg(version)
-            .arg(target)
-            .arg(dest)
-            .arg(pubkey)
-            .status()
-            .context("run verified download")?;
-        if !st.success() {
-            anyhow::bail!("verified download/install failed (signature, checksum, or network)");
+        let dest_path = Path::new(dest);
+        let dest_dir = dest_path.parent().unwrap_or_else(|| Path::new("."));
+
+        if matches!(verification, VerificationMode::MinisignPubkey(_)) {
+            let has_minisign = std::process::Command::new("minisign")
+                .arg("-v")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok();
+            if !has_minisign {
+                anyhow::bail!(
+                    "minisign is required to verify the release signature; install `minisign` and retry"
+                );
+            }
         }
-        Ok(())
+
+        // Sweep stale staging files orphaned by an earlier SIGKILL, then allocate our
+        // same-filesystem staging file up front so permission errors fail before downloading.
+        if let Ok(entries) = std::fs::read_dir(dest_dir) {
+            let cutoff = std::time::Duration::from_secs(300);
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(".leshiy.new.")
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age > cutoff)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let staging_file = TempFileGuard::create_in(dest_dir)?;
+        let tmp = TempDirGuard::create("leshiy-release")?;
+        let token = github_token_from_env();
+
+        // For authenticated downloads (private repos), fetch release metadata once so we can
+        // resolve each asset's REST API URL cleanly.
+        let release_json = if let Some(ref tok) = token {
+            let url = format!("https://api.github.com/repos/{repo}/releases/tags/{version}");
+            let (code, body) = curl_fetch_to_bytes(&url, "application/vnd.github+json", Some(tok))?;
+            classify_github_http_status(repo, code, &format!("release {version}"), true)?;
+            Some(String::from_utf8(body).context("decode GitHub release metadata JSON as UTF-8")?)
+        } else {
+            None
+        };
+
+        let tarball_name = format!("leshiy-{version}-{target}.tar.gz");
+        let tarball_path = tmp.path().join(&tarball_name);
+        let sums_path = tmp.path().join("SHA256SUMS");
+
+        download_github_release_asset(
+            repo,
+            version,
+            &tarball_name,
+            &tarball_path,
+            token.as_deref(),
+            release_json.as_deref(),
+        )?;
+        download_github_release_asset(
+            repo,
+            version,
+            "SHA256SUMS",
+            &sums_path,
+            token.as_deref(),
+            release_json.as_deref(),
+        )?;
+
+        match verification {
+            VerificationMode::MinisignPubkey(pubkey) => {
+                let sig_path = tmp.path().join("SHA256SUMS.minisig");
+                download_github_release_asset(
+                    repo,
+                    version,
+                    "SHA256SUMS.minisig",
+                    &sig_path,
+                    token.as_deref(),
+                    release_json.as_deref(),
+                )?;
+                let st = std::process::Command::new("minisign")
+                    .arg("-Vm")
+                    .arg(&sums_path)
+                    .arg("-P")
+                    .arg(pubkey)
+                    .arg("-x")
+                    .arg(&sig_path)
+                    .status()
+                    .context("run minisign verification")?;
+                if !st.success() {
+                    anyhow::bail!(
+                        "minisign signature verification FAILED for {repo} {version} — aborting"
+                    );
+                }
+            }
+            VerificationMode::UnsignedPrerelease => {
+                crate::ui::warn(&format!(
+                    "--allow-unsigned-prerelease active for {version}: skipping minisign signature \
+                     verification (SHA-256 checksum is still enforced)"
+                ));
+            }
+        }
+
+        let sums_text = std::fs::read_to_string(&sums_path).context("read SHA256SUMS")?;
+        verify_sha256_manifest(&sums_text, &tarball_name, &tarball_path)?;
+
+        let tar_status = std::process::Command::new("tar")
+            .arg("-C")
+            .arg(tmp.path())
+            .arg("-xzf")
+            .arg(&tarball_path)
+            .status()
+            .context("extract release tarball")?;
+        if !tar_status.success() {
+            anyhow::bail!("failed to extract {tarball_name}");
+        }
+
+        let extracted = tmp.path().join("leshiy");
+        let mut src = std::fs::File::open(&extracted)
+            .with_context(|| format!("open extracted binary {}", extracted.display()))?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(staging_file.path())
+            .with_context(|| format!("open staging file {}", staging_file.path().display()))?;
+        std::io::copy(&mut src, &mut dst).context("copy binary to staging file")?;
+        dst.sync_all().context("fsync staged binary")?;
+        drop(dst);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(staging_file.path(), std::fs::Permissions::from_mode(0o755))
+                .context("chmod 755 staged binary")?;
+        }
+
+        staging_file.persist_rename(dest_path)
     }
 }
 
@@ -140,12 +376,6 @@ fn release_target(os: &str, arch: &str) -> Result<&'static str> {
         (os, arch) => anyhow::bail!("no release binary for {os}/{arch}; build from source"),
     })
 }
-
-/// The release signing public key, embedded at build time (last line is the key).
-pub const MINISIGN_PUB: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../scripts/minisign.pub"
-));
 
 #[cfg(test)]
 pub mod mock {
@@ -187,10 +417,20 @@ pub mod mock {
             self.calls.borrow_mut().push("firewall_revoke".into());
             Ok(())
         }
-        fn fetch_verified_binary(&self, repo: &str, version: &str, dest: &str) -> Result<()> {
+        fn fetch_verified_binary(
+            &self,
+            repo: &str,
+            version: &str,
+            dest: &str,
+            verification: &VerificationMode,
+        ) -> Result<()> {
+            let mode = match verification {
+                VerificationMode::MinisignPubkey(k) => format!("key:{k}"),
+                VerificationMode::UnsignedPrerelease => "unsigned-prerelease".to_string(),
+            };
             self.calls
                 .borrow_mut()
-                .push(format!("fetch:{repo}:{version}:{dest}"));
+                .push(format!("fetch:{repo}:{version}:{mode}:{dest}"));
             Ok(())
         }
     }
@@ -198,7 +438,8 @@ pub mod mock {
 
 #[cfg(test)]
 mod tests {
-    use super::release_target;
+    use super::{release_target, verify_sha256_manifest};
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn release_target_matches_published_tarballs() {
@@ -220,5 +461,39 @@ mod tests {
         );
         assert!(release_target("windows", "x86_64").is_err());
         assert!(release_target("linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn verify_sha256_manifest_checks_exact_filename_and_digest() {
+        let dir = std::env::temp_dir().join(format!("leshiy-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("leshiy-v2.0.0-x86_64-unknown-linux-musl.tar.gz");
+        std::fs::write(&file, b"hello aegis release").unwrap();
+        let digest = hex::encode(Sha256::digest(b"hello aegis release"));
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  leshiy-v2.0.0-x86_64-unknown-linux-musl.tar.gz.minisig\n\
+             {digest}  leshiy-v2.0.0-x86_64-unknown-linux-musl.tar.gz\n"
+        );
+        verify_sha256_manifest(
+            &sums,
+            "leshiy-v2.0.0-x86_64-unknown-linux-musl.tar.gz",
+            &file,
+        )
+        .unwrap();
+        assert!(
+            verify_sha256_manifest(&sums, "missing.tar.gz", &file).is_err(),
+            "missing manifest entry must fail"
+        );
+        std::fs::write(&file, b"tampered").unwrap();
+        assert!(
+            verify_sha256_manifest(
+                &sums,
+                "leshiy-v2.0.0-x86_64-unknown-linux-musl.tar.gz",
+                &file
+            )
+            .is_err(),
+            "tampered payload must fail checksum"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

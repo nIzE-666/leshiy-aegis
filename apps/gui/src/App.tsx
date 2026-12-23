@@ -22,7 +22,7 @@ type SheetId = null | "config" | "settings" | "language" | "split" | "perapp";
 
 export default function App() {
   const { t } = useTranslation();
-  const { state, rates, telemetry, routingMode } = useTunnel();
+  const { state, rates, telemetry, routingMode, rttSource, activeServerLabel, decisionLogTail } = useTunnel();
   const profiles = useProfiles();
   const {
     settings,
@@ -45,6 +45,8 @@ export default function App() {
   const [platform, setPlatform] = useState("");
   const [scanning, setScanning] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [restoringNetwork, setRestoringNetwork] = useState(false);
+  const [restoreFeedback, setRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const close = (o: boolean) => { if (!o) setSheet(null); };
 
   useEffect(() => { void api.helperInstalled().then(setHelperInstalled).catch(() => setHelperInstalled(false)); }, []);
@@ -142,6 +144,23 @@ export default function App() {
     }
   };
 
+  const onRestoreNetwork = async () => {
+    if (restoringNetwork) return;
+    setRestoringNetwork(true);
+    setRestoreFeedback(null);
+    try {
+      await api.restoreNetwork();
+      setRestoreFeedback({ ok: true, text: t("settings.restoreNetworkOk") });
+    } catch (e) {
+      setRestoreFeedback({
+        ok: false,
+        text: `${t("settings.restoreNetworkFailed")}: ${String(e)}`,
+      });
+    } finally {
+      setRestoringNetwork(false);
+    }
+  };
+
   const onInstall = async () => {
     setInstalling(true); setInstallError(null);
     try {
@@ -214,6 +233,9 @@ export default function App() {
         rates={rates}
         telemetry={telemetry}
         routingMode={routingMode}
+        rttSource={rttSource}
+        activeServerLabel={activeServerLabel}
+        decisionLogTail={decisionLogTail}
         active={profiles.active}
         mode={settings.mode}
         applyStatus={applyStatus}
@@ -224,7 +246,7 @@ export default function App() {
         onDismissWarnings={() => { void dismissWarnings(); }}
         onModeChange={onModeChange}
         onOpenConfigs={() => setSheet("config")}
-        onOpenSettings={() => setSheet("settings")}
+        onOpenSettings={() => { setRestoreFeedback(null); setSheet("settings"); }}
         onOpenLanguage={() => setSheet("language")}
       />
       <ConfigSheet
@@ -251,6 +273,9 @@ export default function App() {
         isConnected={isActiveState(state)}
         reconnecting={reconnecting}
         onReconnect={() => { void onReconnect(); }}
+        restoringNetwork={restoringNetwork}
+        restoreFeedback={restoreFeedback}
+        onRestoreNetwork={() => { void onRestoreNetwork(); }}
         isAndroid={platform === "android"}
         onOpenSplit={() => setSheet("split")}
         onOpenPerApp={() => setSheet("perapp")}

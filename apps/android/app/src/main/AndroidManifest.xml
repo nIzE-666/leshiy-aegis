@@ -132,7 +132,7 @@
         <!-- Exposes the downloaded update APK (cacheDir/updates) to the package installer. -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="dev.leshiy.fileprovider"
+            android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data

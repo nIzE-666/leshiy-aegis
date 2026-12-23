@@ -243,8 +243,33 @@ impl EndpointSelector {
         &self.network
     }
 
+    pub fn config(&self) -> &SelectorConfig {
+        &self.config
+    }
+
+    pub fn candidates(&self) -> &[EndpointCandidate] {
+        &self.candidates
+    }
+
     pub fn active_server(&self) -> Option<&str> {
         self.active_server_id.as_deref()
+    }
+
+    /// Synchronize the currently active connected server ID (e.g. after seeding or live
+    /// failover dial completion). Returns `true` if `server_id` exists among registered
+    /// candidates.
+    pub fn set_active_server(&mut self, server_id: &str, now_unix: u64) -> bool {
+        if !self.candidates.iter().any(|c| c.server_id == server_id) {
+            return false;
+        }
+        if self.active_server_id.as_deref() != Some(server_id) {
+            self.active_server_id = Some(server_id.to_string());
+            self.active_since_unix = now_unix;
+            self.challenger_streak.clear();
+            self.preferred_return_streak = 0;
+        }
+        self.active_degraded = false;
+        true
     }
 
     pub fn history(&self) -> &HealthHistory {
@@ -339,6 +364,56 @@ impl EndpointSelector {
             timestamp_unix: now_unix,
             summary: format!(
                 "Сбой сервера {label} ({}): cooldown {cooldown_secs} с",
+                failure.as_str()
+            ),
+            reason_code: format!("failure_{}", failure.as_str()),
+            server_id: Some(server_id.to_string()),
+            previous_server_id: self.active_server_id.clone(),
+        });
+    }
+
+    /// Record a full-endpoint dial failure (e.g. `TransportPref::Auto` exhausted all transports
+    /// on `server_id`), applying exponential backoff cooldown across both TCP and UDP so
+    /// immediate failover triggers on the next [`Self::reconsider`].
+    pub fn report_all_transports_failure(
+        &mut self,
+        server_id: &str,
+        failure: ConnectionFailure,
+        now_unix: u64,
+    ) {
+        if !failure.penalizes_endpoint() {
+            return;
+        }
+        let metrics = self
+            .history
+            .get_or_insert_mut(&self.network, server_id, now_unix);
+        metrics.record_failure(TransportKind::Tcp, now_unix);
+
+        let tcp_cd = self.cooldowns.record_failure(
+            &self.network,
+            server_id,
+            TransportKind::Tcp,
+            now_unix,
+            &self.config.cooldown,
+        );
+        let udp_cd = self.cooldowns.record_failure(
+            &self.network,
+            server_id,
+            TransportKind::Udp,
+            now_unix,
+            &self.config.cooldown,
+        );
+        let cooldown_secs = tcp_cd.min(udp_cd);
+
+        if self.active_server_id.as_deref() == Some(server_id) {
+            self.active_degraded = true;
+        }
+
+        let label = self.display_name(server_id);
+        self.decision_log.push(DecisionEvent {
+            timestamp_unix: now_unix,
+            summary: format!(
+                "Сервер {label} недоступен по всем транспортам ({}): cooldown {cooldown_secs} с",
                 failure.as_str()
             ),
             reason_code: format!("failure_{}", failure.as_str()),

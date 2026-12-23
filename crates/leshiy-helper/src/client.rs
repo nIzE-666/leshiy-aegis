@@ -85,6 +85,43 @@ impl HelperClient {
         }
     }
 
+    /// Notify the helper that the host network changed (using anonymized components only; never
+    /// raw SSIDs). Updates per-network route/health caches and kicks reconnect when needed.
+    pub async fn notify_network_change(
+        &self,
+        interface_type: impl Into<String>,
+        gateway_hash: impl Into<String>,
+        has_v4: bool,
+        has_v6: bool,
+    ) -> Result<(), HelperError> {
+        match self
+            .request(&Request::NotifyNetworkChange {
+                interface_type: interface_type.into(),
+                gateway_hash: gateway_hash.into(),
+                has_v4,
+                has_v6,
+            })
+            .await?
+        {
+            Response::Ok => Ok(()),
+            Response::Err { message } => Err(HelperError::Engine(message)),
+            other => Err(HelperError::BadRequest(format!(
+                "unexpected reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Emergency network recovery: clear stale OS kill-switch firewall rules and policy routes.
+    pub async fn restore_network(&self) -> Result<(), HelperError> {
+        match self.request(&Request::RestoreNetwork).await? {
+            Response::Ok => Ok(()),
+            Response::Err { message } => Err(HelperError::Engine(message)),
+            other => Err(HelperError::BadRequest(format!(
+                "unexpected reply: {other:?}"
+            ))),
+        }
+    }
+
     /// Subscribe to state/stats events. The first event is a snapshot; the stream ends when
     /// the helper closes the connection or the receiver is dropped.
     pub async fn subscribe(&self) -> Result<mpsc::Receiver<Event>, HelperError> {
@@ -221,6 +258,9 @@ mod tests {
             kill_switch: leshiy_tun::KillSwitchMode::default(),
             ipv6_policy: leshiy_tun::Ipv6Policy::default(),
             suppress_aaaa: false,
+            failover_uris: Vec::new(),
+            selector_mode: None,
+            usage_profile: None,
         }
     }
 
@@ -232,6 +272,31 @@ mod tests {
         let status = client.get_status().await.unwrap();
         assert_eq!(status.state, State::Connected);
         client.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notify_network_change_and_restore_network_roundtrip() {
+        let (ep, runner) = spawn().await;
+        let client = HelperClient::connect(ep);
+
+        client
+            .notify_network_change("wifi", "gw-hash-1", true, false)
+            .await
+            .unwrap();
+        let expected_fp =
+            leshiy_client::NetworkFingerprint::from_components("wifi", "gw-hash-1", "ipv4");
+        {
+            let changes = runner.network_changes.lock().unwrap();
+            assert_eq!(changes.as_slice(), &[expected_fp]);
+        }
+
+        client.restore_network().await.unwrap();
+        assert_eq!(
+            runner
+                .restore_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]

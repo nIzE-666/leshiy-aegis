@@ -1,15 +1,18 @@
 //! `RealTransport`: dials a `leshiy://` URI to a live tunnel using the 4-tier
-//! Leshiy-AEGIS adaptive fallback ladder (`L1 QUICv2 -> L2 REALITY -> L3 MicroPool -> L4 DNS`),
+//! Leshiy-AEGIS adaptive fallback ladder (`L1 QUICv2 -> L2 REALITY -> L3 MicroPool -> L4 DNS`)
+//! coordinated through TrustTunnel-style staggered racing ([`ConnectionManager::race_transports`]),
 //! per-network isolated route health cache ([`NetworkProfileCache`]), anti-burst ClientHello
-//! rate limiter ([`HandshakePacer`]), typed [`ConnectionFailure`] classification, and organic
-//! 16 KiB silent-freeze detection ([`FreezeDetectingTunnel`]).
+//! rate limiter ([`HandshakePacer`]), typed [`ConnectionFailure`] classification, [`DecisionLog`]
+//! telemetry, and organic 16 KiB silent-freeze detection ([`FreezeDetectingTunnel`]).
 
 use crate::adapter::dns::DnsTunnel;
+use crate::adapter::micro_pool::MicroPoolTunnel;
 use crate::adapter::quic::QuicTunnel;
 use crate::adapter::reality::RealityTunnel;
+use crate::connection_manager::{CancelToken, ConnectionManager, DialBudget, TransportCandidate};
 use crate::error::{ClientError, Result};
-use crate::failure::{ConnectionFailure, classify_error, classify_message};
-use crate::health::NetworkFingerprint;
+use crate::failure::{ConnectionFailure, classify_client_error, classify_error, classify_message};
+use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
 use crate::ladder::{
     AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES, DEFAULT_FREEZE_STALL_TIMEOUT,
     FreezeCooldownGuard, HandshakePacer, NetworkProfileCache, SilentFreezeDetector,
@@ -29,6 +32,7 @@ use leshiy_reality::error::RealityError;
 use leshiy_reality::micro_pool::{MicroPoolConfig, connect_reality_micro_pool};
 use leshiy_tls::desync::DesyncMode;
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,12 +43,15 @@ use tokio::sync::Notify;
 const QUIC_AUTO_TIMEOUT: Duration = Duration::from_secs(3);
 const QUIC_EXPLICIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REALITY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REALITY_ADAPTIVE_FIRST_TIMEOUT: Duration = Duration::from_secs(3);
+const REALITY_ADAPTIVE_RETRY_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_HOP_INTERVAL_SECS: u64 = 60;
 const QUIC_HOP_CANDIDATES_PER_ADDR: usize = 3;
 
 static DEFAULT_PROFILE_CACHE: OnceLock<Arc<NetworkProfileCache>> = OnceLock::new();
 static DEFAULT_HANDSHAKE_PACER: OnceLock<Arc<HandshakePacer>> = OnceLock::new();
+static DEFAULT_DECISION_LOG: OnceLock<Arc<Mutex<DecisionLog>>> = OnceLock::new();
 
 fn default_profile_cache() -> Arc<NetworkProfileCache> {
     Arc::clone(DEFAULT_PROFILE_CACHE.get_or_init(|| Arc::new(NetworkProfileCache::new())))
@@ -52,6 +59,10 @@ fn default_profile_cache() -> Arc<NetworkProfileCache> {
 
 fn default_handshake_pacer() -> Arc<HandshakePacer> {
     Arc::clone(DEFAULT_HANDSHAKE_PACER.get_or_init(|| Arc::new(HandshakePacer::new())))
+}
+
+fn default_decision_log() -> Arc<Mutex<DecisionLog>> {
+    Arc::clone(DEFAULT_DECISION_LOG.get_or_init(|| Arc::new(Mutex::new(DecisionLog::new()))))
 }
 
 // ============================================================================
@@ -508,6 +519,14 @@ impl Tunnel for FreezeDetectingTunnel {
     fn rtt_micros(&self) -> Option<u64> {
         self.inner.rtt_micros()
     }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
+
+    fn transport_kind(&self) -> Option<TransportKind> {
+        self.inner.transport_kind()
+    }
 }
 
 // ============================================================================
@@ -515,18 +534,22 @@ impl Tunnel for FreezeDetectingTunnel {
 // ============================================================================
 
 /// The production transport: dials real QUICv2 / REALITY / Micro-Pool / DNS connections
-/// using the 4-tier AEGIS adaptive ladder, per-network [`NetworkProfileCache`], and
-/// [`HandshakePacer`].
+/// using the 4-tier AEGIS adaptive ladder raced via [`ConnectionManager::race_transports`],
+/// per-network [`NetworkProfileCache`], [`HandshakePacer`], and [`DecisionLog`].
 ///
-/// Optionally carries injected `cache`, `pacer`, and `network_id` via [`Self::with_cache`] /
-/// [`Self::with_network`]; when omitted (e.g. [`RealTransport::default()`] or the
-/// [`RealTransport`] value constant), uses the shared process-wide cache and pacer so adaptive
-/// state persists across reconnects while staying isolated per network scope.
+/// Optionally carries injected `cache`, `pacer`, `network_id`, `decision_log`, and
+/// `dial_budget` via [`Self::with_cache`] / [`Self::with_network`] /
+/// [`Self::with_decision_log`] / [`Self::with_dial_budget`]; when omitted (e.g.
+/// [`RealTransport::default()`] or the [`RealTransport`] value constant), uses the shared
+/// process-wide cache, pacer, and decision log so adaptive state persists across reconnects
+/// while staying isolated per network scope.
 #[derive(Debug, Default, Clone)]
 pub struct RealTransport {
     cache: Option<Arc<NetworkProfileCache>>,
     pacer: Option<Arc<HandshakePacer>>,
     network_id: Option<String>,
+    decision_log: Option<Arc<Mutex<DecisionLog>>>,
+    dial_budget: Option<DialBudget>,
 }
 
 /// Value-namespace constant preserving 100% source compatibility with existing callers
@@ -537,6 +560,8 @@ pub const RealTransport: RealTransport = RealTransport {
     cache: None,
     pacer: None,
     network_id: None,
+    decision_log: None,
+    dial_budget: None,
 };
 
 impl RealTransport {
@@ -547,6 +572,8 @@ impl RealTransport {
             cache: Some(cache),
             pacer: Some(pacer),
             network_id: None,
+            decision_log: Some(Arc::new(Mutex::new(DecisionLog::new()))),
+            dial_budget: None,
         }
     }
 
@@ -565,6 +592,19 @@ impl RealTransport {
         self.with_network(fp.as_str())
     }
 
+    /// Attach a shared [`DecisionLog`] receiving transport race and fallback [`DecisionEvent`]s.
+    pub fn with_decision_log(mut self, log: Arc<Mutex<DecisionLog>>) -> Self {
+        self.decision_log = Some(log);
+        self
+    }
+
+    /// Override the staggered racing [`DialBudget`] used by [`TransportPref::Auto`]
+    /// (default: `8s` total, `600ms` stagger, `2` max concurrent).
+    pub fn with_dial_budget(mut self, budget: DialBudget) -> Self {
+        self.dial_budget = Some(budget);
+        self
+    }
+
     /// Return the active [`NetworkProfileCache`] (injected or process-wide default).
     pub fn cache(&self) -> Arc<NetworkProfileCache> {
         self.cache.clone().unwrap_or_else(default_profile_cache)
@@ -573,6 +613,18 @@ impl RealTransport {
     /// Return the active [`HandshakePacer`] (injected or process-wide default).
     pub fn pacer(&self) -> Arc<HandshakePacer> {
         self.pacer.clone().unwrap_or_else(default_handshake_pacer)
+    }
+
+    /// Return the active [`DecisionLog`] (injected or process-wide default).
+    pub fn decision_log(&self) -> Arc<Mutex<DecisionLog>> {
+        self.decision_log
+            .clone()
+            .unwrap_or_else(default_decision_log)
+    }
+
+    /// Return the active staggered racing [`DialBudget`].
+    pub fn dial_budget(&self) -> DialBudget {
+        self.dial_budget.unwrap_or_default()
     }
 
     /// Compute the network-isolated cache key for `server_addr`.
@@ -584,14 +636,23 @@ impl RealTransport {
             .unwrap_or_else(|| cache.current_network());
         NetworkProfileCache::route_key(Some(&net_id), server_addr)
     }
-}
 
-#[async_trait]
-impl Transport for RealTransport {
-    async fn dial(&self, uri: &str, pref: TransportPref) -> Result<Box<dyn Tunnel>> {
-        let parsed = RealityUri::parse(uri).map_err(|_| ClientError::ConnectFailed)?;
+    /// Dial `uri` with explicit cancellation support, returning a typed [`ConnectionFailure`]
+    /// on error.
+    pub async fn dial_classified(
+        &self,
+        uri: &str,
+        pref: TransportPref,
+        cancel: CancelToken,
+    ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
+        if cancel.is_cancelled() {
+            return Err(ConnectionFailure::UserCancelled);
+        }
+        let parsed = RealityUri::parse(uri).map_err(|_| ConnectionFailure::InvalidConfiguration)?;
         let cache = self.cache();
         let pacer = self.pacer();
+        let decision_log = self.decision_log();
+        let budget = self.dial_budget();
         let net_id = self
             .network_id
             .clone()
@@ -599,12 +660,66 @@ impl Transport for RealTransport {
         let route_key = NetworkProfileCache::route_key(Some(&net_id), &parsed.server_addr);
 
         match pref {
-            TransportPref::Quic => dial_quic(&parsed, QUIC_EXPLICIT_TIMEOUT).await,
-            TransportPref::Tcp => dial_reality_direct(&parsed, &route_key, &cache, &pacer).await,
-            TransportPref::MicroPool => dial_micro_pool(&parsed, &route_key, &cache, &pacer).await,
-            TransportPref::Dns => dial_dns(&parsed).await,
-            TransportPref::Auto => dial_auto(&parsed, &route_key, &cache, &pacer).await,
+            TransportPref::Auto => {
+                dial_auto(
+                    parsed,
+                    route_key,
+                    cache,
+                    pacer,
+                    decision_log,
+                    budget,
+                    cancel,
+                )
+                .await
+            }
+            TransportPref::Quic => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
+                    res = dial_quic_classified(&parsed, QUIC_EXPLICIT_TIMEOUT) => res,
+                }
+            }
+            TransportPref::Tcp => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
+                    res = dial_reality_direct_classified(&parsed, &route_key, &cache, &pacer) => res,
+                }
+            }
+            TransportPref::MicroPool => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
+                    res = dial_micro_pool_classified(&parsed, &route_key, &cache, &pacer) => res,
+                }
+            }
+            TransportPref::Dns => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
+                    res = dial_dns_classified(&parsed) => res,
+                }
+            }
         }
+    }
+
+    /// Dial `uri` with explicit cancellation support, returning the standard [`Result`].
+    pub async fn dial_with_cancel(
+        &self,
+        uri: &str,
+        pref: TransportPref,
+        cancel: CancelToken,
+    ) -> Result<Box<dyn Tunnel>> {
+        self.dial_classified(uri, pref, cancel)
+            .await
+            .map_err(|_| ClientError::ConnectFailed)
+    }
+}
+
+#[async_trait]
+impl Transport for RealTransport {
+    async fn dial(&self, uri: &str, pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+        self.dial_with_cancel(uri, pref, CancelToken::new()).await
     }
 }
 
@@ -631,7 +746,52 @@ fn classify_reality_error(err: &RealityError) -> RealityDialFailure {
             | ErrorKind::ConnectionAborted => RealityDialFailure::ResetOrEof,
             _ => RealityDialFailure::Other,
         },
+        RealityError::Malformed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timed out") {
+                RealityDialFailure::Timeout
+            } else if lower.starts_with("reading ") {
+                RealityDialFailure::ResetOrEof
+            } else {
+                RealityDialFailure::Other
+            }
+        }
         _ => RealityDialFailure::Other,
+    }
+}
+
+fn classify_reality_connection_failure(err: &RealityError) -> ConnectionFailure {
+    match err {
+        RealityError::Io(io) => classify_error(io),
+        RealityError::Tls(tls) => {
+            let classified = classify_message(&tls.to_string());
+            if matches!(
+                classified,
+                ConnectionFailure::InternalError | ConnectionFailure::InvalidConfiguration
+            ) {
+                ConnectionFailure::ServerUnavailable
+            } else {
+                classified
+            }
+        }
+        RealityError::Malformed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timed out") {
+                return ConnectionFailure::Timeout;
+            }
+            if lower.starts_with("reading ") {
+                return ConnectionFailure::ServerUnavailable;
+            }
+            let classified = classify_message(msg);
+            if matches!(
+                classified,
+                ConnectionFailure::InternalError | ConnectionFailure::InvalidConfiguration
+            ) {
+                ConnectionFailure::ServerUnavailable
+            } else {
+                classified
+            }
+        }
     }
 }
 
@@ -644,52 +804,103 @@ fn classify_quic_error(err: &QuicError) -> ConnectionFailure {
     }
 }
 
-async fn dial_reality_once(
+async fn resolve_server_addrs(
+    server_addr: &str,
+) -> std::result::Result<Vec<SocketAddr>, ConnectionFailure> {
+    if let Ok(sock) = server_addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server_addr)
+        .await
+        .map_err(|io| classify_error(&io))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ConnectionFailure::DnsResolutionFailed);
+    }
+    Ok(addrs)
+}
+
+async fn dial_reality_once_with_timeout(
     parsed: &RealityUri,
     route_key: &str,
     sni: &str,
     opts: ClientDialOptions,
     pacer: &HandshakePacer,
-) -> std::result::Result<RealityTunnel, RealityDialFailure> {
+    timeout: Duration,
+) -> std::result::Result<RealityTunnel, (RealityDialFailure, ConnectionFailure)> {
     let _permit = pacer.acquire(route_key).await;
+    let addrs = resolve_server_addrs(&parsed.server_addr)
+        .await
+        .map_err(|f| (RealityDialFailure::Other, f))?;
+
     let mut cfg = parsed.client.clone();
     cfg.sni = sni.to_string();
-    match tokio::time::timeout(
-        REALITY_CONNECT_TIMEOUT,
-        connect_reality_with_options(&parsed.server_addr, cfg, opts),
-    )
-    .await
-    {
-        Ok(Ok(conn)) => Ok(RealityTunnel { conn }),
-        Ok(Err(err)) => Err(classify_reality_error(&err)),
-        Err(_) => Err(RealityDialFailure::Timeout),
+
+    let res = tokio::time::timeout(timeout, async {
+        let mut last_err = (
+            RealityDialFailure::Other,
+            ConnectionFailure::ServerUnavailable,
+        );
+        for addr in addrs {
+            let addr_str = addr.to_string();
+            match connect_reality_with_options(&addr_str, cfg.clone(), opts.clone()).await {
+                Ok(conn) => {
+                    return Ok(RealityTunnel {
+                        conn,
+                        remote_addr: Some(addr),
+                    });
+                }
+                Err(err) => {
+                    let dial_fail = classify_reality_error(&err);
+                    let conn_fail = classify_reality_connection_failure(&err);
+                    last_err = (dial_fail, conn_fail);
+                    if conn_fail.is_fatal_for_route() {
+                        return Err(last_err);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err((RealityDialFailure::Timeout, ConnectionFailure::Timeout)),
     }
 }
 
-async fn dial_reality_direct(
+async fn dial_reality_direct_classified(
     parsed: &RealityUri,
     route_key: &str,
     cache: &NetworkProfileCache,
     pacer: &HandshakePacer,
-) -> Result<Box<dyn Tunnel>> {
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let opts = ClientDialOptions {
         profile: cache.effective_profile(route_key, parsed),
         desync: cache.effective_desync(route_key, parsed),
         aegis_mux: true,
     };
     let sni = cache.select_sni(route_key, &parsed.sni_pool, &parsed.client.sni);
-    let tunnel = dial_reality_once(parsed, route_key, sni, opts, pacer)
-        .await
-        .map_err(|_| ClientError::ConnectFailed)?;
+    let tunnel = dial_reality_once_with_timeout(
+        parsed,
+        route_key,
+        sni,
+        opts,
+        pacer,
+        REALITY_CONNECT_TIMEOUT,
+    )
+    .await
+    .map_err(|(_, f)| f)?;
     Ok(Box::new(tunnel))
 }
 
-async fn dial_reality_adaptive(
+async fn dial_reality_adaptive_classified(
     parsed: &RealityUri,
     route_key: &str,
     cache: &Arc<NetworkProfileCache>,
     pacer: &HandshakePacer,
-) -> Result<Box<dyn Tunnel>> {
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let guard = FreezeCooldownGuard::new(Arc::clone(cache), route_key);
     let initial_opts = ClientDialOptions {
         profile: cache.effective_profile(route_key, parsed),
@@ -699,20 +910,49 @@ async fn dial_reality_adaptive(
     let initial_sni = cache
         .select_sni(route_key, &parsed.sni_pool, &parsed.client.sni)
         .to_string();
+    let has_alt_sni = parsed.sni_pool.len() > 1;
+    let has_retry_step = (initial_opts.profile.supports_mlkem()
+        && guard.allow_fingerprint_change())
+        || initial_opts.desync != DesyncMode::Combined
+        || has_alt_sni;
+    let first_timeout = if has_retry_step {
+        REALITY_ADAPTIVE_FIRST_TIMEOUT
+    } else {
+        REALITY_CONNECT_TIMEOUT
+    };
 
-    let first_err =
-        match dial_reality_once(parsed, route_key, &initial_sni, initial_opts.clone(), pacer).await
-        {
-            Ok(tunnel) => return Ok(Box::new(tunnel)),
-            Err(e) => e,
-        };
+    let (first_err, mut last_conn_failure) = match dial_reality_once_with_timeout(
+        parsed,
+        route_key,
+        &initial_sni,
+        initial_opts.clone(),
+        pacer,
+        first_timeout,
+    )
+    .await
+    {
+        Ok(tunnel) => {
+            return Ok(Box::new(FreezeDetectingTunnel::new(
+                Box::new(tunnel),
+                Arc::clone(cache),
+                route_key,
+            )));
+        }
+        Err(e) => e,
+    };
 
-    // Fast fail on closed port so Auto escalates straight to the next tier.
-    if first_err == RealityDialFailure::ConnectionRefused {
-        return Err(ClientError::ConnectFailed);
+    // Fast fail on closed port, local offline, DNS outage, or fatal security/config errors
+    // so ConnectionManager escalates immediately or aborts without fallback.
+    if first_err == RealityDialFailure::ConnectionRefused
+        || last_conn_failure.is_fatal_for_route()
+        || matches!(
+            last_conn_failure,
+            ConnectionFailure::NetworkUnavailable | ConnectionFailure::DnsResolutionFailed
+        )
+    {
+        return Err(last_conn_failure);
     }
 
-    let has_alt_sni = parsed.sni_pool.len() > 1;
     let next_sni = if has_alt_sni {
         cache.advance_sni(route_key);
         cache
@@ -727,11 +967,30 @@ async fn dial_reality_adaptive(
     if first_err == RealityDialFailure::ResetOrEof && initial_opts.desync != DesyncMode::Combined {
         let mut desync_opts = initial_opts.clone();
         desync_opts.desync = DesyncMode::Combined;
-        if let Ok(tunnel) =
-            dial_reality_once(parsed, route_key, &next_sni, desync_opts, pacer).await
+        match dial_reality_once_with_timeout(
+            parsed,
+            route_key,
+            &next_sni,
+            desync_opts,
+            pacer,
+            REALITY_ADAPTIVE_FIRST_TIMEOUT,
+        )
+        .await
         {
-            cache.mark_sni_rst(route_key);
-            return Ok(Box::new(tunnel));
+            Ok(tunnel) => {
+                cache.mark_sni_rst(route_key);
+                return Ok(Box::new(FreezeDetectingTunnel::new(
+                    Box::new(tunnel),
+                    Arc::clone(cache),
+                    route_key,
+                )));
+            }
+            Err((_, f)) => {
+                last_conn_failure = f;
+                if f.is_fatal_for_route() {
+                    return Err(f);
+                }
+            }
         }
     }
 
@@ -757,29 +1016,47 @@ async fn dial_reality_adaptive(
     let meaningful_change =
         !already_tried_exact && (fell_back_classic || escalated_desync || has_alt_sni);
 
-    if meaningful_change
-        && let Ok(tunnel) =
-            dial_reality_once(parsed, route_key, &next_sni, fallback_opts, pacer).await
-    {
-        if fell_back_classic {
-            cache.mark_pq_dropped(route_key);
+    if meaningful_change {
+        match dial_reality_once_with_timeout(
+            parsed,
+            route_key,
+            &next_sni,
+            fallback_opts,
+            pacer,
+            REALITY_ADAPTIVE_RETRY_TIMEOUT,
+        )
+        .await
+        {
+            Ok(tunnel) => {
+                if fell_back_classic {
+                    cache.mark_pq_dropped(route_key);
+                }
+                if escalated_desync {
+                    cache.mark_sni_rst(route_key);
+                }
+                return Ok(Box::new(FreezeDetectingTunnel::new(
+                    Box::new(tunnel),
+                    Arc::clone(cache),
+                    route_key,
+                )));
+            }
+            Err((_, f)) => {
+                last_conn_failure = f;
+            }
         }
-        if escalated_desync {
-            cache.mark_sni_rst(route_key);
-        }
-        return Ok(Box::new(tunnel));
     }
 
-    Err(ClientError::ConnectFailed)
+    Err(last_conn_failure)
 }
 
-async fn dial_micro_pool(
+async fn dial_micro_pool_classified(
     parsed: &RealityUri,
     route_key: &str,
     cache: &NetworkProfileCache,
     pacer: &HandshakePacer,
-) -> Result<Box<dyn Tunnel>> {
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let _permit = pacer.acquire(route_key).await;
+    let addrs = resolve_server_addrs(&parsed.server_addr).await?;
     let opts = ClientDialOptions {
         profile: cache.effective_profile(route_key, parsed),
         desync: cache.effective_desync(route_key, parsed),
@@ -796,41 +1073,67 @@ async fn dial_micro_pool(
         .select_sni(route_key, &parsed.sni_pool, &parsed.client.sni)
         .to_string();
 
-    let conn = tokio::time::timeout(
-        REALITY_CONNECT_TIMEOUT,
-        connect_reality_micro_pool(&parsed.server_addr, cfg, opts, pool),
-    )
-    .await
-    .map_err(|_| ClientError::ConnectFailed)?
-    .map_err(|_| ClientError::ConnectFailed)?;
-    Ok(Box::new(RealityTunnel { conn }))
+    let res = tokio::time::timeout(REALITY_CONNECT_TIMEOUT, async {
+        let mut last_err = ConnectionFailure::ServerUnavailable;
+        for addr in addrs {
+            let addr_str = addr.to_string();
+            match connect_reality_micro_pool(&addr_str, cfg.clone(), opts.clone(), pool.clone())
+                .await
+            {
+                Ok(conn) => return Ok(MicroPoolTunnel::new(conn, Some(addr))),
+                Err(err) => {
+                    last_err = classify_reality_connection_failure(&err);
+                    if last_err.is_fatal_for_route() {
+                        return Err(last_err);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(tunnel)) => Ok(Box::new(tunnel)),
+        Ok(Err(f)) => Err(f),
+        Err(_) => Err(ConnectionFailure::Timeout),
+    }
 }
 
-async fn dial_dns(parsed: &RealityUri) -> Result<Box<dyn Tunnel>> {
-    let dns = parsed.dns.as_ref().ok_or(ClientError::ConnectFailed)?;
-    let tunnel = tokio::time::timeout(
+async fn dial_dns_classified(
+    parsed: &RealityUri,
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
+    let Some(dns) = parsed.dns.as_ref() else {
+        return Err(ConnectionFailure::InvalidConfiguration);
+    };
+    match tokio::time::timeout(
         DNS_CONNECT_TIMEOUT,
         DnsTunnel::connect_with_fallback(dns, Some(&parsed.server_addr)),
     )
     .await
-    .map_err(|_| ClientError::ConnectFailed)??;
-    Ok(Box::new(tunnel))
+    {
+        Ok(Ok(tunnel)) => Ok(Box::new(tunnel)),
+        Ok(Err(err)) => Err(classify_client_error(&err)),
+        Err(_) => Err(ConnectionFailure::Timeout),
+    }
 }
 
-async fn dial_quic_classified(
+async fn dial_quic_classified_tracked(
     parsed: &RealityUri,
     timeout: Duration,
+    udp_started: Option<Arc<AtomicBool>>,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let Some(q) = parsed.quic.as_ref() else {
         return Err(ConnectionFailure::InvalidConfiguration);
     };
     let conn = tokio::time::timeout(
         timeout,
-        connect_quic_classified(
+        connect_quic_classified_tracked(
             q,
             parsed.client.short_id,
             parsed.quic_hop_range,
             parsed.client.server_public,
+            udp_started,
         ),
     )
     .await
@@ -838,72 +1141,267 @@ async fn dial_quic_classified(
     Ok(Box::new(QuicTunnel { conn }))
 }
 
-async fn dial_quic(parsed: &RealityUri, timeout: Duration) -> Result<Box<dyn Tunnel>> {
-    dial_quic_classified(parsed, timeout)
-        .await
-        .map_err(|_| ClientError::ConnectFailed)
+async fn dial_quic_classified(
+    parsed: &RealityUri,
+    timeout: Duration,
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
+    dial_quic_classified_tracked(parsed, timeout, None).await
+}
+
+/// Build the ordered list of [`TransportCandidate`]s for [`TransportPref::Auto`] staggered
+/// racing from the active [`NetworkProfileCache`] and parsed [`RealityUri`] capabilities:
+/// - Candidate 0: `L1QuicV2` if a pinned QUIC endpoint is configured and `!udp_dead`.
+/// - Next: `L3MicroPool` if a 16 KiB silent freeze is cached, otherwise `L2Reality`.
+/// - Final: `L4DnsEmergency` if a DNS tunnel endpoint is configured.
+pub(crate) fn build_auto_candidates(
+    cache: &NetworkProfileCache,
+    route_key: &str,
+    parsed: &RealityUri,
+) -> Vec<TransportCandidate> {
+    let mut candidates = Vec::with_capacity(3);
+    let mut prio = 0u32;
+
+    let has_pinned_quic = parsed
+        .quic
+        .as_ref()
+        .is_some_and(|q| q.cert_sha256.is_some());
+    if has_pinned_quic && !cache.is_udp_dead(route_key) {
+        candidates.push(TransportCandidate::from_tier(AegisTier::L1QuicV2, prio));
+        prio += 1;
+    }
+
+    if cache.is_16kb_cut(route_key) {
+        candidates.push(TransportCandidate::from_tier(AegisTier::L3MicroPool, prio));
+    } else {
+        candidates.push(TransportCandidate::from_tier(AegisTier::L2Reality, prio));
+    }
+    prio += 1;
+
+    if parsed.dns.is_some() {
+        candidates.push(TransportCandidate::from_tier(
+            AegisTier::L4DnsEmergency,
+            prio,
+        ));
+    }
+
+    candidates
+}
+
+fn push_decision(
+    log: &Arc<Mutex<DecisionLog>>,
+    reason_code: &str,
+    summary: String,
+    server_id: Option<String>,
+    previous_server_id: Option<String>,
+) {
+    let timestamp_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    log.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(DecisionEvent {
+            timestamp_unix,
+            summary,
+            reason_code: reason_code.to_string(),
+            server_id,
+            previous_server_id,
+        });
+}
+
+/// Core staggered transport racing driver invoked by [`dial_auto`].
+///
+/// Runs [`ConnectionManager::race_transports`] with `budget` (default: 8s total, 600ms stagger,
+/// 2 max concurrent), records human-readable [`DecisionEvent`]s into `decision_log`, and marks
+/// `udp_dead` ONLY when `L1QuicV2` exhibited a genuine UDP blackout signature
+/// (`failure.should_mark_udp_dead()`) or stalled on UDP past the stagger window while a
+/// fallback candidate connected cleanly.
+#[allow(clippy::too_many_arguments)]
+async fn race_auto_candidates<F, Fut>(
+    candidates: Vec<TransportCandidate>,
+    route_key: &str,
+    cache: &Arc<NetworkProfileCache>,
+    decision_log: &Arc<Mutex<DecisionLog>>,
+    budget: DialBudget,
+    cancel: CancelToken,
+    quic_udp_started: Arc<AtomicBool>,
+    dial_tier: F,
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure>
+where
+    F: Fn(TransportCandidate) -> Fut,
+    Fut: Future<Output = std::result::Result<Box<dyn Tunnel>, ConnectionFailure>> + Send + 'static,
+{
+    let had_quic = candidates
+        .iter()
+        .any(|c| c.tier == Some(AegisTier::L1QuicV2));
+    let manager = ConnectionManager::with_decision_log(budget, Arc::clone(decision_log));
+
+    match manager.race_transports(candidates, cancel, dial_tier).await {
+        Ok(outcome) => {
+            if had_quic && outcome.winner_name != AegisTier::L1QuicV2.as_str() {
+                let l1_completed = outcome
+                    .attempts
+                    .iter()
+                    .find(|a| a.candidate_name == AegisTier::L1QuicV2.as_str());
+                match l1_completed {
+                    Some(rec) => {
+                        if let Err(failure) = rec.outcome
+                            && failure.should_mark_udp_dead()
+                        {
+                            cache.mark_udp_dead(route_key);
+                        }
+                    }
+                    None => {
+                        // L1 QUIC was still stalled waiting on UDP packets past stagger_delay
+                        // while a fallback transport succeeded on the same reachable network.
+                        if quic_udp_started.load(Ordering::Acquire)
+                            && ConnectionFailure::Timeout.should_mark_udp_dead()
+                        {
+                            tracing::debug!(
+                                route = route_key,
+                                winner = %outcome.winner_name,
+                                elapsed_ms = outcome.elapsed.as_millis(),
+                                "L1 QUICv2 stalled on UDP while fallback won; caching udp_dead for 10m"
+                            );
+                            cache.mark_udp_dead(route_key);
+                            push_decision(
+                                decision_log,
+                                "udp_marked_dead",
+                                format!(
+                                    "L1 QUICv2 не ответил по UDP за {} мс (выбран {}); UDP отключён на 10 мин",
+                                    outcome.elapsed.as_millis(),
+                                    outcome.winner_name
+                                ),
+                                Some(outcome.winner_name.clone()),
+                                Some(AegisTier::L1QuicV2.as_str().to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(outcome.value)
+        }
+        Err(race_err) => {
+            // Only mark udp_dead on an all-failed race if L1 explicitly returned a UDP-blackout
+            // failure AND no candidate saw a local offline/DNS error.
+            let local_outage = race_err.attempts.iter().any(|a| {
+                matches!(
+                    a.outcome,
+                    Err(ConnectionFailure::NetworkUnavailable
+                        | ConnectionFailure::DnsResolutionFailed)
+                )
+            });
+            if !local_outage
+                && let Some(rec) = race_err
+                    .attempts
+                    .iter()
+                    .find(|a| a.candidate_name == AegisTier::L1QuicV2.as_str())
+                && let Err(failure) = rec.outcome
+                && failure.should_mark_udp_dead()
+            {
+                cache.mark_udp_dead(route_key);
+            }
+            Err(race_err.primary_failure)
+        }
+    }
 }
 
 async fn dial_auto(
-    parsed: &RealityUri,
-    route_key: &str,
-    cache: &Arc<NetworkProfileCache>,
-    pacer: &HandshakePacer,
-) -> Result<Box<dyn Tunnel>> {
-    let plan = cache.recommended_plan(route_key, parsed);
-    for tier in plan {
-        match tier {
-            AegisTier::L1QuicV2 => match dial_quic_classified(parsed, QUIC_AUTO_TIMEOUT).await {
-                Ok(tunnel) => return Ok(tunnel),
-                Err(failure) => {
-                    if failure.should_mark_udp_dead() {
-                        tracing::debug!(
-                            route = route_key,
-                            ?failure,
-                            "L1 QUICv2 failed with UDP blackout signature; caching udp_dead for 10m and escalating"
-                        );
-                        cache.mark_udp_dead(route_key);
-                    } else {
-                        tracing::debug!(
-                            route = route_key,
-                            ?failure,
-                            "L1 QUICv2 failed without UDP blackout signature; not marking udp_dead"
-                        );
+    parsed: RealityUri,
+    route_key: String,
+    cache: Arc<NetworkProfileCache>,
+    pacer: Arc<HandshakePacer>,
+    decision_log: Arc<Mutex<DecisionLog>>,
+    budget: DialBudget,
+    cancel: CancelToken,
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
+    let candidates = build_auto_candidates(&cache, &route_key, &parsed);
+    let parsed = Arc::new(parsed);
+    let route_key_arc = Arc::new(route_key);
+    let quic_udp_started = Arc::new(AtomicBool::new(false));
+
+    let cache_for_dial = Arc::clone(&cache);
+    let pacer_for_dial = Arc::clone(&pacer);
+    let log_for_dial = Arc::clone(&decision_log);
+    let route_for_dial = Arc::clone(&route_key_arc);
+    let parsed_for_dial = Arc::clone(&parsed);
+    let quic_flag_for_dial = Arc::clone(&quic_udp_started);
+
+    race_auto_candidates(
+        candidates,
+        &route_key_arc,
+        &cache,
+        &decision_log,
+        budget,
+        cancel,
+        quic_udp_started,
+        move |cand| {
+            let parsed = Arc::clone(&parsed_for_dial);
+            let route_key = Arc::clone(&route_for_dial);
+            let cache = Arc::clone(&cache_for_dial);
+            let pacer = Arc::clone(&pacer_for_dial);
+            let decision_log = Arc::clone(&log_for_dial);
+            let quic_flag = Arc::clone(&quic_flag_for_dial);
+
+            async move {
+                match cand.tier {
+                    Some(AegisTier::L1QuicV2) => {
+                        match dial_quic_classified_tracked(&parsed, QUIC_AUTO_TIMEOUT, Some(quic_flag))
+                            .await
+                        {
+                            Ok(tunnel) => Ok(tunnel),
+                            Err(failure) => {
+                                if failure.should_mark_udp_dead() {
+                                    tracing::debug!(
+                                        route = %route_key,
+                                        ?failure,
+                                        "L1 QUICv2 failed with UDP blackout signature; caching udp_dead for 10m"
+                                    );
+                                    cache.mark_udp_dead(&route_key);
+                                    push_decision(
+                                        &decision_log,
+                                        "udp_marked_dead",
+                                        format!(
+                                            "L1 QUICv2 не отвечает по UDP ({}); UDP помечен недоступным на 10 мин",
+                                            failure.as_str()
+                                        ),
+                                        Some(AegisTier::L1QuicV2.as_str().to_string()),
+                                        None,
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        route = %route_key,
+                                        ?failure,
+                                        "L1 QUICv2 failed without UDP blackout signature; not marking udp_dead"
+                                    );
+                                    push_decision(
+                                        &decision_log,
+                                        "udp_failure_non_blackhole",
+                                        format!(
+                                            "Сбой L1 QUICv2 ({}); кэш UDP не изменён",
+                                            failure.as_str()
+                                        ),
+                                        Some(AegisTier::L1QuicV2.as_str().to_string()),
+                                        None,
+                                    );
+                                }
+                                Err(failure)
+                            }
+                        }
                     }
-                    if matches!(
-                        failure,
-                        ConnectionFailure::AuthenticationFailed
-                            | ConnectionFailure::CertificateMismatch
-                    ) {
-                        return Err(ClientError::ConnectFailed);
+                    Some(AegisTier::L2Reality) => {
+                        dial_reality_adaptive_classified(&parsed, &route_key, &cache, &pacer).await
                     }
-                }
-            },
-            AegisTier::L2Reality => {
-                if let Ok(tunnel) = dial_reality_adaptive(parsed, route_key, cache, pacer).await {
-                    // Stage 5.2: wrap TCP REALITY tunnel in FreezeDetectingTunnel so genuine
-                    // ~16 KiB silent freezes are detected organically during real traffic and
-                    // immediately promote reconnects straight to L3 Micro-Session Pool.
-                    return Ok(Box::new(FreezeDetectingTunnel::new(
-                        tunnel,
-                        Arc::clone(cache),
-                        route_key,
-                    )));
+                    Some(AegisTier::L3MicroPool) => {
+                        dial_micro_pool_classified(&parsed, &route_key, &cache, &pacer).await
+                    }
+                    Some(AegisTier::L4DnsEmergency) => dial_dns_classified(&parsed).await,
+                    None => Err(ConnectionFailure::InvalidConfiguration),
                 }
             }
-            AegisTier::L3MicroPool => {
-                if let Ok(tunnel) = dial_micro_pool(parsed, route_key, cache, pacer).await {
-                    return Ok(tunnel);
-                }
-            }
-            AegisTier::L4DnsEmergency => {
-                if let Ok(tunnel) = dial_dns(parsed).await {
-                    return Ok(tunnel);
-                }
-            }
-        }
-    }
-    Err(ClientError::ConnectFailed)
+        },
+    )
+    .await
 }
 
 /// Expand resolved QUIC addresses with deterministic [`PortHopper`] candidates when
@@ -944,11 +1442,12 @@ pub(crate) fn build_quic_candidate_addrs(
     out
 }
 
-async fn connect_quic_classified(
+async fn connect_quic_classified_tracked(
     q: &QuicEndpoint,
     short_id: [u8; 8],
     hop_range: Option<(u16, u16)>,
     server_public: [u8; 32],
+    udp_started: Option<Arc<AtomicBool>>,
 ) -> std::result::Result<QuicConn, ConnectionFailure> {
     // M2: never silently fall back to public-CA validation. The QUIC transport's
     // only strong server binding is the cert pin (qcert=); without it, anyone who
@@ -959,21 +1458,28 @@ async fn connect_quic_classified(
         return Err(ConnectionFailure::InvalidConfiguration);
     };
     let verification = CertVerification::Pinned(pin);
-    let base_addrs: Vec<SocketAddr> = tokio::net::lookup_host(&q.addr)
-        .await
-        .map_err(|io| classify_error(&io))?
-        .collect();
-    if base_addrs.is_empty() {
-        return Err(ConnectionFailure::DnsResolutionFailed);
-    }
+    let base_addrs = resolve_server_addrs(&q.addr).await?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let addrs = build_quic_candidate_addrs(&base_addrs, hop_range, server_public, now_secs);
+    if let Some(flag) = udp_started {
+        flag.store(true, Ordering::Release);
+    }
     connect_quic_multi(&addrs, &q.sni, short_id, verification)
         .await
         .map_err(|e| classify_quic_error(&e))
+}
+
+#[cfg(test)]
+async fn connect_quic_classified(
+    q: &QuicEndpoint,
+    short_id: [u8; 8],
+    hop_range: Option<(u16, u16)>,
+    server_public: [u8; 32],
+) -> std::result::Result<QuicConn, ConnectionFailure> {
+    connect_quic_classified_tracked(q, short_id, hop_range, server_public, None).await
 }
 
 #[cfg(test)]
@@ -1406,5 +1912,313 @@ mod tests {
         assert_eq!(received, 48 * 1024);
         assert!(!tunnel.is_frozen());
         assert!(!cache.is_16kb_cut(&route_key));
+    }
+
+    // ---- Wave 3 Problem #1 & #4 tests: ConnectionManager racing + remote_addr ----
+
+    struct AddrTunnel {
+        addr: SocketAddr,
+        kind: TransportKind,
+    }
+
+    #[async_trait]
+    impl Tunnel for AddrTunnel {
+        async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+            Ok(Box::new(StallingStream))
+        }
+        async fn closed(&self) {
+            std::future::pending::<()>().await;
+        }
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(self.addr)
+        }
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(self.kind)
+        }
+    }
+
+    #[test]
+    fn freeze_detecting_tunnel_delegates_remote_addr_and_transport_kind() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let addr: SocketAddr = "203.0.113.42:443".parse().unwrap();
+        let inner = Box::new(AddrTunnel {
+            addr,
+            kind: TransportKind::Tcp,
+        });
+        let wrapped = FreezeDetectingTunnel::new(inner, cache, "net-0::203.0.113.42:443");
+        assert_eq!(wrapped.remote_addr(), Some(addr));
+        assert_eq!(wrapped.transport_kind(), Some(TransportKind::Tcp));
+    }
+
+    #[tokio::test]
+    async fn dial_auto_races_via_connection_manager_stalling_cand0_5s_wins_cand1_under_1500ms() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let route_key = cache.scoped_route_key("race.example.com:443");
+        let quic_udp_started = Arc::new(AtomicBool::new(false));
+        let quic_flag = Arc::clone(&quic_udp_started);
+        let cand0_cancelled = Arc::new(AtomicBool::new(false));
+        let cand0_cancel_flag = Arc::clone(&cand0_cancelled);
+
+        struct CancelObserver(Arc<AtomicBool>);
+        impl Drop for CancelObserver {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let candidates = vec![
+            TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+            TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+        ];
+        let winner_addr: SocketAddr = "198.51.100.77:443".parse().unwrap();
+
+        let started = Instant::now();
+        let tunnel = race_auto_candidates(
+            candidates,
+            &route_key,
+            &cache,
+            &decision_log,
+            DialBudget::default(),
+            CancelToken::new(),
+            quic_udp_started,
+            move |cand| {
+                let quic_flag = Arc::clone(&quic_flag);
+                let cancel_flag = Arc::clone(&cand0_cancel_flag);
+                async move {
+                    if cand.tier == Some(AegisTier::L1QuicV2) {
+                        quic_flag.store(true, Ordering::Release);
+                        let _drop_guard = CancelObserver(cancel_flag);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Err(ConnectionFailure::Timeout)
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(Box::new(AddrTunnel {
+                            addr: winner_addr,
+                            kind: TransportKind::Tcp,
+                        }) as Box<dyn Tunnel>)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("Candidate 1 must win staggered race while Candidate 0 stalls");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "staggered dial_auto must finish in <1.5s (not 5s sequential), took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(580),
+            "Candidate 1 must wait for ~600ms stagger before launching, took {elapsed:?}"
+        );
+        assert!(
+            cand0_cancelled.load(Ordering::SeqCst),
+            "stalled Candidate 0 must be cancelled cleanly when Candidate 1 wins"
+        );
+        assert_eq!(tunnel.remote_addr(), Some(winner_addr));
+        assert!(
+            cache.is_udp_dead(&route_key),
+            "stalled UDP Candidate 0 must mark udp_dead after fallback wins"
+        );
+
+        let events = decision_log.lock().unwrap().recent(10);
+        assert!(
+            events.iter().any(|e| e.reason_code == "staggered_fallback"),
+            "DecisionLog must record staggered_fallback: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.reason_code == "transport_selected"),
+            "DecisionLog must record transport_selected: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.reason_code == "udp_marked_dead"),
+            "DecisionLog must record udp_marked_dead: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_auto_does_not_mark_udp_dead_on_non_blackhole_failure_or_abort_security_error() {
+        for non_blackhole in [
+            ConnectionFailure::DnsResolutionFailed,
+            ConnectionFailure::NetworkUnavailable,
+            ConnectionFailure::ServerUnavailable,
+        ] {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+            let route_key = cache.scoped_route_key("non-udp.example.com:443");
+            let quic_udp_started = Arc::new(AtomicBool::new(false));
+            let candidates = vec![
+                TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+                TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            ];
+            let winner_addr: SocketAddr = "198.51.100.88:443".parse().unwrap();
+            let tunnel = race_auto_candidates(
+                candidates,
+                &route_key,
+                &cache,
+                &decision_log,
+                DialBudget::default(),
+                CancelToken::new(),
+                quic_udp_started,
+                move |cand| async move {
+                    if cand.tier == Some(AegisTier::L1QuicV2) {
+                        Err(non_blackhole)
+                    } else {
+                        Ok(Box::new(AddrTunnel {
+                            addr: winner_addr,
+                            kind: TransportKind::Tcp,
+                        }) as Box<dyn Tunnel>)
+                    }
+                },
+            )
+            .await
+            .expect("L2 fallback must succeed");
+            assert_eq!(tunnel.remote_addr(), Some(winner_addr));
+            assert!(
+                !cache.is_udp_dead(&route_key),
+                "non-blackhole failure {non_blackhole:?} must NEVER mark udp_dead"
+            );
+        }
+
+        // Security failure (CertificateMismatch) must abort immediately without running L2!
+        let cache = Arc::new(NetworkProfileCache::new());
+        let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let route_key = cache.scoped_route_key("cert-fail.example.com:443");
+        let l2_called = Arc::new(AtomicBool::new(false));
+        let l2_flag = Arc::clone(&l2_called);
+        let err = race_auto_candidates(
+            vec![
+                TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+                TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            ],
+            &route_key,
+            &cache,
+            &decision_log,
+            DialBudget::default(),
+            CancelToken::new(),
+            Arc::new(AtomicBool::new(false)),
+            move |cand| {
+                let l2_flag = Arc::clone(&l2_flag);
+                async move {
+                    if cand.tier == Some(AegisTier::L1QuicV2) {
+                        Err(ConnectionFailure::CertificateMismatch)
+                    } else {
+                        l2_flag.store(true, Ordering::SeqCst);
+                        Err(ConnectionFailure::ServerUnavailable)
+                    }
+                }
+            },
+        )
+        .await
+        .err()
+        .expect("CertificateMismatch must abort race");
+        assert_eq!(err, ConnectionFailure::CertificateMismatch);
+        assert!(!l2_called.load(Ordering::SeqCst));
+        assert!(!cache.is_udp_dead(&route_key));
+    }
+
+    #[tokio::test]
+    async fn real_transport_dial_auto_staggered_race_beats_blackholed_quic_in_under_1500ms() {
+        // Real loopback UDP socket that silently blackholes all QUIC Initial packets (no reply).
+        let blackhole_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole_udp.local_addr().unwrap();
+        let blackhole_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let _ = blackhole_udp.recv_from(&mut buf).await;
+            }
+        });
+
+        // Closed TCP port (immediate ECONNREFUSED -> ServerUnavailable) + live Tier-4 DNS server.
+        let closed_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_tcp_addr = closed_tcp.local_addr().unwrap().to_string();
+        drop(closed_tcp);
+
+        let psk = [0x6du8; 32];
+        let domain = "race-live.leshiy.test";
+        let mut dns_server = DnsTunnelServer::bind(DnsServerConfig::new(
+            domain,
+            psk.to_vec(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+        ))
+        .await
+        .unwrap();
+        let dns_addr = dns_server.udp_local_addr().unwrap();
+        let dns_task = tokio::spawn(async move {
+            let stream = dns_server.accept().await.unwrap();
+            let (r, w) = stream.split();
+            let mut mux = Mux::start(
+                r,
+                w,
+                Hello::new(
+                    PROTOCOL_MAJOR,
+                    1,
+                    CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL,
+                ),
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            let _ = mux.accept().await;
+        });
+
+        let qep = QuicEndpoint {
+            addr: blackhole_addr.to_string(),
+            sni: "race.example.com".into(),
+            cert_sha256: Some([0x33u8; 32]),
+        };
+        let dns_ep = DnsEndpoint {
+            domain: domain.into(),
+            resolvers: vec![dns_addr.to_string()],
+            psk,
+        };
+        let uri = format_reality_uri_aegis(
+            &[0x22u8; 32],
+            &closed_tcp_addr,
+            "race.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &AegisUriOptions {
+                quic: Some(&qep),
+                dns: Some(&dns_ep),
+                ..Default::default()
+            },
+        );
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let shared_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let transport = RealTransport::with_cache(
+            Arc::clone(&cache),
+            Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10))),
+        )
+        .with_decision_log(Arc::clone(&shared_log));
+
+        let started = Instant::now();
+        let tunnel = transport
+            .dial(&uri, TransportPref::Auto)
+            .await
+            .expect("RealTransport::dial(Auto) must win staggered race via L4 DNS");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "RealTransport::dial(Auto) must NOT wait for 3s QUIC timeout sequentially; took {elapsed:?}"
+        );
+        assert_eq!(tunnel.remote_addr(), Some(dns_addr));
+        assert!(
+            cache.is_udp_dead(&closed_tcp_addr),
+            "blackholed L1 QUIC must be marked udp_dead"
+        );
+        let events = shared_log.lock().unwrap().recent(16);
+        assert!(
+            !events.is_empty(),
+            "RealTransport::decision_log() must record race decisions"
+        );
+        assert!(events.iter().any(|e| e.reason_code == "transport_selected"));
+
+        blackhole_task.abort();
+        dns_task.abort();
     }
 }

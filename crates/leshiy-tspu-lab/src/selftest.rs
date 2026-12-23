@@ -1,7 +1,8 @@
 //! Built-in end-to-end self-test suite exercising all 7 adversarial TSPU 2026
 //! censorship modes, `Aparecium` active TLS probing, organic 16 KiB freeze
-//! auto-promotion (from an empty cache), idle-stream negative control, and
-//! per-network isolation on loopback sockets.
+//! auto-promotion (from an empty cache), idle-stream negative control,
+//! per-network isolation, live ConnectionManager staggered racing + multi-server
+//! failover, and live 10x single-stream Session Continuity roaming on loopback sockets.
 
 use crate::probe::probe_tls_server_flight;
 use crate::proxy::{TspuDnsProxy, TspuTcpProxy, TspuUdpProxy};
@@ -9,11 +10,20 @@ use crate::rules::{CensorRule, TspuStatsSnapshot};
 use bytes::{Buf, Bytes};
 use ed25519_dalek::SigningKey;
 use leshiy_client::{
-    AegisTier, ClientError, HandshakePacer, NetworkProfileCache, RealTransport, ReconnectParams,
-    ReconnectingTunnel, Transport, TransportPref, Tunnel,
+    AegisTier, ClientError, DecisionLog, FailoverCandidate, FailoverPool, HandshakePacer,
+    NetworkProfileCache, RealTransport, ReconnectParams, ReconnectingTunnel, SelectorMode,
+    Transport, TransportPref, Tunnel, UsageProfile,
 };
-use leshiy_core::mux::{Mux, Role};
-use leshiy_core::version::{CAP_FLOWCONTROL, CAP_KEEPALIVE, Hello};
+use leshiy_core::ResourceProfile;
+use leshiy_core::continuity::{
+    ContinuityConfig, ContinuityState, ContinuityTransport, ResumeToken, SessionId,
+};
+use leshiy_core::frame::{FrameType, base_type};
+use leshiy_core::handshake::{PROTOCOL_MAJOR, generate_keypair};
+use leshiy_core::mux::{Mux, MuxOptions, Role};
+use leshiy_core::session::{Session, SessionReader, SessionWriter};
+use leshiy_core::transport::FrameRead;
+use leshiy_core::version::{CAP_FLOWCONTROL, CAP_KEEPALIVE, CAP_SESSION_RESUME, Hello};
 use leshiy_dns::{
     BootstrapClientConfig, BootstrapZone, DEFAULT_FOUNTAIN_BLOCK_SIZE, DnsClientConfig,
     DnsServerConfig, DnsTransportMode, DnsTunnelClient, DnsTunnelServer, FountainEncoder,
@@ -31,8 +41,13 @@ use leshiy_reality::config::{
 };
 use leshiy_reality::egress::DirectEgress;
 use leshiy_reality::handshake::ServerCert;
-use leshiy_reality::micro_pool::SessionRegistry;
-use leshiy_reality::server::{run_reality_server, run_reality_server_with_sessions};
+use leshiy_reality::micro_pool::{SessionRegistry, derive_resume_key};
+use leshiy_reality::replay::ReplayGuard;
+use leshiy_reality::server::{
+    RealityServerOptions, run_reality_server, run_reality_server_with_sessions,
+    serve_connection_with_options,
+};
+use leshiy_reality::session_registry::{ReapTicket, SessionState};
 use leshiy_reality::user::InMemoryUserStore;
 use leshiy_tls::client_hello::build_client_hello;
 use leshiy_tls::desync::{DesyncMode, write_client_hello_desync};
@@ -42,15 +57,17 @@ use leshiy_tls::record::{APPLICATION_DATA, HANDSHAKE, Record, read_client_hello_
 use rand::rngs::OsRng;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use socket2::SockRef;
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -66,9 +83,10 @@ pub struct ScenarioResult {
     pub stats: TspuStatsSnapshot,
 }
 
-/// Run all 7 TSPU 2026 modes, `Aparecium` active TLS probe, organic 16 KiB freeze
-/// auto-promotion (empty initial cache), idle-stream negative control, and per-network
-/// isolation check.
+/// Run all 13 live AEGIS self-test scenarios: 7 TSPU 2026 modes, `Aparecium` active TLS probe,
+/// organic 16 KiB freeze auto-promotion (empty initial cache), idle-stream negative control,
+/// per-network isolation check, live ConnectionManager race + multi-server failover, and live
+/// 10x single-stream Session Continuity roaming.
 pub async fn run_all_scenarios() -> Vec<ScenarioResult> {
     vec![
         run_scenario(
@@ -137,6 +155,18 @@ pub async fn run_all_scenarios() -> Vec<ScenarioResult> {
             scenario_network_isolation_control(),
         )
         .await,
+        run_scenario(
+            "12. CM Race + Server Failover",
+            "live-cm-race-failover",
+            scenario_live_cm_race_failover(),
+        )
+        .await,
+        run_scenario(
+            "13. Live 10x Stream Roaming",
+            "live-10x-stream-roam",
+            scenario_live_10x_stream_roam(),
+        )
+        .await,
     ]
 }
 
@@ -168,23 +198,23 @@ where
 /// Format self-test results as a clean terminal table.
 pub fn format_results_table(results: &[ScenarioResult]) -> String {
     let mut out = String::new();
-    out.push_str("┌───────────────────────────────┬──────────────────────┬────────┬─────────┬───────────────────────────────────────────────────┐\n");
-    out.push_str("│ Scenario                      │ TSPU Mode            │ Status │ Time    │ Details                                           │\n");
-    out.push_str("├───────────────────────────────┼──────────────────────┼────────┼─────────┼───────────────────────────────────────────────────┤\n");
+    out.push_str("┌───────────────────────────────┬────────────────────────┬────────┬─────────┬───────────────────────────────────────────────────┐\n");
+    out.push_str("│ Scenario                      │ TSPU Mode              │ Status │ Time    │ Details                                           │\n");
+    out.push_str("├───────────────────────────────┼────────────────────────┼────────┼─────────┼───────────────────────────────────────────────────┤\n");
     for r in results {
         let status = if r.passed { "PASS" } else { "FAIL" };
         let time = format!("{}ms", r.elapsed_ms);
         let details = truncate_display(&r.summary, 49);
         out.push_str(&format!(
-            "│ {:<29} │ {:<20} │ {:<6} │ {:>7} │ {:<49} │\n",
+            "│ {:<29} │ {:<22} │ {:<6} │ {:>7} │ {:<49} │\n",
             truncate_display(r.id, 29),
-            truncate_display(r.mode, 20),
+            truncate_display(r.mode, 22),
             status,
             time,
             details
         ));
     }
-    out.push_str("└───────────────────────────────┴──────────────────────┴────────┴─────────┴───────────────────────────────────────────────────┘\n");
+    out.push_str("└───────────────────────────────┴────────────────────────┴────────┴─────────┴───────────────────────────────────────────────────┘\n");
     let passed = results.iter().filter(|r| r.passed).count();
     let total = results.len();
     out.push_str(&format!("Summary: {passed}/{total} scenarios passed.\n"));
@@ -1436,5 +1466,795 @@ async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapsh
             wifi_udp_snap.total_udp_packets
         ),
         wifi_udp_snap,
+    ))
+}
+
+#[derive(Default)]
+struct SelftestKillSwitch {
+    killed: AtomicBool,
+    wakers: Mutex<Vec<std::task::Waker>>,
+}
+
+impl SelftestKillSwitch {
+    fn kill(&self) {
+        self.killed.store(true, Ordering::Release);
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::Acquire)
+    }
+
+    fn register(&self, waker: &std::task::Waker) {
+        self.wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(waker.clone());
+    }
+}
+
+struct SelftestKillableTcp {
+    inner: TcpStream,
+    switch: Arc<SelftestKillSwitch>,
+}
+
+impl tokio::io::AsyncRead for SelftestKillableTcp {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.switch.is_killed() {
+            let _ = SockRef::from(&self.inner).set_linger(Some(Duration::ZERO));
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::ConnectionReset,
+                "server killed",
+            )));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
+            std::task::Poll::Pending => {
+                self.switch.register(cx.waker());
+                if self.switch.is_killed() {
+                    let _ = SockRef::from(&self.inner).set_linger(Some(Duration::ZERO));
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        "server killed",
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for SelftestKillableTcp {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.switch.is_killed() {
+            let _ = SockRef::from(&self.inner).set_linger(Some(Duration::ZERO));
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::ConnectionReset,
+                "server killed",
+            )));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Pending => {
+                self.switch.register(cx.waker());
+                if self.switch.is_killed() {
+                    let _ = SockRef::from(&self.inner).set_linger(Some(Duration::ZERO));
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        "server killed",
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.switch.is_killed() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::ConnectionReset,
+                "server killed",
+            )));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct AbortableSelftestReality {
+    addr: SocketAddr,
+    public_key: [u8; 32],
+    short_id: [u8; 8],
+    accepted: Arc<AtomicUsize>,
+    kill_switch: Arc<SelftestKillSwitch>,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: JoinHandle<()>,
+    dest_task: JoinHandle<()>,
+}
+
+impl AbortableSelftestReality {
+    async fn kill(self) {
+        self.kill_switch.kill();
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.server_task.await;
+        self.dest_task.abort();
+    }
+}
+
+async fn spawn_abortable_selftest_reality(
+    bind_addr: SocketAddr,
+    sni: &str,
+    server_static: [u8; 32],
+    short_id: [u8; 8],
+) -> Result<AbortableSelftestReality, String> {
+    let (dest, dest_task) = spawn_selftest_rustls_dest(&[sni]).await?;
+    let public_key = PublicKey::from(&StaticSecret::from(server_static)).to_bytes();
+    let scfg = Arc::new(ServerAuthConfig {
+        static_secret: Zeroizing::new(server_static),
+        server_names: HashSet::from([sni.to_string()]),
+        short_ids: HashSet::from([short_id]),
+        max_time_diff: Duration::from_secs(120),
+        dest,
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    });
+    let cert = Arc::new(ServerCert::generate());
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("bind reality listener {bind_addr}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let kill_switch = Arc::new(SelftestKillSwitch::default());
+    let kill_switch_srv = Arc::clone(&kill_switch);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let server_task = tokio::spawn(async move {
+        let store: Arc<dyn leshiy_reality::user::UserStore> = Arc::new(
+            InMemoryUserStore::from_short_ids(scfg.short_ids.iter().copied()),
+        );
+        let egress: Arc<dyn leshiy_reality::Egress> = Arc::new(DirectEgress::allowing_private());
+        let replay = Arc::new(ReplayGuard::new(scfg.max_time_diff.saturating_mul(2)));
+        let options = RealityServerOptions::new();
+        let shutdown_template = shutdown_rx.clone();
+        let mut conns = JoinSet::new();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|&s| s) => break,
+                res = listener.accept() => {
+                    let Ok((sock, _)) = res else { break; };
+                    let _ = sock.set_nodelay(true);
+                    accepted_srv.fetch_add(1, Ordering::Relaxed);
+                    let mut conn_shutdown = shutdown_template.clone();
+                    let killable = SelftestKillableTcp {
+                        inner: sock,
+                        switch: Arc::clone(&kill_switch_srv),
+                    };
+                    let (c, st, eg, ce, rp, opt) = (
+                        Arc::clone(&scfg),
+                        Arc::clone(&store),
+                        Arc::clone(&egress),
+                        Arc::clone(&cert),
+                        Arc::clone(&replay),
+                        options.clone(),
+                    );
+                    conns.spawn(async move {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as u32)
+                            .unwrap_or(0);
+                        tokio::select! {
+                            biased;
+                            _ = conn_shutdown.wait_for(|&s| s) => {}
+                            _ = serve_connection_with_options(killable, c, st, eg, ce, rp, now, opt) => {}
+                        }
+                    });
+                }
+            }
+        }
+        drop(listener);
+        conns.shutdown().await;
+    });
+
+    Ok(AbortableSelftestReality {
+        addr,
+        public_key,
+        short_id,
+        accepted,
+        kill_switch,
+        shutdown_tx,
+        server_task,
+        dest_task,
+    })
+}
+
+async fn scenario_live_cm_race_failover() -> Result<(String, TspuStatsSnapshot), String> {
+    let (echo_addr, echo_task) = spawn_tcp_echo().await;
+
+    let server_a = spawn_abortable_selftest_reality(
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 0)),
+        "cm-a.example.com",
+        [0x51u8; 32],
+        [0xC1; 8],
+    )
+    .await?;
+    let server_b = spawn_abortable_selftest_reality(
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)),
+        "cm-b.example.com",
+        [0x52u8; 32],
+        [0xC2; 8],
+    )
+    .await?;
+
+    let udp_sink = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let udp_blackhole = TspuUdpProxy::start(
+        udp_sink.local_addr().map_err(|e| e.to_string())?,
+        CensorRule::UdpBlackout,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let qep_a = QuicEndpoint {
+        addr: udp_blackhole.local_addr().to_string(),
+        sni: "cm-a.example.com".into(),
+        cert_sha256: Some([0xCDu8; 32]),
+    };
+    let uri_a = format_reality_uri_aegis(
+        &server_a.public_key,
+        &server_a.addr.to_string(),
+        "cm-a.example.com",
+        &server_a.short_id,
+        &AegisUriOptions {
+            quic: Some(&qep_a),
+            fingerprint: Some("chrome_classic"),
+            desync: Some("off"),
+            ..Default::default()
+        },
+    );
+    let uri_b = format_reality_uri_aegis(
+        &server_b.public_key,
+        &server_b.addr.to_string(),
+        "cm-b.example.com",
+        &server_b.short_id,
+        &AegisUriOptions {
+            fingerprint: Some("chrome_classic"),
+            desync: Some("off"),
+            ..Default::default()
+        },
+    );
+
+    let cache = Arc::new(NetworkProfileCache::new());
+    let pacer = Arc::new(HandshakePacer::with_limits(4, Duration::from_millis(10)));
+    let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+    let transport = RealTransport::with_cache(Arc::clone(&cache), pacer)
+        .with_decision_log(Arc::clone(&decision_log));
+
+    // Phase 1: ConnectionManager staggered race beats UDP blackhole in < 2.0s.
+    let race_start = Instant::now();
+    let seed_a = transport
+        .dial(&uri_a, TransportPref::Auto)
+        .await
+        .map_err(|e| format!("Auto CM race dial failed: {e}"))?;
+    let race_ms = race_start.elapsed().as_millis();
+    if race_start.elapsed() >= Duration::from_secs(2) {
+        return Err(format!(
+            "CM race took {race_ms}ms (>= 2000ms sequential threshold)"
+        ));
+    }
+    if seed_a.remote_addr() != Some(server_a.addr) {
+        return Err(format!(
+            "expected remote_addr {}, got {:?}",
+            server_a.addr,
+            seed_a.remote_addr()
+        ));
+    }
+
+    // Phase 2: Wrap in FailoverPool + ReconnectingTunnel, verify Server A echo, then kill A.
+    let pool = Arc::new(
+        FailoverPool::new(
+            vec![
+                FailoverCandidate::new("amsterdam", "Amsterdam", uri_a).with_country("NL"),
+                FailoverCandidate::new("tokyo", "Tokyo", uri_b).with_country("JP"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            Arc::clone(&cache),
+        )
+        .with_decision_log(Arc::clone(&decision_log)),
+    );
+    let tunnel = ReconnectingTunnel::spawn_with_failover(
+        transport,
+        Arc::clone(&pool),
+        TransportPref::Auto,
+        "amsterdam",
+        Arc::from(seed_a),
+        ReconnectParams {
+            base: Duration::from_millis(30),
+            max: Duration::from_millis(120),
+            hold: Duration::from_secs(6),
+        },
+        Arc::new(Notify::new()),
+    );
+    let mut server_ip_rx = tunnel.subscribe_server_ip();
+    tunnel_echo_check(
+        tunnel.as_ref(),
+        &echo_addr.to_string(),
+        b"selftest-server-a-live-ok",
+        Duration::from_secs(4),
+    )
+    .await?;
+
+    // Kill Server A -> ReconnectingTunnel + EndpointSelector auto-fails over to Server B!
+    server_a.kill().await;
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        server_ip_rx.wait_for(|ip| *ip == Some(server_b.addr.ip())),
+    )
+    .await
+    .map_err(|_| "timed out awaiting failover IP update to Server B".to_string())?
+    .map_err(|_| "server_ip watch channel closed unexpectedly".to_string())?;
+
+    if tunnel.active_server_id().as_deref() != Some("tokyo") {
+        return Err(format!(
+            "expected active_server_id='tokyo', got {:?}",
+            tunnel.active_server_id()
+        ));
+    }
+
+    tunnel_echo_check(
+        tunnel.as_ref(),
+        &echo_addr.to_string(),
+        b"selftest-server-b-failover-ok",
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    let log_events = pool.decision_log_snapshot(30);
+    let has_failover = log_events.iter().any(|e| {
+        e.reason_code == "failover_connected"
+            && e.server_id.as_deref() == Some("tokyo")
+            && e.previous_server_id.as_deref() == Some("amsterdam")
+    });
+    let server_b_hits = server_b.accepted.load(Ordering::Relaxed);
+    let udp_snap = udp_blackhole.stats().snapshot();
+
+    drop(tunnel);
+    udp_blackhole.shutdown().await;
+    server_b.kill().await;
+    echo_task.abort();
+
+    if !has_failover || server_b_hits < 1 || udp_snap.total_udp_packets == 0 {
+        return Err(format!(
+            "missing failover proof: has_failover={has_failover}, server_b_hits={server_b_hits}, udp_pkts={}",
+            udp_snap.total_udp_packets
+        ));
+    }
+
+    Ok((
+        format!(
+            "CM race {race_ms}ms + A->B failover ({} log evs)",
+            log_events.len()
+        ),
+        udp_snap,
+    ))
+}
+
+struct SelftestLiveCarrier {
+    client_port: u16,
+    kill_tx: watch::Sender<bool>,
+    relay_task: JoinHandle<()>,
+}
+
+impl SelftestLiveCarrier {
+    async fn kill(self) {
+        let _ = self.kill_tx.send(true);
+        let _ = self.relay_task.await;
+    }
+}
+
+type SelftestNoiseCarrier = (
+    SessionReader<TcpStream>,
+    SessionWriter<TcpStream>,
+    SessionReader<TcpStream>,
+    SessionWriter<TcpStream>,
+    SelftestLiveCarrier,
+);
+
+async fn open_selftest_tcp_noise_carrier(
+    srv_listener: &TcpListener,
+    server_pub: &[u8],
+    server_priv: &[u8],
+    client_priv: &[u8],
+) -> Result<SelftestNoiseCarrier, String> {
+    let srv_addr = srv_listener.local_addr().map_err(|e| e.to_string())?;
+    let relay_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let relay_addr = relay_listener.local_addr().map_err(|e| e.to_string())?;
+
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        let Ok((mut c_side, _)) = relay_listener.accept().await else {
+            return;
+        };
+        drop(relay_listener);
+        let Ok(mut s_side) = TcpStream::connect(srv_addr).await else {
+            return;
+        };
+        let _ = c_side.set_nodelay(true);
+        let _ = s_side.set_nodelay(true);
+        let _ = SockRef::from(&c_side).set_linger(Some(Duration::ZERO));
+        let _ = SockRef::from(&s_side).set_linger(Some(Duration::ZERO));
+        tokio::select! {
+            biased;
+            _ = kill_rx.wait_for(|&k| k) => {}
+            _ = tokio::io::copy_bidirectional(&mut c_side, &mut s_side) => {}
+        }
+    });
+
+    let (c_res, s_res) = tokio::join!(TcpStream::connect(relay_addr), srv_listener.accept());
+    let client_sock = c_res.map_err(|e| format!("carrier connect: {e}"))?;
+    let (server_sock, _) = s_res.map_err(|e| format!("carrier accept: {e}"))?;
+    let _ = client_sock.set_nodelay(true);
+    let _ = server_sock.set_nodelay(true);
+    let client_port = client_sock.local_addr().map_err(|e| e.to_string())?.port();
+
+    let (c_sess, s_sess) = tokio::join!(
+        Session::connect(client_sock, server_pub, client_priv, PROTOCOL_MAJOR),
+        Session::accept(server_sock, server_priv, PROTOCOL_MAJOR),
+    );
+    let (c_r, c_w) = c_sess
+        .map_err(|e| format!("client Noise: {e}"))?
+        .into_halves();
+    let (s_r, s_w) = s_sess
+        .map_err(|e| format!("server Noise: {e}"))?
+        .into_halves();
+    Ok((
+        c_r,
+        c_w,
+        s_r,
+        s_w,
+        SelftestLiveCarrier {
+            client_port,
+            kill_tx,
+            relay_task,
+        },
+    ))
+}
+
+async fn read_exact_selftest_mux(
+    stream: &leshiy_core::mux::Stream,
+    expected_len: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(timeout, async {
+        let mut buf = Vec::with_capacity(expected_len);
+        while buf.len() < expected_len {
+            let chunk = stream
+                .recv()
+                .await
+                .map_err(|e| format!("stream broke across carrier roam: {e}"))?;
+            if chunk.is_empty() {
+                return Err(format!(
+                    "premature stream EOF after {}/{expected_len} bytes",
+                    buf.len()
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| "timed out reading from long-lived stream".to_string())?
+}
+
+async fn scenario_live_10x_stream_roam() -> Result<(String, TspuStatsSnapshot), String> {
+    let (echo_addr, echo_task) = spawn_tcp_echo().await;
+    let srv_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let server_kp = generate_keypair().map_err(|e| e.to_string())?;
+    let client_kp = generate_keypair().map_err(|e| e.to_string())?;
+    let session_id = SessionId::generate();
+    let user_short_id = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+    let resume_key = derive_resume_key(&[0x7Au8; 32], &user_short_id, session_id);
+
+    let registry = Arc::new(SessionRegistry::from_resource_profile(
+        ResourceProfile::SmallVps,
+    ));
+
+    let (c_r0, c_w0, s_r0, s_w0, mut active_carrier) = open_selftest_tcp_noise_carrier(
+        &srv_listener,
+        &server_kp.public,
+        &server_kp.private,
+        &client_kp.private,
+    )
+    .await?;
+    let mut distinct_ports = HashSet::new();
+    distinct_ports.insert(active_carrier.client_port);
+
+    let (cc_r, cc_w, c_ctrl) = ContinuityTransport::new(
+        c_r0,
+        c_w0,
+        ContinuityConfig::new(session_id, resume_key, Role::Client),
+    )
+    .into_parts();
+    let (sc_r, sc_w, s_ctrl) = ContinuityTransport::new(
+        s_r0,
+        s_w0,
+        ContinuityConfig::new(session_id, resume_key, Role::Server),
+    )
+    .into_parts();
+
+    registry
+        .try_register(session_id, user_short_id, s_ctrl.clone())
+        .map_err(|e| format!("register session: {e}"))?;
+
+    let hello = Hello::new(
+        PROTOCOL_MAJOR,
+        1,
+        CAP_FLOWCONTROL | CAP_KEEPALIVE | CAP_SESSION_RESUME,
+    );
+    let opts = MuxOptions::aegis_default();
+    let (mut c_mux, mut s_mux) = tokio::try_join!(
+        Mux::start_with_options(cc_r, cc_w, hello, Role::Client, opts),
+        Mux::start_with_options(sc_r, sc_w, hello, Role::Server, opts),
+    )
+    .map_err(|e| format!("start Mux: {e}"))?;
+    let c_closed = c_mux.closed_receiver();
+    let s_closed = s_mux.closed_receiver();
+
+    let server_relay = tokio::spawn(async move {
+        let Ok(mux_stream) = s_mux.accept().await else {
+            return;
+        };
+        let Ok(target_sock) = TcpStream::connect(&mux_stream.target).await else {
+            return;
+        };
+        let _ = target_sock.set_nodelay(true);
+        let (mut tr, mut tw) = target_sock.into_split();
+        let mux_stream = Arc::new(mux_stream);
+        let up = Arc::clone(&mux_stream);
+        let down = Arc::clone(&mux_stream);
+        let upload = async move {
+            while let Ok(chunk) = up.recv().await {
+                if chunk.is_empty() || tw.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = tw.shutdown().await;
+        };
+        let download = async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match tr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if down.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tokio::join!(upload, download);
+    });
+
+    // Single long-lived SSH stream — NEVER re-opened across all 10 real carrier roams.
+    let ssh_stream = c_mux
+        .open(&echo_addr.to_string())
+        .await
+        .map_err(|e| format!("open single stream: {e}"))?;
+
+    let mut c_state_rx = c_ctrl.state_receiver();
+    let mut s_state_rx = s_ctrl.state_receiver();
+    let mut stale_tickets: Vec<ReapTicket> = Vec::with_capacity(10);
+    let mut total_bytes: usize = 0;
+
+    for roam in 1..=10u32 {
+        let cmd = format!("cmd-{roam}:ssh-live-roam-epoch-{}\n", roam - 1);
+        ssh_stream
+            .send(Bytes::copy_from_slice(cmd.as_bytes()))
+            .await
+            .map_err(|e| format!("roam {roam} send: {e}"))?;
+        let got = read_exact_selftest_mux(&ssh_stream, cmd.len(), Duration::from_secs(4)).await?;
+        if got != cmd.as_bytes() {
+            return Err(format!("roam {roam} interactive echo mismatch"));
+        }
+        total_bytes += got.len();
+
+        // Mid-flight transfer right across carrier RST on roams 3, 6, 9.
+        let mid_before: Option<Vec<u8>> = if roam % 3 == 0 {
+            let bulk: Vec<u8> = (0usize..4096)
+                .map(|j| ((roam as usize * 37 + j * 13) & 0xFF) as u8)
+                .collect();
+            for chunk in bulk.chunks(2048) {
+                ssh_stream
+                    .send(Bytes::copy_from_slice(chunk))
+                    .await
+                    .map_err(|e| format!("roam {roam} mid-flight send: {e}"))?;
+            }
+            Some(bulk)
+        } else {
+            None
+        };
+
+        // Hard TCP RST kill of active carrier.
+        active_carrier.kill().await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            c_state_rx.wait_for(|s| matches!(s, ContinuityState::WaitingForCarrier { .. })),
+        )
+        .await
+        .map_err(|_| format!("roam {roam}: client did not enter WaitingForCarrier"))?
+        .map_err(|_| "client state channel closed".to_string())?;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            s_state_rx.wait_for(|s| matches!(s, ContinuityState::WaitingForCarrier { .. })),
+        )
+        .await
+        .map_err(|_| format!("roam {roam}: server did not enter WaitingForCarrier"))?
+        .map_err(|_| "server state channel closed".to_string())?;
+
+        if *c_closed.borrow() || *s_closed.borrow() {
+            return Err(format!("roam {roam}: Mux closed during carrier drop"));
+        }
+
+        // Qeli Active -> Detached + OrphanLimiter admission + ReapTicket minting.
+        let ticket = registry
+            .detach_session(&session_id, s_ctrl.buffered_bytes())
+            .map_err(|e| format!("roam {roam} detach_session: {e}"))?;
+
+        // Brand-new real TCP carrier with fresh ephemeral source port.
+        let (c_r_new, c_w_new, mut s_r_new, s_w_new, next_carrier) =
+            open_selftest_tcp_noise_carrier(
+                &srv_listener,
+                &server_kp.public,
+                &server_kp.private,
+                &client_kp.private,
+            )
+            .await?;
+        distinct_ports.insert(next_carrier.client_port);
+        active_carrier = next_carrier;
+
+        let client_swap = tokio::spawn({
+            let c_ctrl = c_ctrl.clone();
+            async move { c_ctrl.swap_carrier(c_r_new, c_w_new).await }
+        });
+        let resume_frame = tokio::time::timeout(Duration::from_secs(3), s_r_new.read_frame())
+            .await
+            .map_err(|_| format!("roam {roam}: timed out reading Resume frame"))?
+            .map_err(|e| format!("roam {roam}: read Resume frame: {e}"))?;
+        if base_type(resume_frame.ftype) != FrameType::Resume as u8 {
+            return Err(format!("roam {roam}: expected Resume frame"));
+        }
+        let token = ResumeToken::decode(&resume_frame.payload).map_err(|e| e.to_string())?;
+        if !token.verify(&resume_key) {
+            return Err(format!("roam {roam}: ResumeToken HMAC failed"));
+        }
+
+        let (reservation, ctrl) = registry
+            .begin_resume_session(&token.session_id, &user_short_id, u64::from(token.epoch))
+            .map_err(|e| format!("roam {roam} begin_resume_session: {e}"))?;
+        ctrl.accept_resumed_carrier(s_r_new, s_w_new, token)
+            .await
+            .map_err(|e| format!("roam {roam} accept_resumed_carrier: {e}"))?;
+        registry
+            .commit_resume_session(reservation)
+            .map_err(|e| format!("roam {roam} commit_resume_session: {e}"))?;
+        client_swap
+            .await
+            .map_err(|e| format!("roam {roam} swap join: {e}"))?
+            .map_err(|e| format!("roam {roam} swap_carrier: {e}"))?;
+
+        if registry.try_reap_session(ticket) {
+            return Err(format!("roam {roam}: stale ReapTicket reaped live session"));
+        }
+        if registry.active_orphans() != 0 {
+            return Err(format!(
+                "roam {roam}: orphan leaked ({})",
+                registry.active_orphans()
+            ));
+        }
+        stale_tickets.push(ticket);
+
+        if let Some(before) = mid_before {
+            let after: Vec<u8> = (0usize..4096)
+                .map(|j| ((roam as usize * 53 + j * 11) & 0xFF) as u8)
+                .collect();
+            for chunk in after.chunks(2048) {
+                ssh_stream
+                    .send(Bytes::copy_from_slice(chunk))
+                    .await
+                    .map_err(|e| format!("roam {roam} post-swap send: {e}"))?;
+            }
+            let mut expected = Vec::with_capacity(before.len() + after.len());
+            expected.extend_from_slice(&before);
+            expected.extend_from_slice(&after);
+            let got_mid =
+                read_exact_selftest_mux(&ssh_stream, expected.len(), Duration::from_secs(5))
+                    .await?;
+            if got_mid != expected {
+                return Err(format!("roam {roam}: mid-flight bulk integrity mismatch"));
+            }
+            total_bytes += got_mid.len();
+        }
+    }
+
+    // Final echo on the EXACT SAME single stream + replay all 10 stale tickets.
+    let final_msg = b"cmd-final:10x-roam-intact\n";
+    ssh_stream
+        .send(Bytes::from_static(final_msg))
+        .await
+        .map_err(|e| format!("final send: {e}"))?;
+    let final_got =
+        read_exact_selftest_mux(&ssh_stream, final_msg.len(), Duration::from_secs(4)).await?;
+    if final_got.as_slice() != final_msg {
+        return Err("final post-10x-roam echo mismatch".into());
+    }
+    total_bytes += final_got.len();
+
+    for ticket in stale_tickets {
+        if registry.try_reap_session(ticket) {
+            return Err("historical stale ReapTicket unexpectedly reaped session".into());
+        }
+    }
+
+    let final_epoch = c_ctrl.epoch();
+    let final_orphans = registry.active_orphans();
+    let final_state = registry.lifecycle_state(&session_id);
+
+    let _ = ssh_stream.close().await;
+    drop(ssh_stream);
+    drop(c_mux);
+    c_ctrl.close().await;
+    s_ctrl.close().await;
+    active_carrier.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_relay).await;
+    echo_task.abort();
+
+    if final_epoch < 10 || final_orphans != 0 || final_state != Some(SessionState::Active) {
+        return Err(format!(
+            "unexpected final roam state: epoch={final_epoch}, orphans={final_orphans}, state={final_state:?}"
+        ));
+    }
+    if distinct_ports.len() < 10 {
+        return Err(format!(
+            "expected >= 10 distinct TCP source ports, got {}",
+            distinct_ports.len()
+        ));
+    }
+
+    Ok((
+        format!("1 stream, 10 roams (epoch {final_epoch}, 0 orphans, {total_bytes}B)"),
+        TspuStatsSnapshot::default(),
     ))
 }

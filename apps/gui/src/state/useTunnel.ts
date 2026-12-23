@@ -5,6 +5,7 @@ import type {
   Mode,
   Rates,
   RoutingModeSummary,
+  RttSource,
   StatusTelemetry,
   TunnelState,
 } from "@/lib/types";
@@ -24,6 +25,8 @@ const INITIAL_TELEMETRY: StatusTelemetry = {
   rtt_ms: null,
   reconnect_count: 0,
   last_reason: null,
+  active_server_label: null,
+  decision_log_tail: [],
 };
 
 export function useTunnel() {
@@ -32,6 +35,9 @@ export function useTunnel() {
   const [telemetry, setTelemetry] = useState<StatusTelemetry>(INITIAL_TELEMETRY);
   const [routingMode, setRoutingMode] = useState<RoutingModeSummary>("proxy");
   const [statusMode, setStatusMode] = useState<Mode>("proxy");
+  const [rttSource, setRttSource] = useState<RttSource | null>(null);
+  const [activeServerLabel, setActiveServerLabel] = useState<string | null>(null);
+  const [decisionLogTail, setDecisionLogTail] = useState<string[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -42,6 +48,9 @@ export function useTunnel() {
       setTelemetry(snap.telemetry);
       setRoutingMode(snap.routing_mode);
       setStatusMode(snap.mode);
+      setRttSource(snap.rtt_source ?? null);
+      setActiveServerLabel(snap.active_server_label ?? snap.telemetry.active_server_label ?? null);
+      setDecisionLogTail(snap.decision_log_tail ?? snap.telemetry.decision_log_tail ?? []);
     };
 
     void api.getStatus().then(applySnapshot).catch(() => {});
@@ -57,5 +66,14 @@ export function useTunnel() {
     };
   }, []);
 
-  return { state, rates, telemetry, routingMode, statusMode };
+  return {
+    state,
+    rates,
+    telemetry,
+    routingMode,
+    statusMode,
+    rttSource,
+    activeServerLabel,
+    decisionLogTail,
+  };
 }

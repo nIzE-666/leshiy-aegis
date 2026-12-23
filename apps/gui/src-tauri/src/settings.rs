@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use leshiy_client::profile::redact_uri;
 use leshiy_client::{
-    CloseBehavior, Mode, PerAppRules, SocksAuth, SplitPlan, SplitTunnel, Subscription,
-    SubscriptionCache, TransportPref,
+    CloseBehavior, Mode, PerAppRules, Profile, SelectorMode, SocksAuth, SplitPlan, SplitTunnel,
+    Subscription, SubscriptionCache, TransportPref, UsageProfile,
 };
 use leshiy_tun::{clamp_tun_mtu, Ipv6Policy, KillSwitchMode, AEGIS_SAFE_MTU};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,61 @@ fn default_vpn_mtu() -> u16 {
 
 fn default_vpn_dns() -> String {
     "1.1.1.1".to_string()
+}
+
+fn default_selector_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_usage_profile() -> String {
+    "auto".to_string()
+}
+
+/// Normalize a user-supplied failover selector mode into one of `"auto"`, `"manual"`, or
+/// `"disabled"` (defaulting to `"auto"` on unknown values).
+pub fn normalize_selector_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto".to_string(),
+        "manual" | "manual-pinned" | "manual_pinned" => "manual".to_string(),
+        "disabled" | "off" => "disabled".to_string(),
+        _ => default_selector_mode(),
+    }
+}
+
+/// Normalize a user-supplied optimization usage profile into one of `"auto"`, `"gaming"`,
+/// `"video"`, `"work"`, or `"battery-saver"` (defaulting to `"auto"` on unknown values).
+pub fn normalize_usage_profile(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto".to_string(),
+        "gaming" => "gaming".to_string(),
+        "video" => "video".to_string(),
+        "work" => "work".to_string(),
+        "battery-saver" | "battery_saver" | "batterysaver" => "battery-saver".to_string(),
+        _ => default_usage_profile(),
+    }
+}
+
+/// Parse normalized `selector_mode` string into [`leshiy_client::SelectorMode`].
+pub fn parse_selector_mode(raw: &str, pinned_id: Option<&str>) -> SelectorMode {
+    match normalize_selector_mode(raw).as_str() {
+        "manual" => match pinned_id {
+            Some(id) if !id.is_empty() => SelectorMode::ManualPinned(id.to_string()),
+            _ => SelectorMode::Disabled,
+        },
+        "disabled" => SelectorMode::Disabled,
+        _ => SelectorMode::Auto,
+    }
+}
+
+/// Parse normalized `usage_profile` string into [`leshiy_client::UsageProfile`].
+pub fn parse_usage_profile(raw: &str) -> UsageProfile {
+    match normalize_usage_profile(raw).as_str() {
+        "gaming" => UsageProfile::Gaming,
+        "video" => UsageProfile::Video,
+        "work" => UsageProfile::Work,
+        "battery-saver" => UsageProfile::BatterySaver,
+        _ => UsageProfile::Auto,
+    }
 }
 
 /// Clamp a user-supplied TUN MTU into the AEGIS safe range (`1280..=1420`), falling back to
@@ -67,6 +122,12 @@ pub struct GuiSettings {
     pub ipv6_policy: Ipv6Policy,
     /// Synthesize empty `NOERROR` responses for UDP/53 `AAAA` queries when IPv4-only.
     pub suppress_aaaa: bool,
+    /// Server failover selector mode (`"auto"` | `"manual"` | `"disabled"`).
+    #[serde(default = "default_selector_mode")]
+    pub selector_mode: String,
+    /// Optimization usage profile (`"auto"` | `"gaming"` | `"video"` | `"work"` | `"battery-saver"`).
+    #[serde(default = "default_usage_profile")]
+    pub usage_profile: String,
     pub socks_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks_auth: Option<SocksAuth>,
@@ -90,6 +151,8 @@ impl Default for GuiSettings {
             vpn_ipv6: false,
             ipv6_policy: Ipv6Policy::Ipv4Only,
             suppress_aaaa: true,
+            selector_mode: default_selector_mode(),
+            usage_profile: default_usage_profile(),
             socks_port: default_socks_port(),
             socks_auth: None,
             start_minimized: false,
@@ -103,11 +166,13 @@ impl Default for GuiSettings {
 
 impl GuiSettings {
     /// Normalize user-submitted settings so mirrors (`kill_switch`, `vpn_ipv6`), MTU bounds,
-    /// DNS default, and SOCKS port are always internally consistent.
+    /// selector mode, usage profile, DNS default, and SOCKS port are always internally consistent.
     pub fn normalized(mut self) -> Self {
         self.kill_switch = self.kill_switch_mode != KillSwitchMode::Off;
         self.vpn_ipv6 = matches!(self.ipv6_policy, Ipv6Policy::DualStackVpn);
         self.vpn_mtu = effective_vpn_mtu(self.vpn_mtu);
+        self.selector_mode = normalize_selector_mode(&self.selector_mode);
+        self.usage_profile = normalize_usage_profile(&self.usage_profile);
         let trimmed_dns = self.vpn_dns.trim();
         self.vpn_dns = if trimmed_dns.is_empty() {
             default_vpn_dns()
@@ -125,7 +190,8 @@ impl GuiSettings {
 }
 
 /// Wire representation used during deserialization so legacy `settings.json` files (without
-/// `kill_switch_mode`, `ipv6_policy`, or `suppress_aaaa`) migrate cleanly without data loss.
+/// `kill_switch_mode`, `ipv6_policy`, `suppress_aaaa`, `selector_mode`, or `usage_profile`)
+/// migrate cleanly without data loss.
 #[derive(Deserialize)]
 struct GuiSettingsWire {
     #[serde(default = "default_language")]
@@ -148,6 +214,10 @@ struct GuiSettingsWire {
     ipv6_policy: Option<Ipv6Policy>,
     #[serde(default = "default_true")]
     suppress_aaaa: bool,
+    #[serde(default = "default_selector_mode")]
+    selector_mode: String,
+    #[serde(default = "default_usage_profile")]
+    usage_profile: String,
     #[serde(default = "default_socks_port")]
     socks_port: u16,
     #[serde(default)]
@@ -187,6 +257,8 @@ impl From<GuiSettingsWire> for GuiSettings {
             vpn_ipv6: matches!(ipv6_policy, Ipv6Policy::DualStackVpn),
             ipv6_policy,
             suppress_aaaa: w.suppress_aaaa,
+            selector_mode: w.selector_mode,
+            usage_profile: w.usage_profile,
             socks_port: w.socks_port,
             socks_auth: w.socks_auth,
             start_minimized: w.start_minimized,
@@ -214,14 +286,30 @@ pub fn build_split_plan(settings: &GuiSettings, cache: &SubscriptionCache) -> Sp
 }
 
 /// Build the privileged helper's wire [`leshiy_helper::StartParams`] with full AEGIS fields
-/// (`AEGIS_SAFE_MTU` clamping, `kill_switch`, `ipv6_policy`, and `suppress_aaaa`).
+/// (`AEGIS_SAFE_MTU` clamping, `kill_switch`, `ipv6_policy`, `suppress_aaaa`, `failover_uris`,
+/// `selector_mode`, and `usage_profile`).
 #[cfg(not(target_os = "android"))]
 pub fn build_start_params(
     uri: String,
+    profiles: &[Profile],
     settings: &GuiSettings,
     cache: &SubscriptionCache,
 ) -> leshiy_helper::StartParams {
     let ipv6_policy = settings.ipv6_policy;
+    let selector_mode = normalize_selector_mode(&settings.selector_mode);
+    let usage_profile = normalize_usage_profile(&settings.usage_profile);
+    let failover_uris = if selector_mode == "disabled" {
+        Vec::new()
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(uri.trim().to_string());
+        profiles
+            .iter()
+            .map(|p| p.uri.trim())
+            .filter(|u| !u.is_empty() && seen.insert((*u).to_string()))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
     leshiy_helper::StartParams {
         uri,
         transport: settings.transport,
@@ -233,6 +321,9 @@ pub fn build_start_params(
         kill_switch: settings.kill_switch_mode,
         ipv6_policy,
         suppress_aaaa: settings.suppress_aaaa,
+        failover_uris,
+        selector_mode: Some(selector_mode),
+        usage_profile: Some(usage_profile),
     }
 }
 
@@ -265,6 +356,8 @@ pub enum SettingKey {
     VpnDns,
     Ipv6Policy,
     SuppressAaaa,
+    SelectorMode,
+    UsageProfile,
     SplitTunnel,
     RuleSubscriptions,
     PerApp,
@@ -286,6 +379,8 @@ impl SettingKey {
             SettingKey::VpnDns => "vpn_dns",
             SettingKey::Ipv6Policy => "ipv6_policy",
             SettingKey::SuppressAaaa => "suppress_aaaa",
+            SettingKey::SelectorMode => "selector_mode",
+            SettingKey::UsageProfile => "usage_profile",
             SettingKey::SplitTunnel => "split_tunnel",
             SettingKey::RuleSubscriptions => "rule_subscriptions",
             SettingKey::PerApp => "per_app",
@@ -306,6 +401,8 @@ impl SettingKey {
             | SettingKey::VpnDns
             | SettingKey::Ipv6Policy
             | SettingKey::SuppressAaaa
+            | SettingKey::SelectorMode
+            | SettingKey::UsageProfile
             | SettingKey::SplitTunnel
             | SettingKey::RuleSubscriptions
             | SettingKey::PerApp => SettingApplyPolicy::ReconnectRequired,
@@ -422,6 +519,22 @@ pub fn diff_settings(
                 policy: SettingKey::Mode.apply_policy(effective_mode),
                 applied_value: format_mode(a.mode).into(),
                 pending_value: format_mode(current.mode).into(),
+            });
+        }
+        if a.selector_mode != current.selector_mode {
+            pending.push(PendingSettingChange {
+                key: SettingKey::SelectorMode.as_str().into(),
+                policy: SettingKey::SelectorMode.apply_policy(effective_mode),
+                applied_value: a.selector_mode.clone(),
+                pending_value: current.selector_mode.clone(),
+            });
+        }
+        if a.usage_profile != current.usage_profile {
+            pending.push(PendingSettingChange {
+                key: SettingKey::UsageProfile.as_str().into(),
+                policy: SettingKey::UsageProfile.apply_policy(effective_mode),
+                applied_value: a.usage_profile.clone(),
+                pending_value: current.usage_profile.clone(),
             });
         }
         if applied.mode == Mode::Vpn {
@@ -789,6 +902,8 @@ mod tests {
         assert_eq!(s.ipv6_policy, Ipv6Policy::Ipv4Only);
         assert!(!s.vpn_ipv6);
         assert!(s.suppress_aaaa);
+        assert_eq!(s.selector_mode, "auto");
+        assert_eq!(s.usage_profile, "auto");
     }
 
     #[test]
@@ -803,6 +918,45 @@ mod tests {
         assert!(parsed.vpn_ipv6);
         assert_eq!(parsed.vpn_mtu, AEGIS_SAFE_MTU);
         assert!(parsed.suppress_aaaa);
+        assert_eq!(parsed.selector_mode, "auto");
+        assert_eq!(parsed.usage_profile, "auto");
+    }
+
+    #[test]
+    fn selector_mode_and_usage_profile_normalize_invalid_values() {
+        let s = GuiSettings {
+            selector_mode: "  MANUAL ".into(),
+            usage_profile: "Battery-Saver".into(),
+            ..GuiSettings::default()
+        }
+        .normalized();
+        assert_eq!(s.selector_mode, "manual");
+        assert_eq!(s.usage_profile, "battery-saver");
+        assert_eq!(
+            parse_selector_mode(&s.selector_mode, Some("srv-1")),
+            SelectorMode::ManualPinned("srv-1".into())
+        );
+        assert_eq!(
+            parse_usage_profile(&s.usage_profile),
+            UsageProfile::BatterySaver
+        );
+
+        let fallback = GuiSettings {
+            selector_mode: "invalid-mode".into(),
+            usage_profile: "unknown-profile".into(),
+            ..GuiSettings::default()
+        }
+        .normalized();
+        assert_eq!(fallback.selector_mode, "auto");
+        assert_eq!(fallback.usage_profile, "auto");
+        assert_eq!(
+            parse_selector_mode(&fallback.selector_mode, Some("srv-1")),
+            SelectorMode::Auto
+        );
+        assert_eq!(
+            parse_usage_profile(&fallback.usage_profile),
+            UsageProfile::Auto
+        );
     }
 
     #[test]
@@ -811,6 +965,17 @@ mod tests {
         assert_eq!(effective_vpn_mtu(900), 1280);
         assert_eq!(effective_vpn_mtu(1340), 1340);
         assert_eq!(effective_vpn_mtu(1500), 1420);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn make_profile(id: &str, name: &str, uri: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: name.into(),
+            uri: uri.into(),
+            created_at: 1,
+            last_latency_ms: None,
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -823,11 +988,19 @@ mod tests {
             kill_switch_mode: KillSwitchMode::Strict,
             ipv6_policy: Ipv6Policy::BlockIpv6,
             suppress_aaaa: true,
+            selector_mode: "auto".into(),
+            usage_profile: "gaming".into(),
             split_tunnel: SplitTunnel::parse_lines(SplitMode::Include, "10.0.0.0/8\n").unwrap(),
             ..GuiSettings::default()
         };
+        let profiles = vec![
+            make_profile("p1", "Tokyo", "leshiy://a@198.51.100.1:443?sid=1111"),
+            make_profile("p2", "Frankfurt", "leshiy://b@198.51.100.2:443?sid=2222"),
+            make_profile("p3", "Dup", "leshiy://b@198.51.100.2:443?sid=2222"),
+            make_profile("p4", "Amsterdam", "leshiy://c@198.51.100.3:443?sid=3333"),
+        ];
         let cache = SubscriptionCache::default();
-        let params = build_start_params("leshiy://x".into(), &s, &cache);
+        let params = build_start_params(profiles[0].uri.clone(), &profiles, &s, &cache);
         assert_eq!(params.mtu, 1420);
         assert_eq!(params.transport, TransportPref::MicroPool);
         assert_eq!(params.dns, "9.9.9.9");
@@ -837,6 +1010,38 @@ mod tests {
         assert!(params.suppress_aaaa);
         assert_eq!(params.split_tunnel.base_mode, SplitMode::Include);
         assert_eq!(params.split_tunnel.include.cidrs.len(), 1);
+        assert_eq!(params.selector_mode.as_deref(), Some("auto"));
+        assert_eq!(params.usage_profile.as_deref(), Some("gaming"));
+        assert_eq!(
+            params.failover_uris,
+            vec![
+                "leshiy://b@198.51.100.2:443?sid=2222".to_string(),
+                "leshiy://c@198.51.100.3:443?sid=3333".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn build_start_params_omits_failover_uris_when_selector_disabled() {
+        let s = GuiSettings {
+            selector_mode: "disabled".into(),
+            usage_profile: "battery-saver".into(),
+            ..GuiSettings::default()
+        };
+        let profiles = vec![
+            make_profile("p1", "Tokyo", "leshiy://a@198.51.100.1:443?sid=1111"),
+            make_profile("p2", "Frankfurt", "leshiy://b@198.51.100.2:443?sid=2222"),
+        ];
+        let params = build_start_params(
+            profiles[0].uri.clone(),
+            &profiles,
+            &s,
+            &SubscriptionCache::default(),
+        );
+        assert!(params.failover_uris.is_empty());
+        assert_eq!(params.selector_mode.as_deref(), Some("disabled"));
+        assert_eq!(params.usage_profile.as_deref(), Some("battery-saver"));
     }
 
     #[cfg(not(target_os = "android"))]
@@ -872,7 +1077,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let params = build_start_params("leshiy://x".into(), &s, &cache);
+        let params = build_start_params("leshiy://x".into(), &[], &s, &cache);
         assert_eq!(params.mtu, AEGIS_SAFE_MTU);
         assert!(params.ipv6);
         assert_eq!(params.ipv6_policy, Ipv6Policy::DualStackVpn);
@@ -880,6 +1085,9 @@ mod tests {
         assert!(!params.suppress_aaaa);
         assert_eq!(params.split_tunnel.include.cidrs.len(), 1);
         assert_eq!(params.split_tunnel.include.domains, vec!["blocked.example"]);
+        assert!(params.failover_uris.is_empty());
+        assert_eq!(params.selector_mode.as_deref(), Some("auto"));
+        assert_eq!(params.usage_profile.as_deref(), Some("auto"));
     }
 
     #[test]
@@ -906,6 +1114,22 @@ mod tests {
         );
         assert_eq!(
             SettingKey::SuppressAaaa.apply_policy(Mode::Vpn),
+            SettingApplyPolicy::ReconnectRequired
+        );
+        assert_eq!(
+            SettingKey::SelectorMode.apply_policy(Mode::Vpn),
+            SettingApplyPolicy::ReconnectRequired
+        );
+        assert_eq!(
+            SettingKey::SelectorMode.apply_policy(Mode::Proxy),
+            SettingApplyPolicy::ReconnectRequired
+        );
+        assert_eq!(
+            SettingKey::UsageProfile.apply_policy(Mode::Vpn),
+            SettingApplyPolicy::ReconnectRequired
+        );
+        assert_eq!(
+            SettingKey::UsageProfile.apply_policy(Mode::Proxy),
             SettingApplyPolicy::ReconnectRequired
         );
         assert_eq!(

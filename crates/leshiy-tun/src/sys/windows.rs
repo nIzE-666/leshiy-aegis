@@ -1,10 +1,15 @@
 //! Windows privileged ops: Wintun device (`tun` crate; requires `wintun.dll` beside the
 //! binary), routes (`net-route` + `netsh`), DNS (`netsh`), smart-multi-homed-resolution
-//! disable, IPv6 leak mitigation, all restored on teardown. Compile-checked on Linux via
-//! cross-target `cargo check`; runtime-verified only on real Windows (Task 3.8 smoke).
+//! disable, IPv6 leak mitigation, and Windows Firewall / WFP kill-switch
+//! (`Leshiy-AEGIS-KillSwitch`), all restored on teardown.
+//!
+//! Compiled under `#[cfg(any(target_os = "windows", test))]` (matching `macos.rs`) so the
+//! fail-closed logic and controller wiring are type-checked, clippy-checked, and unit-tested
+//! on Linux; runtime-verified on real Windows via the `#[ignore]`d `windows_tun_up` smoke.
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 use super::cmd;
 use super::{PrivilegedOps, RouteController, TunSession};
-use crate::route_plan::{Cidr, RoutePlan};
+use crate::route_plan::{Cidr, KillSwitchMode, RoutePlan, ServerException};
 use net_route::{Handle, Route};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -12,10 +17,66 @@ use tun::AbstractDevice; // brings `tun_name()` into scope for the Wintun adapte
 
 const NETSH: &str = "netsh";
 const REG: &str = "reg";
-/// Used only for the IPv6 binding (ADR-0032); everything else here is netsh or the IP Helper API.
+/// PowerShell executable used for IPv6 adapter binding and Windows Firewall / WFP kill-switch.
 const POWERSHELL: &str = "powershell";
 
 pub struct WindowsOps;
+
+/// Pure, unit-testable fail-closed policy derived from a [`RoutePlan`].
+///
+/// - `AlwaysOn` / `Strict` (`block_non_tunnel == true`): EVERY mandatory route, via-tun route,
+///   forced DNS / Smart Multi-Homed Name Resolution hardening, IPv6 kill-switch, and Windows
+///   Firewall kill-switch rule MUST succeed — any failure rolls back and aborts startup.
+/// - `Session`: mandatory server-exception, default-override routes (`0.0.0.0/1`, `128.0.0.0/1`,
+///   `::/1`, `8000::/1`), forced tunnel DNS, and IPv6 kill-switch MUST succeed (fail-closed);
+///   individual optional split-tunnel subscription CIDRs warn and continue.
+/// - `Off`: best-effort warning behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WinFailClosedPolicy {
+    fail_closed_mandatory: bool,
+    fail_closed_all: bool,
+}
+
+impl WinFailClosedPolicy {
+    fn from_plan(plan: &RoutePlan) -> Self {
+        Self {
+            fail_closed_mandatory: plan.block_non_tunnel || plan.kill_switch != KillSwitchMode::Off,
+            fail_closed_all: plan.block_non_tunnel,
+        }
+    }
+
+    fn must_fail_server_exception(self) -> bool {
+        self.fail_closed_mandatory
+    }
+
+    fn must_fail_via_tun(self, cidr: &Cidr) -> bool {
+        self.fail_closed_all || (self.fail_closed_mandatory && cidr.is_default_override())
+    }
+
+    fn must_fail_dns(self) -> bool {
+        self.fail_closed_mandatory
+    }
+
+    fn must_fail_smart_resolution(self) -> bool {
+        self.fail_closed_all
+    }
+
+    fn must_fail_ipv6_killswitch(self) -> bool {
+        self.fail_closed_mandatory
+    }
+
+    fn must_fail_firewall(self) -> bool {
+        self.fail_closed_all
+    }
+}
+
+/// Standalone emergency network recovery for Windows: restores Windows Firewall default outbound
+/// action to `Allow` and deletes all rules in `-Group 'Leshiy-AEGIS-KillSwitch'`. Safe to call
+/// after an app/helper crash or on a clean host.
+pub fn emergency_restore_network() -> std::io::Result<()> {
+    let args = cmd::win_powershell_command_args(cmd::win_killswitch_disable_script());
+    cmd::run(POWERSHELL, &as_argv(&args))
+}
 
 #[async_trait::async_trait]
 impl PrivilegedOps for WindowsOps {
@@ -30,9 +91,10 @@ impl PrivilegedOps for WindowsOps {
         force_dns: bool,
         ipv6_killswitch: bool,
     ) -> std::io::Result<TunSession> {
+        let policy = WinFailClosedPolicy::from_plan(plan);
+
         // The Wintun adapter always carries an IPv4 address; IPv6 is dual-stacked on top when
-        // `plan.tun_addr6` is set (else it stays fail-closed by disabling v6 on the NIC). The
-        // server exception may be v6 (v6-reached server); net_route handles both families.
+        // `plan.tun_addr6` is set (else it stays fail-closed by disabling v6 on the NIC).
         let IpAddr::V4(tun4) = plan.tun_addr else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -43,9 +105,7 @@ impl PrivilegedOps for WindowsOps {
         // 0. Capture the pre-session egress — ifindex first, then its name — BEFORE the adapter
         //    exists. Wintun comes up "connected" and, reporting a high link speed, is assigned a
         //    *lower* metric than the physical NIC, so anything that enumerates interfaces after
-        //    creation can select the tunnel as its own bypass interface. The default route is the
-        //    authoritative egress; take the name from its ifindex. (Same principle as
-        //    `discover.rs`: capture original state before changing anything.)
+        //    creation can select the tunnel as its own bypass interface.
         let handle = Handle::new()?;
         let orig_idx = handle
             .default_route()
@@ -54,18 +114,15 @@ impl PrivilegedOps for WindowsOps {
             .flatten()
             .and_then(|r| r.ifindex);
         let orig_iface = orig_idx.and_then(original_iface_name);
+        let orig_iface_str = orig_iface.clone().unwrap_or_default();
 
         // 1. Create the Wintun adapter. REQUIRES wintun.dll beside the binary (Task 3.9).
-        //    No ensure_root_privileges (Linux-only); the process must already be elevated.
         let mut cfg = tun::Configuration::default();
         cfg.tun_name(tun_name)
             .address(tun4)
             .netmask(std::net::Ipv4Addr::new(255, 255, 255, 0))
             .mtu(mtu)
             .up();
-        // Wintun loads `wintun.dll` from the helper's own directory at runtime. If the bundle
-        // is missing it (the #1 reason the Windows VPN silently fails to start), surface a
-        // clear, actionable error instead of the loader's opaque one.
         let device = tun::create_as_async(&cfg).map_err(|e| {
             std::io::Error::other(format!(
                 "failed to create the Wintun adapter: {e}. Ensure wintun.dll is present next to \
@@ -74,11 +131,30 @@ impl PrivilegedOps for WindowsOps {
             ))
         })?;
         let iface = device.tun_name().map_err(to_io)?;
+        let tun_idx = device.tun_index().ok().map(|i| i as u32);
 
-        // Dual-stack: add the IPv6 address to the adapter so IPv6 can ride the tunnel. Best-effort
-        // — if it fails we fall closed to disabling v6 on the NIC (below) instead of leaking v6.
-        let carry_v6 = match plan.tun_addr6 {
-            Some(IpAddr::V6(v6)) => {
+        // Construct the RAII rollback guard BEFORE mutating any routes, DNS, registry, IPv6
+        // binding, or Windows Firewall rules so ANY early `?` return immediately rolls back
+        // everything installed so far (fail-closed).
+        let installed_bypass: Arc<Mutex<Vec<Cidr>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = WindowsTeardown {
+            tun_iface: iface.clone(),
+            orig_iface: orig_iface_str.clone(),
+            gateway4: plan.orig_gateway4.map(|g| g.to_string()),
+            gateway6: plan.orig_gateway6.map(|g| g.to_string()),
+            v6_disabled_idx: None,
+            smart_backup: None,
+            smart_modified: false,
+            dns_modified: false,
+            killswitch_active: false,
+            installed_bypass: installed_bypass.clone(),
+        };
+
+        // 1b. Dual-stack: add the IPv6 address to the adapter so IPv6 can ride the tunnel.
+        //     Requires `tun_idx` so v6 routes can target the Wintun adapter; otherwise fall closed
+        //     to disabling IPv6 on the egress NIC in Step 4.
+        let carry_v6 = match (plan.tun_addr6, tun_idx) {
+            (Some(IpAddr::V6(v6)), Some(_)) => {
                 let args = cmd::win_v6_addr_add_args(&iface, &v6.to_string());
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                 match cmd::run(NETSH, &argv) {
@@ -89,74 +165,90 @@ impl PrivilegedOps for WindowsOps {
                     }
                 }
             }
+            (Some(IpAddr::V6(v6)), None) => {
+                tracing::error!(%v6, "Wintun adapter ifindex unavailable for IPv6 routing; failing closed");
+                false
+            }
             _ => false,
         };
 
-        // 2. Routes: server host-exception FIRST via the original gateway, then the
-        //    default-override halves via the tun interface. Prefer net-route; fall back
-        //    to netsh by interface name.
-        // `orig_idx` also feeds every gateway route below: on Windows net_route needs the
-        // interface index to install a next-hop route — a gateway alone is rejected — so bypass
-        // routes that lack it are silently dropped.
+        // 2a. Server host-exception FIRST via the original gateway so encrypted tunnel packets
+        //     never loop back into Wintun. Tracked in `installed_bypass` so rollback/teardown
+        //     removes this physical-gateway host route cleanly.
         let exc = &plan.server_exception;
-        // Attach the v4 egress ifindex only for a v4 exception; let the OS pick for v6.
         let exc_idx = if exc.dest.addr.is_ipv4() {
             orig_idx
         } else {
             None
         };
+        installed_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(exc.dest);
         let exc_route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, exc_idx);
-        if handle.add(&exc_route).await.is_err() && exc.dest.addr.is_ipv4() {
-            // netsh fallback is v4 (ipv4) syntax only; net_route handles the v6 exception.
-            let args = cmd::win_route_add_via_gateway_args(
-                &format!("{}/{}", exc.dest.addr, exc.dest.prefix),
-                &exc.gateway.to_string(),
-                &orig_iface.clone().unwrap_or_default(),
+        let exc_res = match handle.add(&exc_route).await {
+            Ok(()) => Ok(()),
+            Err(e) if exc.dest.addr.is_ipv4() && !orig_iface_str.is_empty() => {
+                let args = cmd::win_route_add_via_gateway_args(
+                    &format!("{}/{}", exc.dest.addr, exc.dest.prefix),
+                    &exc.gateway.to_string(),
+                    &orig_iface_str,
+                );
+                cmd::run(NETSH, &as_argv(&args)).map_err(|fallback_err| {
+                    std::io::Error::other(format!(
+                        "net_route ({e}) and netsh fallback ({fallback_err}) both failed"
+                    ))
+                })
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = exc_res {
+            installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|c| c != &exc.dest);
+            if policy.must_fail_server_exception() {
+                return Err(std::io::Error::other(format!(
+                    "failed to install mandatory server exception route {} via {}: {e}",
+                    exc.dest, exc.gateway
+                )));
+            }
+            tracing::warn!(
+                dest = %exc.dest,
+                gateway = %exc.gateway,
+                "server exception route install failed (KillSwitchMode::Off): {e}"
             );
-            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = cmd::run(NETSH, &argv); // best-effort
         }
-        // via_tun + bypass go through the net_route `Handle` (IP Helper API) — thousands of
-        // fast in-process calls, NOT thousands of `netsh` subprocesses (a subscription can carry
-        // thousands of CIDRs; spawning netsh per route stalls connect for minutes). via_tun
-        // needs the Wintun adapter's ifindex (from the device); if unavailable, fall back to
-        // netsh by name. Best-effort: a bad/duplicate route in a list must not fail the session.
-        let tun_idx = device.tun_index().ok().map(|i| i as u32);
-        // Count via_tun install failures: unlike a failed bypass (the CIDR then rides the tunnel —
-        // safe), a failed via_tun means that CIDR is NOT routed through the tunnel. Under an
-        // Include base that is a silent direct-traffic leak, so surface it instead of swallowing.
+
+        // 2b. via_tun routes (default override halves + split includes) via net_route (IP Helper API).
         let mut via_tun_failures = 0usize;
         for c in &plan.via_tun {
-            // A v6 via-tun route needs IPv6 carried AND the adapter ifindex (the v4-gateway
-            // fallback can't carry v6); otherwise skip it.
-            if c.addr.is_ipv6() && (!carry_v6 || tun_idx.is_none()) {
+            if c.addr.is_ipv6() && !carry_v6 {
                 continue;
             }
-            // Route through the Wintun adapter by ifindex (both families), or via its own on-link
-            // v4 address if the index is unknown — always net_route (never a netsh subprocess).
             let route = match tun_idx {
                 Some(idx) => Route::new(c.addr, c.prefix).with_ifindex(idx),
                 None => Route::new(c.addr, c.prefix).with_gateway(IpAddr::V4(tun4)),
             };
-            if handle.add(&route).await.is_err() {
+            if let Err(e) = handle.add(&route).await {
+                if policy.must_fail_via_tun(c) {
+                    return Err(std::io::Error::other(format!(
+                        "failed to install mandatory via-tun route {c} on {iface}: {e}"
+                    )));
+                }
                 via_tun_failures += 1;
             }
         }
         if via_tun_failures > 0 {
             tracing::warn!(
                 failures = via_tun_failures,
-                "some via-tun routes failed to install; matching traffic may bypass the tunnel"
+                "some non-mandatory via-tun routes failed to install; matching traffic may bypass the tunnel"
             );
         }
 
-        // 2b. Split-tunnel bypass routes (Exclude): each CIDR escapes via the original gateway.
-        //     Tracked in `installed_bypass` (shared with the controller + teardown) — they point
-        //     at the gateway, so (unlike via_tun) they don't auto-clear when the adapter drops.
-        let orig_iface_str = orig_iface.clone().unwrap_or_default();
-        let gateway = plan.server_exception.gateway.to_string();
-        let installed_bypass: Arc<Mutex<Vec<Cidr>>> = Arc::new(Mutex::new(Vec::new()));
+        // 2c. Split-tunnel bypass routes (Exclude): each CIDR escapes via the original gateway.
+        //     Under `Strict`, `plan.bypass` is empty; under `AlwaysOn`, only LAN CIDRs remain.
         for b in &plan.bypass {
-            // A v6 bypass needs IPv6 carried; otherwise skip (it then rides the tunnel — safe).
             if b.dest.addr.is_ipv6() && !carry_v6 {
                 continue;
             }
@@ -165,28 +257,34 @@ impl PrivilegedOps for WindowsOps {
             } else {
                 None
             };
-            let _ = handle
-                .add(&gateway_route(b.dest.addr, b.dest.prefix, b.gateway, idx))
-                .await; // best-effort, fast (IP Helper API)
             installed_bypass
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(b.dest.clone());
+                .push(b.dest);
+            let _ = handle
+                .add(&gateway_route(b.dest.addr, b.dest.prefix, b.gateway, idx))
+                .await; // best-effort: a failed bypass rides the tunnel (fail-safe)
         }
 
-        // 3. DNS on the tun interface (static), so queries ride the tunnel. Plus DNS-leak
-        //    hardening (disable smart multi-homed resolution). Both skipped in Include mode.
-        let mut smart_backup = None;
+        // 3. DNS on the tun interface (static) + Smart Multi-Homed Name Resolution hardening.
         if force_dns {
             if let Some(first) = dns.first() {
                 let args = cmd::win_dns_set_static_args(&iface, &first.to_string());
-                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _ = cmd::run(NETSH, &argv);
+                guard.dns_modified = true;
+                if let Err(e) = cmd::run(NETSH, &as_argv(&args)) {
+                    if policy.must_fail_dns() {
+                        return Err(std::io::Error::other(format!(
+                            "failed to configure mandatory tunnel DNS {first} on {iface}: {e}"
+                        )));
+                    }
+                    tracing::warn!("failed to configure tunnel DNS {first}: {e}");
+                }
             }
-            // Disable smart multi-homed name resolution so Windows can't fan a query out the
-            // physical NIC. Back up the prior registry value.
-            smart_backup = read_smart_resolution_policy();
-            let _ = cmd::run(
+            // Disable smart multi-homed name resolution so Windows cannot fan queries out the
+            // physical NIC. Back up the prior registry value before mutating.
+            guard.smart_backup = read_smart_resolution_policy();
+            guard.smart_modified = true;
+            if let Err(e) = cmd::run(
                 REG,
                 &[
                     "add",
@@ -199,46 +297,83 @@ impl PrivilegedOps for WindowsOps {
                     "1",
                     "/f",
                 ],
-            );
+            ) {
+                if policy.must_fail_smart_resolution() {
+                    return Err(std::io::Error::other(format!(
+                        "failed to enforce DisableSmartNameResolution policy: {e}"
+                    )));
+                }
+                tracing::warn!("failed to set DisableSmartNameResolution policy: {e}");
+            }
         }
 
-        // 4. IPv6 leak mitigation (fail-closed): unbind IPv6 from the egress adapter, so v6 has
-        //    no source address and `connect()` fails instantly — which is the whole point.
-        //    Windows prefers IPv6 (RFC 6724), so the failure must be immediate and local or the
-        //    stack never falls back to v4. Measured on real Windows (ADR-0032): a v6-only connect
-        //    fails in 48ms this way, versus 10s — i.e. never — with a route blackhole.
-        //
-        //    This is the analogue of Linux's `disable_ipv6` sysctl and macOS's
-        //    `networksetup -setv6off`; Windows was the odd one out only by accident. The netsh
-        //    this replaces (`interface ipv6 set interface <n> disabled`) bound its bare
-        //    `disabled` to netsh's *forwarding* positional, so it silently did nothing for months
-        //    while every v6-capable site bypassed the tunnel.
-        //
-        //    Applied when the caller asked (IPv4-only session) OR when we meant to carry v6 but
-        //    couldn't assign the address. Skipped when v6 is genuinely carried, and in Include
-        //    mode (where the un-tunneled majority must stay reachable).
+        // 4. IPv6 leak mitigation (fail-closed): unbind IPv6 from the egress adapter so v6 has
+        //    no source address and `connect()` fails immediately (ADR-0032).
         let apply_v6off = ipv6_killswitch || (plan.tun_addr6.is_some() && !carry_v6);
-        let mut v6_disabled_idx = None;
-        if apply_v6off && let Some(idx) = orig_idx {
-            match v6_binding_enabled(idx) {
-                // Only touch a binding that is actually on, and only remember it once the command
-                // has *succeeded* — teardown must never re-enable IPv6 the operator had already
-                // turned off themselves, nor one we failed to disable.
-                Some(true) => {
-                    match cmd::run(
-                        POWERSHELL,
-                        &as_argv(&cmd::win_v6_binding_set_args(idx, false)),
-                    ) {
-                        Ok(()) => v6_disabled_idx = Some(idx),
-                        Err(e) => tracing::error!(
-                            "failed to disable IPv6 on the egress adapter ({e}); IPv6 will bypass the tunnel"
-                        ),
+        if apply_v6off {
+            match orig_idx {
+                Some(idx) => match v6_binding_enabled(idx) {
+                    Some(true) => {
+                        match cmd::run(
+                            POWERSHELL,
+                            &as_argv(&cmd::win_v6_binding_set_args(idx, false)),
+                        ) {
+                            Ok(()) => guard.v6_disabled_idx = Some(idx),
+                            Err(e) => {
+                                if policy.must_fail_ipv6_killswitch() {
+                                    return Err(std::io::Error::other(format!(
+                                        "failed to disable IPv6 on egress adapter {idx} (fail-closed): {e}"
+                                    )));
+                                }
+                                tracing::error!(
+                                    "failed to disable IPv6 on the egress adapter ({e}); IPv6 will bypass the tunnel"
+                                );
+                            }
+                        }
                     }
+                    Some(false) => tracing::debug!("IPv6 already unbound on the egress adapter"),
+                    None => {
+                        if policy.must_fail_ipv6_killswitch() {
+                            return Err(std::io::Error::other(format!(
+                                "could not read IPv6 binding state on egress adapter {idx} (fail-closed)"
+                            )));
+                        }
+                        tracing::error!(
+                            "could not read the egress adapter's IPv6 binding; IPv6 may bypass the tunnel"
+                        );
+                    }
+                },
+                None => {
+                    if policy.must_fail_ipv6_killswitch() {
+                        return Err(std::io::Error::other(
+                            "cannot enforce IPv6 kill-switch: physical egress adapter ifindex unknown (fail-closed)",
+                        ));
+                    }
+                    tracing::error!("cannot disable IPv6: physical egress adapter ifindex unknown");
                 }
-                Some(false) => tracing::debug!("IPv6 already unbound on the egress adapter"),
-                None => tracing::error!(
-                    "could not read the egress adapter's IPv6 binding; IPv6 may bypass the tunnel"
-                ),
+            }
+        }
+
+        // 5. Windows Firewall / WFP kill-switch when `plan.block_non_tunnel` is true
+        //    (`KillSwitchMode::AlwaysOn` / `Strict`). Persists across app/helper crashes until
+        //    explicitly torn down or restored via `emergency_restore_network()`.
+        if plan.block_non_tunnel {
+            let script = cmd::win_killswitch_enable_script(
+                &iface,
+                plan.server_exception.dest.addr,
+                plan.allow_lan_bypass,
+            );
+            let args = cmd::win_powershell_command_args(script);
+            // Mark active BEFORE invoking PowerShell so even a partial rule install gets cleaned
+            // up by `WindowsTeardown::drop` if this call fails.
+            guard.killswitch_active = true;
+            if let Err(e) = cmd::run(POWERSHELL, &as_argv(&args)) {
+                if policy.must_fail_firewall() {
+                    return Err(std::io::Error::other(format!(
+                        "failed to enable Windows Firewall / WFP kill-switch (fail-closed): {e}"
+                    )));
+                }
+                tracing::error!("failed to enable Windows Firewall kill-switch: {e}");
             }
         }
 
@@ -246,20 +381,14 @@ impl PrivilegedOps for WindowsOps {
             handle: Handle::new()?,
             tun_idx,
             tun_addr: tun4,
-            gateway: plan.server_exception.gateway,
+            gateway4: plan.orig_gateway4,
             gateway6: plan.orig_gateway6,
             orig_idx,
-            carry_v6,
-            installed_bypass: installed_bypass.clone(),
-        });
-        let guard = WindowsTeardown {
-            tun_iface: iface,
             orig_iface: orig_iface_str,
-            gateway,
-            v6_disabled_idx,
-            smart_backup,
+            carry_v6,
             installed_bypass,
-        };
+            killswitch_active: plan.block_non_tunnel,
+        });
         Ok(TunSession {
             device,
             guard: Box::new(guard),
@@ -269,23 +398,23 @@ impl PrivilegedOps for WindowsOps {
 }
 
 /// Live runtime route control for the Windows session via the net_route `Handle` (IP Helper
-/// API) — NOT a `netsh` subprocess per route, which (for a domain preset resolving to thousands
-/// of IPs) would spawn thousands of processes and wedge the runtime. via_tun routes through the
-/// Wintun adapter by ifindex (or, if unknown, via the tun's own on-link address). Bypass
-/// additions are tracked in `installed_bypass` so teardown can remove them on abort.
+/// API) plus live server-IP reconnect synchronization (including Windows Firewall server rule
+/// updates).
 struct WindowsController {
     handle: Handle,
     tun_idx: Option<u32>,
     tun_addr: std::net::Ipv4Addr,
-    gateway: IpAddr,
-    /// Original IPv6 default gateway (from the plan), used to route resolved v6 bypass rules.
-    /// `None` when v6 isn't carried or no v6 default route exists — a v6 bypass is then a no-op.
+    gateway4: Option<IpAddr>,
     gateway6: Option<IpAddr>,
     /// Physical NIC ifindex — required for net_route to install a gateway route on Windows.
     orig_idx: Option<u32>,
+    /// Physical NIC name for `netsh` fallback on server host exception routes.
+    orig_iface: String,
     /// Whether IPv6 is carried this session (gates resolved v6 domain via-tun / bypass routes).
     carry_v6: bool,
     installed_bypass: Arc<Mutex<Vec<Cidr>>>,
+    /// Whether Windows Firewall kill-switch group `Leshiy-AEGIS-KillSwitch` is active.
+    killswitch_active: bool,
 }
 
 impl WindowsController {
@@ -296,16 +425,95 @@ impl WindowsController {
         }
     }
 
-    /// The original gateway to bypass a resolved CIDR through, by address family. `None` for a v6
-    /// CIDR when v6 isn't carried or no v6 gateway is known — the CIDR then rides the tunnel (safe).
+    /// The original gateway to bypass a resolved domain CIDR through, by address family. `None`
+    /// for a v6 CIDR when v6 isn't carried or no v6 gateway is known — the CIDR rides the tunnel.
     fn bypass_gateway(&self, c: &Cidr) -> Option<IpAddr> {
         if c.addr.is_ipv4() {
-            self.gateway.is_ipv4().then_some(self.gateway)
+            self.gateway4
         } else if self.carry_v6 {
             self.gateway6
         } else {
             None
         }
+    }
+
+    fn server_gateway(&self, c: &Cidr) -> Option<IpAddr> {
+        if c.addr.is_ipv4() {
+            self.gateway4
+        } else {
+            self.gateway6
+        }
+    }
+
+    async fn add_server_route(&self, exc: &ServerException) -> std::io::Result<()> {
+        let idx = if exc.dest.addr.is_ipv4() {
+            self.orig_idx
+        } else {
+            None
+        };
+        self.installed_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(exc.dest);
+        let route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, idx);
+        let res = match self.handle.add(&route).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = self.handle.delete(&route).await;
+                self.handle.add(&route).await
+            }
+            Err(e) if exc.dest.addr.is_ipv4() && !self.orig_iface.is_empty() => {
+                let args = cmd::win_route_add_via_gateway_args(
+                    &format!("{}/{}", exc.dest.addr, exc.dest.prefix),
+                    &exc.gateway.to_string(),
+                    &self.orig_iface,
+                );
+                cmd::run(NETSH, &as_argv(&args)).map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        };
+        if res.is_err() {
+            self.installed_bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|x| x != &exc.dest);
+        }
+        res
+    }
+
+    async fn remove_server_route(&self, exc: &ServerException) -> std::io::Result<()> {
+        let idx = if exc.dest.addr.is_ipv4() {
+            self.orig_idx
+        } else {
+            None
+        };
+        let route = gateway_route(exc.dest.addr, exc.dest.prefix, exc.gateway, idx);
+        let res = match self.handle.delete(&route).await {
+            Ok(()) => Ok(()),
+            Err(e) if !self.orig_iface.is_empty() => {
+                let dest = format!("{}/{}", exc.dest.addr, exc.dest.prefix);
+                let args = if exc.dest.addr.is_ipv4() {
+                    cmd::win_route_del_via_gateway_args(
+                        &dest,
+                        &exc.gateway.to_string(),
+                        &self.orig_iface,
+                    )
+                } else {
+                    cmd::win_route_del_via_gateway_v6_args(
+                        &dest,
+                        &exc.gateway.to_string(),
+                        &self.orig_iface,
+                    )
+                };
+                cmd::run(NETSH, &as_argv(&args)).map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        };
+        self.installed_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|x| x != &exc.dest);
+        res
     }
 }
 
@@ -321,9 +529,14 @@ impl RouteController for WindowsController {
         self.installed_bypass
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(c.clone());
+            .push(*c);
+        let idx = if c.addr.is_ipv4() {
+            self.orig_idx
+        } else {
+            None
+        };
         self.handle
-            .add(&gateway_route(c.addr, c.prefix, gw, self.orig_idx))
+            .add(&gateway_route(c.addr, c.prefix, gw, idx))
             .await?;
         Ok(())
     }
@@ -331,8 +544,13 @@ impl RouteController for WindowsController {
         let Some(gw) = self.bypass_gateway(c) else {
             return Ok(());
         };
+        let idx = if c.addr.is_ipv4() {
+            self.orig_idx
+        } else {
+            None
+        };
         self.handle
-            .delete(&gateway_route(c.addr, c.prefix, gw, self.orig_idx))
+            .delete(&gateway_route(c.addr, c.prefix, gw, idx))
             .await?;
         self.installed_bypass
             .lock()
@@ -341,8 +559,6 @@ impl RouteController for WindowsController {
         Ok(())
     }
     async fn add_via_tun(&self, c: &Cidr) -> std::io::Result<()> {
-        // A v6 via-tun route needs IPv6 carried AND the adapter ifindex (the v4-gateway fallback
-        // route can't carry v6); otherwise skip it.
         if c.addr.is_ipv6() && (!self.carry_v6 || self.tun_idx.is_none()) {
             return Ok(());
         }
@@ -358,9 +574,65 @@ impl RouteController for WindowsController {
         // Keep fallback ownership across errors and cancellation. Successful removals
         // clear their entries through remove_bypass; Drop retries anything left behind.
         super::cleanup::remove_owned(&self.installed_bypass, |c| async move {
-            self.remove_bypass(&c).await
+            let Some(gw) = self.server_gateway(&c) else {
+                return Err(std::io::Error::other("route requires fallback teardown"));
+            };
+            self.remove_server_route(&ServerException {
+                dest: c,
+                gateway: gw,
+            })
+            .await
         })
         .await;
+    }
+    async fn update_server_bypass(&self, old: &Cidr, new: &Cidr) -> std::io::Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let Some(new_gw) = self.server_gateway(new) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("no gateway available for server bypass {new}"),
+            ));
+        };
+        let active = ServerException {
+            dest: *new,
+            gateway: new_gw,
+        };
+        let removed = self.server_gateway(old).map(|gw| ServerException {
+            dest: *old,
+            gateway: gw,
+        });
+        self.update_server_exception(removed.as_ref(), &active)
+            .await
+    }
+    async fn update_server_exception(
+        &self,
+        removed: Option<&ServerException>,
+        active: &ServerException,
+    ) -> std::io::Result<()> {
+        if removed == Some(active) {
+            return Ok(());
+        }
+        // 1. Install the new server host bypass route FIRST.
+        self.add_server_route(active).await?;
+        // 2. If Windows Firewall kill-switch is active, update the server allowlist rule to
+        //    permit the new IP before removing the old bypass route.
+        if self.killswitch_active {
+            let script = cmd::win_killswitch_update_server_script(active.dest.addr);
+            let args = cmd::win_powershell_command_args(script);
+            if let Err(e) = cmd::run(POWERSHELL, &as_argv(&args)) {
+                let _ = self.remove_server_route(active).await;
+                return Err(e);
+            }
+        }
+        // 3. Remove the stale server host bypass route.
+        if let Some(old) = removed
+            && old.dest != active.dest
+        {
+            let _ = self.remove_server_route(old).await;
+        }
+        Ok(())
     }
 }
 
@@ -376,9 +648,7 @@ fn gateway_route(addr: IpAddr, prefix: u8, gateway: IpAddr, ifindex: Option<u32>
 }
 
 /// The name of the physical egress interface carrying `idx` (the live default route's ifindex),
-/// used for the host-exception netsh fallback and bypass-route teardown. Returns `None` if it
-/// can't be determined (callers degrade best-effort). The parsing lives in `cmd` so it is
-/// compiled and unit-tested on the Linux host; see `cmd::parse_win_iface_name`.
+/// used for the host-exception netsh fallback and bypass-route teardown.
 fn original_iface_name(idx: u32) -> Option<String> {
     let out = cmd::run_capture(NETSH, &["interface", "ipv4", "show", "interfaces"]).ok()?;
     cmd::parse_win_iface_name(&out, idx)
@@ -390,7 +660,7 @@ fn as_argv(args: &[String]) -> Vec<&str> {
 }
 
 /// Whether IPv6 is currently bound to the adapter carrying `idx`. `None` if it can't be read —
-/// which the caller must treat as "don't touch", never as "already off".
+/// which the caller must treat as "don't touch" (or fail closed), never as "already off".
 fn v6_binding_enabled(idx: u32) -> Option<bool> {
     let out = cmd::run_capture(POWERSHELL, &as_argv(&cmd::win_v6_binding_query_args(idx))).ok()?;
     cmd::parse_powershell_bool(&out)
@@ -413,27 +683,44 @@ fn read_smart_resolution_policy() -> Option<String> {
     out.split_whitespace().last().map(str::to_string)
 }
 
-/// Restores DNS, the smart-resolution policy, and IPv6 on drop, and removes any split-tunnel
-/// `bypass` routes. Override/exception/via-tun routes auto-clear when the Wintun adapter is
-/// dropped; the `bypass` gateway routes do not, so they're deleted explicitly here.
+/// Restores Windows Firewall kill-switch rules, DNS, the smart-resolution policy, and IPv6 on
+/// drop, and removes any server-exception / split-tunnel `bypass` routes.
 struct WindowsTeardown {
     tun_iface: String,
     /// Physical interface name (empty if it couldn't be resolved) — needed to delete bypass
     /// routes that were added out this interface.
     orig_iface: String,
-    /// Original gateway, shared by all bypass routes.
-    gateway: String,
+    /// Original IPv4 gateway, when known.
+    gateway4: Option<String>,
+    /// Original IPv6 gateway, when known.
+    gateway6: Option<String>,
     /// `Some(ifindex)` only if we actually unbound IPv6 from that adapter and the command
     /// succeeded — so teardown can never re-enable IPv6 that the operator had off to begin with.
     v6_disabled_idx: Option<u32>,
     smart_backup: Option<String>,
-    /// All bypass routes still installed (static + resolver-added) — removed on teardown.
+    /// True only if we actually mutated `DisableSmartNameResolution`.
+    smart_modified: bool,
+    /// True only if we actually set static DNS on `tun_iface`.
+    dns_modified: bool,
+    /// True when Windows Firewall kill-switch (`Leshiy-AEGIS-KillSwitch`) was enabled or
+    /// attempted and must be removed on teardown/rollback.
+    killswitch_active: bool,
+    /// All bypass routes still installed (server exception + static + resolver-added).
     installed_bypass: Arc<Mutex<Vec<Cidr>>>,
 }
 
 impl Drop for WindowsTeardown {
     fn drop(&mut self) {
         // Best-effort; teardown must never panic.
+        if self.killswitch_active
+            && let Err(e) = emergency_restore_network()
+        {
+            tracing::error!(
+                "failed to disable Windows Firewall kill-switch ({}): {e}",
+                cmd::WIN_KILLSWITCH_GROUP
+            );
+        }
+
         for c in self
             .installed_bypass
             .lock()
@@ -441,52 +728,61 @@ impl Drop for WindowsTeardown {
             .iter()
         {
             let dest = format!("{}/{}", c.addr, c.prefix);
-            let args = cmd::win_route_del_via_gateway_args(&dest, &self.gateway, &self.orig_iface);
-            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = cmd::run(NETSH, &argv);
-        }
-
-        let args = cmd::win_dns_reset_dhcp_args(&self.tun_iface);
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = cmd::run(NETSH, &argv);
-
-        match &self.smart_backup {
-            // Restore the prior explicit value.
-            Some(v) => {
-                let _ = cmd::run(
-                    REG,
-                    &[
-                        "add",
-                        r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-                        "/v",
-                        "DisableSmartNameResolution",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        if v.ends_with('1') { "1" } else { "0" },
-                        "/f",
-                    ],
-                );
-            }
-            // No prior value: delete the key we added.
-            None => {
-                let _ = cmd::run(
-                    REG,
-                    &[
-                        "delete",
-                        r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-                        "/v",
-                        "DisableSmartNameResolution",
-                        "/f",
-                    ],
-                );
+            let args = if c.addr.is_ipv4() {
+                self.gateway4
+                    .as_deref()
+                    .map(|gw| cmd::win_route_del_via_gateway_args(&dest, gw, &self.orig_iface))
+            } else {
+                self.gateway6
+                    .as_deref()
+                    .map(|gw| cmd::win_route_del_via_gateway_v6_args(&dest, gw, &self.orig_iface))
+            };
+            if let Some(args) = args {
+                let _ = cmd::run(NETSH, &as_argv(&args));
             }
         }
 
-        // Give the user their IPv6 back. Only fires when we were the one that took it away; the
-        // command this replaces ran unconditionally and — because netsh read its bare `enabled`
-        // as the *forwarding* positional — left the NIC configured as an IPv6 router after every
-        // single disconnect, a state it had never been in.
+        if self.dns_modified {
+            let args = cmd::win_dns_reset_dhcp_args(&self.tun_iface);
+            let _ = cmd::run(NETSH, &as_argv(&args));
+        }
+
+        if self.smart_modified {
+            match &self.smart_backup {
+                // Restore the prior explicit value.
+                Some(v) => {
+                    let _ = cmd::run(
+                        REG,
+                        &[
+                            "add",
+                            r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+                            "/v",
+                            "DisableSmartNameResolution",
+                            "/t",
+                            "REG_DWORD",
+                            "/d",
+                            if v.ends_with('1') { "1" } else { "0" },
+                            "/f",
+                        ],
+                    );
+                }
+                // No prior value: delete the key we added.
+                None => {
+                    let _ = cmd::run(
+                        REG,
+                        &[
+                            "delete",
+                            r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+                            "/v",
+                            "DisableSmartNameResolution",
+                            "/f",
+                        ],
+                    );
+                }
+            }
+        }
+
+        // Give the user their IPv6 back. Only fires when we were the one that took it away.
         if let Some(idx) = self.v6_disabled_idx {
             let args = cmd::win_v6_binding_set_args(idx, true);
             if let Err(e) = cmd::run(POWERSHELL, &as_argv(&args)) {
@@ -508,10 +804,97 @@ fn to_io<E: std::fmt::Display>(e: E) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route_plan::Ipv6Policy;
+    use leshiy_client::SplitMode;
 
-    // This whole module is `#[cfg(target_os = "windows")]`, so the smoke only compiles for
-    // the Windows target (cross-checked with `--tests`). It is `#[ignore]`d because it needs
-    // Administrator + `wintun.dll` on real Windows; it cannot run on the Linux build box.
+    #[test]
+    fn win_fail_closed_policy_enforces_mandatory_routes_and_strict_mode() {
+        let server: IpAddr = "203.0.113.7".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+        let default_half = Cidr {
+            addr: "0.0.0.0".parse().unwrap(),
+            prefix: 1,
+        };
+        let specific_include = Cidr {
+            addr: "198.51.100.0".parse().unwrap(),
+            prefix: 24,
+        };
+
+        // Strict & AlwaysOn: fail-closed on EVERYTHING (server exception, default halves,
+        // specific via_tun, DNS, SmartNameResolution, IPv6 kill-switch, Windows Firewall).
+        for mode in [KillSwitchMode::AlwaysOn, KillSwitchMode::Strict] {
+            let plan = RoutePlan::from_split_with_policy(
+                SplitMode::Exclude,
+                &[specific_include],
+                &[],
+                server,
+                gw4,
+                None,
+                tun4,
+                None,
+                Ipv6Policy::Ipv4Only,
+                mode,
+            )
+            .unwrap();
+            let p = WinFailClosedPolicy::from_plan(&plan);
+            assert!(p.must_fail_server_exception());
+            assert!(p.must_fail_via_tun(&default_half));
+            assert!(p.must_fail_via_tun(&specific_include));
+            assert!(p.must_fail_dns());
+            assert!(p.must_fail_smart_resolution());
+            assert!(p.must_fail_ipv6_killswitch());
+            assert!(p.must_fail_firewall());
+        }
+
+        // Session: fail-closed on mandatory server exception, default-override halves, tunnel
+        // DNS, and IPv6 kill-switch; optional split-tunnel include routes warn-only.
+        let session = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[specific_include],
+            &[],
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        let ps = WinFailClosedPolicy::from_plan(&session);
+        assert!(ps.must_fail_server_exception());
+        assert!(ps.must_fail_via_tun(&default_half));
+        assert!(!ps.must_fail_via_tun(&specific_include));
+        assert!(ps.must_fail_dns());
+        assert!(!ps.must_fail_smart_resolution());
+        assert!(ps.must_fail_ipv6_killswitch());
+        assert!(!ps.must_fail_firewall());
+
+        // Off: no fail-closed errors.
+        let off = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[specific_include],
+            &[],
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Off,
+        )
+        .unwrap();
+        let po = WinFailClosedPolicy::from_plan(&off);
+        assert!(!po.must_fail_server_exception());
+        assert!(!po.must_fail_via_tun(&default_half));
+        assert!(!po.must_fail_dns());
+        assert!(!po.must_fail_ipv6_killswitch());
+        assert!(!po.must_fail_firewall());
+    }
+
+    // Gated to Windows: the smoke needs Administrator + `wintun.dll` on real Windows.
+    #[cfg(target_os = "windows")]
     #[tokio::test]
     #[ignore = "requires Admin + wintun.dll on real Windows; run elevated: cargo test -p leshiy-tun -- --ignored windows_tun_up"]
     async fn windows_tun_up() {

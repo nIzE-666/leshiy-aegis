@@ -121,5 +121,6 @@ private fun statusLine(s: Strings, u: UpdateUi): String = when (u) {
         s.updDownloading + (u.progress?.let { " ${(it * 100).toInt()}%" } ?: "")
     is UpdateUi.Verifying -> s.updVerifying
     is UpdateUi.ReadyToInstall -> s.updNewVersionFmt.format("v" + u.candidate.version)
+    is UpdateUi.PrivateRepoAuthRequired -> s.updPrivateRepo
     UpdateUi.Failed -> s.updFailed
 }

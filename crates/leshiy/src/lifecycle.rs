@@ -4,6 +4,10 @@ use crate::host::HostOps;
 use crate::reality_config::RealityServerConfig;
 use crate::ui;
 use anyhow::{Context, Result};
+use std::fmt;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 /// Default Leshiy-AEGIS release repository. `cli.rs` repeats the lowercase GHCR path because
 /// `concat!` requires a literal.
@@ -11,6 +15,72 @@ pub const DEFAULT_REPO: &str = "nIzE-666/leshiy-aegis";
 
 /// Explicit upstream compatibility repository, used ONLY when `--upstream-leshiy` is passed.
 pub const UPSTREAM_COMPAT_REPO: &str = "bigunmd/leshiy";
+
+/// Upstream `bigunmd/leshiy` minisign public key.
+///
+/// **NEVER** trusted for Leshiy-AEGIS releases: retained strictly to detect and reject
+/// accidental reuse on AEGIS releases, and used as a fallback ONLY when `--upstream-leshiy`
+/// is explicitly passed for upstream compatibility testing.
+pub const UPSTREAM_LESHIY_MINISIGN_PUBKEY: &str =
+    "RWTdtVTZBm+928JVtALfb1pBJf013uPjatAh3WwNV20EqaEoQmulZgXU";
+
+/// Optional compile-time AEGIS minisign public key injected during signed CI builds.
+pub const COMPILED_AEGIS_MINISIGN_PUBKEY: Option<&str> = option_env!("AEGIS_MINISIGN_PUBKEY");
+
+/// Release verification policy resolved before downloading any binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationMode {
+    /// Verify `SHA256SUMS.minisig` with this base64 minisign public key (`RW...`).
+    MinisignPubkey(String),
+    /// Skip minisign signature verification ONLY for prerelease tags containing `-` when
+    /// `--allow-unsigned-prerelease` is explicitly passed (SHA-256 verification still enforced).
+    UnsignedPrerelease,
+}
+
+/// Options governing release source and signature verification for `upgrade` / `update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseOptions {
+    /// Explicitly pull from upstream `bigunmd/leshiy` compatibility repo.
+    pub upstream_leshiy: bool,
+    /// Allow installing an unsigned prerelease (tag containing `-`) when no
+    /// `AEGIS_MINISIGN_PUBKEY` is configured. Always refused for stable tags.
+    pub allow_unsigned_prerelease: bool,
+}
+
+/// Typed error returned when GitHub returns HTTP `401`, `403`, or `404` on a release API
+/// or asset request (typical when a private repository is queried without `GITHUB_TOKEN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateRepoAuthRequired {
+    pub repo: String,
+    pub status_code: u16,
+    pub context: String,
+    pub token_was_set: bool,
+}
+
+impl fmt::Display for PrivateRepoAuthRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.token_was_set {
+            write!(
+                f,
+                "PrivateRepoAuthRequired: GitHub returned HTTP {} for {} ({}). \
+                 This repository may be private — export GITHUB_TOKEN (or GH_TOKEN) with \
+                 'Contents: Read' access to {} and retry (pass `sudo -E` when running as root), \
+                 or make the repository public. See scripts/RELEASE.md for details.",
+                self.status_code, self.context, self.repo, self.repo
+            )
+        } else {
+            write!(
+                f,
+                "PrivateRepoAuthRequired: GitHub returned HTTP {} for {} ({}) even with \
+                 GITHUB_TOKEN/GH_TOKEN set. Verify that the token is valid, has 'Contents: Read' \
+                 access to {}, and that the release/asset exists.",
+                self.status_code, self.context, self.repo, self.repo
+            )
+        }
+    }
+}
+
+impl std::error::Error for PrivateRepoAuthRequired {}
 
 /// Resolve the effective GitHub release repository without ever silently falling back to
 /// `bigunmd/leshiy`.
@@ -20,6 +90,333 @@ pub fn resolve_release_repo(repo: &str, upstream_leshiy: bool) -> String {
     } else {
         repo.to_string()
     }
+}
+
+/// Returns `true` for prerelease tags containing `-` (e.g. `v2.0.0-rc.1`), and `false` for
+/// stable tags (`v2.0.0`) or malformed boundary hyphens (`-rc1`, `v2.0.0-`).
+pub fn is_prerelease_tag(version: &str) -> bool {
+    let Some((prefix, suffix)) = version.split_once('-') else {
+        return false;
+    };
+    !prefix.trim().is_empty() && !suffix.trim().is_empty()
+}
+
+/// Extract the bare `RW...` minisign public key line from either a single-line key or a
+/// standard 2-line `minisign.pub` file.
+pub fn extract_minisign_pubkey(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn validate_minisign_pubkey_format(key: &str) -> Result<()> {
+    let ok = key.starts_with("RW")
+        && key.len() >= 16
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if !ok {
+        anyhow::bail!(
+            "invalid AEGIS_MINISIGN_PUBKEY format (expected base64 minisign public key starting with 'RW'; see scripts/RELEASE.md)"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve the release signature verification mode (Problem #9: fail-closed AEGIS signing).
+///
+/// Policy:
+/// 1. Runtime `AEGIS_MINISIGN_PUBKEY` overrides compile-time `option_env!("AEGIS_MINISIGN_PUBKEY")`.
+/// 2. Upstream `bigunmd/leshiy`'s public key is **NEVER** accepted for AEGIS releases — even if
+///    accidentally supplied in `AEGIS_MINISIGN_PUBKEY` — and is used as fallback ONLY when
+///    `opts.upstream_leshiy && repo == UPSTREAM_COMPAT_REPO`.
+/// 3. If no AEGIS pubkey is configured:
+///    - Stable tags (no `-`) ALWAYS fail closed with instructions pointing to `scripts/RELEASE.md`.
+///    - Prerelease tags (containing `-`) are accepted ONLY when `opts.allow_unsigned_prerelease`
+///      is explicitly enabled (SHA-256 verification still runs).
+pub fn resolve_verification_mode(
+    repo: &str,
+    version: &str,
+    opts: &ReleaseOptions,
+    runtime_pubkey: Option<&str>,
+    compile_time_pubkey: Option<&str>,
+) -> Result<VerificationMode> {
+    let configured = runtime_pubkey
+        .and_then(extract_minisign_pubkey)
+        .or_else(|| compile_time_pubkey.and_then(extract_minisign_pubkey));
+
+    if opts.upstream_leshiy && repo == UPSTREAM_COMPAT_REPO {
+        let key = configured.unwrap_or_else(|| UPSTREAM_LESHIY_MINISIGN_PUBKEY.to_string());
+        validate_minisign_pubkey_format(&key)?;
+        return Ok(VerificationMode::MinisignPubkey(key));
+    }
+
+    if let Some(key) = configured {
+        if key == UPSTREAM_LESHIY_MINISIGN_PUBKEY {
+            anyhow::bail!(
+                "refusing upstream bigunmd/leshiy minisign public key for AEGIS release ({repo} {version}): \
+                 Leshiy-AEGIS never trusts upstream's signing key for AEGIS binaries. \
+                 Generate a dedicated AEGIS signing keypair per scripts/RELEASE.md and configure AEGIS_MINISIGN_PUBKEY."
+            );
+        }
+        validate_minisign_pubkey_format(&key)?;
+        return Ok(VerificationMode::MinisignPubkey(key));
+    }
+
+    if opts.allow_unsigned_prerelease {
+        if is_prerelease_tag(version) {
+            return Ok(VerificationMode::UnsignedPrerelease);
+        }
+        anyhow::bail!(
+            "--allow-unsigned-prerelease is only permitted for prerelease tags containing '-' \
+             (e.g. v2.0.0-rc.1); stable release '{version}' requires a configured AEGIS_MINISIGN_PUBKEY \
+             (see scripts/RELEASE.md)."
+        );
+    }
+
+    anyhow::bail!(
+        "refusing unsigned release install for {repo} ({version}): AEGIS_MINISIGN_PUBKEY is not configured.\n\
+         Leshiy-AEGIS never trusts upstream bigunmd/leshiy's signing key for AEGIS binaries.\n\
+         See scripts/RELEASE.md to configure your AEGIS minisign keypair, then:\n\
+         \x20 1. Export AEGIS_MINISIGN_PUBKEY='<base64-pubkey>' (or build with AEGIS_MINISIGN_PUBKEY set), OR\n\
+         \x20 2. For prerelease testing ONLY (tags containing '-'), pass --allow-unsigned-prerelease, OR\n\
+         \x20 3. For upstream compatibility testing ONLY, pass --upstream-leshiy."
+    )
+}
+
+/// Resolve release verification mode using the live process environment and compile-time key.
+pub fn resolve_verification_mode_from_env(
+    repo: &str,
+    version: &str,
+    opts: &ReleaseOptions,
+) -> Result<VerificationMode> {
+    let runtime = std::env::var("AEGIS_MINISIGN_PUBKEY").ok();
+    resolve_verification_mode(
+        repo,
+        version,
+        opts,
+        runtime.as_deref(),
+        COMPILED_AEGIS_MINISIGN_PUBKEY,
+    )
+}
+
+/// Read an optional GitHub token from `GITHUB_TOKEN` or `GH_TOKEN` via an env accessor.
+/// Rejects empty tokens or tokens containing control/whitespace/quote characters.
+pub fn github_token_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Some(raw) = get(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read an optional GitHub token from `GITHUB_TOKEN` or `GH_TOKEN` in the process environment.
+pub fn github_token_from_env() -> Option<String> {
+    github_token_from(|k| std::env::var(k).ok())
+}
+
+/// Returns `true` ONLY for official GitHub HTTPS endpoints (`https://api.github.com/...` or
+/// `https://github.com/...`) so `GITHUB_TOKEN`/`GH_TOKEN` can NEVER leak to non-GitHub hosts.
+pub fn is_github_host_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let without_query = rest.split(['?', '#']).next().unwrap_or("");
+    let Some((authority, _path)) = without_query.split_once('/') else {
+        return false;
+    };
+    if authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    authority.eq_ignore_ascii_case("api.github.com") || authority.eq_ignore_ascii_case("github.com")
+}
+
+/// Build an `Authorization: Bearer <token>` header ONLY when `url` points to a trusted GitHub
+/// HTTPS host (`api.github.com` or `github.com`) and `token` is clean & non-empty.
+pub fn scoped_github_auth_header(url: &str, token: Option<&str>) -> Option<String> {
+    let tok = token.map(str::trim).filter(|t| {
+        !t.is_empty()
+            && !t
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    })?;
+    if !is_github_host_url(url) {
+        return None;
+    }
+    Some(format!("Authorization: Bearer {tok}"))
+}
+
+/// Classify a GitHub HTTP response status code, returning [`PrivateRepoAuthRequired`] on
+/// `401`, `403`, or `404`.
+pub fn classify_github_http_status(
+    repo: &str,
+    status_code: u16,
+    context: &str,
+    token_was_set: bool,
+) -> Result<()> {
+    match status_code {
+        200 => Ok(()),
+        401 | 403 | 404 => Err(PrivateRepoAuthRequired {
+            repo: repo.to_string(),
+            status_code,
+            context: context.to_string(),
+            token_was_set,
+        }
+        .into()),
+        other => anyhow::bail!("GitHub returned HTTP {other} for {context} ({repo})"),
+    }
+}
+
+/// Parse the newest server-train release tag (`v[0-9]*`, ignoring `desktop-v*` / `android-v*`
+/// and drafts) from a GitHub `/releases` JSON array or `/releases/latest` JSON object.
+pub fn parse_latest_server_tag(json_body: &str) -> Option<String> {
+    let is_server_tag = |tag: &str| {
+        tag.starts_with('v') && tag.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+    };
+    let val: serde_json::Value = serde_json::from_str(json_body).ok()?;
+    if let Some(arr) = val.as_array() {
+        // Prefer the newest non-draft, non-prerelease server tag; fall back to newest non-draft server tag.
+        let mut fallback: Option<String> = None;
+        for entry in arr {
+            if entry
+                .get("draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(tag) = entry.get("tag_name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_server_tag(tag) {
+                continue;
+            }
+            let is_pre = entry
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| is_prerelease_tag(tag));
+            if !is_pre {
+                return Some(tag.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(tag.to_string());
+            }
+        }
+        return fallback;
+    }
+    val.get("tag_name")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Resolve the GitHub REST API asset URL (`https://api.github.com/repos/.../releases/assets/<id>`)
+/// for `asset_name` from a `/releases/tags/<tag>` JSON payload.
+pub fn find_release_asset_api_url(release_json: &str, asset_name: &str) -> Result<String> {
+    let val: serde_json::Value =
+        serde_json::from_str(release_json).context("parse GitHub release JSON")?;
+    let assets = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("GitHub release JSON missing assets array"))?;
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name == asset_name {
+            let url = asset
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("release asset '{asset_name}' missing API url"))?;
+            if !is_github_host_url(url) {
+                anyhow::bail!("refusing to send GitHub token to unexpected host: {url}");
+            }
+            return Ok(url.to_string());
+        }
+    }
+    anyhow::bail!("asset '{asset_name}' not found in GitHub release")
+}
+
+/// Execute `curl` writing the response body to `out_path` and returning the HTTP status code.
+///
+/// Passes `Authorization: Bearer` via `curl -K -` (stdin) ONLY when `url` passes
+/// [`scoped_github_auth_header`], so the token never appears in `ps` argv and is never sent to
+/// non-GitHub hosts (and `--location-trusted` is never used, so redirects strip `Authorization`).
+pub(crate) fn curl_download_to_file(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+    out_path: &Path,
+) -> Result<u16> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-L",
+        "--retry",
+        "3",
+        "--retry-connrefused",
+        "--connect-timeout",
+        "30",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        "User-Agent: leshiy-aegis",
+        "-w",
+        "%{http_code}",
+        "-o",
+    ])
+    .arg(out_path);
+
+    let auth_header = scoped_github_auth_header(url, token);
+    if auth_header.is_some() {
+        cmd.args(["-K", "-"]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("spawn curl")?;
+    if let Some(header) = auth_header
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        writeln!(stdin, "header = \"{header}\"").context("write curl auth config")?;
+    }
+    let out = child.wait_with_output().context("wait for curl")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("curl failed for {url}: {}", stderr.trim());
+    }
+    let code_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let code: u16 = code_str
+        .parse()
+        .with_context(|| format!("parse curl HTTP status code {code_str:?} for {url}"))?;
+    Ok(code)
+}
+
+/// Fetch a GitHub API URL into memory and return `(http_status_code, body_bytes)`.
+pub(crate) fn curl_fetch_to_bytes(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("leshiy-gh-{}-{nanos}.tmp", std::process::id()));
+    let code_res = curl_download_to_file(url, accept, token, &tmp);
+    let bytes = std::fs::read(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    let code = code_res?;
+    Ok((code, bytes))
 }
 
 /// A renderable snapshot of server state. Pure data → `render_status` is golden-testable.
@@ -58,7 +455,7 @@ pub fn uninstall(config: &str, purge: bool, host: &dyn HostOps) -> Result<()> {
     let _ = host.firewall_revoke();
     host.remove_path("/usr/local/bin/leshiy")?;
     if purge {
-        let dir = std::path::Path::new(config)
+        let dir = Path::new(config)
             .parent()
             .filter(|p| !p.as_os_str().is_empty() && p.as_os_str() != "/")
             .map(|p| p.to_string_lossy().into_owned())
@@ -71,26 +468,69 @@ pub fn uninstall(config: &str, purge: bool, host: &dyn HostOps) -> Result<()> {
     Ok(())
 }
 
-/// Fetch+verify the release binary for `version` and restart the service onto it.
-pub fn upgrade(repo: &str, version: &str, host: &dyn HostOps) -> Result<()> {
+/// Fetch+verify the release binary for `version` using explicit [`ReleaseOptions`] and restart
+/// the systemd service onto it.
+pub fn upgrade_with_options(
+    repo: &str,
+    version: &str,
+    opts: &ReleaseOptions,
+    host: &dyn HostOps,
+) -> Result<()> {
     validate_repo(repo)?;
     validate_version(version)?;
-    host.fetch_verified_binary(repo, version, "/usr/local/bin/leshiy")?;
+    let verification = resolve_verification_mode_from_env(repo, version, opts)?;
+    upgrade_with_verification(repo, version, &verification, host)
+}
+
+/// Core `upgrade` orchestration with an already-resolved [`VerificationMode`].
+pub fn upgrade_with_verification(
+    repo: &str,
+    version: &str,
+    verification: &VerificationMode,
+    host: &dyn HostOps,
+) -> Result<()> {
+    validate_repo(repo)?;
+    validate_version(version)?;
+    host.fetch_verified_binary(repo, version, "/usr/local/bin/leshiy", verification)?;
     host.systemctl(&["restart", "leshiy"])?;
     ui::ok(&format!("upgraded to {version} and restarted"));
     Ok(())
 }
 
-/// Replace the **running** binary with a verified release.
+/// Replace the **running** binary with a verified release using explicit [`ReleaseOptions`].
 ///
-/// Distinct from [`upgrade`], which manages the server: there is no service to restart
-/// here, because the thing being replaced is the caller. `rename(2)` leaves this process
+/// Distinct from [`upgrade_with_options`], which manages the server: there is no service to
+/// restart here, because the thing being replaced is the caller. `rename(2)` leaves this process
 /// on the old inode, so the new build only takes effect on the next invocation.
-pub fn update(
+pub fn update_with_options(
     repo: &str,
     version: &str,
-    dest: &std::path::Path,
+    dest: &Path,
     force: bool,
+    opts: &ReleaseOptions,
+    host: &dyn HostOps,
+) -> Result<()> {
+    validate_repo(repo)?;
+    validate_version(version)?;
+    let current = env!("CARGO_PKG_VERSION");
+    if !force && is_downgrade(version, current) {
+        anyhow::bail!(
+            "{version} is older than the running {current}; every release carries the same \
+             signature, so a valid signature alone cannot stop a rollback to a known-bad \
+             build — pass --force if you meant it"
+        );
+    }
+    let verification = resolve_verification_mode_from_env(repo, version, opts)?;
+    update_with_verification(repo, version, dest, force, &verification, host)
+}
+
+/// Core `update` orchestration with an already-resolved [`VerificationMode`].
+pub fn update_with_verification(
+    repo: &str,
+    version: &str,
+    dest: &Path,
+    force: bool,
+    verification: &VerificationMode,
     host: &dyn HostOps,
 ) -> Result<()> {
     validate_repo(repo)?;
@@ -107,7 +547,7 @@ pub fn update(
     let dest_str = dest
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8: {}", dest.display()))?;
-    host.fetch_verified_binary(repo, version, dest_str)?;
+    host.fetch_verified_binary(repo, version, dest_str, verification)?;
     ui::ok(&format!("updated {} to {version}", dest.display()));
     ui::hint("restart any running leshiy process to pick up the new build");
     Ok(())
@@ -124,7 +564,7 @@ pub fn self_path() -> Result<std::path::PathBuf> {
 /// magic symlink whose target gains a `" (deleted)"` suffix once the file is unlinked —
 /// Rust does not strip it, so replacing that path would create a bizarrely-named file
 /// instead of updating anything.
-fn validate_self_path(p: &std::path::Path) -> Result<()> {
+fn validate_self_path(p: &Path) -> Result<()> {
     let s = p.to_string_lossy();
     if s.ends_with(" (deleted)") {
         anyhow::bail!("the running binary was already replaced or removed ({s}); re-run update");
@@ -138,8 +578,8 @@ fn validate_self_path(p: &std::path::Path) -> Result<()> {
 /// `rename(2)` needs write permission on the destination *directory*, not on the file, so
 /// probe the directory rather than testing the binary's own mode. Failing here with
 /// guidance is deliberate: auto-escalating would run a freshly downloaded binary as root.
-fn ensure_replaceable(dest: &std::path::Path) -> Result<()> {
-    let dir = dest.parent().unwrap_or_else(|| std::path::Path::new("."));
+fn ensure_replaceable(dest: &Path) -> Result<()> {
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let probe = dir.join(format!(".leshiy.probe.{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(_) => {
@@ -196,28 +636,21 @@ fn validate_version(v: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the latest release tag for `repo` via the GitHub API (no shell).
+/// Resolve the latest server release tag for `repo` via the GitHub REST API (supports private
+/// repositories via `GITHUB_TOKEN`/`GH_TOKEN` and returns [`PrivateRepoAuthRequired`] on
+/// HTTP `401`/`403`/`404`).
 pub fn latest_version(repo: &str) -> Result<String> {
     validate_repo(repo)?;
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let out = std::process::Command::new("curl")
-        .args(["-fsSL", &url])
-        .output()
-        .context("query latest release")?;
-    if !out.status.success() {
-        anyhow::bail!("could not fetch latest release for {repo}");
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
-    let tag = body
-        .split("\"tag_name\"")
-        .nth(1)
-        .and_then(|s| s.split('"').nth(1))
-        .map(str::to_string)
-        .unwrap_or_default();
-    if tag.is_empty() {
-        anyhow::bail!("could not resolve latest release for {repo} (pass --version)");
-    }
-    Ok(tag)
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+    let token = github_token_from_env();
+    let (code, body_bytes) =
+        curl_fetch_to_bytes(&url, "application/vnd.github+json", token.as_deref())
+            .context("query latest release")?;
+    classify_github_http_status(repo, code, &url, token.is_some())?;
+    let body = String::from_utf8_lossy(&body_bytes);
+    parse_latest_server_tag(&body).ok_or_else(|| {
+        anyhow::anyhow!("could not resolve latest release for {repo} (pass --version)")
+    })
 }
 
 pub fn status(config: &str, host: &dyn HostOps) -> Result<StatusReport> {
@@ -238,6 +671,13 @@ pub fn status(config: &str, host: &dyn HostOps) -> Result<StatusReport> {
 mod tests {
     use super::*;
     use crate::host::mock::MockHostOps;
+    use std::collections::HashMap;
+
+    const TEST_AEGIS_PUBKEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+
+    fn test_verification() -> VerificationMode {
+        VerificationMode::MinisignPubkey(TEST_AEGIS_PUBKEY.to_string())
+    }
 
     #[test]
     fn render_status_is_readable() {
@@ -346,8 +786,8 @@ mod tests {
     fn validate_self_path_rejects_a_replaced_binary() {
         let deleted = std::path::PathBuf::from("/usr/local/bin/leshiy (deleted)");
         assert!(validate_self_path(&deleted).is_err());
-        assert!(validate_self_path(std::path::Path::new("leshiy")).is_err());
-        assert!(validate_self_path(std::path::Path::new("/usr/local/bin/leshiy")).is_ok());
+        assert!(validate_self_path(Path::new("leshiy")).is_err());
+        assert!(validate_self_path(Path::new("/usr/local/bin/leshiy")).is_ok());
     }
 
     /// A rollback to an older, still-validly-signed release is a real attack: every build
@@ -357,14 +797,16 @@ mod tests {
         let dir = tmpdir("dg");
         let dest = dir.join("leshiy");
         let host = MockHostOps::new(true);
-        let err = update(DEFAULT_REPO, "v0.0.1", &dest, false, &host).unwrap_err();
+        let v = test_verification();
+        let err =
+            update_with_verification(DEFAULT_REPO, "v0.0.1", &dest, false, &v, &host).unwrap_err();
         assert!(format!("{err}").contains("older than the running"));
         assert!(
             host.calls().is_empty(),
             "must not fetch a refused downgrade"
         );
 
-        update(DEFAULT_REPO, "v0.0.1", &dest, true, &host).unwrap();
+        update_with_verification(DEFAULT_REPO, "v0.0.1", &dest, true, &v, &host).unwrap();
         assert!(host.calls().iter().any(|c| c.starts_with("fetch:")));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -375,7 +817,8 @@ mod tests {
         let dir = tmpdir("up");
         let dest = dir.join("leshiy");
         let host = MockHostOps::new(true);
-        update(DEFAULT_REPO, "v99.0.0", &dest, false, &host).unwrap();
+        let v = test_verification();
+        update_with_verification(DEFAULT_REPO, "v99.0.0", &dest, false, &v, &host).unwrap();
         let c = host.calls();
         assert_eq!(c.len(), 1, "exactly one host call expected: {c:?}");
         assert!(c[0].ends_with(&format!(":{}", dest.display())), "{c:?}");
@@ -395,7 +838,8 @@ mod tests {
         std::fs::set_permissions(&dir, perms).unwrap();
 
         let host = MockHostOps::new(true);
-        let res = update(DEFAULT_REPO, "v99.0.0", &dest, false, &host);
+        let v = test_verification();
+        let res = update_with_verification(DEFAULT_REPO, "v99.0.0", &dest, false, &v, &host);
 
         let mut perms = std::fs::metadata(&dir).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
@@ -416,7 +860,8 @@ mod tests {
     #[test]
     fn upgrade_fetches_then_restarts_in_order() {
         let host = MockHostOps::new(true);
-        upgrade(DEFAULT_REPO, "v0.2.0", &host).unwrap();
+        let v = test_verification();
+        upgrade_with_verification(DEFAULT_REPO, "v0.2.0", &v, &host).unwrap();
         let c = host.calls();
         let fetch = c
             .iter()
@@ -442,5 +887,213 @@ mod tests {
         );
         assert_eq!(resolve_release_repo("custom/fork", false), "custom/fork");
         assert_eq!(resolve_release_repo(DEFAULT_REPO, true), "bigunmd/leshiy");
+    }
+
+    #[test]
+    fn aegis_signing_rejects_upstream_key_and_fails_closed_on_stable_without_pubkey() {
+        let default_opts = ReleaseOptions::default();
+
+        // 1. No pubkey on Stable AEGIS release -> fail closed with scripts/RELEASE.md instructions.
+        let err = resolve_verification_mode(DEFAULT_REPO, "v2.0.0", &default_opts, None, None)
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("AEGIS_MINISIGN_PUBKEY"), "got: {msg}");
+        assert!(msg.contains("scripts/RELEASE.md"), "got: {msg}");
+
+        // 2. Upstream bigunmd/leshiy key MUST be rejected on AEGIS releases (even if passed explicitly).
+        let upstream_err = resolve_verification_mode(
+            DEFAULT_REPO,
+            "v2.0.0",
+            &default_opts,
+            Some(UPSTREAM_LESHIY_MINISIGN_PUBKEY),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{upstream_err}").contains("bigunmd/leshiy"),
+            "must explicitly reject upstream key on AEGIS releases: {upstream_err}"
+        );
+
+        // Also rejected if baked in at compile time on AEGIS releases.
+        assert!(
+            resolve_verification_mode(
+                DEFAULT_REPO,
+                "v2.0.0",
+                &default_opts,
+                None,
+                Some(UPSTREAM_LESHIY_MINISIGN_PUBKEY),
+            )
+            .is_err()
+        );
+
+        // 3. Dedicated AEGIS key works (both bare key and 2-line minisign.pub format, runtime wins).
+        let two_line = format!("untrusted comment: aegis key\n{TEST_AEGIS_PUBKEY}\n");
+        let mode =
+            resolve_verification_mode(DEFAULT_REPO, "v2.0.0", &default_opts, Some(&two_line), None)
+                .unwrap();
+        assert_eq!(
+            mode,
+            VerificationMode::MinisignPubkey(TEST_AEGIS_PUBKEY.to_string())
+        );
+
+        let compiled_mode = resolve_verification_mode(
+            DEFAULT_REPO,
+            "v2.0.0",
+            &default_opts,
+            None,
+            Some(TEST_AEGIS_PUBKEY),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled_mode,
+            VerificationMode::MinisignPubkey(TEST_AEGIS_PUBKEY.to_string())
+        );
+
+        // 4. --allow-unsigned-prerelease ONLY allowed for prerelease tags containing '-'.
+        let pre_opts = ReleaseOptions {
+            upstream_leshiy: false,
+            allow_unsigned_prerelease: true,
+        };
+        assert_eq!(
+            resolve_verification_mode(DEFAULT_REPO, "v2.0.0-rc.1", &pre_opts, None, None).unwrap(),
+            VerificationMode::UnsignedPrerelease
+        );
+        let stable_pre_err =
+            resolve_verification_mode(DEFAULT_REPO, "v2.0.0", &pre_opts, None, None).unwrap_err();
+        assert!(
+            format!("{stable_pre_err}")
+                .contains("only permitted for prerelease tags containing '-'"),
+            "stable release must refuse --allow-unsigned-prerelease: {stable_pre_err}"
+        );
+
+        // 5. Upstream key fallback ONLY when --upstream-leshiy is explicitly set on bigunmd/leshiy.
+        let upstream_opts = ReleaseOptions {
+            upstream_leshiy: true,
+            allow_unsigned_prerelease: false,
+        };
+        assert_eq!(
+            resolve_verification_mode(UPSTREAM_COMPAT_REPO, "v1.17.2", &upstream_opts, None, None)
+                .unwrap(),
+            VerificationMode::MinisignPubkey(UPSTREAM_LESHIY_MINISIGN_PUBKEY.to_string())
+        );
+    }
+
+    #[test]
+    fn github_private_repo_error_classification_and_strict_host_scoping() {
+        // 401/403/404 classify as PrivateRepoAuthRequired with actionable hints.
+        for code in [401u16, 403, 404] {
+            let err = classify_github_http_status(DEFAULT_REPO, code, "release v2.0.0", false)
+                .unwrap_err();
+            let typed = err
+                .downcast_ref::<PrivateRepoAuthRequired>()
+                .expect("must downcast to PrivateRepoAuthRequired");
+            assert_eq!(typed.status_code, code);
+            assert!(!typed.token_was_set);
+            let msg = format!("{err}");
+            assert!(msg.contains("PrivateRepoAuthRequired"), "got: {msg}");
+            assert!(msg.contains("GITHUB_TOKEN"), "got: {msg}");
+            assert!(msg.contains("GH_TOKEN"), "got: {msg}");
+        }
+
+        // Token-present 404 still yields PrivateRepoAuthRequired with token_was_set = true.
+        let err_with_tok =
+            classify_github_http_status(DEFAULT_REPO, 404, "release v2.0.0", true).unwrap_err();
+        let typed = err_with_tok
+            .downcast_ref::<PrivateRepoAuthRequired>()
+            .unwrap();
+        assert!(typed.token_was_set);
+        assert!(classify_github_http_status(DEFAULT_REPO, 200, "ok", false).is_ok());
+
+        // GITHUB_TOKEN / GH_TOKEN lookup priority and sanitization.
+        let m1 = HashMap::from([
+            ("GITHUB_TOKEN", "ghp_primary"),
+            ("GH_TOKEN", "ghp_fallback"),
+        ]);
+        assert_eq!(
+            github_token_from(|k| m1.get(k).map(|v| v.to_string())).as_deref(),
+            Some("ghp_primary")
+        );
+        let m2 = HashMap::from([("GH_TOKEN", "ghp_only_gh")]);
+        assert_eq!(
+            github_token_from(|k| m2.get(k).map(|v| v.to_string())).as_deref(),
+            Some("ghp_only_gh")
+        );
+        let m_bad = HashMap::from([("GITHUB_TOKEN", "bad\ntoken")]);
+        assert_eq!(
+            github_token_from(|k| m_bad.get(k).map(|v| v.to_string())),
+            None
+        );
+
+        // Strict GitHub host scoping: token ONLY sent to https://api.github.com/* and https://github.com/*.
+        assert_eq!(
+            scoped_github_auth_header(
+                "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases/latest",
+                Some("ghp_secret")
+            )
+            .as_deref(),
+            Some("Authorization: Bearer ghp_secret")
+        );
+        assert_eq!(
+            scoped_github_auth_header(
+                "https://github.com/nIzE-666/leshiy-aegis/releases/download/v2.0.0/SHA256SUMS",
+                Some("ghp_secret")
+            )
+            .as_deref(),
+            Some("Authorization: Bearer ghp_secret")
+        );
+        for untrusted in [
+            "http://api.github.com/repos/nIzE-666/leshiy-aegis/releases",
+            "https://github.com.evil.com/releases",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://evil.example/https://github.com/foo/bar",
+            "https://user@github.com/nIzE-666/leshiy-aegis",
+            "https://api.github.com:8443/repos/nIzE-666/leshiy-aegis",
+            "file:///tmp/release/SHA256SUMS",
+        ] {
+            assert_eq!(
+                scoped_github_auth_header(untrusted, Some("ghp_secret")),
+                None,
+                "must NEVER send GitHub token to untrusted URL: {untrusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_latest_server_tag_and_find_asset_api_url_handle_github_payloads() {
+        let releases_json = r#"[
+            {"tag_name": "android-v2.0.0", "draft": false, "prerelease": false},
+            {"tag_name": "desktop-v2.0.0", "draft": false, "prerelease": false},
+            {"tag_name": "v2.1.0-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "v2.0.0", "draft": false, "prerelease": false}
+        ]"#;
+        assert_eq!(
+            parse_latest_server_tag(releases_json).as_deref(),
+            Some("v2.0.0")
+        );
+
+        let prerelease_only = r#"[
+            {"tag_name": "v2.0.0-draft", "draft": true, "prerelease": true},
+            {"tag_name": "v2.0.0-rc.1", "draft": false, "prerelease": true}
+        ]"#;
+        assert_eq!(
+            parse_latest_server_tag(prerelease_only).as_deref(),
+            Some("v2.0.0-rc.1")
+        );
+
+        let release_detail = r#"{
+            "tag_name": "v2.0.0",
+            "assets": [
+                {"name": "SHA256SUMS", "url": "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases/assets/101"},
+                {"name": "evil.bin", "url": "https://evil.example/assets/999"}
+            ]
+        }"#;
+        assert_eq!(
+            find_release_asset_api_url(release_detail, "SHA256SUMS").unwrap(),
+            "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases/assets/101"
+        );
+        assert!(
+            find_release_asset_api_url(release_detail, "evil.bin").is_err(),
+            "asset pointing outside GitHub API host must be rejected"
+        );
     }
 }

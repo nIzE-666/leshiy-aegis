@@ -66,6 +66,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AEGIS_GIT_SHA");
     println!("cargo:rerun-if-env-changed=AEGIS_BUILD_DATE");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=AEGIS_MINISIGN_PUBKEY");
 
     let git_head = Path::new("../../.git/HEAD");
     if git_head.exists() {

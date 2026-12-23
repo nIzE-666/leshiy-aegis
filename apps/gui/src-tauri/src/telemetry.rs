@@ -95,6 +95,10 @@ pub struct GuiTelemetry {
     pub rtt_ms: Option<u64>,
     pub reconnect_count: u32,
     pub last_reason: Option<String>,
+    #[serde(default)]
+    pub active_server_label: Option<String>,
+    #[serde(default)]
+    pub decision_log_tail: Vec<String>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -113,6 +117,12 @@ impl From<leshiy_helper::StatusTelemetry> for GuiTelemetry {
             rtt_ms: t.rtt_ms,
             reconnect_count: t.reconnect_count,
             last_reason: t.last_reason.map(|r| sanitize_error_with_uri(&r, None)),
+            active_server_label: t.active_server_label,
+            decision_log_tail: t
+                .decision_log_tail
+                .into_iter()
+                .map(|s| sanitize_error_with_uri(&s, None))
+                .collect(),
         }
     }
 }
@@ -176,6 +186,15 @@ pub struct GuiStatusSnapshot {
     pub routing_mode: RoutingModeSummary,
     pub rates: Rates,
     pub telemetry: GuiTelemetry,
+    /// Source of `telemetry.rtt_ms`: `"tunnel"` (live transport RTT) or `"probe"` (synthetic TCP probe).
+    #[serde(default)]
+    pub rtt_source: Option<String>,
+    /// Human-readable label of the currently active failover server, if known.
+    #[serde(default)]
+    pub active_server_label: Option<String>,
+    /// Tail of recent automatic server/transport failover decisions.
+    #[serde(default)]
+    pub decision_log_tail: Vec<String>,
 }
 
 impl GuiStatusSnapshot {
@@ -201,7 +220,12 @@ impl GuiStatusSnapshot {
                 rtt_ms: None,
                 reconnect_count: 0,
                 last_reason: None,
+                active_server_label: None,
+                decision_log_tail: Vec::new(),
             },
+            rtt_source: None,
+            active_server_label: None,
+            decision_log_tail: Vec::new(),
         }
     }
 
@@ -238,7 +262,12 @@ impl GuiStatusSnapshot {
             rtt_ms: None,
             reconnect_count: 0,
             last_reason: None,
+            active_server_label: None,
+            decision_log_tail: Vec::new(),
         };
+        self.rtt_source = None;
+        self.active_server_label = None;
+        self.decision_log_tail.clear();
     }
 
     /// Reconcile the coarse `state` string with fine-grained `GuiPhase` telemetry.
@@ -284,11 +313,19 @@ impl GuiStatusSnapshot {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn sync_helper_derived_fields(&mut self) {
+        self.active_server_label = self.telemetry.active_server_label.clone();
+        self.decision_log_tail = self.telemetry.decision_log_tail.clone();
+        self.rtt_source = self.telemetry.rtt_ms.map(|_| "tunnel".to_string());
+    }
+
     /// Merge a full [`leshiy_helper::Status`] snapshot from the privileged VPN helper.
     #[cfg(not(target_os = "android"))]
     pub fn apply_helper_status(&mut self, status: leshiy_helper::Status) {
         self.rates = status.rates;
         self.telemetry = GuiTelemetry::from(status.telemetry);
+        self.sync_helper_derived_fields();
         self.reconcile_state_from_phase(Some(status.state));
     }
 
@@ -300,6 +337,7 @@ impl GuiStatusSnapshot {
         }
         if let Some(telemetry) = ev.telemetry {
             self.telemetry = GuiTelemetry::from(telemetry);
+            self.sync_helper_derived_fields();
         }
         self.reconcile_state_from_phase(ev.state);
     }
@@ -320,7 +358,11 @@ impl GuiStatusSnapshot {
                 self.rates = zero_rates();
                 self.telemetry.phase = GuiPhase::Disconnected;
                 self.telemetry.active_transport = None;
+                self.telemetry.active_server_ip = None;
+                self.telemetry.active_server_label = None;
+                self.active_server_label = None;
                 self.telemetry.rtt_ms = None;
+                self.rtt_source = None;
                 self.telemetry.last_reason = None;
             }
             State::Connecting => {
@@ -336,10 +378,50 @@ impl GuiStatusSnapshot {
             State::Reconnecting => {
                 self.telemetry.phase = GuiPhase::Reconnecting;
                 self.telemetry.reconnect_count = self.telemetry.reconnect_count.saturating_add(1);
+                self.telemetry.rtt_ms = None;
+                self.rtt_source = None;
             }
             State::Error => {
                 self.telemetry.phase = GuiPhase::Error;
                 self.telemetry.rtt_ms = None;
+                self.rtt_source = None;
+            }
+        }
+    }
+
+    /// Merge live proxy supervisor tunnel metrics (real `rtt_micros`, `remote_addr`, active
+    /// failover server label, and `DecisionLog` tail) without fabricating absent values.
+    pub fn apply_proxy_live_telemetry(
+        &mut self,
+        rtt_micros: Option<u64>,
+        remote_ip: Option<String>,
+        server_label: Option<String>,
+        decision_log_tail: Vec<String>,
+    ) {
+        let sanitized_tail: Vec<String> = decision_log_tail
+            .into_iter()
+            .map(|s| sanitize_error_with_uri(&s, None))
+            .collect();
+        self.telemetry.decision_log_tail = sanitized_tail.clone();
+        self.decision_log_tail = sanitized_tail;
+
+        if matches!(
+            self.state.as_str(),
+            "Connected" | "Connecting" | "Reconnecting"
+        ) {
+            if let Some(ip) = remote_ip {
+                self.telemetry.active_server_ip = Some(ip);
+            }
+            if let Some(label) = server_label {
+                self.telemetry.active_server_label = Some(label.clone());
+                self.active_server_label = Some(label);
+            }
+            if self.state == "Connected" {
+                if let Some(us) = rtt_micros {
+                    let ms = us.saturating_add(500) / 1000;
+                    self.telemetry.rtt_ms = Some(ms);
+                    self.rtt_source = Some("tunnel".into());
+                }
             }
         }
     }
@@ -360,12 +442,14 @@ impl GuiStatusSnapshot {
         self.telemetry.phase = GuiPhase::Error;
         self.telemetry.tun_ip = None;
         self.telemetry.rtt_ms = None;
+        self.rtt_source = None;
         self.telemetry.last_reason = Some(sanitized);
     }
 
-    pub fn set_rtt_ms(&mut self, rtt_ms: u64) {
+    pub fn set_rtt_with_source(&mut self, rtt_ms: u64, source: &str) {
         if self.state == "Connected" {
             self.telemetry.rtt_ms = Some(rtt_ms);
+            self.rtt_source = Some(source.to_string());
         }
     }
 }
@@ -455,6 +539,8 @@ mod tests {
                 rtt_ms: Some(38),
                 reconnect_count: 0,
                 last_reason: None,
+                active_server_label: Some("Frankfurt".into()),
+                decision_log_tail: vec!["Connected to Frankfurt (tcp): RTT 38 ms".into()],
             }),
         });
         assert_eq!(snap.state, "Connecting");
@@ -462,6 +548,9 @@ mod tests {
         assert_eq!(snap.telemetry.tun_ip, None);
         assert_eq!(snap.telemetry.applied_mtu, Some(1340));
         assert_eq!(snap.telemetry.rtt_ms, Some(38));
+        assert_eq!(snap.rtt_source.as_deref(), Some("tunnel"));
+        assert_eq!(snap.active_server_label.as_deref(), Some("Frankfurt"));
+        assert_eq!(snap.decision_log_tail.len(), 1);
 
         // Connected status with real TUN IP
         snap.apply_helper_status(leshiy_helper::Status {
@@ -485,6 +574,8 @@ mod tests {
                 rtt_ms: Some(41),
                 reconnect_count: 2,
                 last_reason: None,
+                active_server_label: Some("Tokyo".into()),
+                decision_log_tail: vec!["Switched to Tokyo".into()],
             },
         });
         assert_eq!(snap.state, "Connected");
@@ -492,6 +583,9 @@ mod tests {
         assert_eq!(snap.telemetry.tun_ip.as_deref(), Some("10.71.0.5"));
         assert_eq!(snap.telemetry.dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
         assert_eq!(snap.telemetry.reconnect_count, 2);
+        assert_eq!(snap.rtt_source.as_deref(), Some("tunnel"));
+        assert_eq!(snap.active_server_label.as_deref(), Some("Tokyo"));
+        assert_eq!(snap.decision_log_tail, vec!["Switched to Tokyo"]);
 
         // Degraded event keeps Connected state while showing Degraded phase and redacted reason.
         snap.apply_helper_event(leshiy_helper::Event {
@@ -512,6 +606,10 @@ mod tests {
                 last_reason: Some(
                     "probe slow for leshiy://secretkey@203.0.113.9:443?sid=aabbccdd".into(),
                 ),
+                active_server_label: Some("Tokyo".into()),
+                decision_log_tail: vec![
+                    "degraded leshiy://secretkey@203.0.113.9:443?sid=aabbccdd".into()
+                ],
             }),
         });
         assert_eq!(snap.state, "Connected");
@@ -520,6 +618,8 @@ mod tests {
         assert!(!reason.contains("secretkey"));
         assert!(!reason.contains("aabbccdd"));
         assert!(reason.contains("203.0.113.9:443"));
+        assert!(!snap.decision_log_tail[0].contains("secretkey"));
+        assert!(!snap.decision_log_tail[0].contains("aabbccdd"));
 
         // Failure event: helper sends State::Disconnected + HelperPhase::Error -> UI sees Error.
         snap.apply_helper_event(leshiy_helper::Event {
@@ -535,9 +635,41 @@ mod tests {
         assert_eq!(snap.state, "Error");
         assert_eq!(snap.telemetry.phase, GuiPhase::Error);
         assert_eq!(snap.telemetry.tun_ip, None);
+        assert_eq!(snap.rtt_source, None);
         assert_eq!(
             snap.telemetry.last_reason.as_deref(),
             Some("dial timed out")
+        );
+    }
+
+    #[test]
+    fn apply_proxy_live_telemetry_populates_tunnel_rtt_label_and_decisions() {
+        let settings = GuiSettings {
+            mode: Mode::Proxy,
+            ..GuiSettings::default()
+        };
+        let mut snap = GuiStatusSnapshot::disconnected(&settings, &SubscriptionCache::default());
+        snap.apply_proxy_state(State::Connected, &settings);
+        snap.apply_proxy_live_telemetry(
+            Some(27_600),
+            Some("198.51.100.7".into()),
+            Some("Amsterdam".into()),
+            vec!["Connected to Amsterdam (quic): RTT 28 ms".into()],
+        );
+        assert_eq!(snap.telemetry.rtt_ms, Some(28));
+        assert_eq!(snap.rtt_source.as_deref(), Some("tunnel"));
+        assert_eq!(
+            snap.telemetry.active_server_ip.as_deref(),
+            Some("198.51.100.7")
+        );
+        assert_eq!(snap.active_server_label.as_deref(), Some("Amsterdam"));
+        assert_eq!(
+            snap.telemetry.active_server_label.as_deref(),
+            Some("Amsterdam")
+        );
+        assert_eq!(
+            snap.decision_log_tail,
+            vec!["Connected to Amsterdam (quic): RTT 28 ms"]
         );
     }
 }

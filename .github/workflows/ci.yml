@@ -94,13 +94,24 @@ jobs:
           ./scripts/server-hardening/aegis-server-harden.sh --role exit --entry-ip 203.0.113.5 --dry-run >/dev/null
           ./scripts/server-hardening/aegis-server-harden.sh --uninstall --dry-run >/dev/null
 
-  # Supply-chain / advisory gate (L7): RustSec advisories, no git/unknown
-  # sources. Config in deny.toml. Also runs weekly via `schedule`.
+  # Supply-chain / advisory gate (L7): RustSec advisories, no yanked crates, no
+  # git/unknown sources. Config in deny.toml. Also runs weekly via `schedule`.
+  # Note: apps/gui/src-tauri is excluded from the root Cargo workspace, so it
+  # MUST be audited explicitly alongside the root workspace manifest.
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Audit workspace dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          manifest-path: ./Cargo.toml
+          arguments: --all-features --config ./deny.toml
+          command: check advisories bans sources
+      - name: Audit desktop GUI (Tauri) dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ./apps/gui/src-tauri/Cargo.toml
+          arguments: --all-features --config ./deny.toml
           command: check advisories bans sources

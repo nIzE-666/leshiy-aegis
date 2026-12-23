@@ -14,16 +14,23 @@
 //! tunnel) and then **fail closed** — a quick reconnect is invisible to apps, and a longer
 //! outage fails the flow rather than leaking traffic outside the tunnel.
 use crate::error::{ClientError, Result};
+use crate::failover::FailoverPool;
+use crate::failure::classify_client_error;
+use crate::health::{NetworkFingerprint, TransportKind};
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
 use crate::supervisor::backoff_delay;
 use crate::transport::{Transport, Tunnel};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout_at};
+
+/// Interval at which live tunnel `rtt_micros()` is fed back into [`FailoverPool`].
+const LIVE_RTT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Default reconnect tuning, matching the SOCKS supervisor's backoff
 /// ([`crate::runtime::SupervisorConfig`]).
@@ -58,11 +65,21 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// A [`Tunnel`] that owns reconnection internally. Construct with [`ReconnectingTunnel::spawn`].
+/// A [`Tunnel`] that owns reconnection internally. Construct with [`ReconnectingTunnel::spawn`],
+/// [`ReconnectingTunnel::spawn_with_kick`], or [`ReconnectingTunnel::spawn_with_failover`].
 pub struct ReconnectingTunnel {
     /// The current live tunnel, or `None` while a re-dial is in flight. Republished by the
     /// background supervisor task; `open`/`open_datagram` read it and await changes.
     current: watch::Receiver<Option<Arc<dyn Tunnel>>>,
+    /// Live connected upstream server IP (derived from `Tunnel::remote_addr().ip()`), updated
+    /// on every reconnect/failover so TUN engines can refresh host bypass routes dynamically.
+    server_ip: watch::Receiver<Option<IpAddr>>,
+    /// Currently connected server ID when running with a [`FailoverPool`].
+    active_server: Arc<Mutex<Option<String>>>,
+    /// Optional multi-server failover pool (TiredVPN `EndpointSelector` + `HealthHistory`).
+    failover: Option<Arc<FailoverPool>>,
+    /// Kick handle used to force an immediate reconnect (e.g. on OS network change).
+    kick: Arc<Notify>,
     hold: Duration,
     _task: AbortOnDrop,
 }
@@ -97,11 +114,77 @@ impl ReconnectingTunnel {
         params: ReconnectParams,
         kick: Arc<Notify>,
     ) -> Arc<Self> {
+        let initial_ip = seed.remote_addr().map(|a| a.ip());
         let (tx, rx) = watch::channel(Some(seed.clone()));
+        let (ip_tx, ip_rx) = watch::channel(initial_ip);
         let uri = uri.into();
-        let task = tokio::spawn(supervise(transport, uri, pref, seed, params, tx, kick));
+        let kick_for_task = Arc::clone(&kick);
+        let task = tokio::spawn(supervise(
+            transport,
+            uri,
+            pref,
+            seed,
+            params,
+            tx,
+            ip_tx,
+            kick_for_task,
+        ));
         Arc::new(ReconnectingTunnel {
             current: rx,
+            server_ip: ip_rx,
+            active_server: Arc::new(Mutex::new(None)),
+            failover: None,
+            kick,
+            hold: params.hold,
+            _task: AbortOnDrop(task),
+        })
+    }
+
+    /// Spawn a [`ReconnectingTunnel`] backed by a multi-server [`FailoverPool`] (TiredVPN
+    /// [`crate::EndpointSelector`] + [`crate::HealthHistory`] + per-network
+    /// [`crate::NetworkProfileCache`]).
+    ///
+    /// On disconnect or network change:
+    /// 1. Queries [`FailoverPool::select_ordered_candidates`] and dials candidates in priority
+    ///    order via `transport.dial(&cand.uri, pref)` (which runs
+    ///    [`crate::ConnectionManager::race_transports`] for [`crate::RealTransport`] in `Auto`);
+    /// 2. Records failures and successes into `EndpointSelector` & `DecisionLog`, failing over
+    ///    immediately from dead servers to healthy alternatives without backoff delay;
+    /// 3. Publishes the newly connected server's [`IpAddr`] on [`Self::subscribe_server_ip`];
+    /// 4. Periodically feeds live `rtt_micros()` back into `EndpointSelector`.
+    pub fn spawn_with_failover<T: Transport + 'static>(
+        transport: T,
+        pool: Arc<FailoverPool>,
+        pref: TransportPref,
+        seed_uri_id: impl Into<String>,
+        seed_tunnel: Arc<dyn Tunnel>,
+        params: ReconnectParams,
+        kick: Arc<Notify>,
+    ) -> Arc<Self> {
+        let seed_id = seed_uri_id.into();
+        pool.set_active_server(&seed_id);
+        let initial_ip = seed_tunnel.remote_addr().map(|a| a.ip());
+        let (tx, rx) = watch::channel(Some(seed_tunnel.clone()));
+        let (ip_tx, ip_rx) = watch::channel(initial_ip);
+        let active_server = Arc::new(Mutex::new(Some(seed_id.clone())));
+        let task = tokio::spawn(supervise_failover(
+            transport,
+            Arc::clone(&pool),
+            pref,
+            seed_id,
+            seed_tunnel,
+            params,
+            tx,
+            ip_tx,
+            Arc::clone(&active_server),
+            Arc::clone(&kick),
+        ));
+        Arc::new(ReconnectingTunnel {
+            current: rx,
+            server_ip: ip_rx,
+            active_server,
+            failover: Some(pool),
+            kick,
             hold: params.hold,
             _task: AbortOnDrop(task),
         })
@@ -111,11 +194,62 @@ impl ReconnectingTunnel {
     pub fn is_reconnecting(&self) -> bool {
         self.current.borrow().is_none()
     }
+
+    /// Subscribe to live connected server [`IpAddr`] updates (published whenever a reconnect or
+    /// failover connects to a new peer address).
+    pub fn subscribe_server_ip(&self) -> watch::Receiver<Option<IpAddr>> {
+        self.server_ip.clone()
+    }
+
+    /// Return the currently connected failover candidate ID, if running with a [`FailoverPool`].
+    pub fn active_server_id(&self) -> Option<String> {
+        self.active_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return the attached [`FailoverPool`], if constructed via [`Self::spawn_with_failover`].
+    pub fn failover_pool(&self) -> Option<Arc<FailoverPool>> {
+        self.failover.clone()
+    }
+
+    /// Notify that the active OS network changed to `fp`: updates BOTH
+    /// [`crate::NetworkProfileCache`] and [`crate::EndpointSelector`] (when a [`FailoverPool`]
+    /// is attached) and kicks an immediate reconnect on the new network.
+    pub fn notify_network_change(&self, fp: NetworkFingerprint) {
+        if let Some(ref pool) = self.failover {
+            pool.on_network_changed(fp);
+        }
+        self.kick.notify_one();
+    }
+}
+
+fn default_transport_kind(pref: TransportPref) -> TransportKind {
+    match pref {
+        TransportPref::Quic | TransportPref::Dns => TransportKind::Udp,
+        TransportPref::Tcp | TransportPref::MicroPool | TransportPref::Auto => TransportKind::Tcp,
+    }
+}
+
+fn publish_server_ip(ip_tx: &watch::Sender<Option<IpAddr>>, tunnel: &dyn Tunnel) {
+    if let Some(ip) = tunnel.remote_addr().map(|a| a.ip()) {
+        ip_tx.send_if_modified(|cur| {
+            let next = Some(ip);
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Background loop: wait for the live tunnel to drop, then re-dial with capped exponential
 /// backoff, republishing the new tunnel each time it succeeds. Exits when the wrapper is
 /// dropped (the `watch::Sender` send fails) or aborted.
+#[allow(clippy::too_many_arguments)]
 async fn supervise<T: Transport>(
     transport: T,
     uri: String,
@@ -123,6 +257,7 @@ async fn supervise<T: Transport>(
     seed: Arc<dyn Tunnel>,
     params: ReconnectParams,
     tx: watch::Sender<Option<Arc<dyn Tunnel>>>,
+    ip_tx: watch::Sender<Option<IpAddr>>,
     kick: Arc<Notify>,
 ) {
     let mut current = seed;
@@ -153,6 +288,7 @@ async fn supervise<T: Transport>(
             match result {
                 Ok(tunnel) => {
                     let tunnel: Arc<dyn Tunnel> = Arc::from(tunnel);
+                    publish_server_ip(&ip_tx, tunnel.as_ref());
                     current = tunnel.clone();
                     if tx.send(Some(tunnel)).is_err() {
                         return; // wrapper dropped
@@ -170,6 +306,138 @@ async fn supervise<T: Transport>(
                         () = tokio::time::sleep(delay) => {}
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Multi-server failover reconnect supervisor backed by [`FailoverPool`].
+#[allow(clippy::too_many_arguments)]
+async fn supervise_failover<T: Transport>(
+    transport: T,
+    pool: Arc<FailoverPool>,
+    pref: TransportPref,
+    seed_id: String,
+    seed: Arc<dyn Tunnel>,
+    params: ReconnectParams,
+    tx: watch::Sender<Option<Arc<dyn Tunnel>>>,
+    ip_tx: watch::Sender<Option<IpAddr>>,
+    active_server: Arc<Mutex<Option<String>>>,
+    kick: Arc<Notify>,
+) {
+    let mut current = seed;
+    let mut current_id = seed_id;
+    let mut rtt_poll = tokio::time::interval_at(
+        Instant::now() + LIVE_RTT_POLL_INTERVAL,
+        LIVE_RTT_POLL_INTERVAL,
+    );
+    rtt_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        // Wait for disconnect or network change while periodically feeding live RTT into
+        // EndpointSelector and observing dynamic peer IP updates.
+        loop {
+            tokio::select! {
+                biased;
+                () = kick.notified() => {
+                    tracing::info!(server = %current_id, "network changed; forcing failover reconnect");
+                    break;
+                }
+                () = current.closed() => {
+                    tracing::warn!(server = %current_id, "tunnel dropped; starting failover reconnect");
+                    break;
+                }
+                _ = rtt_poll.tick() => {
+                    if let Some(us) = current.rtt_micros() {
+                        let kind = current.transport_kind().unwrap_or_else(|| default_transport_kind(pref));
+                        pool.report_live_rtt(&current_id, (us as f64) / 1000.0, kind);
+                    }
+                    publish_server_ip(&ip_tx, current.as_ref());
+                }
+            }
+        }
+
+        // Publish "no tunnel" so in-flight `open()`s hold rather than hit a dead tunnel.
+        if tx.send(None).is_err() {
+            return;
+        }
+
+        let mut attempt = 0u32;
+        'reconnect: loop {
+            let candidates = pool.select_ordered_candidates();
+            let mut kicked_mid_pass = false;
+
+            for cand in candidates {
+                let dial_started = std::time::Instant::now();
+                let dial_res = tokio::select! {
+                    biased;
+                    () = kick.notified() => {
+                        attempt = 0;
+                        kicked_mid_pass = true;
+                        break;
+                    }
+                    res = transport.dial(&cand.uri, pref) => res,
+                };
+
+                match dial_res {
+                    Ok(tunnel) => {
+                        let tunnel: Arc<dyn Tunnel> = Arc::from(tunnel);
+                        let kind = tunnel
+                            .transport_kind()
+                            .unwrap_or_else(|| default_transport_kind(pref));
+                        let rtt_ms = tunnel
+                            .rtt_micros()
+                            .map(|us| (us as f64) / 1000.0)
+                            .unwrap_or_else(|| dial_started.elapsed().as_secs_f64() * 1000.0);
+
+                        pool.report_dial_success(&cand.id, rtt_ms, kind);
+                        *active_server.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(cand.id.clone());
+                        publish_server_ip(&ip_tx, tunnel.as_ref());
+                        current = tunnel.clone();
+                        current_id = cand.id.clone();
+
+                        if tx.send(Some(tunnel)).is_err() {
+                            return; // wrapper dropped
+                        }
+                        tracing::info!(server = %current_id, "failover tunnel reconnected");
+                        break 'reconnect;
+                    }
+                    Err(err) => {
+                        let failure = classify_client_error(&err);
+                        if pref == TransportPref::Auto {
+                            pool.report_dial_failure_all_transports(&cand.id, failure);
+                        } else {
+                            pool.report_dial_failure(
+                                &cand.id,
+                                failure,
+                                default_transport_kind(pref),
+                            );
+                        }
+                        tracing::debug!(
+                            server = %cand.id,
+                            ?failure,
+                            "failover candidate dial failed; trying next candidate"
+                        );
+                    }
+                }
+            }
+
+            if kicked_mid_pass {
+                continue;
+            }
+
+            let delay = backoff_delay(attempt, params.base, params.max);
+            tracing::debug!(
+                attempt,
+                ?delay,
+                "all failover candidates failed; backing off"
+            );
+            attempt = attempt.saturating_add(1);
+            tokio::select! {
+                biased;
+                () = kick.notified() => attempt = 0,
+                () = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -280,6 +548,18 @@ impl Tunnel for ReconnectingTunnel {
     fn rtt_micros(&self) -> Option<u64> {
         // Report the live generation's latency.
         self.current.borrow().as_ref().and_then(|t| t.rtt_micros())
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        // Report the live generation's remote peer address.
+        self.current.borrow().as_ref().and_then(|t| t.remote_addr())
+    }
+
+    fn transport_kind(&self) -> Option<TransportKind> {
+        self.current
+            .borrow()
+            .as_ref()
+            .and_then(|t| t.transport_kind())
     }
 }
 
@@ -789,5 +1069,181 @@ mod tests {
             start.elapsed() >= Duration::from_millis(400),
             "must hold ~the configured window before failing, not fail instantly"
         );
+    }
+
+    // ---- Wave 3 Problem #2 & #4 tests: FailoverPool + live server_ip_rx + network change ----
+
+    struct AddressedFakeTunnel {
+        drop_signal: Arc<Notify>,
+        alive: Arc<AtomicBool>,
+        addr: SocketAddr,
+        rtt_us: Option<u64>,
+        kind: TransportKind,
+    }
+
+    #[async_trait]
+    impl Tunnel for AddressedFakeTunnel {
+        async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+            if self.alive.load(Ordering::SeqCst) {
+                Ok(Box::new(OkStream))
+            } else {
+                Err(ClientError::ConnectFailed)
+            }
+        }
+        async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+            if self.alive.load(Ordering::SeqCst) {
+                Ok(Box::new(OkStream))
+            } else {
+                Err(ClientError::ConnectFailed)
+            }
+        }
+        async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+            self.open_datagram(target).await
+        }
+        async fn closed(&self) {
+            self.drop_signal.notified().await;
+        }
+        fn rtt_micros(&self) -> Option<u64> {
+            self.rtt_us
+        }
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(self.addr)
+        }
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(self.kind)
+        }
+    }
+
+    struct MultiServerTransport {
+        dialed_uris: Arc<Mutex<Vec<String>>>,
+        server_a_up: Arc<AtomicBool>,
+        addr_a: SocketAddr,
+        addr_b: SocketAddr,
+    }
+
+    #[async_trait]
+    impl Transport for MultiServerTransport {
+        async fn dial(&self, uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+            self.dialed_uris.lock().unwrap().push(uri.to_string());
+            if uri.contains("server-a") {
+                if self.server_a_up.load(Ordering::SeqCst) {
+                    Ok(Box::new(AddressedFakeTunnel {
+                        drop_signal: Arc::new(Notify::new()),
+                        alive: Arc::new(AtomicBool::new(true)),
+                        addr: self.addr_a,
+                        rtt_us: Some(25_000),
+                        kind: TransportKind::Udp,
+                    }))
+                } else {
+                    Err(ClientError::ConnectFailed)
+                }
+            } else {
+                Ok(Box::new(AddressedFakeTunnel {
+                    drop_signal: Arc::new(Notify::new()),
+                    alive: Arc::new(AtomicBool::new(true)),
+                    addr: self.addr_b,
+                    rtt_us: Some(40_000),
+                    kind: TransportKind::Tcp,
+                }))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_switches_dead_server_a_to_server_b_and_updates_server_ip_rx() {
+        use crate::failover::FailoverCandidate;
+        use crate::health::{InterfaceType, IpFamily, SelectorMode, UsageProfile};
+        use crate::ladder::NetworkProfileCache;
+
+        let addr_a: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let addr_b: SocketAddr = "203.0.113.20:443".parse().unwrap();
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = Arc::new(FailoverPool::new(
+            vec![
+                FailoverCandidate::new("srv-a", "Server A", "leshiy://k@server-a:443"),
+                FailoverCandidate::new("srv-b", "Server B", "leshiy://k@server-b:443"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            Arc::clone(&cache),
+        ));
+
+        let seed_alive = Arc::new(AtomicBool::new(true));
+        let seed_drop = Arc::new(Notify::new());
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(AddressedFakeTunnel {
+            drop_signal: Arc::clone(&seed_drop),
+            alive: Arc::clone(&seed_alive),
+            addr: addr_a,
+            rtt_us: Some(20_000),
+            kind: TransportKind::Udp,
+        });
+
+        let dialed_uris = Arc::new(Mutex::new(Vec::new()));
+        let server_a_up = Arc::new(AtomicBool::new(false)); // Server A is dead on reconnect!
+        let transport = MultiServerTransport {
+            dialed_uris: Arc::clone(&dialed_uris),
+            server_a_up: Arc::clone(&server_a_up),
+            addr_a,
+            addr_b,
+        };
+
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_tunnel,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+
+        let mut ip_rx = tunnel.subscribe_server_ip();
+        assert_eq!(*ip_rx.borrow_and_update(), Some(addr_a.ip()));
+        assert_eq!(tunnel.remote_addr(), Some(addr_a));
+        assert_eq!(tunnel.active_server_id().as_deref(), Some("srv-a"));
+
+        // Kill Server A's live tunnel -> supervisor must automatically fail over to Server B!
+        seed_alive.store(false, Ordering::SeqCst);
+        seed_drop.notify_one();
+
+        // Wait for live server IP update to publish Server B's IP!
+        timeout(Duration::from_secs(2), ip_rx.changed())
+            .await
+            .expect("server_ip_rx must notify on failover")
+            .expect("sender must stay alive");
+        assert_eq!(*ip_rx.borrow(), Some(addr_b.ip()));
+
+        // Wait for open() to succeed on Server B's fresh tunnel.
+        timeout(Duration::from_secs(2), tunnel.open("target.example:443"))
+            .await
+            .expect("open must not time out after failover")
+            .expect("open must succeed on Server B");
+
+        assert_eq!(tunnel.remote_addr(), Some(addr_b));
+        assert_eq!(tunnel.active_server_id().as_deref(), Some("srv-b"));
+        assert_eq!(pool.active_candidate().unwrap().id, "srv-b");
+        assert!(
+            !pool.decision_log_snapshot(10).is_empty(),
+            "failover must populate DecisionLog"
+        );
+
+        // Now notify_network_change: must update BOTH NetworkProfileCache and EndpointSelector
+        // AND trigger an immediate reconnect via kick!
+        server_a_up.store(true, Ordering::SeqCst);
+        let lte = NetworkFingerprint::from_typed(InterfaceType::Cellular, "lte-gw", IpFamily::Ipv4);
+        let dials_before = dialed_uris.lock().unwrap().len();
+        tunnel.notify_network_change(lte.clone());
+
+        assert_eq!(cache.current_network(), lte.as_str());
+        assert_eq!(pool.selector().lock().unwrap().network(), &lte);
+
+        for _ in 0..100 {
+            if dialed_uris.lock().unwrap().len() > dials_before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("notify_network_change did not trigger immediate reconnect");
     }
 }

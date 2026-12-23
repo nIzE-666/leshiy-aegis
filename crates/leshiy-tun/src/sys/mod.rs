@@ -1,14 +1,14 @@
 //! Privileged OS operations: create the TUN device, install/restore routes & DNS, and
 //! (Linux) a fail-closed IPv6 kill-switch. Implementations require the process to already
 //! hold privilege (root / `CAP_NET_ADMIN`) — this crate grants none of its own.
-use crate::route_plan::{Cidr, RoutePlan};
+use crate::route_plan::{Cidr, RoutePlan, ServerException};
 use std::net::IpAddr;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::LinuxOps as PlatformOps;
+pub use linux::{LINUX_KILLSWITCH_TABLE, LinuxOps as PlatformOps, render_linux_killswitch_nft};
 
 // Compiled on the macOS target AND under host `test`, so the backend is type-checked on
 // the Linux build box (this box can't cross-`check` for macOS — `ring`'s C build needs an
@@ -20,7 +20,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MacOsOps as PlatformOps;
 
-#[cfg(target_os = "windows")]
+// Compiled on the Windows target AND under host `test` (like `macos`), so Windows fail-closed
+// logic and controller sync are type-checked, clippy-checked, and unit-tested on Linux.
+#[cfg(any(target_os = "windows", test))]
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::WindowsOps as PlatformOps;
@@ -45,6 +47,11 @@ pub use pending_fd::{PendingTunFd, clear_tun_fd, set_tun_fd, take_tun_fd};
 mod cleanup;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod cmd;
+#[cfg(any(target_os = "windows", test))]
+pub use cmd::{
+    WIN_KILLSWITCH_GROUP, WIN_KILLSWITCH_SERVER_RULE, win_killswitch_disable_script,
+    win_killswitch_enable_script, win_killswitch_update_server_script,
+};
 
 #[cfg(not(any(
     target_os = "linux",
@@ -60,6 +67,28 @@ mod stub;
     target_os = "android"
 )))]
 pub use stub::StubOps as PlatformOps;
+
+/// Emergency recovery helper that cleans up stale OS-level kill-switch firewall rules and policy
+/// routing left behind if the app or privileged helper crashed without running normal teardown:
+/// - **Linux:** deletes `table inet leshiy_aegis_ks` (if present) and clears stale policy rules /
+///   private routing table `51821`.
+/// - **Windows:** restores Windows Firewall default outbound action to `Allow` and removes all
+///   rules in `-Group 'Leshiy-AEGIS-KillSwitch'`.
+/// - **Other platforms:** safe no-op returning `Ok(())`.
+pub fn emergency_restore_network() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::emergency_restore_network()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::emergency_restore_network()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Ok(())
+    }
+}
 
 /// An opened TUN device plus an RAII guard that restores DNS / IPv6 state on drop, and a
 /// [`RouteController`] for runtime route mutation (split-tunnel domain rules).
@@ -139,8 +168,9 @@ pub trait RouteController: Send + Sync {
     async fn teardown_bypass(&self) {}
 
     /// Synchronize the live server bypass route when the dialer reconnects to a different
-    /// resolved server IP: installs the new host bypass FIRST, then removes the old one so
-    /// encrypted traffic to the new server never loops into the TUN interface.
+    /// resolved server IP: installs the new host bypass FIRST, updates any active OS kill-switch
+    /// server allowlist rule, then removes the old host bypass so encrypted traffic to the new
+    /// server never loops into the TUN interface or gets blocked by the kill-switch.
     async fn update_server_bypass(&self, old: &Cidr, new: &Cidr) -> std::io::Result<()> {
         if old == new {
             return Ok(());
@@ -148,6 +178,20 @@ pub trait RouteController: Send + Sync {
         self.add_bypass(new).await?;
         let _ = self.remove_bypass(old).await;
         Ok(())
+    }
+
+    /// Synchronize the live server bypass route and any active OS kill-switch server allowlist
+    /// rule from a [`RoutePlan::update_server_ip`] diff (`removed`, `active`), carrying the exact
+    /// per-family gateways.
+    async fn update_server_exception(
+        &self,
+        removed: Option<&ServerException>,
+        active: &ServerException,
+    ) -> std::io::Result<()> {
+        match removed {
+            Some(old) => self.update_server_bypass(&old.dest, &active.dest).await,
+            None => Ok(()),
+        }
     }
 }
 

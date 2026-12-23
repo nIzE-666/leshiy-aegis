@@ -38,6 +38,9 @@ export interface AppInfo { package: string; label: string; }
 
 export type KillSwitchMode = "off" | "session" | "always-on" | "strict";
 export type Ipv6Policy = "ipv4-only" | "auto" | "dual-stack-vpn" | "block-ipv6";
+export type SelectorMode = "auto" | "manual" | "disabled";
+export type UsageProfile = "auto" | "gaming" | "video" | "work" | "battery-saver";
+export type RttSource = "tunnel" | "probe";
 
 export type HelperPhase =
   | "disconnected"
@@ -69,6 +72,8 @@ export interface StatusTelemetry {
   rtt_ms: number | null;
   reconnect_count: number;
   last_reason: string | null;
+  active_server_label?: string | null;
+  decision_log_tail?: string[];
 }
 
 export interface GuiStatusSnapshot {
@@ -77,6 +82,9 @@ export interface GuiStatusSnapshot {
   routing_mode: RoutingModeSummary;
   rates: Rates;
   telemetry: StatusTelemetry;
+  rtt_source: RttSource | null;
+  active_server_label: string | null;
+  decision_log_tail: string[];
 }
 
 export type SettingApplyPolicy =
@@ -109,6 +117,8 @@ export interface Settings {
   vpn_ipv6: boolean;
   ipv6_policy: Ipv6Policy;
   suppress_aaaa: boolean;
+  selector_mode: SelectorMode;
+  usage_profile: UsageProfile;
   socks_port: number;
   start_minimized: boolean;
   close_behavior: CloseBehavior;

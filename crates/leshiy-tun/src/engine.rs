@@ -6,7 +6,7 @@
 use crate::netstack;
 use crate::route_plan::RoutePlan;
 pub use crate::route_plan::{Ipv6Policy, KillSwitchMode};
-use crate::sys::{PlatformOps, PrivilegedOps, TunSession};
+use crate::sys::{PlatformOps, PrivilegedOps, RouteController, TunSession};
 use ipstack::IpStackStream;
 use leshiy_client::{ByteCounters, ProxyStream, Tunnel};
 use std::net::{IpAddr, SocketAddr};
@@ -297,6 +297,110 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Filter split-tunnel domain lists against `kill_switch` BEFORE spawning the background domain
+/// resolver: under [`KillSwitchMode::Strict`], all exclude domains are dropped so no dynamic
+/// bypass routes are resolved or installed (and no resolver task is spawned when only exclude
+/// domains were configured). Under [`KillSwitchMode::AlwaysOn`], exclude domains are retained
+/// here and filtered per-resolved-CIDR via [`KillSwitchMode::allows_bypass_cidr`] (LAN-only).
+fn effective_resolver_domains(
+    kill_switch: KillSwitchMode,
+    include_domains: Vec<String>,
+    exclude_domains: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    if kill_switch == KillSwitchMode::Strict {
+        if !exclude_domains.is_empty() {
+            tracing::info!(
+                blocked_domains = exclude_domains.len(),
+                "kill-switch Strict: skipping dynamic exclude-domain bypass installation"
+            );
+        }
+        (include_domains, Vec::new())
+    } else {
+        (include_domains, exclude_domains)
+    }
+}
+
+/// Apply one live `server_ip` change transactionally: computes the [`RoutePlan`] diff on a
+/// candidate clone, synchronizes the OS bypass route and active kill-switch server allowlist rule
+/// via `controller`, strips any conflicting `via_tun` host route, and commits `plan` ONLY on
+/// success so failed updates never drift from OS state or leak routes.
+///
+/// Returns `Ok(true)` if the active server IP changed and was synchronized, `Ok(false)` if
+/// `new_ip` already matched `plan.server_exception.dest.addr`.
+async fn apply_server_ip_change(
+    plan: &mut RoutePlan,
+    controller: &dyn RouteController,
+    new_ip: IpAddr,
+) -> std::io::Result<bool> {
+    if new_ip == plan.server_exception.dest.addr {
+        return Ok(false);
+    }
+    let mut candidate = plan.clone();
+    let update = candidate
+        .update_server_ip(new_ip)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    if update.removed.is_none() {
+        return Ok(false);
+    }
+    let had_conflicting_via_tun = plan.via_tun.contains(&update.active.dest);
+    controller
+        .update_server_exception(update.removed.as_ref(), &update.active)
+        .await?;
+    if had_conflicting_via_tun {
+        let _ = controller.remove_via_tun(&update.active.dest).await;
+    }
+    *plan = candidate;
+    Ok(true)
+}
+
+/// Watch `server_ip_rx` for newly resolved / reconnected VPN server IPs and synchronize both
+/// `plan` and the live OS bypass route / kill-switch allowlist without looping or leaking routes.
+async fn sync_server_ip_loop(
+    plan: &mut RoutePlan,
+    controller: &dyn RouteController,
+    server_ip_rx: &mut tokio::sync::watch::Receiver<Option<IpAddr>>,
+) {
+    // Check any IP already published before this task started (e.g. a failover during TUN setup).
+    let initial_ip = *server_ip_rx.borrow_and_update();
+    if let Some(ip) = initial_ip
+        && ip != plan.server_exception.dest.addr
+    {
+        match apply_server_ip_change(plan, controller, ip).await {
+            Ok(true) => {
+                tracing::info!(
+                    server_ip = %ip,
+                    gateway = %plan.server_exception.gateway,
+                    "synchronized initial live server bypass route"
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(new_ip = %ip, "live server_ip route sync failed: {e}");
+            }
+        }
+    }
+    while server_ip_rx.changed().await.is_ok() {
+        let maybe_ip = *server_ip_rx.borrow_and_update();
+        if let Some(new_ip) = maybe_ip
+            && new_ip != plan.server_exception.dest.addr
+        {
+            match apply_server_ip_change(plan, controller, new_ip).await {
+                Ok(true) => {
+                    tracing::info!(
+                        server_ip = %new_ip,
+                        gateway = %plan.server_exception.gateway,
+                        "synchronized live server bypass route and kill-switch allowlist"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(new_ip = %new_ip, "live server_ip route sync failed: {e}");
+                }
+            }
+        }
+    }
+}
+
 pub struct TunEngine;
 
 impl TunEngine {
@@ -314,12 +418,13 @@ impl TunEngine {
         counters: Arc<ByteCounters>,
         cancel: Arc<Notify>,
     ) -> std::io::Result<()> {
-        Self::run_with_reattach_and_ready(
+        Self::run_inner(
             tunnel,
             cfg,
             counters,
             cancel,
             Arc::new(Notify::new()),
+            None,
             None,
         )
         .await
@@ -336,13 +441,39 @@ impl TunEngine {
         cancel: Arc<Notify>,
         ready_tx: tokio::sync::oneshot::Sender<TunReadyInfo>,
     ) -> std::io::Result<()> {
-        Self::run_with_reattach_and_ready(
+        Self::run_inner(
             tunnel,
             cfg,
             counters,
             cancel,
             Arc::new(Notify::new()),
             Some(ready_tx),
+            None,
+        )
+        .await
+    }
+
+    /// As [`run_with_ready`](Self::run_with_ready), plus live server-IP route & kill-switch
+    /// synchronization: whenever `server_ip_rx` publishes a new `Some(new_ip)` differing from the
+    /// active server IP (e.g. after DNS re-resolution or reconnect failover), the engine updates
+    /// [`RoutePlan`], installs the new server host bypass + OS kill-switch allowlist rule, and
+    /// removes the stale server bypass.
+    pub async fn run_with_ready_and_server_ip(
+        tunnel: Arc<dyn Tunnel>,
+        cfg: TunConfig,
+        counters: Arc<ByteCounters>,
+        cancel: Arc<Notify>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<TunReadyInfo>>,
+        server_ip_rx: Option<tokio::sync::watch::Receiver<Option<IpAddr>>>,
+    ) -> std::io::Result<()> {
+        Self::run_inner(
+            tunnel,
+            cfg,
+            counters,
+            cancel,
+            Arc::new(Notify::new()),
+            ready_tx,
+            server_ip_rx,
         )
         .await
     }
@@ -360,7 +491,7 @@ impl TunEngine {
         cancel: Arc<Notify>,
         reattach: Arc<Notify>,
     ) -> std::io::Result<()> {
-        Self::run_with_reattach_and_ready(tunnel, cfg, counters, cancel, reattach, None).await
+        Self::run_inner(tunnel, cfg, counters, cancel, reattach, None, None).await
     }
 
     /// Core engine entry point combining Android reattach and optional readiness signalling.
@@ -371,6 +502,18 @@ impl TunEngine {
         cancel: Arc<Notify>,
         reattach: Arc<Notify>,
         ready_tx: Option<tokio::sync::oneshot::Sender<TunReadyInfo>>,
+    ) -> std::io::Result<()> {
+        Self::run_inner(tunnel, cfg, counters, cancel, reattach, ready_tx, None).await
+    }
+
+    async fn run_inner(
+        tunnel: Arc<dyn Tunnel>,
+        cfg: TunConfig,
+        counters: Arc<ByteCounters>,
+        cancel: Arc<Notify>,
+        reattach: Arc<Notify>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<TunReadyInfo>>,
+        server_ip_rx: Option<tokio::sync::watch::Receiver<Option<IpAddr>>>,
     ) -> std::io::Result<()> {
         // Platforms whose backend doesn't carry IPv6 (Android/stub) must not leave a v6 TUN
         // address set — otherwise the kill-switch would be skipped and v6 would leak around a
@@ -417,12 +560,14 @@ impl TunEngine {
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let suppress_aaaa = cfg.suppress_aaaa_when_v4_only && plan.tun_addr6.is_none();
+        let (resolver_include_domains, resolver_exclude_domains) =
+            effective_resolver_domains(plan.kill_switch, eff_include.domains, eff_exclude.domains);
         // Large rule sets bloat the routing table — and on macOS/Windows each route is a
         // separate `route`/`netsh` subprocess, so a big list installs slowly. Warn so it's
         // diagnosable (the engine still proceeds).
         // Include a lower-bound estimate of the domain-driven routes (≥1 per domain) so a large
         // subscription list warns up front, not only once the resolver installs them (M12).
-        let domain_route_estimate = eff_include.domains.len() + eff_exclude.domains.len();
+        let domain_route_estimate = resolver_include_domains.len() + resolver_exclude_domains.len();
         let route_count = plan.via_tun.len() + plan.bypass.len() + domain_route_estimate;
         if route_count > ROUTE_WARN_THRESHOLD {
             tracing::warn!(
@@ -469,19 +614,37 @@ impl TunEngine {
         );
 
         // Keep a handle to the controller for the fast in-process bypass teardown below (the
-        // resolver, if spawned, takes its own clone).
+        // resolver and server-IP sync task, if spawned, take their own clones).
         let teardown_controller = controller.clone();
-        // Domain rules (if any) are resolved + refreshed by a background task. `AbortOnDrop`
-        // (declared after `guard`, so dropped before it) stops the task before `guard`'s
-        // teardown removes the routes it installed — clean on both normal exit and abort.
-        let has_domains = !eff_include.domains.is_empty() || !eff_exclude.domains.is_empty();
-        let mut resolver = has_domains.then(move || {
-            AbortOnDrop::new(tokio::spawn(crate::resolver::run_resolver(
-                controller,
-                eff_include.domains,
-                eff_exclude.domains,
-                crate::resolver::REFRESH,
-            )))
+        // Domain rules (if any) are resolved + refreshed by a background task, enforcing
+        // `plan.kill_switch` (`Strict` skips exclude-domain bypasses completely; `AlwaysOn`
+        // allows LAN CIDRs only). `AbortOnDrop` (declared after `guard`, so dropped before it)
+        // stops the task before `guard`'s teardown removes installed routes.
+        let has_domains =
+            !resolver_include_domains.is_empty() || !resolver_exclude_domains.is_empty();
+        let mut resolver = has_domains.then(|| {
+            let resolver_ctrl = controller.clone();
+            let ks = plan.kill_switch;
+            AbortOnDrop::new(tokio::spawn(
+                crate::resolver::run_resolver_with_kill_switch(
+                    resolver_ctrl,
+                    resolver_include_domains,
+                    resolver_exclude_domains,
+                    ks,
+                    crate::resolver::REFRESH,
+                ),
+            ))
+        });
+
+        // Live server-IP reconnect synchronization (Problem #4): watches `server_ip_rx` and
+        // updates both `RoutePlan` and the OS server bypass + kill-switch allowlist whenever the
+        // dialer resolves or reconnects to a different server IP.
+        let mut server_ip_sync = server_ip_rx.map(|mut rx| {
+            let mut sync_plan = plan.clone();
+            let sync_ctrl = controller.clone();
+            AbortOnDrop::new(tokio::spawn(async move {
+                sync_server_ip_loop(&mut sync_plan, &*sync_ctrl, &mut rx).await;
+            }))
         });
 
         // Signal readiness ONLY AFTER device creation, route installation, DNS/IPv6 setup, and
@@ -521,8 +684,13 @@ impl TunEngine {
             reattach,
         )
         .await;
-        // Stop the resolver BEFORE teardown removes its routes — and *await* its termination, so no
-        // in-flight route install can push into `installed_bypass` after teardown drains it (H7).
+        // Stop background route-mutating tasks BEFORE teardown removes their routes — and *await*
+        // their termination, so no in-flight route install can push into `installed_bypass` after
+        // teardown drains it (H7).
+        if let Some(s) = server_ip_sync.as_mut() {
+            s.shutdown().await;
+        }
+        drop(server_ip_sync);
         if let Some(r) = resolver.as_mut() {
             r.shutdown().await;
         }
@@ -532,7 +700,7 @@ impl TunEngine {
         // minutes and wedges reconnect). No-op on Linux (its guard batches) / when there are none.
         teardown_controller.teardown_bypass().await;
         // `pump_stack` already dropped the netstack + device (override routes auto-clear).
-        drop(guard); // restore DNS + IPv6 (bypass list now empty) — runs to completion here
+        drop(guard); // restore DNS + IPv6 + kill-switch (bypass list now empty) — runs to completion here
         result
     }
 }
@@ -1409,5 +1577,274 @@ mod tests {
             assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(*sent.lock().unwrap(), vec![aaaa_query]);
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingServerSyncController {
+        server_updates: Mutex<
+            Vec<(
+                Option<crate::route_plan::ServerException>,
+                crate::route_plan::ServerException,
+            )>,
+        >,
+        via_tun_removed: Mutex<Vec<crate::route_plan::Cidr>>,
+        fail_updates: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RouteController for RecordingServerSyncController {
+        async fn add_bypass(&self, _cidr: &crate::route_plan::Cidr) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn remove_bypass(&self, _cidr: &crate::route_plan::Cidr) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn add_via_tun(&self, _cidr: &crate::route_plan::Cidr) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn remove_via_tun(&self, cidr: &crate::route_plan::Cidr) -> std::io::Result<()> {
+            self.via_tun_removed.lock().unwrap().push(*cidr);
+            Ok(())
+        }
+        async fn update_server_exception(
+            &self,
+            removed: Option<&crate::route_plan::ServerException>,
+            active: &crate::route_plan::ServerException,
+        ) -> std::io::Result<()> {
+            if self.fail_updates.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected controller sync failure"));
+            }
+            self.server_updates
+                .lock()
+                .unwrap()
+                .push((removed.cloned(), active.clone()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn server_ip_sync_updates_route_plan_and_controller_without_leaks_or_loops() {
+        use crate::route_plan::{Cidr, ServerException};
+        use leshiy_client::SplitMode;
+
+        let initial_ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let next_v4: IpAddr = "198.51.100.42".parse().unwrap();
+        let next_v6: IpAddr = "2001:db8::99".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let gw6: IpAddr = "fe80::1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let conflict_host = Cidr {
+            addr: next_v4,
+            prefix: 32,
+        };
+        let mut plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[conflict_host],
+            &[],
+            initial_ip,
+            gw4,
+            Some(gw6),
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap();
+
+        let ctrl = Arc::new(RecordingServerSyncController::default());
+        let (tx, mut rx) = tokio::sync::watch::channel(Some(initial_ip));
+
+        let ctrl_clone = ctrl.clone();
+        let sync_task = tokio::spawn(async move {
+            sync_server_ip_loop(&mut plan, &*ctrl_clone, &mut rx).await;
+            plan
+        });
+
+        // 1. Publishing the same IP or None must be a no-op (no churn / no loops).
+        tx.send(Some(initial_ip)).unwrap();
+        tx.send(None).unwrap();
+        tokio::task::yield_now().await;
+        assert!(ctrl.server_updates.lock().unwrap().is_empty());
+
+        // 2. Publish new IPv4 server IP -> invokes update_server_exception with exact old/new
+        //    ServerException and strips the conflicting host route from via_tun.
+        tx.send(Some(next_v4)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ctrl.server_updates.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("v4 server IP update should propagate");
+
+        // 3. Duplicate send of next_v4 must NOT emit a second update.
+        tx.send(Some(next_v4)).unwrap();
+        tokio::task::yield_now().await;
+
+        // 4. Switch to IPv6 server IP -> old next_v4 removed, active next_v6 installed via gw6.
+        tx.send(Some(next_v6)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ctrl.server_updates.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("v6 server IP update should propagate");
+
+        // 5. Dropping sender terminates the sync loop cleanly.
+        drop(tx);
+        let final_plan = tokio::time::timeout(Duration::from_secs(2), sync_task)
+            .await
+            .expect("sync loop must terminate when watch sender drops")
+            .unwrap();
+
+        let updates = ctrl.server_updates.lock().unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[0],
+            (
+                Some(ServerException {
+                    dest: Cidr {
+                        addr: initial_ip,
+                        prefix: 32
+                    },
+                    gateway: gw4,
+                }),
+                ServerException {
+                    dest: Cidr {
+                        addr: next_v4,
+                        prefix: 32
+                    },
+                    gateway: gw4,
+                },
+            )
+        );
+        assert_eq!(
+            updates[1],
+            (
+                Some(ServerException {
+                    dest: Cidr {
+                        addr: next_v4,
+                        prefix: 32
+                    },
+                    gateway: gw4,
+                }),
+                ServerException {
+                    dest: Cidr {
+                        addr: next_v6,
+                        prefix: 128
+                    },
+                    gateway: gw6,
+                },
+            )
+        );
+        assert_eq!(*ctrl.via_tun_removed.lock().unwrap(), vec![conflict_host]);
+        assert!(!final_plan.via_tun.contains(&conflict_host));
+        assert_eq!(
+            final_plan.server_exception,
+            ServerException {
+                dest: Cidr {
+                    addr: next_v6,
+                    prefix: 128
+                },
+                gateway: gw6,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn server_ip_sync_keeps_route_plan_unchanged_on_controller_or_family_error() {
+        let initial_ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let next_v4: IpAddr = "198.51.100.42".parse().unwrap();
+        let v6_no_gw: IpAddr = "2001:db8::99".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let mut plan = RoutePlan::full_tunnel(initial_ip, gw4, tun4).unwrap();
+        let ctrl = RecordingServerSyncController::default();
+
+        // FamilyMismatch (v6 server with no v6 gateway) -> error, plan stays on initial_ip.
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, v6_no_gw)
+                .await
+                .is_err()
+        );
+        assert_eq!(plan.server_exception.dest.addr, initial_ip);
+        assert!(ctrl.server_updates.lock().unwrap().is_empty());
+
+        // Controller failure -> error, plan stays on initial_ip so subsequent retry removes initial_ip.
+        ctrl.fail_updates
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, next_v4)
+                .await
+                .is_err()
+        );
+        assert_eq!(plan.server_exception.dest.addr, initial_ip);
+
+        // Retry once controller succeeds -> removes initial_ip cleanly (zero leaked routes).
+        ctrl.fail_updates
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            apply_server_ip_change(&mut plan, &ctrl, next_v4)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plan.server_exception.dest.addr, next_v4);
+        let updates = ctrl.server_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.as_ref().map(|e| e.dest.addr), Some(initial_ip));
+        assert_eq!(updates[0].1.dest.addr, next_v4);
+    }
+
+    #[tokio::test]
+    async fn server_ip_sync_processes_initial_changed_value_on_startup() {
+        let initial_ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let already_switched: IpAddr = "198.51.100.77".parse().unwrap();
+        let gw4: IpAddr = "192.168.1.1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        let mut plan = RoutePlan::full_tunnel(initial_ip, gw4, tun4).unwrap();
+        let ctrl = RecordingServerSyncController::default();
+        let (tx, mut rx) = tokio::sync::watch::channel(Some(already_switched));
+        drop(tx);
+
+        sync_server_ip_loop(&mut plan, &ctrl, &mut rx).await;
+
+        assert_eq!(plan.server_exception.dest.addr, already_switched);
+        let updates = ctrl.server_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.as_ref().map(|e| e.dest.addr), Some(initial_ip));
+        assert_eq!(updates[0].1.dest.addr, already_switched);
+    }
+
+    #[test]
+    fn strict_kill_switch_skips_exclude_domain_resolver_spawning() {
+        let (inc, exc) = effective_resolver_domains(
+            KillSwitchMode::Strict,
+            vec!["work.example".into()],
+            vec!["bank.example".into(), "direct.example".into()],
+        );
+        assert_eq!(inc, vec!["work.example"]);
+        assert!(
+            exc.is_empty(),
+            "Strict kill-switch must drop all exclude domains before resolver spawn"
+        );
+
+        let (inc_only_exc, exc_only_exc) = effective_resolver_domains(
+            KillSwitchMode::Strict,
+            Vec::new(),
+            vec!["bank.example".into()],
+        );
+        assert!(inc_only_exc.is_empty() && exc_only_exc.is_empty());
+
+        let (inc_ao, exc_ao) = effective_resolver_domains(
+            KillSwitchMode::AlwaysOn,
+            Vec::new(),
+            vec!["lan.local".into(), "bank.example".into()],
+        );
+        assert!(inc_ao.is_empty());
+        assert_eq!(exc_ao, vec!["lan.local", "bank.example"]);
     }
 }

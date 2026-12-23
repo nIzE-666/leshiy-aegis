@@ -1,24 +1,30 @@
 //! The `VpnRunner` seam: "start/stop a VPN + observe state/stats". The control server is
 //! generic over it, so unit tests drive a privilege-free fake while production uses
-//! `EngineRunner` (builds the tunnel + runs `TunEngine` in a managed task).
+//! `EngineRunner` (builds the multi-server failover tunnel + runs `TunEngine` with live
+//! server-IP route/kill-switch sync and 1 Hz telemetry sampling in a managed task).
 use crate::error::HelperError;
 use crate::proto::{HelperPhase, StartParams, StatusTelemetry};
 use leshiy_client::settings::TransportPref;
 use leshiy_client::{
-    ByteCounters, Rates, RealTransport, ReconnectParams, ReconnectingTunnel, State, Throughput,
-    Transport, Tunnel,
+    ByteCounters, ConnectionFailure, FailoverCandidate, FailoverPool, HandshakePacer, IpFamily,
+    NetworkFingerprint, NetworkProfileCache, Rates, RealTransport, ReconnectParams,
+    ReconnectingTunnel, SelectorMode, State, Throughput, Transport, TransportKind, Tunnel,
+    UsageProfile, classify_client_error, redact_uri,
 };
 use leshiy_reality::config::RealityUri;
 use leshiy_tun::{MAX_TUN_MTU, MIN_TUN_MTU, TunConfig, TunEngine, TunReadyInfo, clamp_tun_mtu};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 
-/// How long to wait for the REALITY dial/handshake before giving up. A stuck dial must fail so
-/// `start` can reset the state to `Disconnected` rather than leave the GUI spinning forever.
+/// How long to wait for a candidate REALITY/QUIC dial/handshake before failing over or giving up.
+/// A stuck dial must fail so `start` can try backup servers or reset state to `Disconnected`
+/// rather than leave the GUI spinning forever.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Warn when graceful teardown takes this long, but keep owning and awaiting cleanup.
@@ -27,6 +33,13 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Capacity for the ordered telemetry event broadcast channel (phase transitions + updates).
 const TELEMETRY_EVENT_CAPACITY: usize = 64;
+
+/// Cadence of the live tunnel telemetry sampler (RTT, peer IP, active server label, decision log).
+const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum number of recent human-readable [`leshiy_client::DecisionEvent`] summaries included in
+/// [`StatusTelemetry::decision_log_tail`].
+const DECISION_LOG_TAIL_LIMIT: usize = 10;
 
 /// Validate a client-supplied TUN interface name before it reaches privileged
 /// command construction (H5).
@@ -59,6 +72,342 @@ fn transport_label(t: TransportPref) -> &'static str {
         TransportPref::MicroPool => "micropool",
         TransportPref::Dns => "dns",
     }
+}
+
+fn default_transport_kind(pref: TransportPref) -> TransportKind {
+    match pref {
+        TransportPref::Quic | TransportPref::Dns => TransportKind::Udp,
+        TransportPref::Tcp | TransportPref::MicroPool | TransportPref::Auto => TransportKind::Tcp,
+    }
+}
+
+/// Build an anonymized [`NetworkFingerprint`] from wire `NotifyNetworkChange` components.
+/// Never retains raw SSIDs or gateway strings — delegates immediately to
+/// [`NetworkFingerprint::from_components`].
+pub(crate) fn build_network_fingerprint(
+    interface_type: &str,
+    gateway_hash: &str,
+    has_v4: bool,
+    has_v6: bool,
+) -> NetworkFingerprint {
+    let iface = match interface_type.trim() {
+        "" => "other",
+        other => other,
+    };
+    let ip_family = match (has_v4, has_v6) {
+        (true, true) => IpFamily::DualStack,
+        (true, false) => IpFamily::Ipv4,
+        (false, true) => IpFamily::Ipv6,
+        (false, false) => IpFamily::Unknown,
+    };
+    NetworkFingerprint::from_components(iface, gateway_hash, ip_family.as_str())
+}
+
+/// Parse optional `StartParams::selector_mode` (`"auto"`, `"manual"`, `"disabled"`, or
+/// `"manual:<id>"` / `"country:<CC>"`) cleanly into [`SelectorMode`].
+fn parse_selector_mode(raw: Option<&str>, primary_id: &str) -> SelectorMode {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SelectorMode::Auto;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "auto" {
+        return SelectorMode::Auto;
+    }
+    if matches!(lower.as_str(), "manual" | "manual-pinned" | "manual_pinned") {
+        return SelectorMode::ManualPinned(primary_id.to_string());
+    }
+    if lower.starts_with("manual:")
+        || lower.starts_with("manual-pinned:")
+        || lower.starts_with("manual_pinned:")
+    {
+        let target = raw
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(primary_id);
+        return SelectorMode::ManualPinned(target.to_string());
+    }
+    if let Some((_, cc)) = raw.split_once(':')
+        && (lower.starts_with("country:")
+            || lower.starts_with("country-locked:")
+            || lower.starts_with("country_locked:"))
+    {
+        let cc = cc.trim();
+        if !cc.is_empty() {
+            return SelectorMode::CountryLocked(cc.to_ascii_uppercase());
+        }
+    }
+    if matches!(lower.as_str(), "disabled" | "off") {
+        return SelectorMode::Disabled;
+    }
+    tracing::warn!(
+        selector_mode = raw,
+        "unknown selector_mode; defaulting to auto"
+    );
+    SelectorMode::Auto
+}
+
+/// Parse optional `StartParams::usage_profile` (`"auto"`, `"gaming"`, `"video"`, `"work"`,
+/// `"battery-saver"`) cleanly into [`UsageProfile`].
+fn parse_usage_profile(raw: Option<&str>) -> UsageProfile {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return UsageProfile::Auto;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => UsageProfile::Auto,
+        "gaming" => UsageProfile::Gaming,
+        "video" => UsageProfile::Video,
+        "work" => UsageProfile::Work,
+        "battery-saver" | "battery_saver" | "batterysaver" => UsageProfile::BatterySaver,
+        other => {
+            tracing::warn!(
+                usage_profile = other,
+                "unknown usage_profile; defaulting to auto"
+            );
+            UsageProfile::Auto
+        }
+    }
+}
+
+/// Default on-disk persistence path for [`FailoverPool`] health history (`health.json`).
+#[cfg(not(test))]
+fn default_health_snapshot_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("leshiy")
+                .join("health.json")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(state_home).join("leshiy").join("health.json"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("leshiy")
+                    .join("health.json"),
+            );
+        }
+        Some(PathBuf::from("/var/lib/leshiy/health.json"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("Leshiy").join("health.json"))
+    }
+}
+
+/// Build deduplicated [`FailoverCandidate`]s from `params.uri` (primary) and
+/// `params.failover_uris` (optional backups). Candidate IDs are deterministic and secret-free
+/// (`server_addr`, disambiguated if two distinct URIs share one `server_addr`) so health history
+/// persists cleanly across restarts without ever writing secrets to `health.json`.
+fn build_failover_candidates(params: &StartParams) -> Result<Vec<FailoverCandidate>, HelperError> {
+    let primary_uri = params.uri.trim();
+    let primary_parsed =
+        RealityUri::parse(primary_uri).map_err(|e| HelperError::Engine(format!("bad uri: {e}")))?;
+
+    let mut seen_uris = HashSet::new();
+    let mut addr_counts: HashMap<String, usize> = HashMap::new();
+    let mut candidates = Vec::with_capacity(1 + params.failover_uris.len());
+
+    let mut push_candidate = |uri: &str, parsed: &RealityUri| {
+        let count = addr_counts.entry(parsed.server_addr.clone()).or_insert(0);
+        *count += 1;
+        let id = if *count == 1 {
+            parsed.server_addr.clone()
+        } else {
+            format!("{}#{}", parsed.server_addr, *count)
+        };
+        let label = parsed
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| parsed.server_addr.clone());
+        candidates.push(FailoverCandidate::new(id, label, uri));
+    };
+
+    seen_uris.insert(primary_uri.to_string());
+    push_candidate(primary_uri, &primary_parsed);
+
+    for raw in &params.failover_uris {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen_uris.insert(trimmed.to_string()) {
+            continue;
+        }
+        match RealityUri::parse(trimmed) {
+            Ok(parsed) => push_candidate(trimmed, &parsed),
+            Err(err) => {
+                tracing::warn!(
+                    uri = %redact_uri(trimmed),
+                    %err,
+                    "ignoring malformed failover URI"
+                );
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+/// Construct a [`FailoverPool`] for `params`, sharing `cache` and restoring optional atomic
+/// `health.json` persistence + current network fingerprint.
+fn build_failover_pool(
+    params: &StartParams,
+    cache: Arc<NetworkProfileCache>,
+    current_network: Option<&NetworkFingerprint>,
+    persistence_path: Option<&PathBuf>,
+) -> Result<Arc<FailoverPool>, HelperError> {
+    let candidates = build_failover_candidates(params)?;
+    let primary_id = candidates[0].id.clone();
+    let selector_mode = parse_selector_mode(params.selector_mode.as_deref(), &primary_id);
+    let usage_profile = parse_usage_profile(params.usage_profile.as_deref());
+
+    let mut pool = FailoverPool::new(candidates, selector_mode, usage_profile, Arc::clone(&cache))
+        .with_preferred_server(Some(primary_id));
+    if let Some(path) = persistence_path {
+        pool = pool.with_persistence(path);
+    }
+    if let Some(fp) = current_network {
+        cache.set_network_fingerprint(fp);
+        pool.selector()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_network(fp.clone());
+    }
+    Ok(Arc::new(pool))
+}
+
+/// Extract up to [`DECISION_LOG_TAIL_LIMIT`] most recent human-readable decision summaries.
+fn decision_log_summaries(pool: &FailoverPool) -> Vec<String> {
+    pool.decision_log_snapshot(DECISION_LOG_TAIL_LIMIT)
+        .into_iter()
+        .map(|ev| ev.summary)
+        .collect()
+}
+
+/// Dial initial candidates in [`FailoverPool::select_ordered_candidates`] order using `transport`
+/// (which runs [`leshiy_client::ConnectionManager::race_transports`] for [`RealTransport`] in
+/// `Auto` mode), recording dial successes/failures into [`leshiy_client::EndpointSelector`].
+async fn dial_initial_candidate<T: Transport>(
+    transport: &T,
+    pool: &FailoverPool,
+    pref: TransportPref,
+    dial_timeout: Duration,
+    telemetry: &TelemetryUpdater,
+) -> Result<(FailoverCandidate, Arc<dyn Tunnel>, u64, TransportKind), HelperError> {
+    let candidates = pool.select_ordered_candidates();
+    if candidates.is_empty() {
+        return Err(HelperError::Engine(
+            "no eligible failover server candidates available".into(),
+        ));
+    }
+
+    let mut last_err = String::from("dial failed");
+    for cand in candidates {
+        tracing::info!(
+            server_id = %cand.id,
+            label = %cand.label,
+            transport = transport_label(pref),
+            "dialing failover candidate"
+        );
+        let dial_start = Instant::now();
+        let outcome = tokio::time::timeout(dial_timeout, transport.dial(&cand.uri, pref)).await;
+        match outcome {
+            Ok(Ok(dialed)) => {
+                let seed: Arc<dyn Tunnel> = Arc::from(dialed);
+                let kind = seed
+                    .transport_kind()
+                    .unwrap_or_else(|| default_transport_kind(pref));
+                let rtt_ms_f64 = seed
+                    .rtt_micros()
+                    .map(|us| (us as f64) / 1000.0)
+                    .unwrap_or_else(|| dial_start.elapsed().as_secs_f64() * 1000.0);
+                let rtt_ms_u64 = seed
+                    .rtt_micros()
+                    .map(|us| us.saturating_add(500) / 1000)
+                    .unwrap_or_else(|| {
+                        dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64
+                    });
+
+                pool.report_dial_success(&cand.id, rtt_ms_f64, kind);
+                return Ok((cand, seed, rtt_ms_u64, kind));
+            }
+            Ok(Err(err)) => {
+                let failure = classify_client_error(&err);
+                if pref == TransportPref::Auto {
+                    pool.report_dial_failure_all_transports(&cand.id, failure);
+                } else {
+                    pool.report_dial_failure(&cand.id, failure, default_transport_kind(pref));
+                }
+                tracing::warn!(
+                    server_id = %cand.id,
+                    label = %cand.label,
+                    ?failure,
+                    %err,
+                    "candidate dial failed"
+                );
+                last_err = format!("dial failed ({}): {err}", cand.label);
+                let tail = decision_log_summaries(pool);
+                telemetry.update_if_changed(|t| {
+                    t.decision_log_tail = tail;
+                });
+            }
+            Err(_) => {
+                if pref == TransportPref::Auto {
+                    pool.report_dial_failure_all_transports(&cand.id, ConnectionFailure::Timeout);
+                } else {
+                    pool.report_dial_failure(
+                        &cand.id,
+                        ConnectionFailure::Timeout,
+                        default_transport_kind(pref),
+                    );
+                }
+                tracing::warn!(
+                    server_id = %cand.id,
+                    label = %cand.label,
+                    "candidate dial timed out"
+                );
+                last_err = format!("dial timed out ({})", cand.label);
+                let tail = decision_log_summaries(pool);
+                telemetry.update_if_changed(|t| {
+                    t.decision_log_tail = tail;
+                });
+            }
+        }
+    }
+
+    Err(HelperError::Engine(last_err))
+}
+
+/// Extract the REAL connected upstream server IP from [`Tunnel::remote_addr`], falling back to
+/// DNS resolution of `active_uri`'s `server_addr` ONLY when the transport reports `None`.
+async fn resolve_connected_server_ip(
+    seed: &dyn Tunnel,
+    active_uri: &str,
+) -> Result<IpAddr, HelperError> {
+    if let Some(ip) = seed.remote_addr().map(|a| a.ip()) {
+        return Ok(ip);
+    }
+    let parsed =
+        RealityUri::parse(active_uri).map_err(|e| HelperError::Engine(format!("bad uri: {e}")))?;
+    tokio::net::lookup_host(&parsed.server_addr)
+        .await
+        .map_err(|e| HelperError::Engine(format!("resolve server addr: {e}")))?
+        .next()
+        .ok_or_else(|| HelperError::Engine("no address for server".into()))
+        .map(|addr| addr.ip())
 }
 
 /// Zeroed rates — the resting value published before connecting and after disconnect.
@@ -126,6 +475,115 @@ async fn sample_throughput(counters: Arc<ByteCounters>, stats_tx: watch::Sender<
     }
 }
 
+/// Live runtime handles attached to an active [`EngineRunner`] session for 1 Hz telemetry
+/// sampling and out-of-band `NotifyNetworkChange` handling.
+#[derive(Clone)]
+struct ActiveRuntime {
+    tunnel: Arc<ReconnectingTunnel>,
+    pool: Arc<FailoverPool>,
+    pref: TransportPref,
+}
+
+/// RAII guard ensuring `active_runtime` is cleared on every exit path (normal stop, error, panic).
+struct ClearActiveRuntimeOnDrop(Arc<Mutex<Option<ActiveRuntime>>>);
+
+impl Drop for ClearActiveRuntimeOnDrop {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// 1 Hz live telemetry sampler: reads `tunnel.rtt_micros()`, `tunnel.remote_addr()`,
+/// `pool.active_candidate()` label, and `pool.decision_log_snapshot(10)`, feeds live RTT samples
+/// back into `pool.report_live_rtt(...)`, tracks live reconnect transitions, and publishes
+/// updated [`StatusTelemetry`] snapshots whenever any live metric changes.
+async fn sample_live_telemetry(
+    runtime: ActiveRuntime,
+    state_tx: watch::Sender<State>,
+    telemetry: TelemetryUpdater,
+    cancelled: Arc<AtomicBool>,
+    interval: Duration,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut was_reconnecting = false;
+
+    loop {
+        tick.tick().await;
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let reconnecting = runtime.tunnel.is_reconnecting();
+        let live_ip = runtime.tunnel.remote_addr().map(|a| a.ip().to_string());
+        let active_cand = runtime.pool.active_candidate().or_else(|| {
+            runtime
+                .tunnel
+                .active_server_id()
+                .and_then(|id| runtime.pool.candidate_by_id(&id))
+        });
+        let active_server_id = active_cand
+            .as_ref()
+            .map(|c| c.id.clone())
+            .or_else(|| runtime.tunnel.active_server_id());
+        let active_server_label = active_cand.as_ref().map(|c| c.label.clone());
+        let live_transport_kind = runtime.tunnel.transport_kind();
+
+        let live_rtt_ms = if let Some(us) = runtime.tunnel.rtt_micros() {
+            let rtt_ms_f64 = (us as f64) / 1000.0;
+            if let Some(ref server_id) = active_server_id {
+                let kind =
+                    live_transport_kind.unwrap_or_else(|| default_transport_kind(runtime.pref));
+                runtime.pool.report_live_rtt(server_id, rtt_ms_f64, kind);
+            }
+            Some(us.saturating_add(500) / 1000)
+        } else {
+            None
+        };
+
+        let log_tail = decision_log_summaries(&runtime.pool);
+
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let mut entered_reconnect = false;
+        if reconnecting && !was_reconnecting {
+            was_reconnecting = true;
+            entered_reconnect = true;
+            state_tx.send_replace(State::Reconnecting);
+        } else if !reconnecting && was_reconnecting {
+            was_reconnecting = false;
+            state_tx.send_replace(State::Connected);
+        }
+
+        telemetry.update_if_changed(|t| {
+            if entered_reconnect {
+                t.reconnect_count = t.reconnect_count.saturating_add(1);
+                t.phase = HelperPhase::Reconnecting;
+            } else if !reconnecting && t.phase == HelperPhase::Reconnecting {
+                t.phase = HelperPhase::Connected;
+                t.last_reason = None;
+            }
+            if let Some(rtt) = live_rtt_ms {
+                t.rtt_ms = Some(rtt);
+            }
+            if let Some(ref ip) = live_ip {
+                t.active_server_ip = Some(ip.clone());
+            }
+            if let Some(ref label) = active_server_label {
+                t.active_server_label = Some(label.clone());
+            }
+            if runtime.pref == TransportPref::Auto
+                && let Some(kind) = live_transport_kind
+            {
+                t.active_transport = Some(kind.as_str().to_string());
+            }
+            t.decision_log_tail = log_tail;
+        });
+    }
+}
+
 /// Abstracts a running (or idle) VPN session. `start` returns only once the tunnel is dialed
 /// AND the TUN engine reports interface/route/DNS readiness; ongoing state/stats/telemetry are
 /// published on the `watch` (and optional ordered `broadcast`) channels.
@@ -133,6 +591,18 @@ async fn sample_throughput(counters: Arc<ByteCounters>, stats_tx: watch::Sender<
 pub trait VpnRunner: Send + Sync {
     async fn start(&self, params: &StartParams) -> Result<(), HelperError>;
     async fn stop(&self);
+    /// Notify the runner that the host OS network changed (anonymized fingerprint only).
+    async fn notify_network_change(&self, fp: NetworkFingerprint) -> Result<(), HelperError> {
+        let _ = fp;
+        Ok(())
+    }
+    /// Emergency recovery: clean up stale OS kill-switch firewall rules and policy routes.
+    async fn restore_network(&self) -> Result<(), HelperError> {
+        tokio::task::spawn_blocking(leshiy_tun::emergency_restore_network)
+            .await
+            .map_err(|e| HelperError::Engine(format!("restore network task failed: {e}")))?
+            .map_err(|e| HelperError::Engine(format!("emergency network restore failed: {e}")))
+    }
     fn state(&self) -> State;
     fn telemetry(&self) -> StatusTelemetry {
         StatusTelemetry::default()
@@ -163,6 +633,16 @@ impl TelemetryUpdater {
         let _ = self.events_tx.send(next);
     }
 
+    fn update_if_changed(&self, f: impl FnOnce(&mut StatusTelemetry)) {
+        let current = self.watch_tx.borrow().clone();
+        let mut next = current.clone();
+        f(&mut next);
+        if next != current {
+            self.watch_tx.send_replace(next.clone());
+            let _ = self.events_tx.send(next);
+        }
+    }
+
     fn set_phase(&self, phase: HelperPhase) {
         self.update(|t| {
             t.phase = phase;
@@ -179,16 +659,24 @@ struct Session {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Production runner: dials the URI to a `Tunnel`, resolves the server IP + original
-/// gateway, and runs `TunEngine::run_with_ready` in a managed task. Publishes `State::Connected`
-/// and `HelperPhase::Connected` ONLY AFTER the tunnel dial succeeds AND `TunEngine` signals
-/// interface/route/DNS readiness.
+/// Production runner: dials through [`FailoverPool`] via [`RealTransport`] (which races
+/// transports through `ConnectionManager::race_transports()`), wraps the seed tunnel in
+/// [`ReconnectingTunnel::spawn_with_failover`], runs [`TunEngine::run_with_ready_and_server_ip`]
+/// with live server-IP route & kill-switch sync, and samples live RTT/peer/decision telemetry at
+/// 1 Hz. Publishes `State::Connected` and `HelperPhase::Connected` ONLY AFTER the tunnel dial
+/// succeeds AND `TunEngine` signals interface/route/DNS readiness.
 pub struct EngineRunner {
     state_tx: watch::Sender<State>,
     stats_tx: watch::Sender<Rates>,
     telemetry_tx: watch::Sender<StatusTelemetry>,
     telemetry_events_tx: broadcast::Sender<StatusTelemetry>,
     session: tokio::sync::Mutex<Option<Session>>,
+    active_runtime: Arc<Mutex<Option<ActiveRuntime>>>,
+    profile_cache: Arc<NetworkProfileCache>,
+    handshake_pacer: Arc<HandshakePacer>,
+    current_network: Arc<Mutex<Option<NetworkFingerprint>>>,
+    health_path: Option<PathBuf>,
+    telemetry_sample_interval: Duration,
 }
 
 impl Default for EngineRunner {
@@ -203,13 +691,35 @@ impl EngineRunner {
         let (stats_tx, _) = watch::channel(zero_rates());
         let (telemetry_tx, _) = watch::channel(StatusTelemetry::default());
         let (telemetry_events_tx, _) = broadcast::channel(TELEMETRY_EVENT_CAPACITY);
+        #[cfg(not(test))]
+        let health_path = default_health_snapshot_path();
+        #[cfg(test)]
+        let health_path = None;
         EngineRunner {
             state_tx,
             stats_tx,
             telemetry_tx,
             telemetry_events_tx,
             session: tokio::sync::Mutex::new(None),
+            active_runtime: Arc::new(Mutex::new(None)),
+            profile_cache: Arc::new(NetworkProfileCache::new()),
+            handshake_pacer: Arc::new(HandshakePacer::new()),
+            current_network: Arc::new(Mutex::new(None)),
+            health_path,
+            telemetry_sample_interval: TELEMETRY_SAMPLE_INTERVAL,
         }
+    }
+
+    /// Override the on-disk persistence path for [`FailoverPool`] health history (`health.json`).
+    pub fn with_health_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.health_path = Some(path.into());
+        self
+    }
+
+    #[cfg(test)]
+    fn with_telemetry_sample_interval(mut self, interval: Duration) -> Self {
+        self.telemetry_sample_interval = interval;
+        self
     }
 
     fn telemetry_updater(&self) -> TelemetryUpdater {
@@ -230,11 +740,16 @@ impl EngineRunner {
     /// Advances phases through `ValidatingConfig` -> `ResolvingServer` -> `Connecting`.
     async fn prepare(
         params: &StartParams,
+        cache: Arc<NetworkProfileCache>,
+        pacer: Arc<HandshakePacer>,
+        current_network: Option<NetworkFingerprint>,
+        health_path: Option<PathBuf>,
         telemetry: &TelemetryUpdater,
-    ) -> Result<(Arc<dyn Tunnel>, TunConfig), HelperError> {
+    ) -> Result<((Arc<ReconnectingTunnel>, TunConfig), Option<ActiveRuntime>), HelperError> {
         // Phase 1: ValidatingConfig
         let applied_mtu = clamp_tun_mtu(params.mtu);
         let effective_ipv6_policy = params.effective_ipv6_policy();
+        let pref = Self::pref(params.transport);
         telemetry.update(|t| {
             *t = StatusTelemetry {
                 phase: HelperPhase::ValidatingConfig,
@@ -243,7 +758,7 @@ impl EngineRunner {
                 ipv6_policy: effective_ipv6_policy,
                 kill_switch: params.kill_switch,
                 suppress_aaaa: params.suppress_aaaa,
-                active_transport: Some(transport_label(params.transport).to_string()),
+                active_transport: Some(transport_label(pref).to_string()),
                 ..StatusTelemetry::default()
             };
         });
@@ -251,21 +766,36 @@ impl EngineRunner {
         // Validate the client-supplied interface name before it can reach any
         // privileged command construction (H5).
         validate_tun_name(&params.tun_name)?;
-        let parsed = RealityUri::parse(&params.uri)
-            .map_err(|e| HelperError::Engine(format!("bad uri: {e}")))?;
         let dns_ip: IpAddr = params
             .dns
             .parse()
             .map_err(|_| HelperError::Engine("invalid dns address".into()))?;
+        let pool = build_failover_pool(
+            params,
+            Arc::clone(&cache),
+            current_network.as_ref(),
+            health_path.as_ref(),
+        )?;
+        let transport = RealTransport::with_cache(Arc::clone(&cache), Arc::clone(&pacer))
+            .with_decision_log(pool.decision_log());
 
         // Phase 2: ResolvingServer
-        telemetry.set_phase(HelperPhase::ResolvingServer);
-        let server_ip = tokio::net::lookup_host(&parsed.server_addr)
-            .await
-            .map_err(|e| HelperError::Engine(format!("resolve server addr: {e}")))?
-            .next()
-            .ok_or_else(|| HelperError::Engine("no address for server".into()))?
-            .ip();
+        let initial_tail = decision_log_summaries(&pool);
+        telemetry.update(|t| {
+            t.phase = HelperPhase::ResolvingServer;
+            t.decision_log_tail = initial_tail;
+        });
+
+        // Phase 3: Connecting — iterate FailoverPool candidates via RealTransport (which races
+        // transports through ConnectionManager::race_transports() in Auto mode).
+        telemetry.set_phase(HelperPhase::Connecting);
+        let (active_cand, seed, dial_rtt_ms, kind) =
+            dial_initial_candidate(&transport, &pool, pref, DIAL_TIMEOUT, telemetry).await?;
+
+        // Extract the REAL connected upstream IP from `Tunnel::remote_addr()`, falling back to
+        // DNS resolution ONLY when the transport does not expose `remote_addr()`.
+        let server_ip = resolve_connected_server_ip(seed.as_ref(), &active_cand.uri).await?;
+
         // Gateway matching the server's family (so a v6-reached server gets a v6 exception).
         let orig_gateway = if server_ip.is_ipv4() {
             leshiy_tun::discover::default_gateway_v4().await
@@ -279,49 +809,57 @@ impl EngineRunner {
         } else {
             leshiy_tun::discover::default_gateway_v6().await.ok()
         };
+
+        let active_transport = if pref == TransportPref::Auto {
+            kind.as_str().to_string()
+        } else {
+            transport_label(pref).to_string()
+        };
+        let post_dial_tail = decision_log_summaries(&pool);
         telemetry.update(|t| {
             t.active_server_ip = Some(server_ip.to_string());
-        });
-
-        // Phase 3: Connecting
-        telemetry.set_phase(HelperPhase::Connecting);
-        tracing::info!(server = %parsed.server_addr, %server_ip, %orig_gateway, "dialing server");
-        let dial_start = Instant::now();
-        // Bound the dial so a stuck handshake fails (and resets state) instead of pinning the GUI
-        // on "Connecting" indefinitely.
-        let dialed = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            RealTransport.dial(&params.uri, Self::pref(params.transport)),
-        )
-        .await
-        .map_err(|_| HelperError::Engine("dial timed out".into()))?
-        // Surface the real dial error (don't swallow it) so failures are diagnosable.
-        .map_err(|e| HelperError::Engine(format!("dial failed: {e}")))?;
-        let dial_rtt_ms = dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        telemetry.update(|t| {
+            t.active_server_label = Some(active_cand.label.clone());
+            t.active_transport = Some(active_transport);
             t.rtt_ms = Some(dial_rtt_ms);
+            t.decision_log_tail = post_dial_tail;
         });
 
-        let seed: Arc<dyn Tunnel> = Arc::from(dialed);
-        // Auto-reconnect the full-tunnel session if the upstream drops (WSL2 NAT reset,
-        // sleep/resume, idle eviction). Without this the engine keeps running over a dead tunnel:
-        // new flows fail with "connection refused" while the GUI still shows Connected. The TUN
-        // device, routes, and DNS stay in place across reconnects.
-        let tunnel: Arc<dyn Tunnel> = ReconnectingTunnel::spawn(
-            RealTransport,
-            params.uri.clone(),
-            Self::pref(params.transport),
+        tracing::info!(
+            server_id = %active_cand.id,
+            label = %active_cand.label,
+            %server_ip,
+            %orig_gateway,
+            rtt_ms = dial_rtt_ms,
+            "tunnel dialed; wrapping in ReconnectingTunnel::spawn_with_failover"
+        );
+
+        // Auto-reconnect and automatically fail over across saved servers if the upstream drops
+        // (WSL2 NAT reset, sleep/resume, idle eviction, ISP route block). The TUN device, routes,
+        // and DNS stay in place while `server_ip_rx` live-updates host bypass routes & OS
+        // kill-switch allowlists whenever the active server IP changes.
+        let kick = Arc::new(tokio::sync::Notify::new());
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            transport,
+            Arc::clone(&pool),
+            pref,
+            active_cand.id.clone(),
             seed,
             ReconnectParams::default(),
+            kick,
         );
-        tracing::info!("tunnel dialed; bringing up the TUN engine");
+        let runtime = ActiveRuntime {
+            tunnel: Arc::clone(&tunnel),
+            pool,
+            pref,
+        };
 
         let cfg = build_tun_config(params, dns_ip, server_ip, orig_gateway, orig_gateway6);
-        Ok((tunnel, cfg))
+        Ok(((tunnel, cfg), Some(runtime)))
     }
 
     /// Own the worker before polling preparation, and gate `State::Connected` strictly on the
     /// engine signalling [`TunReadyInfo`]. The same seam drives hermetic lifecycle tests.
+    #[cfg(test)]
     async fn start_prepared<P, PFut, T, R, RFut>(
         &self,
         prepare: P,
@@ -330,6 +868,33 @@ impl EngineRunner {
     where
         P: FnOnce(TelemetryUpdater) -> PFut + Send + 'static,
         PFut: std::future::Future<Output = Result<T, HelperError>> + Send + 'static,
+        T: Send + 'static,
+        R: FnOnce(T, Arc<tokio::sync::Notify>, oneshot::Sender<TunReadyInfo>) -> RFut
+            + Send
+            + 'static,
+        RFut: std::future::Future<Output = Result<(), HelperError>> + Send + 'static,
+    {
+        self.start_prepared_with_runtime(
+            move |telemetry| async move { prepare(telemetry).await.map(|v| (v, None)) },
+            run,
+        )
+        .await
+    }
+
+    /// Core lifecycle orchestrator shared by production [`VpnRunner::start`] and hermetic
+    /// failover/telemetry unit tests. When `prepare` returns `Some(ActiveRuntime)`, registers
+    /// it for `NotifyNetworkChange` handling and spawns the 1 Hz live telemetry sampler upon
+    /// entering `HelperPhase::Connected` (aborting & awaiting it cleanly on shutdown).
+    async fn start_prepared_with_runtime<P, PFut, T, R, RFut>(
+        &self,
+        prepare: P,
+        run: R,
+    ) -> Result<(), HelperError>
+    where
+        P: FnOnce(TelemetryUpdater) -> PFut + Send + 'static,
+        PFut: std::future::Future<Output = Result<(T, Option<ActiveRuntime>), HelperError>>
+            + Send
+            + 'static,
         T: Send + 'static,
         R: FnOnce(T, Arc<tokio::sync::Notify>, oneshot::Sender<TunReadyInfo>) -> RFut
             + Send
@@ -350,17 +915,21 @@ impl EngineRunner {
         let state = self.state_tx.clone();
         let stats = self.stats_tx.clone();
         let telemetry = self.telemetry_updater();
+        let active_runtime_slot = Arc::clone(&self.active_runtime);
+        let sample_interval = self.telemetry_sample_interval;
         let (start_reply_tx, start_reply_rx) = oneshot::channel();
 
         state.send_replace(State::Connecting);
         let task = tokio::spawn(async move {
+            let _clear_runtime_guard = ClearActiveRuntimeOnDrop(Arc::clone(&active_runtime_slot));
+
             let prepared = tokio::select! {
                 biased;
                 () = worker_cancel.notified() => Err(HelperError::Engine("startup cancelled".into())),
                 result = prepare(telemetry.clone()) => result,
             };
 
-            let prepared = match prepared {
+            let (prepared, maybe_runtime) = match prepared {
                 Ok(p) => p,
                 Err(e) => {
                     let reason = e.to_string();
@@ -371,6 +940,7 @@ impl EngineRunner {
                             t.last_reason = None;
                             t.tun_ip = None;
                             t.active_server_ip = None;
+                            t.active_server_label = None;
                             t.rtt_ms = None;
                         });
                     } else {
@@ -385,6 +955,12 @@ impl EngineRunner {
                     return;
                 }
             };
+
+            if let Some(ref rt) = maybe_runtime {
+                *active_runtime_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+            }
 
             // Phase 4: ConfiguringInterface — launch the TUN engine and wait for its readiness
             // signal before ever transitioning to `Connected`. Never abort `engine_task`: it
@@ -444,6 +1020,7 @@ impl EngineRunner {
                     t.last_reason = None;
                     t.tun_ip = None;
                     t.active_server_ip = None;
+                    t.active_server_label = None;
                     t.rtt_ms = None;
                 });
                 state.send_replace(State::Disconnected);
@@ -518,8 +1095,23 @@ impl EngineRunner {
             state.send_replace(State::Connected);
             let _ = start_reply_tx.send(Ok(()));
 
+            // Spawn the 1 Hz live telemetry sampler (aborted & awaited cleanly on shutdown).
+            let telemetry_sampler = maybe_runtime.map(|rt| {
+                tokio::spawn(sample_live_telemetry(
+                    rt,
+                    state.clone(),
+                    telemetry.clone(),
+                    worker_cancelled.clone(),
+                    sample_interval,
+                ))
+            });
+
             // Keep driving the engine until graceful stop or unexpected exit.
             let run_result = engine_task.await;
+            if let Some(sampler) = telemetry_sampler {
+                sampler.abort();
+                let _ = sampler.await;
+            }
             stats.send_replace(zero_rates());
             match run_result {
                 Ok(Ok(())) => {
@@ -527,6 +1119,7 @@ impl EngineRunner {
                         t.phase = HelperPhase::Disconnected;
                         t.tun_ip = None;
                         t.active_server_ip = None;
+                        t.active_server_label = None;
                         t.rtt_ms = None;
                         t.last_reason = None;
                     });
@@ -567,13 +1160,43 @@ impl VpnRunner for EngineRunner {
     async fn start(&self, params: &StartParams) -> Result<(), HelperError> {
         let params = params.clone();
         let stats = self.stats_tx.clone();
-        self.start_prepared(
-            move |telemetry| async move { Self::prepare(&params, &telemetry).await },
+        let cache = Arc::clone(&self.profile_cache);
+        let pacer = Arc::clone(&self.handshake_pacer);
+        let current_network = self
+            .current_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let health_path = self.health_path.clone();
+
+        self.start_prepared_with_runtime(
+            move |telemetry| async move {
+                Self::prepare(
+                    &params,
+                    cache,
+                    pacer,
+                    current_network,
+                    health_path,
+                    &telemetry,
+                )
+                .await
+            },
             move |(tunnel, cfg), cancel, ready_tx| async move {
                 let counters = Arc::new(ByteCounters::new());
+                let server_ip_rx = tunnel.subscribe_server_ip();
+                let tunnel_dyn: Arc<dyn Tunnel> = tunnel;
                 let sampler = tokio::spawn(sample_throughput(counters.clone(), stats));
-                let res = TunEngine::run_with_ready(tunnel, cfg, counters, cancel, ready_tx).await;
+                let res = TunEngine::run_with_ready_and_server_ip(
+                    tunnel_dyn,
+                    cfg,
+                    counters,
+                    cancel,
+                    Some(ready_tx),
+                    Some(server_ip_rx),
+                )
+                .await;
                 sampler.abort();
+                let _ = sampler.await;
                 res.map_err(|e| HelperError::Engine(format!("tun engine failed: {e}")))
             },
         )
@@ -605,14 +1228,88 @@ impl VpnRunner for EngineRunner {
             }
         }
         *slot = None;
+        *self
+            .active_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.stats_tx.send_replace(zero_rates());
         self.telemetry_updater().update(|t| {
             t.phase = HelperPhase::Disconnected;
             t.tun_ip = None;
             t.active_server_ip = None;
+            t.active_server_label = None;
             t.rtt_ms = None;
         });
         self.state_tx.send_replace(State::Disconnected);
+    }
+
+    async fn notify_network_change(&self, fp: NetworkFingerprint) -> Result<(), HelperError> {
+        let short_id = fp.short_id().to_string();
+        *self
+            .current_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
+        self.profile_cache.set_network_fingerprint(&fp);
+
+        let runtime = self
+            .active_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(rt) = runtime {
+            tracing::info!(network = %short_id, "network change notified; updating failover pool and kicking reconnect");
+            rt.tunnel.notify_network_change(fp);
+            let tail = decision_log_summaries(&rt.pool);
+            let was_degraded_or_waiting = matches!(
+                self.telemetry().phase,
+                HelperPhase::Degraded | HelperPhase::WaitingForNetwork
+            );
+            if was_degraded_or_waiting {
+                self.state_tx.send_replace(State::Reconnecting);
+            }
+            self.telemetry_updater().update_if_changed(|t| {
+                t.decision_log_tail = tail;
+                if matches!(
+                    t.phase,
+                    HelperPhase::Degraded | HelperPhase::WaitingForNetwork
+                ) {
+                    t.phase = HelperPhase::Reconnecting;
+                }
+            });
+        } else {
+            tracing::info!(network = %short_id, "network change recorded while idle");
+        }
+        Ok(())
+    }
+
+    async fn restore_network(&self) -> Result<(), HelperError> {
+        self.stop().await;
+        self.telemetry_updater()
+            .set_phase(HelperPhase::RestoringNetwork);
+        let res = tokio::task::spawn_blocking(leshiy_tun::emergency_restore_network)
+            .await
+            .map_err(|e| HelperError::Engine(format!("restore network task failed: {e}")))?
+            .map_err(|e| HelperError::Engine(format!("emergency network restore failed: {e}")));
+        match &res {
+            Ok(()) => {
+                self.telemetry_updater().update(|t| {
+                    t.phase = HelperPhase::Disconnected;
+                    t.tun_ip = None;
+                    t.active_server_ip = None;
+                    t.active_server_label = None;
+                    t.rtt_ms = None;
+                    t.last_reason = None;
+                });
+            }
+            Err(e) => {
+                self.telemetry_updater().update(|t| {
+                    t.phase = HelperPhase::Error;
+                    t.last_reason = Some(e.to_string());
+                });
+            }
+        }
+        self.state_tx.send_replace(State::Disconnected);
+        res
     }
 
     fn state(&self) -> State {
@@ -652,6 +1349,8 @@ pub mod test_support {
         pub stats_tx: watch::Sender<Rates>,
         pub telemetry_tx: watch::Sender<StatusTelemetry>,
         pub started: Arc<Mutex<Vec<StartParams>>>,
+        pub network_changes: Arc<Mutex<Vec<NetworkFingerprint>>>,
+        pub restore_calls: Arc<AtomicUsize>,
     }
 
     impl FakeRunner {
@@ -664,6 +1363,8 @@ pub mod test_support {
                 stats_tx,
                 telemetry_tx,
                 started: Arc::new(Mutex::new(Vec::new())),
+                network_changes: Arc::new(Mutex::new(Vec::new())),
+                restore_calls: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -691,6 +1392,8 @@ pub mod test_support {
                 rtt_ms: Some(1),
                 reconnect_count: 0,
                 last_reason: None,
+                active_server_label: Some("1.2.3.4:443".into()),
+                decision_log_tail: Vec::new(),
             });
             self.state_tx.send_replace(State::Connected);
             Ok(())
@@ -698,6 +1401,16 @@ pub mod test_support {
         async fn stop(&self) {
             self.telemetry_tx.send_replace(StatusTelemetry::default());
             self.state_tx.send_replace(State::Disconnected);
+        }
+        async fn notify_network_change(&self, fp: NetworkFingerprint) -> Result<(), HelperError> {
+            self.network_changes.lock().unwrap().push(fp);
+            Ok(())
+        }
+        async fn restore_network(&self) -> Result<(), HelperError> {
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            self.telemetry_tx.send_replace(StatusTelemetry::default());
+            self.state_tx.send_replace(State::Disconnected);
+            Ok(())
         }
         fn state(&self) -> State {
             *self.state_tx.borrow()
@@ -736,6 +1449,9 @@ mod tests {
             kill_switch: KillSwitchMode::default(),
             ipv6_policy: Ipv6Policy::default(),
             suppress_aaaa: false,
+            failover_uris: Vec::new(),
+            selector_mode: None,
+            usage_profile: None,
         }
     }
 
@@ -1126,5 +1842,493 @@ mod tests {
         r.stop().await;
         assert_eq!(r.state(), State::Disconnected);
         assert_eq!(r.telemetry().phase, HelperPhase::Disconnected);
+    }
+
+    #[test]
+    fn selector_mode_and_usage_profile_parsing() {
+        assert_eq!(parse_selector_mode(None, "srv-1"), SelectorMode::Auto);
+        assert_eq!(
+            parse_selector_mode(Some("auto"), "srv-1"),
+            SelectorMode::Auto
+        );
+        assert_eq!(
+            parse_selector_mode(Some("manual"), "srv-1"),
+            SelectorMode::ManualPinned("srv-1".into())
+        );
+        assert_eq!(
+            parse_selector_mode(Some("manual:srv-2"), "srv-1"),
+            SelectorMode::ManualPinned("srv-2".into())
+        );
+        assert_eq!(
+            parse_selector_mode(Some("country:jp"), "srv-1"),
+            SelectorMode::CountryLocked("JP".into())
+        );
+        assert_eq!(
+            parse_selector_mode(Some("disabled"), "srv-1"),
+            SelectorMode::Disabled
+        );
+        assert_eq!(
+            parse_selector_mode(Some("unknown-mode"), "srv-1"),
+            SelectorMode::Auto
+        );
+
+        assert_eq!(parse_usage_profile(None), UsageProfile::Auto);
+        assert_eq!(parse_usage_profile(Some("auto")), UsageProfile::Auto);
+        assert_eq!(parse_usage_profile(Some("gaming")), UsageProfile::Gaming);
+        assert_eq!(parse_usage_profile(Some("video")), UsageProfile::Video);
+        assert_eq!(parse_usage_profile(Some("work")), UsageProfile::Work);
+        assert_eq!(
+            parse_usage_profile(Some("battery-saver")),
+            UsageProfile::BatterySaver
+        );
+        assert_eq!(
+            parse_usage_profile(Some("battery_saver")),
+            UsageProfile::BatterySaver
+        );
+        assert_eq!(parse_usage_profile(Some("bogus")), UsageProfile::Auto);
+    }
+
+    fn test_reality_uri(
+        pk_byte: u8,
+        addr: &str,
+        sni: &str,
+        sid_byte: u8,
+        label: Option<&str>,
+    ) -> String {
+        let mut uri = leshiy_reality::config::format_reality_uri(
+            &[pk_byte; 32],
+            addr,
+            sni,
+            &[sid_byte, 2, 3, 4, 0, 0, 0, 0],
+        );
+        if let Some(lbl) = label {
+            uri.push('#');
+            uri.push_str(lbl);
+        }
+        uri
+    }
+
+    #[test]
+    fn build_failover_candidates_deduplicates_extracts_labels_and_redacts_secrets() {
+        let mut p = params();
+        let uri1 = test_reality_uri(0x11, "198.51.100.1:443", "a.example", 0xaa, Some("Tokyo"));
+        let uri2 = test_reality_uri(
+            0x22,
+            "198.51.100.2:443",
+            "b.example",
+            0xbb,
+            Some("Frankfurt"),
+        );
+        let uri3 = test_reality_uri(0x33, "198.51.100.2:443", "c.example", 0xcc, None);
+        let pk1_fragment = uri1
+            .strip_prefix("leshiy://")
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap()
+            .to_string();
+
+        p.uri = uri1.clone();
+        p.failover_uris = vec![
+            // Duplicate of primary — must be deduplicated.
+            uri1,
+            // Malformed backup — ignored safely without failing startup.
+            "not-a-valid-uri".into(),
+            // Valid backup with label.
+            uri2.clone(),
+            // Duplicate of backup — ignored.
+            uri2,
+            // Distinct URI on same host:port -> disambiguated ID.
+            uri3,
+        ];
+
+        let cands = build_failover_candidates(&p).unwrap();
+        assert_eq!(cands.len(), 3);
+        assert_eq!(cands[0].id, "198.51.100.1:443");
+        assert_eq!(cands[0].label, "Tokyo");
+        assert_eq!(cands[1].id, "198.51.100.2:443");
+        assert_eq!(cands[1].label, "Frankfurt");
+        assert_eq!(cands[2].id, "198.51.100.2:443#2");
+        assert_eq!(cands[2].label, "198.51.100.2:443");
+
+        for c in &cands {
+            assert!(!c.id.contains(&pk1_fragment));
+            assert!(!c.id.contains("aa020304"));
+            assert!(!c.label.contains(&pk1_fragment));
+        }
+    }
+
+    #[test]
+    fn build_network_fingerprint_anonymizes_inputs() {
+        let fp = build_network_fingerprint("wifi", "MyHomeSSID-192.168.1.1", true, true);
+        let direct =
+            NetworkFingerprint::from_components("wifi", "MyHomeSSID-192.168.1.1", "dual_stack");
+        assert_eq!(fp, direct);
+        assert!(!fp.as_str().contains("MyHomeSSID"));
+        assert!(!fp.as_str().contains("192.168.1.1"));
+
+        let v4_only = build_network_fingerprint("cellular", "gw-1", true, false);
+        assert_eq!(
+            v4_only,
+            NetworkFingerprint::from_components("cellular", "gw-1", "ipv4")
+        );
+        let v6_only = build_network_fingerprint("ethernet", "gw-1", false, true);
+        assert_eq!(
+            v6_only,
+            NetworkFingerprint::from_components("ethernet", "gw-1", "ipv6")
+        );
+        let unknown = build_network_fingerprint("", "gw-1", false, false);
+        assert_eq!(
+            unknown,
+            NetworkFingerprint::from_components("other", "gw-1", "unknown")
+        );
+    }
+
+    struct MockTelemetryTunnel {
+        rtt_us: Arc<std::sync::atomic::AtomicU64>,
+        remote: std::net::SocketAddr,
+        kind: TransportKind,
+        drop_signal: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tunnel for MockTelemetryTunnel {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_client::Result<Box<dyn leshiy_client::ProxyStream>> {
+            Err(leshiy_client::ClientError::ConnectFailed)
+        }
+        async fn closed(&self) {
+            self.drop_signal.notified().await;
+        }
+        fn rtt_micros(&self) -> Option<u64> {
+            let v = self.rtt_us.load(Ordering::SeqCst);
+            (v > 0).then_some(v)
+        }
+        fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+            Some(self.remote)
+        }
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(self.kind)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedRoute {
+        remote: std::net::SocketAddr,
+        rtt_us: Arc<std::sync::atomic::AtomicU64>,
+        kind: TransportKind,
+        drop_signal: Arc<tokio::sync::Notify>,
+    }
+
+    type ScriptedRoutes = Vec<(String, Option<ScriptedRoute>)>;
+
+    struct ScriptedFailoverTransport {
+        /// Map of URI substring -> scripted outcome (`Some(ScriptedRoute)` or fail).
+        routes: Arc<Mutex<ScriptedRoutes>>,
+        dials: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ScriptedFailoverTransport {
+        async fn dial(
+            &self,
+            uri: &str,
+            _pref: TransportPref,
+        ) -> leshiy_client::Result<Box<dyn Tunnel>> {
+            self.dials.lock().unwrap().push(uri.to_string());
+            let entry = {
+                let routes = self.routes.lock().unwrap();
+                routes
+                    .iter()
+                    .find(|(needle, _)| uri.contains(needle))
+                    .and_then(|(_, outcome)| outcome.clone())
+            };
+            match entry {
+                Some(route) => Ok(Box::new(MockTelemetryTunnel {
+                    rtt_us: route.rtt_us,
+                    remote: route.remote,
+                    kind: route.kind,
+                    drop_signal: route.drop_signal,
+                })),
+                None => Err(leshiy_client::ClientError::ConnectFailed),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_dial_fails_over_records_selector_and_extracts_real_remote_ip() {
+        let mut p = params();
+        p.uri = test_reality_uri(0x11, "198.51.100.1:443", "x.example", 0x01, Some("Tokyo"));
+        p.failover_uris = vec![test_reality_uri(
+            0x22,
+            "198.51.100.2:443",
+            "y.example",
+            0x02,
+            Some("Frankfurt"),
+        )];
+        p.selector_mode = Some("auto".into());
+        p.usage_profile = Some("gaming".into());
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = build_failover_pool(&p, cache, None, None).unwrap();
+        let (watch_tx, _) = watch::channel(StatusTelemetry::default());
+        let (events_tx, _) = broadcast::channel(16);
+        let updater = TelemetryUpdater {
+            watch_tx,
+            events_tx,
+        };
+
+        // Primary (198.51.100.1) fails; backup (198.51.100.2) connects to REAL peer IP 203.0.113.99.
+        let real_connected_addr: std::net::SocketAddr = "203.0.113.99:443".parse().unwrap();
+        let transport = ScriptedFailoverTransport {
+            routes: Arc::new(Mutex::new(vec![
+                ("198.51.100.1".into(), None),
+                (
+                    "198.51.100.2".into(),
+                    Some(ScriptedRoute {
+                        remote: real_connected_addr,
+                        rtt_us: Arc::new(std::sync::atomic::AtomicU64::new(28_400)),
+                        kind: TransportKind::Udp,
+                        drop_signal: Arc::new(tokio::sync::Notify::new()),
+                    }),
+                ),
+            ])),
+            dials: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let (active_cand, seed, rtt_ms, kind) = dial_initial_candidate(
+            &transport,
+            &pool,
+            TransportPref::Auto,
+            Duration::from_secs(2),
+            &updater,
+        )
+        .await
+        .expect("should fail over to Frankfurt");
+
+        assert_eq!(active_cand.label, "Frankfurt");
+        assert_eq!(rtt_ms, 28);
+        assert_eq!(kind, TransportKind::Udp);
+        assert_eq!(pool.active_candidate().unwrap().label, "Frankfurt");
+
+        // Real connected server IP must come from `Tunnel::remote_addr()`, NOT the URI host.
+        let resolved_ip = resolve_connected_server_ip(seed.as_ref(), &active_cand.uri)
+            .await
+            .unwrap();
+        assert_eq!(resolved_ip, IpAddr::from([203, 0, 113, 99]));
+
+        // DecisionLog must capture both the primary failure and the successful failover dial.
+        let summaries = decision_log_summaries(&pool);
+        assert!(
+            summaries.len() >= 2,
+            "expected failure + success decisions, got {summaries:?}"
+        );
+
+        // Under SelectorMode::ManualPinned ("manual"), initial dial must NOT fail over to backup.
+        let mut p_manual = p.clone();
+        p_manual.selector_mode = Some("manual".into());
+        let manual_pool =
+            build_failover_pool(&p_manual, Arc::new(NetworkProfileCache::new()), None, None)
+                .unwrap();
+        let manual_res = dial_initial_candidate(
+            &transport,
+            &manual_pool,
+            TransportPref::Auto,
+            Duration::from_secs(2),
+            &updater,
+        )
+        .await;
+        assert!(
+            manual_res.is_err(),
+            "manual selector_mode must not silently fail over to backup"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_telemetry_sampler_publishes_rtt_server_ip_label_decision_log_and_handles_network_change()
+     {
+        let runner =
+            Arc::new(EngineRunner::new().with_telemetry_sample_interval(Duration::from_millis(25)));
+        let mut p = params();
+        p.uri = test_reality_uri(0x11, "198.51.100.1:443", "x.example", 0x01, Some("Tokyo"));
+        p.failover_uris = vec![test_reality_uri(
+            0x22,
+            "198.51.100.2:443",
+            "y.example",
+            0x02,
+            Some("Frankfurt"),
+        )];
+        p.selector_mode = Some("auto".into());
+        p.usage_profile = Some("auto".into());
+
+        let cache = Arc::clone(&runner.profile_cache);
+        let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
+
+        let seed_rtt = Arc::new(std::sync::atomic::AtomicU64::new(42_000));
+        let seed_drop = Arc::new(tokio::sync::Notify::new());
+        let seed_addr: std::net::SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(MockTelemetryTunnel {
+            rtt_us: Arc::clone(&seed_rtt),
+            remote: seed_addr,
+            kind: TransportKind::Udp,
+            drop_signal: Arc::clone(&seed_drop),
+        });
+        pool.report_dial_success("198.51.100.1:443", 42.0, TransportKind::Udp);
+
+        // On reconnect/failover, fail primary (Tokyo) and succeed on Frankfurt (198.51.100.20, 15ms).
+        let backup_rtt = Arc::new(std::sync::atomic::AtomicU64::new(15_000));
+        let backup_drop = Arc::new(tokio::sync::Notify::new());
+        let backup_addr: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let reconnect_transport = ScriptedFailoverTransport {
+            routes: Arc::new(Mutex::new(vec![
+                ("198.51.100.1".into(), None),
+                (
+                    "198.51.100.2".into(),
+                    Some(ScriptedRoute {
+                        remote: backup_addr,
+                        rtt_us: Arc::clone(&backup_rtt),
+                        kind: TransportKind::Tcp,
+                        drop_signal: Arc::clone(&backup_drop),
+                    }),
+                ),
+            ])),
+            dials: Arc::clone(&dials),
+        };
+
+        let reconnecting = ReconnectingTunnel::spawn_with_failover(
+            reconnect_transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "198.51.100.1:443",
+            seed_tunnel,
+            ReconnectParams {
+                base: Duration::from_millis(10),
+                max: Duration::from_millis(50),
+                hold: Duration::from_millis(200),
+            },
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let mut server_ip_rx = reconnecting.subscribe_server_ip();
+        assert_eq!(*server_ip_rx.borrow(), Some(seed_addr.ip()));
+
+        let runtime = ActiveRuntime {
+            tunnel: Arc::clone(&reconnecting),
+            pool: Arc::clone(&pool),
+            pref: TransportPref::Auto,
+        };
+        let mut telemetry_rx = runner.subscribe_telemetry();
+
+        runner
+            .start_prepared_with_runtime(
+                move |_| async move { Ok(((), Some(runtime))) },
+                move |(), cancel, ready_tx| async move {
+                    let mut info = ready_info();
+                    info.server_ip = seed_addr.ip();
+                    let _ = ready_tx.send(info);
+                    cancel.notified().await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        // Wait for live telemetry sampler to publish initial live RTT, server IP, label & decision log.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let t = runner.telemetry();
+                if t.rtt_ms == Some(42)
+                    && t.active_server_ip.as_deref() == Some("203.0.113.10")
+                    && t.active_server_label.as_deref() == Some("Tokyo")
+                    && !t.decision_log_tail.is_empty()
+                {
+                    break;
+                }
+                telemetry_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live sampler must publish rtt_ms, server IP, server label, and decision_log_tail");
+
+        // Update live RTT on the active tunnel -> sampler must update StatusTelemetry AND report_live_rtt.
+        seed_rtt.store(19_000, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if runner.telemetry().rtt_ms == Some(19) {
+                    break;
+                }
+                telemetry_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live sampler must reflect updated rtt_ms");
+
+        // Verify EndpointSelector received live RTT feedback from report_live_rtt.
+        {
+            let states = pool.selector().lock().unwrap().candidate_states(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            );
+            let tokyo = states
+                .iter()
+                .find(|s| s.server_id == "198.51.100.1:443")
+                .unwrap();
+            assert!(
+                tokyo.metrics.rtt_ms.is_some_and(|r| r < 42.0),
+                "report_live_rtt must pull EWMA down toward 19 ms, got {:?}",
+                tokyo.metrics.rtt_ms
+            );
+        }
+
+        // Notify network change -> updates BOTH NetworkProfileCache and EndpointSelector, kicks
+        // ReconnectingTunnel, fails over from Tokyo to Frankfurt, and pushes live server_ip_rx update!
+        let new_fp = build_network_fingerprint("cellular", "lte-gw-42", true, true);
+        runner.notify_network_change(new_fp.clone()).await.unwrap();
+        assert_eq!(cache.current_network(), new_fp.as_str());
+        assert_eq!(pool.selector().lock().unwrap().network(), &new_fp);
+
+        // `server_ip_rx` (fed into TunEngine::run_with_ready_and_server_ip) must receive backup IP.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if *server_ip_rx.borrow() == Some(backup_addr.ip()) {
+                    break;
+                }
+                server_ip_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("server_ip_rx must publish failover server IP");
+
+        // Live telemetry sampler must now report Frankfurt's IP, label, live RTT (15 ms), and log tail!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let t = runner.telemetry();
+                if t.active_server_ip.as_deref() == Some("198.51.100.20")
+                    && t.active_server_label.as_deref() == Some("Frankfurt")
+                    && t.rtt_ms == Some(15)
+                    && t.decision_log_tail.len() <= DECISION_LOG_TAIL_LIMIT
+                    && t.decision_log_tail.iter().any(|s| s.contains("Frankfurt"))
+                {
+                    break;
+                }
+                telemetry_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live sampler must publish failover IP, label, RTT, and decision log");
+
+        // Stop cleanly aborts sampler and clears active telemetry fields.
+        runner.stop().await;
+        assert_eq!(runner.state(), State::Disconnected);
+        let final_t = runner.telemetry();
+        assert_eq!(final_t.phase, HelperPhase::Disconnected);
+        assert_eq!(final_t.active_server_ip, None);
+        assert_eq!(final_t.active_server_label, None);
+        assert_eq!(final_t.rtt_ms, None);
+        assert!(runner.active_runtime.lock().unwrap().is_none());
     }
 }

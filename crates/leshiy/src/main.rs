@@ -146,18 +146,21 @@ async fn run_client_plan(
             .await?
         }
         Mode::Vpn => {
-            vpn::run(
-                &plan.uri,
-                plan.transport,
-                plan.mtu,
-                &plan.tun_name,
-                &plan.dns,
-                &plan.socket,
-                plan.ipv6,
-                plan.kill_switch,
-                plan.ipv6_policy,
-                plan.suppress_aaaa,
-            )
+            vpn::run(vpn::VpnRunOpts {
+                uri: &plan.uri,
+                transport: plan.transport,
+                mtu: plan.mtu,
+                tun_name: &plan.tun_name,
+                dns: &plan.dns,
+                socket: &plan.socket,
+                ipv6: plan.ipv6,
+                kill_switch: plan.kill_switch,
+                ipv6_policy: plan.ipv6_policy,
+                suppress_aaaa: plan.suppress_aaaa,
+                failover_uris: &plan.failover_uris,
+                selector_mode: plan.selector_mode,
+                usage_profile: plan.usage_profile,
+            })
             .await?
         }
         Mode::Service { tun } => {
@@ -485,6 +488,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             kill_switch,
             ipv6_policy,
             suppress_aaaa,
+            failover_uris,
+            selector_mode,
+            usage_profile,
             interactive,
         } => match cmd {
             Some(cli::VpnCmd::Status {
@@ -502,6 +508,12 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string());
                 vpn::stop(&effective_socket).await?;
             }
+            Some(cli::VpnCmd::RestoreNetwork { socket: sub_socket }) => {
+                let effective_socket = sub_socket
+                    .or(socket)
+                    .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string());
+                vpn::restore_network(&effective_socket).await?;
+            }
             None => {
                 let plan = client_plan(
                     client_wizard::ClientFlags {
@@ -515,6 +527,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                         kill_switch,
                         ipv6_policy,
                         suppress_aaaa,
+                        failover_uris,
+                        selector_mode,
+                        usage_profile,
                         ..Default::default()
                     },
                     client_wizard::Mode::Vpn,
@@ -543,19 +558,25 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             repo,
             upstream_leshiy,
             version,
+            allow_unsigned_prerelease,
         } => {
             let repo = lifecycle::resolve_release_repo(&repo, upstream_leshiy);
             let v = match version {
                 Some(v) => v,
                 None => lifecycle::latest_version(&repo)?,
             };
-            lifecycle::upgrade(&repo, &v, &host::RealHostOps)?
+            let opts = lifecycle::ReleaseOptions {
+                upstream_leshiy,
+                allow_unsigned_prerelease,
+            };
+            lifecycle::upgrade_with_options(&repo, &v, &opts, &host::RealHostOps)?
         }
         cli::Cmd::Update {
             repo,
             upstream_leshiy,
             version,
             force,
+            allow_unsigned_prerelease,
         } => {
             let repo = lifecycle::resolve_release_repo(&repo, upstream_leshiy);
             let v = match version {
@@ -563,7 +584,11 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 None => lifecycle::latest_version(&repo)?,
             };
             let dest = lifecycle::self_path()?;
-            lifecycle::update(&repo, &v, &dest, force, &host::RealHostOps)?
+            let opts = lifecycle::ReleaseOptions {
+                upstream_leshiy,
+                allow_unsigned_prerelease,
+            };
+            lifecycle::update_with_options(&repo, &v, &dest, force, &opts, &host::RealHostOps)?
         }
         cli::Cmd::Remote { cmd, interactive } => remote_cli::run(cmd, interactive).await?,
         cli::Cmd::Service { cmd, interactive } => {

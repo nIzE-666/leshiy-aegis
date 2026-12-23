@@ -23,7 +23,7 @@ use sha2::Sha256;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -529,6 +529,7 @@ pub struct ContinuityController {
     state_rx: watch::Receiver<ContinuityState>,
     epoch: Arc<AtomicU32>,
     last_recv_seq: Arc<AtomicU64>,
+    buffered_bytes: Arc<AtomicUsize>,
 }
 
 /// Alias for [`ContinuityController`].
@@ -549,6 +550,11 @@ impl ContinuityController {
 
     pub fn last_recv_seq(&self) -> u64 {
         self.last_recv_seq.load(Ordering::Acquire)
+    }
+
+    /// Current live byte occupancy of this continuity transport's outbound [`RetransmitRing`].
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes.load(Ordering::Acquire)
     }
 
     pub fn state(&self) -> ContinuityState {
@@ -676,6 +682,7 @@ impl ContinuityTransport {
         let (state_tx, state_rx) = watch::channel(ContinuityState::Connected { epoch: 0 });
         let epoch_atomic = Arc::new(AtomicU32::new(0));
         let last_recv_seq_atomic = Arc::new(AtomicU64::new(0));
+        let buffered_bytes_atomic = Arc::new(AtomicUsize::new(0));
 
         let controller = ContinuityController {
             session_id: config.session_id,
@@ -684,6 +691,7 @@ impl ContinuityTransport {
             state_rx,
             epoch: epoch_atomic.clone(),
             last_recv_seq: last_recv_seq_atomic.clone(),
+            buffered_bytes: buffered_bytes_atomic.clone(),
         };
 
         tokio::spawn(run_coordinator(
@@ -696,6 +704,7 @@ impl ContinuityTransport {
             state_tx,
             epoch_atomic,
             last_recv_seq_atomic,
+            buffered_bytes_atomic,
         ));
 
         Self {
@@ -766,6 +775,7 @@ fn spawn_carrier_tasks(
     mut recv_seq: u64,
     retransmit: Vec<SeqEnvelope>,
     last_recv_seq_atomic: Arc<AtomicU64>,
+    buffered_bytes_atomic: Arc<AtomicUsize>,
 ) -> ActiveCarrier {
     let (cancel_tx, mut r_cancel) = watch::channel(false);
     let mut w_cancel = cancel_tx.subscribe();
@@ -867,6 +877,7 @@ fn spawn_carrier_tasks(
                     if let Err(overflow) = ring.push(seq, frame.clone()) {
                         tracing::debug!(%overflow, "continuity retransmit ring evicted oldest frames");
                     }
+                    buffered_bytes_atomic.store(ring.buffered_bytes(), Ordering::Release);
                 }
 
                 let write_res = tokio::select! {
@@ -963,6 +974,7 @@ async fn run_coordinator(
     state_tx: watch::Sender<ContinuityState>,
     epoch_atomic: Arc<AtomicU32>,
     last_recv_seq_atomic: Arc<AtomicU64>,
+    buffered_bytes_atomic: Arc<AtomicUsize>,
 ) {
     let mut current_epoch: u32 = 0;
     let mut last_recv_seq: u64 = 0;
@@ -979,6 +991,7 @@ async fn run_coordinator(
         0,
         Vec::new(),
         last_recv_seq_atomic.clone(),
+        buffered_bytes_atomic.clone(),
     ));
     let mut disconnected: Option<DisconnectedState> = None;
     let mut migrate_deadline: Option<tokio::time::Instant> = None;
@@ -1135,6 +1148,8 @@ async fn run_coordinator(
                     .await
                     {
                         Ok((ready_r, ready_w, retransmit)) => {
+                            buffered_bytes_atomic
+                                .store(state.ring.buffered_bytes(), Ordering::Release);
                             active = Some(spawn_carrier_tasks(
                                 ready_r,
                                 ready_w,
@@ -1145,6 +1160,7 @@ async fn run_coordinator(
                                 last_recv_seq,
                                 retransmit,
                                 last_recv_seq_atomic.clone(),
+                                buffered_bytes_atomic.clone(),
                             ));
                             let _ = state_tx.send(ContinuityState::Connected {
                                 epoch: current_epoch,
@@ -1237,6 +1253,8 @@ async fn run_coordinator(
                     .await
                     {
                         Ok((ready_r, ready_w, retransmit)) => {
+                            buffered_bytes_atomic
+                                .store(state.ring.buffered_bytes(), Ordering::Release);
                             active = Some(spawn_carrier_tasks(
                                 ready_r,
                                 ready_w,
@@ -1247,6 +1265,7 @@ async fn run_coordinator(
                                 last_recv_seq,
                                 retransmit,
                                 last_recv_seq_atomic.clone(),
+                                buffered_bytes_atomic.clone(),
                             ));
                             migrate_deadline = None;
                             let _ = state_tx.send(ContinuityState::Connected {
@@ -1266,6 +1285,7 @@ async fn run_coordinator(
         }
     }
 
+    buffered_bytes_atomic.store(0, Ordering::Release);
     let _ = state_tx.send(ContinuityState::Closed);
 }
 

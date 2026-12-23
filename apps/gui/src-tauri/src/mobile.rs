@@ -401,6 +401,7 @@ async fn run_session_with_reconnect(
         leshiy_tun::sys::set_tun_fd(pending.into_raw());
         update_android_snapshot(&app, |snap| {
             snap.state = "Connected".into();
+            snap.rtt_source = Some("tunnel".into());
             snap.telemetry = GuiTelemetry {
                 phase: GuiPhase::Connected,
                 tun_ip: Some(establish_args.address.clone()),
@@ -414,6 +415,8 @@ async fn run_session_with_reconnect(
                 rtt_ms: Some(dial_rtt),
                 reconnect_count,
                 last_reason: None,
+                active_server_label: None,
+                decision_log_tail: Vec::new(),
             };
         });
 

@@ -6,6 +6,7 @@ import type {
   Mode,
   Rates,
   RoutingModeSummary,
+  RttSource,
   StatusTelemetry,
   TunnelState,
 } from "@/lib/types";
@@ -35,18 +36,32 @@ interface Props {
   mode: Mode;
   routingMode: RoutingModeSummary;
   telemetry: StatusTelemetry;
+  rttSource: RttSource | null;
+  activeServerLabel: string | null;
+  decisionLogTail: string[];
 }
 
-export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Props) {
+export function StatusReadout({
+  state,
+  rates,
+  mode,
+  routingMode,
+  telemetry,
+  rttSource,
+  activeServerLabel,
+  decisionLogTail,
+}: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const [decisionsOpen, setDecisionsOpen] = useState(false);
   const live = state === "Connected";
   const degraded = telemetry.phase === "degraded";
   const busy = state === "Connecting" || state === "Reconnecting" || state === "Disconnecting";
   const vpnMode = mode === "vpn";
   const showDetailsToggle = vpnMode && (live || busy || state === "Error" || telemetry.phase !== "disconnected");
 
-  // Periodic TCP RTT probe while connected (also updates backend live_status & tray tooltip).
+  // Periodic RTT refresh while connected: backend prefers live tunnel RTT (no synthetic TCP probe
+  // when active tunnel reports RTT) and tags `rtt_source` as "tunnel" vs "probe".
   const [probedLatency, setProbedLatency] = useState<number | null>(null);
   useEffect(() => {
     if (!live) {
@@ -82,6 +97,14 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
   }, [live]);
 
   const effectiveRtt = telemetry.rtt_ms ?? probedLatency;
+  const effectiveRttSource: RttSource | null =
+    effectiveRtt != null
+      ? (rttSource ?? (telemetry.rtt_ms != null ? "tunnel" : "probe"))
+      : null;
+  const effectiveServerLabel = activeServerLabel ?? telemetry.active_server_label ?? null;
+  const effectiveDecisions =
+    decisionLogTail.length > 0 ? decisionLogTail : (telemetry.decision_log_tail ?? []);
+
   const phaseLabel =
     telemetry.phase !== "disconnected"
       ? t(`phase.${telemetry.phase}`)
@@ -111,7 +134,21 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
         <ArrowUp className="h-2.5 w-2.5" /> {formatSpeed(rates.up_bps)}
       </span>
       {effectiveRtt != null && (
-        <span className="inline-flex items-center gap-1">⚡ {effectiveRtt} ms</span>
+        <span className="inline-flex items-center gap-1">
+          ⚡ {effectiveRtt} ms
+          {effectiveRttSource && (
+            <span
+              className={cn(
+                "rounded px-1 py-[1px] text-[9px] uppercase tracking-wider",
+                effectiveRttSource === "tunnel"
+                  ? "bg-moss/25 text-wisp-bright"
+                  : "bg-bg1 text-dim",
+              )}
+            >
+              {t(`vpnStatus.rttSource_${effectiveRttSource}`)}
+            </span>
+          )}
+        </span>
       )}
     </div>
   );
@@ -126,6 +163,16 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
         <div className={cn("flex items-center gap-1.5 font-mono text-[13px] font-medium tracking-wide", headerColor)}>
           {degraded && <span aria-hidden="true">▲</span>}
           <span>{phaseLabel}</span>
+        </div>
+      )}
+
+      {(live || busy) && effectiveServerLabel && (
+        <div
+          className="max-w-[348px] truncate font-mono text-[10.5px] tracking-wide text-dim"
+          title={effectiveServerLabel}
+        >
+          {t("vpnStatus.activeServer")}:{" "}
+          <span className="text-foreground">{effectiveServerLabel}</span>
         </div>
       )}
 
@@ -175,6 +222,15 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
               <dt className="text-dim/70">{t("vpnStatus.phase")}</dt>
               <dd className={cn("truncate text-right", headerColor)}>{phaseLabel}</dd>
 
+              {effectiveServerLabel && (
+                <>
+                  <dt className="text-dim/70">{t("vpnStatus.activeServer")}</dt>
+                  <dd className="truncate text-right text-foreground" title={effectiveServerLabel}>
+                    {effectiveServerLabel}
+                  </dd>
+                </>
+              )}
+
               <dt className="text-dim/70">{t("vpnStatus.ip")}</dt>
               <dd className="truncate text-right text-foreground">{telemetry.tun_ip ?? "—"}</dd>
 
@@ -193,7 +249,9 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
 
               <dt className="text-dim/70">{t("vpnStatus.rtt")}</dt>
               <dd className="text-right text-foreground">
-                {effectiveRtt != null ? `${effectiveRtt} ms` : "—"}
+                {effectiveRtt != null
+                  ? `${effectiveRtt} ms${effectiveRttSource ? ` (${t(`vpnStatus.rttSource_${effectiveRttSource}`)})` : ""}`
+                  : "—"}
               </dd>
 
               <dt className="text-dim/70">{t("vpnStatus.killSwitch")}</dt>
@@ -242,6 +300,35 @@ export function StatusReadout({ state, rates, mode, routingMode, telemetry }: Pr
               {t("total")} <ArrowDown className="inline h-2 w-2" /> {formatBytes(rates.total_down)}{" "}
               · <ArrowUp className="inline h-2 w-2" /> {formatBytes(rates.total_up)}
             </div>
+          )}
+        </div>
+      )}
+
+      {effectiveDecisions.length > 0 && (
+        <div className="flex w-full flex-col items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setDecisionsOpen((o) => !o)}
+            aria-expanded={decisionsOpen}
+            className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-widest text-dim hover:text-foreground"
+          >
+            {t("vpnStatus.decisions")} ({effectiveDecisions.length}){" "}
+            <ChevronDown
+              className={cn("h-3 w-3 transition-transform", decisionsOpen && "rotate-180")}
+            />
+          </button>
+
+          {decisionsOpen && (
+            <ul className="max-h-[116px] w-full max-w-[356px] space-y-1 overflow-y-auto rounded-lg border border-border/60 bg-bg1 px-3 py-2 font-mono text-[10px] leading-snug text-dim">
+              {effectiveDecisions.map((entry, idx) => (
+                <li
+                  key={`${idx}-${entry}`}
+                  className="break-words border-b border-border/30 pb-1 last:border-b-0 last:pb-0"
+                >
+                  {entry}
+                </li>
+              ))}
+            </ul>
           )}
         </div>
       )}

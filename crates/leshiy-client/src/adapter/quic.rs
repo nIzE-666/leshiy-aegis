@@ -72,6 +72,12 @@ impl Tunnel for QuicTunnel {
     fn rtt_micros(&self) -> Option<u64> {
         self.conn.rtt_micros()
     }
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.conn.remote_addr())
+    }
+    fn transport_kind(&self) -> Option<crate::health::TransportKind> {
+        Some(crate::health::TransportKind::Udp)
+    }
 }
 
 /// `DatagramFlow` over a QUIC CONNECT-UDP association.

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Leshiy",
-  "version": "1.17.2",
-  "identifier": "app.leshiy.gui",
+  "productName": "Leshiy AEGIS",
+  "version": "2.0.0",
+  "identifier": "app.leshiy.aegis",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Leshiy",
+        "title": "Leshiy AEGIS",
         "width": 420,
         "height": 680,
         "resizable": false
@@ -27,10 +27,10 @@
     "targets": "all",
     "externalBin": ["binaries/leshiy-helper"],
     "category": "Utility",
-    "shortDescription": "Censorship-circumvention client",
-    "longDescription": "Leshiy is a fast, secure censorship-circumvention client. Import a config, connect with one tap, and route your traffic through a local SOCKS5 proxy over the Leshiy protocol (REALITY/QUIC with auto-fallback).",
+    "shortDescription": "Leshiy AEGIS censorship-circumvention VPN & proxy client",
+    "longDescription": "Leshiy AEGIS is a fast, secure censorship-circumvention client with adaptive multi-tier transport fallback, encrypted profile storage, automatic server failover, and strict kill-switch protection.",
     "copyright": "© 2026 Mikhail Bigun",
-    "publisher": "Leshiy",
+    "publisher": "Leshiy-AEGIS",
     "licenseFile": "../../../LICENSE",
     "icon": [
       "icons/32x32.png",

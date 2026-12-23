@@ -69,35 +69,94 @@ jobs:
         with: { pattern: "tar-*", merge-multiple: true }
       - name: Checksums
         run: sha256sum leshiy-*.tar.gz > SHA256SUMS
-      # Minisign signing is opt-in so forks without MINISIGN_SECRET_KEY can still publish releases.
-      - name: Sign checksums (minisign, optional)
+      # Fail-closed signing policy:
+      # - Stable tags (v* without '-', e.g. v2.0.0) REQUIRE MINISIGN_SECRET_KEY + MINISIGN_PUBKEY.
+      # - Prerelease tags (v*-alpha*, v*-beta*, v*-rc*, v*-nightly*) sign when secrets are set,
+      #   or publish unsigned with a warning for dev/testing (never shipping upstream's key).
+      - name: Sign checksums (minisign; fail-closed on Stable)
+        id: sign
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBKEY: ${{ secrets.MINISIGN_PUBKEY || secrets.MINISIGN_PUBLIC_KEY || vars.MINISIGN_PUBKEY }}
         run: |
-          if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
-            sudo apt-get update && sudo apt-get install -y minisign
-            printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
-            trap 'rm -f minisign.key' EXIT   # never leave the secret key around
-            echo "$MINISIGN_PASSWORD" | minisign -S -s minisign.key -m SHA256SUMS
-          else
-            echo "No MINISIGN_SECRET_KEY secret — publishing release without SHA256SUMS.minisig."
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in
+            *-*) is_prerelease="true" ;;
+            *)   is_prerelease="false" ;;
+          esac
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            if [ "$is_prerelease" = "false" ]; then
+              echo "::error::Refusing to publish an UNSIGNED Stable release ($tag)."
+              echo "::error::Configure MINISIGN_SECRET_KEY, MINISIGN_PASSWORD, and MINISIGN_PUBKEY in Repository Settings -> Secrets and variables -> Actions (see scripts/RELEASE.md)."
+              echo "::error::For unsigned dev/testing builds, push a prerelease tag such as v2.0.0-rc.1."
+              exit 1
+            fi
+            echo "::warning::No MINISIGN_SECRET_KEY secret — publishing UNSIGNED prerelease ($tag) without SHA256SUMS.minisig."
+            exit 0
+          fi
+
+          if [ -z "${MINISIGN_PUBKEY:-}" ]; then
+            if [ "$is_prerelease" = "false" ]; then
+              echo "::error::MINISIGN_PUBKEY secret is required alongside MINISIGN_SECRET_KEY for Stable release ($tag) so released install.sh and install-client.sh embed your AEGIS_MINISIGN_PUBKEY."
+              exit 1
+            fi
+            echo "::warning::MINISIGN_PUBKEY is unset for prerelease ($tag) — signing SHA256SUMS, but install.sh/install-client.sh will not embed AEGIS_MINISIGN_PUBKEY."
+          fi
+
+          sudo apt-get update && sudo apt-get install -y minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
+          trap 'rm -f minisign.key' EXIT   # never leave the secret key around
+          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s minisign.key -m SHA256SUMS
+
+          if [ -n "${MINISIGN_PUBKEY:-}" ]; then
+            pub_b64="$(printf '%s\n' "$MINISIGN_PUBKEY" | awk 'NF { line = $0 } END { print line }' | tr -d '\r\n')"
+            if ! printf '%s' "$pub_b64" | grep -Eq '^RW[A-Za-z0-9+/=]{40,80}$'; then
+              echo "::error::MINISIGN_PUBKEY does not contain a valid Ed25519 minisign public key line (expected base64 starting with 'RW')."
+              exit 1
+            fi
+            if [ "$pub_b64" = "RWTdtVTZBm+928JVtALfb1pBJf013uPjatAh3WwNV20EqaEoQmulZgXU" ]; then
+              echo "::error::MINISIGN_PUBKEY matches upstream bigunmd/leshiy's key! Generate a personal AEGIS minisign keypair (see scripts/RELEASE.md)."
+              exit 1
+            fi
+            # Self-verify that MINISIGN_SECRET_KEY and MINISIGN_PUBKEY form a matching pair.
+            minisign -Vm SHA256SUMS -P "$pub_b64" -x SHA256SUMS.minisig
+            # Stage on disk (never via GITHUB_OUTPUT, which drops secret-matched strings).
+            printf 'untrusted comment: Leshiy-AEGIS minisign public key\n%s\n' "$pub_b64" > aegis-minisign.pub
           fi
       - name: Stage release assets
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          cp leshiy-*.tar.gz SHA256SUMS scripts/install.sh scripts/install-client.sh scripts/leshiyctl scripts/minisign.pub release-assets/
+          cp leshiy-*.tar.gz SHA256SUMS scripts/install.sh scripts/install-client.sh scripts/leshiyctl release-assets/
           if [ -f SHA256SUMS.minisig ]; then
             cp SHA256SUMS.minisig release-assets/
+          fi
+          if [ -f aegis-minisign.pub ]; then
+            pub_b64="$(tail -n 1 aegis-minisign.pub | tr -d '\r\n')"
+            cp aegis-minisign.pub release-assets/minisign.pub
+            sed -i -E "s|^AEGIS_MINISIGN_PUBKEY=\"\\\$\{AEGIS_MINISIGN_PUBKEY:-\}\"|AEGIS_MINISIGN_PUBKEY=\"\${AEGIS_MINISIGN_PUBKEY:-${pub_b64}}\"|" \
+              release-assets/install.sh release-assets/install-client.sh
+            grep -qF "AEGIS_MINISIGN_PUBKEY=\"\${AEGIS_MINISIGN_PUBKEY:-${pub_b64}}\"" release-assets/install.sh
+            grep -qF "AEGIS_MINISIGN_PUBKEY=\"\${AEGIS_MINISIGN_PUBKEY:-${pub_b64}}\"" release-assets/install-client.sh
+            bash -n release-assets/install.sh
+            bash -n release-assets/install-client.sh
+            echo "Stamped fork AEGIS_MINISIGN_PUBKEY into release-assets/install.sh and install-client.sh."
+          else
+            echo "No MINISIGN_PUBKEY configured — leaving AEGIS_MINISIGN_PUBKEY empty in prerelease installer assets and omitting minisign.pub."
           fi
           ls -la release-assets
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          # This (server/CLI) train owns GitHub's shared "latest" pointer, so that
-          # releases/latest/download/{install,install-client}.sh + leshiyctl always resolve here.
-          # desktop-v*/android-v* releases set make_latest:false to stay off it.
-          make_latest: true
+          # Stable (non-hyphenated v*) server/CLI releases own GitHub's shared "latest" pointer,
+          # so releases/latest/download/{install,install-client}.sh + leshiyctl resolve here.
+          # Prereleases (v*-rc*, etc.) and desktop-v*/android-v* releases stay off "latest".
+          prerelease: ${{ steps.sign.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.sign.outputs.is_prerelease != 'true' }}
           files: release-assets/*
 
   image:
@@ -109,11 +168,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # GHCR requires strictly lowercase repository names (e.g. nIzE-666/leshiy-aegis -> nize-666/leshiy-aegis).
-      - name: Normalize GHCR repository name
+      - name: Normalize GHCR repository name and image tags
         id: meta
         run: |
           repo_lc="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           echo "repo_lc=${repo_lc}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${repo_lc}:${GITHUB_REF_NAME}"
+            case "${GITHUB_REF_NAME}" in
+              *-*) ;;
+              *)   echo "ghcr.io/${repo_lc}:latest" ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -128,9 +196,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.repo_lc }}:${{ github.ref_name }}
-            ghcr.io/${{ steps.meta.outputs.repo_lc }}:latest
+          tags: ${{ steps.meta.outputs.tags }}
       - name: Sign image (cosign keyless, best-effort)
         continue-on-error: true
         run: cosign sign --yes ghcr.io/${{ steps.meta.outputs.repo_lc }}@${{ steps.build.outputs.digest }}

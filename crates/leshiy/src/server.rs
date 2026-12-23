@@ -11,27 +11,54 @@ use leshiy_reality::config::{
 use leshiy_reality::control::{AegisIssuerExtras, UriIssuer, serve_control_aegis};
 use leshiy_reality::egress::{BlackholeEgress, DirectEgress, Egress};
 use leshiy_reality::handshake::ServerCert;
-use leshiy_reality::server::run_reality_server_with_sessions;
+use leshiy_reality::server::{RealityServerOptions, run_reality_server_with_options};
 use leshiy_reality::session_registry::{RegistryLimits, SessionRegistry};
 use leshiy_reality::sqlite_store::SqliteUserStore;
-use leshiy_reality::user::{InMemoryUserStore, User, UserAdmin, UserStatus, UserStore};
+use leshiy_reality::user::{InMemoryUserStore, User, UserAdmin, UserLimits, UserStatus, UserStore};
 use rand::RngCore;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::Write;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-/// Stateful tracker for the AEGIS server readiness state machine (Stage 7.2).
+/// Validate role-specific startup invariants BEFORE binding any sockets (Wave 4B / Problem #8).
+///
+/// Rejects hand-edited configs where `role == ServerRole::Exit` lacks `quic_listen`.
+pub fn validate_server_startup_config(
+    cfg: &RealityServerConfig,
+    effective_role: ServerRole,
+) -> Result<()> {
+    if effective_role == ServerRole::Exit
+        && cfg
+            .quic_listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        anyhow::bail!("ServerRole::Exit requires quic_listen to be configured");
+    }
+    Ok(())
+}
+
+/// Stateful tracker for the AEGIS server readiness state machine (Stage 7.2 + Wave 4B).
 ///
 /// Tracks `Starting -> Ready | Degraded | Unavailable`, plus `Recovering` and `Stopping`,
 /// synchronizing every transition into [`ServerMetrics`] when attached.
 #[derive(Debug)]
 pub struct ReadinessTracker {
     state: ServerReadiness,
+    sticky_degradations: Vec<String>,
+    component_degradations: BTreeMap<String, String>,
     degradation_reasons: Vec<String>,
     metrics: Option<Arc<ServerMetrics>>,
 }
@@ -43,6 +70,8 @@ impl ReadinessTracker {
         }
         Self {
             state: ServerReadiness::Starting,
+            sticky_degradations: Vec::new(),
+            component_degradations: BTreeMap::new(),
             degradation_reasons: Vec::new(),
             metrics,
         }
@@ -54,6 +83,14 @@ impl ReadinessTracker {
 
     pub fn degradation_reasons(&self) -> &[String] {
         &self.degradation_reasons
+    }
+
+    fn rebuild_degradation_reasons(&mut self) {
+        self.degradation_reasons.clear();
+        self.degradation_reasons
+            .extend(self.sticky_degradations.iter().cloned());
+        self.degradation_reasons
+            .extend(self.component_degradations.values().cloned());
     }
 
     /// Evaluate listener startup confirmations and transition out of `Starting`.
@@ -69,7 +106,8 @@ impl ReadinessTracker {
         mut optional_failures: Vec<String>,
         egress_blocked: bool,
     ) -> ServerReadiness {
-        self.degradation_reasons.clear();
+        self.sticky_degradations.clear();
+        self.component_degradations.clear();
         if egress_blocked {
             optional_failures.push(
                 "strict-entry active without upstream connector (BlackholeEgress installed)"
@@ -78,23 +116,65 @@ impl ReadinessTracker {
         }
         let next = if !primary_reality_ok || !required_quic_ok {
             if !primary_reality_ok {
-                self.degradation_reasons
+                self.sticky_degradations
                     .push("primary REALITY listener failed to bind".to_string());
             }
             if !required_quic_ok {
-                self.degradation_reasons
+                self.sticky_degradations
                     .push("required QUIC listener failed to bind".to_string());
             }
-            self.degradation_reasons.extend(optional_failures);
+            self.sticky_degradations.extend(optional_failures);
             ServerReadiness::Unavailable
         } else if !optional_failures.is_empty() {
-            self.degradation_reasons = optional_failures;
+            self.sticky_degradations = optional_failures;
             ServerReadiness::Degraded
         } else {
             ServerReadiness::Ready
         };
+        self.rebuild_degradation_reasons();
         self.transition(next);
         next
+    }
+
+    /// Record a mid-run degradation for a named optional component and transition to `Degraded`.
+    pub fn mark_component_degraded(
+        &mut self,
+        component: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> ServerReadiness {
+        self.component_degradations
+            .insert(component.into(), reason.into());
+        self.rebuild_degradation_reasons();
+        self.transition(ServerReadiness::Degraded);
+        self.state
+    }
+
+    /// Transition to `Recovering` while attempting to restart a degraded optional component.
+    pub fn mark_recovering(&mut self) -> ServerReadiness {
+        self.transition(ServerReadiness::Recovering);
+        self.state
+    }
+
+    /// Clear a recovered optional component's degradation reason. Transitions to `Ready` if no
+    /// other degradation reasons remain, otherwise returns to `Degraded`.
+    pub fn clear_component_degraded(&mut self, component: &str) -> ServerReadiness {
+        self.component_degradations.remove(component);
+        self.rebuild_degradation_reasons();
+        let next = if self.degradation_reasons.is_empty() {
+            ServerReadiness::Ready
+        } else {
+            ServerReadiness::Degraded
+        };
+        self.transition(next);
+        self.state
+    }
+
+    /// Mark the server `Unavailable` due to a required component failure.
+    pub fn mark_unavailable(&mut self, reason: impl Into<String>) -> ServerReadiness {
+        self.sticky_degradations.push(reason.into());
+        self.rebuild_degradation_reasons();
+        self.transition(ServerReadiness::Unavailable);
+        self.state
     }
 
     pub fn transition(&mut self, next: ServerReadiness) {
@@ -105,8 +185,358 @@ impl ReadinessTracker {
     }
 }
 
+/// Criticality of a supervised server component (Wave 4B / Problem #8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentCriticality {
+    /// Unexpected exit immediately marks the server `Unavailable` and shuts down siblings.
+    Required,
+    /// Unexpected exit immediately marks the server `Degraded` and triggers bounded backoff
+    /// restarts (`Degraded -> Recovering -> Ready` on success, else stays `Degraded`).
+    Optional,
+}
+
+/// Bounded exponential backoff policy for restarting optional secondary components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisionPolicy {
+    pub max_restarts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for SupervisionPolicy {
+    fn default() -> Self {
+        Self {
+            max_restarts: 5,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(10),
+        }
+    }
+}
+
+impl SupervisionPolicy {
+    pub fn backoff_for_attempt(&self, attempt_zero_based: u32) -> Duration {
+        let shift = attempt_zero_based.min(16);
+        let mult = 1u32 << shift;
+        self.initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff)
+    }
+}
+
+/// Outcome of attempting to re-bind and respawn an optional component.
+pub type ComponentRestartResult = std::result::Result<JoinHandle<Result<()>>, String>;
+
+/// Async factory invoked by [`ComponentSupervisor`] to re-bind and respawn an optional component.
+pub type ComponentRestarter =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ComponentRestartResult> + Send>> + Send + Sync>;
+
+type PendingComponent<T> = (
+    JoinHandle<Result<()>>,
+    oneshot::Receiver<std::result::Result<T, String>>,
+    ComponentRestarter,
+);
+
+type DnsBoundAddrs = (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>);
+
+struct SupervisedComponent {
+    name: String,
+    criticality: ComponentCriticality,
+    initial_handle: Option<JoinHandle<Result<()>>>,
+    restarter: Option<ComponentRestarter>,
+    restart_attempts: u32,
+}
+
+/// RAII guard aborting a spawned inner component handle when its supervisor wrapper is dropped.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Continuous `tokio::select!` supervisor monitoring all required and optional server components.
+pub struct ComponentSupervisor {
+    policy: SupervisionPolicy,
+    components: Vec<SupervisedComponent>,
+    state_observer: Option<mpsc::UnboundedSender<ServerReadiness>>,
+}
+
+impl ComponentSupervisor {
+    pub fn new(policy: SupervisionPolicy) -> Self {
+        Self {
+            policy,
+            components: Vec::new(),
+            state_observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_state_observer(mut self, tx: mpsc::UnboundedSender<ServerReadiness>) -> Self {
+        self.state_observer = Some(tx);
+        self
+    }
+
+    pub fn add_required(&mut self, name: impl Into<String>, handle: JoinHandle<Result<()>>) {
+        self.components.push(SupervisedComponent {
+            name: name.into(),
+            criticality: ComponentCriticality::Required,
+            initial_handle: Some(handle),
+            restarter: None,
+            restart_attempts: 0,
+        });
+    }
+
+    pub fn add_optional(
+        &mut self,
+        name: impl Into<String>,
+        handle: JoinHandle<Result<()>>,
+        restarter: Option<ComponentRestarter>,
+    ) {
+        self.components.push(SupervisedComponent {
+            name: name.into(),
+            criticality: ComponentCriticality::Optional,
+            initial_handle: Some(handle),
+            restarter,
+            restart_attempts: 0,
+        });
+    }
+
+    fn notify_state(
+        observer: &Option<mpsc::UnboundedSender<ServerReadiness>>,
+        state: ServerReadiness,
+    ) {
+        if let Some(tx) = observer {
+            let _ = tx.send(state);
+        }
+    }
+
+    fn spawn_watched(
+        running: &mut JoinSet<(usize, Result<()>)>,
+        id: usize,
+        handle: JoinHandle<Result<()>>,
+    ) {
+        running.spawn(async move {
+            let _abort_guard = AbortOnDrop(handle.abort_handle());
+            match handle.await {
+                Ok(res) => (id, res),
+                Err(err) => (id, Err(anyhow::anyhow!("task panicked: {err}"))),
+            }
+        });
+    }
+
+    /// Supervise all registered components until either a required component exits unexpectedly
+    /// (transitions to `Unavailable`, aborts siblings, returns `Err`) or `shutdown` fires
+    /// (transitions to `Stopping`, aborts siblings, returns `Ok(())`).
+    pub async fn run(
+        mut self,
+        readiness: &mut ReadinessTracker,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> Result<()> {
+        let mut running: JoinSet<(usize, Result<()>)> = JoinSet::new();
+        let mut backoff_timers: JoinSet<usize> = JoinSet::new();
+        let mut restart_in_flight: JoinSet<(usize, ComponentRestartResult)> = JoinSet::new();
+
+        for (id, comp) in self.components.iter_mut().enumerate() {
+            if let Some(handle) = comp.initial_handle.take() {
+                Self::spawn_watched(&mut running, id, handle);
+            }
+        }
+
+        let mut shutdown_armed = true;
+
+        loop {
+            if running.is_empty() && backoff_timers.is_empty() && restart_in_flight.is_empty() {
+                return Ok(());
+            }
+
+            tokio::select! {
+                shutdown_res = &mut shutdown, if shutdown_armed => {
+                    match shutdown_res {
+                        Ok(()) => {
+                            readiness.transition(ServerReadiness::Stopping);
+                            Self::notify_state(&self.state_observer, readiness.state());
+                            tracing::info!(readiness = %readiness.state(), "leshiy server stopping");
+                            running.abort_all();
+                            backoff_timers.abort_all();
+                            restart_in_flight.abort_all();
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            // Sender dropped without requesting shutdown; keep supervising.
+                            shutdown_armed = false;
+                        }
+                    }
+                }
+                Some(joined) = running.join_next(), if !running.is_empty() => {
+                    let (id, exit_res) = match joined {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "supervisor wrapper task join error");
+                            continue;
+                        }
+                    };
+                    let reason = match exit_res {
+                        Ok(()) => "exited unexpectedly".to_string(),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    let comp = &mut self.components[id];
+                    match comp.criticality {
+                        ComponentCriticality::Required => {
+                            let msg = format!("required component '{}' exited: {reason}", comp.name);
+                            tracing::error!(
+                                component = %comp.name,
+                                reason = %reason,
+                                "required server component exited unexpectedly; marking Unavailable"
+                            );
+                            let st = readiness.mark_unavailable(msg.clone());
+                            Self::notify_state(&self.state_observer, st);
+                            running.abort_all();
+                            backoff_timers.abort_all();
+                            restart_in_flight.abort_all();
+                            return Err(anyhow::anyhow!("{msg}"));
+                        }
+                        ComponentCriticality::Optional => {
+                            let msg = format!("optional component '{}' exited: {reason}", comp.name);
+                            tracing::warn!(
+                                component = %comp.name,
+                                reason = %reason,
+                                attempts = comp.restart_attempts,
+                                max_restarts = self.policy.max_restarts,
+                                "optional server component exited unexpectedly; marking Degraded"
+                            );
+                            let st = readiness.mark_component_degraded(comp.name.clone(), msg);
+                            Self::notify_state(&self.state_observer, st);
+
+                            if comp.restarter.is_some()
+                                && comp.restart_attempts < self.policy.max_restarts
+                            {
+                                let delay = self.policy.backoff_for_attempt(comp.restart_attempts);
+                                comp.restart_attempts += 1;
+                                backoff_timers.spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    id
+                                });
+                            } else {
+                                tracing::error!(
+                                    component = %comp.name,
+                                    attempts = comp.restart_attempts,
+                                    max_restarts = self.policy.max_restarts,
+                                    "optional component restart budget exhausted; staying Degraded"
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(timer_res) = backoff_timers.join_next(), if !backoff_timers.is_empty() => {
+                    let Ok(id) = timer_res else {
+                        continue;
+                    };
+                    let comp = &self.components[id];
+                    if let Some(ref restarter) = comp.restarter {
+                        tracing::info!(
+                            component = %comp.name,
+                            attempt = comp.restart_attempts,
+                            max_restarts = self.policy.max_restarts,
+                            "attempting bounded recovery of optional server component"
+                        );
+                        let st = readiness.mark_recovering();
+                        Self::notify_state(&self.state_observer, st);
+                        let fut = (restarter)();
+                        restart_in_flight.spawn(async move { (id, fut.await) });
+                    }
+                }
+                Some(restart_res) = restart_in_flight.join_next(), if !restart_in_flight.is_empty() => {
+                    let Ok((id, outcome)) = restart_res else {
+                        continue;
+                    };
+                    let comp = &mut self.components[id];
+                    match outcome {
+                        Ok(new_handle) => {
+                            tracing::info!(
+                                component = %comp.name,
+                                attempt = comp.restart_attempts,
+                                "optional server component recovered"
+                            );
+                            Self::spawn_watched(&mut running, id, new_handle);
+                            let st = readiness.clear_component_degraded(&comp.name);
+                            Self::notify_state(&self.state_observer, st);
+                        }
+                        Err(err_msg) => {
+                            let msg = format!(
+                                "optional component '{}' restart failed: {err_msg}",
+                                comp.name
+                            );
+                            tracing::warn!(
+                                component = %comp.name,
+                                attempt = comp.restart_attempts,
+                                max_restarts = self.policy.max_restarts,
+                                error = %err_msg,
+                                "optional server component recovery failed"
+                            );
+                            let st = readiness.mark_component_degraded(comp.name.clone(), msg);
+                            Self::notify_state(&self.state_observer, st);
+
+                            if comp.restart_attempts < self.policy.max_restarts {
+                                let delay = self.policy.backoff_for_attempt(comp.restart_attempts);
+                                comp.restart_attempts += 1;
+                                backoff_timers.spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    id
+                                });
+                            } else {
+                                tracing::error!(
+                                    component = %comp.name,
+                                    attempts = comp.restart_attempts,
+                                    max_restarts = self.policy.max_restarts,
+                                    "optional component restart budget exhausted; staying Degraded"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`UserStore`] decorator for the QUIC listener that mirrors connection auth outcomes and
+/// relayed byte counts into privacy-safe aggregate [`ServerMetrics`].
+struct MetricsQuicUserStore {
+    inner: Arc<dyn UserStore>,
+    metrics: Arc<ServerMetrics>,
+}
+
+impl UserStore for MetricsQuicUserStore {
+    fn authorize(&self, short_id: &[u8; 8], now: u64) -> Option<UserLimits> {
+        self.metrics.record_connection_attempt();
+        let res = self.inner.authorize(short_id, now);
+        if res.is_some() {
+            self.metrics.record_connection_success();
+        } else {
+            self.metrics.record_connection_failure();
+        }
+        res
+    }
+
+    fn add_usage(&self, short_id: &[u8; 8], up: u64, down: u64) {
+        self.inner.add_usage(short_id, up, down);
+        if up > 0 {
+            self.metrics.add_bytes_uploaded(up);
+        }
+        if down > 0 {
+            self.metrics.add_bytes_downloaded(down);
+        }
+    }
+
+    fn still_allowed(&self, short_id: &[u8; 8], now: u64) -> bool {
+        self.inner.still_allowed(short_id, now)
+    }
+}
+
 /// Map a [`leshiy_core::ResourceProfile`] to concrete [`SessionRegistry`] [`RegistryLimits`]
 /// (Stage 4.3: default `SmallVps` caps at 128 sessions / 128 MiB for 2 GB VPS safety).
+#[allow(dead_code)]
 pub fn registry_limits_for_profile(profile: leshiy_core::ResourceProfile) -> RegistryLimits {
     let lim = profile.limits();
     RegistryLimits {
@@ -878,16 +1308,40 @@ pub(crate) fn build_dns_server_config(
     )))
 }
 
+/// RAII guard balancing `active_streams` increments/decrements on Tier-4 DNS streams.
+struct DnsStreamMetricsGuard {
+    metrics: Arc<ServerMetrics>,
+}
+
+impl DnsStreamMetricsGuard {
+    fn open(metrics: Arc<ServerMetrics>) -> Self {
+        metrics.inc_active_streams();
+        Self { metrics }
+    }
+}
+
+impl Drop for DnsStreamMetricsGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_active_streams();
+    }
+}
+
 /// Accept loop bridging incoming Tier-4 [`leshiy_dns::DnsTunnelServer`] sessions into `egress`.
 async fn serve_dns_tunnel_server(
     mut dns_server: leshiy_dns::DnsTunnelServer,
     egress: Arc<dyn Egress>,
-) {
-    while let Ok(stream) = dns_server.accept().await {
+    metrics: Arc<ServerMetrics>,
+) -> Result<()> {
+    loop {
+        let stream = dns_server
+            .accept()
+            .await
+            .map_err(|e| anyhow::anyhow!("Tier-4 DNS accept loop exited: {e}"))?;
         let session_id = stream.session_id();
         let eg = egress.clone();
+        let m = metrics.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_dns_mux_session(stream, eg).await {
+            if let Err(e) = serve_dns_mux_session(stream, eg, m).await {
                 tracing::debug!(session_id, error = %e, "Tier-4 DNS tunnel session ended");
             }
         });
@@ -898,7 +1352,9 @@ async fn serve_dns_tunnel_server(
 async fn serve_dns_mux_session(
     tunnel_stream: leshiy_dns::DnsTunnelStream,
     egress: Arc<dyn Egress>,
+    metrics: Arc<ServerMetrics>,
 ) -> Result<()> {
+    metrics.record_connection_attempt();
     let (r, w) = tunnel_stream.split();
     let hello = leshiy_core::version::Hello {
         version: leshiy_core::handshake::PROTOCOL_MAJOR,
@@ -917,7 +1373,7 @@ async fn serve_dns_mux_session(
         early_padding: leshiy_core::shaping::EarlyPaddingConfig::disabled(),
         qos_vip: true,
     };
-    let mut mux = leshiy_core::mux::Mux::start_with_options(
+    let mut mux = match leshiy_core::mux::Mux::start_with_options(
         r,
         w,
         hello,
@@ -925,7 +1381,16 @@ async fn serve_dns_mux_session(
         opts,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("dns mux handshake: {e}"))?;
+    {
+        Ok(m) => {
+            metrics.record_connection_success();
+            m
+        }
+        Err(e) => {
+            metrics.record_connection_failure();
+            return Err(anyhow::anyhow!("dns mux handshake: {e}"));
+        }
+    };
 
     loop {
         let mut stream = mux
@@ -933,16 +1398,18 @@ async fn serve_dns_mux_session(
             .await
             .map_err(|e| anyhow::anyhow!("dns mux accept: {e}"))?;
         let eg = egress.clone();
+        let m = metrics.clone();
         tokio::spawn(async move {
+            let _stream_guard = DnsStreamMetricsGuard::open(m.clone());
             match stream.kind {
                 leshiy_core::mux::StreamKind::Tcp => {
-                    let _ = relay_dns_tcp_stream(&mut stream, eg).await;
+                    let _ = relay_dns_tcp_stream(&mut stream, eg, &m).await;
                 }
                 leshiy_core::mux::StreamKind::Udp => {
-                    let _ = relay_dns_udp_stream(&mut stream, eg).await;
+                    let _ = relay_dns_udp_stream(&mut stream, eg, &m).await;
                 }
                 leshiy_core::mux::StreamKind::Icmp => {
-                    let _ = relay_dns_icmp_stream(&mut stream, eg).await;
+                    let _ = relay_dns_icmp_stream(&mut stream, eg, &m).await;
                 }
             }
             let _ = stream.close().await;
@@ -953,6 +1420,7 @@ async fn serve_dns_mux_session(
 async fn relay_dns_tcp_stream(
     stream: &mut leshiy_core::mux::Stream,
     egress: Arc<dyn Egress>,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     let (mut ur, mut uw) = egress
         .open(&stream.target)
@@ -962,6 +1430,7 @@ async fn relay_dns_tcp_stream(
     let upload = async {
         while let Ok(b) = stream.recv().await {
             uw.write_all(&b).await?;
+            metrics.add_bytes_uploaded(b.len() as u64);
         }
         Result::<()>::Ok(())
     };
@@ -978,6 +1447,7 @@ async fn relay_dns_tcp_stream(
                 .send(b.into())
                 .await
                 .map_err(|e| anyhow::anyhow!("dns mux send: {e}"))?;
+            metrics.add_bytes_downloaded(n as u64);
         }
         Result::<()>::Ok(())
     };
@@ -990,6 +1460,7 @@ async fn relay_dns_tcp_stream(
 async fn relay_dns_udp_stream(
     stream: &mut leshiy_core::mux::Stream,
     egress: Arc<dyn Egress>,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     let udp = egress
         .open_udp(&stream.target)
@@ -1000,7 +1471,9 @@ async fn relay_dns_udp_stream(
     let upload = async {
         while let Ok(b) = stream.recv().await {
             *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
-            let _ = udp.send(&b).await;
+            if udp.send(&b).await.is_ok() {
+                metrics.add_bytes_uploaded(b.len() as u64);
+            }
         }
         Result::<()>::Ok(())
     };
@@ -1012,6 +1485,7 @@ async fn relay_dns_udp_stream(
                 .send(buf[..n].to_vec().into())
                 .await
                 .map_err(|e| anyhow::anyhow!("dns mux udp send: {e}"))?;
+            metrics.add_bytes_downloaded(n as u64);
         }
         Result::<()>::Ok(())
     };
@@ -1035,6 +1509,7 @@ async fn relay_dns_udp_stream(
 async fn relay_dns_icmp_stream(
     stream: &mut leshiy_core::mux::Stream,
     egress: Arc<dyn Egress>,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     let v6 = stream
         .target
@@ -1055,7 +1530,9 @@ async fn relay_dns_icmp_stream(
             };
             *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
             *last_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(echo.id);
-            let _ = icmp.send(&b).await;
+            if icmp.send(&b).await.is_ok() {
+                metrics.add_bytes_uploaded(b.len() as u64);
+            }
         }
         Result::<()>::Ok(())
     };
@@ -1074,6 +1551,7 @@ async fn relay_dns_icmp_stream(
                 .send(msg.into())
                 .await
                 .map_err(|e| anyhow::anyhow!("dns mux icmp send: {e}"))?;
+            metrics.add_bytes_downloaded(n as u64);
         }
         Result::<()>::Ok(())
     };
@@ -1102,12 +1580,17 @@ pub async fn run(config: &str) -> Result<()> {
 pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> Result<()> {
     let toml_str = std::fs::read_to_string(config).with_context(|| format!("read {config}"))?;
     let cfg: RealityServerConfig = toml::from_str(&toml_str).context("parse config")?;
+    let effective_role = cfg.effective_role(overrides.role);
+
+    // Wave 4B / Problem #8: enforce strict startup validation before binding any sockets
+    // (e.g. hand-edited config with role = "exit" and no quic_listen MUST refuse to start).
+    validate_server_startup_config(&cfg, effective_role)?;
+
     let auth = Arc::new(cfg.to_auth_config()?);
 
-    let effective_role = cfg.effective_role(overrides.role);
     let effective_profile = overrides.resource_profile.unwrap_or(cfg.resource_profile);
-    let registry_limits = registry_limits_for_profile(effective_profile);
-    let sessions = Arc::new(SessionRegistry::with_limits(registry_limits));
+    let sessions = Arc::new(SessionRegistry::from_resource_profile(effective_profile));
+    let registry_limits = sessions.limits();
 
     let metrics = Arc::new(ServerMetrics::new());
     let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
@@ -1121,22 +1604,22 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         .map(validate_metrics_listen_addr)
         .transpose()?;
 
+    let mut housekeeping_handles: Vec<JoinHandle<()>> = Vec::new();
+
     // Build the user store. When user_db is configured, open the sqlite store and spawn
     // a background flusher (sqlite off the tokio runtime via spawn_blocking). Otherwise,
     // fall back to the M1.5b in-memory store seeded from short_ids (back-compat).
-    let (user_store, admin_store): (Arc<dyn UserStore>, Arc<dyn UserAdmin>) = if let Some(
-        ref db_path,
-    ) = cfg.user_db
-    {
-        let store = Arc::new(
-            SqliteUserStore::open(Path::new(db_path))
-                .with_context(|| format!("open user DB at {db_path}"))?,
-        );
-        // Background flusher: persist in-memory usage counters every 10 s.
-        // Uses spawn_blocking so sqlite I/O never blocks a tokio worker thread.
-        {
-            let s = store.clone();
-            tokio::spawn(async move {
+    let (user_store, admin_store): (Arc<dyn UserStore>, Arc<dyn UserAdmin>) =
+        if let Some(ref db_path) = cfg.user_db {
+            let store = Arc::new(
+                SqliteUserStore::open(Path::new(db_path))
+                    .with_context(|| format!("open user DB at {db_path}"))?,
+            );
+            // Background flusher: persist in-memory usage counters every 10 s.
+            // Uses spawn_blocking so sqlite I/O never blocks a tokio worker thread.
+            {
+                let s = store.clone();
+                housekeeping_handles.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
                 loop {
                     tick.tick().await;
@@ -1149,15 +1632,15 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                         Ok(Ok(())) => {}
                     }
                 }
-            });
-        }
-        (store.clone(), store)
-    } else {
-        let store: Arc<InMemoryUserStore> = Arc::new(InMemoryUserStore::from_short_ids(
-            auth.short_ids.iter().copied(),
-        ));
-        (store.clone(), store)
-    };
+            }));
+            }
+            (store.clone(), store)
+        } else {
+            let store: Arc<InMemoryUserStore> = Arc::new(InMemoryUserStore::from_short_ids(
+                auth.short_ids.iter().copied(),
+            ));
+            (store.clone(), store)
+        };
 
     // --- Stage 7.3: Per-device DNS credentials synced from UserStore via derive_device_psk ---
     let dns_sync = if let Some(ref dns_cfg) = dns_cfg_opt {
@@ -1183,138 +1666,216 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     let built_egress = build_egress(&cfg, overrides.role, overrides.strict_entry).await?;
     let egress = built_egress.egress;
 
-    let mut spawned_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut optional_failures: Vec<String> = Vec::new();
 
     // --- Optional loopback-only Prometheus metrics server (Stage 2.6) ---
-    let metrics_ready_rx = metrics_addr_opt.map(|maddr| {
-        let (tx, rx) = oneshot::channel();
-        let m = metrics.clone();
-        spawned_handles.push(tokio::spawn(async move {
-            serve_metrics(maddr, m, tx).await;
-        }));
-        rx
-    });
-
-    // --- Optional Tier-4 DNS tunnel server (shares egress + synced per-device credentials) ---
-    let dns_ready_rx = if let Some(dns_cfg) = dns_cfg_opt.clone() {
-        let (tx, rx) = oneshot::channel::<
-            std::result::Result<
-                (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
-                String,
-            >,
-        >();
-        let dns_egress = egress.clone();
-        let dns_creds = dns_sync.as_ref().map(|(c, _)| c.clone());
-        spawned_handles.push(tokio::spawn(async move {
-            match leshiy_dns::DnsTunnelServer::bind(dns_cfg).await {
-                Ok(mut dns_server) => {
-                    if let Some(creds) = dns_creds {
-                        dns_server = dns_server.with_credential_store(creds);
+    let mut metrics_component: Option<PendingComponent<std::net::SocketAddr>> = metrics_addr_opt
+        .map(|maddr| {
+            let (tx, rx) = oneshot::channel();
+            let m = metrics.clone();
+            let handle = tokio::spawn(async move {
+                serve_metrics(maddr, m, tx).await;
+                Err(anyhow::anyhow!("metrics HTTP listener exited unexpectedly"))
+            });
+            let restarter_metrics = metrics.clone();
+            let restarter: ComponentRestarter = Arc::new(move || {
+                let m = restarter_metrics.clone();
+                Box::pin(async move {
+                    let (tx, rx) = oneshot::channel();
+                    let handle = tokio::spawn(async move {
+                        serve_metrics(maddr, m, tx).await;
+                        Err(anyhow::anyhow!("metrics HTTP listener exited unexpectedly"))
+                    });
+                    match rx.await {
+                        Ok(Ok(_)) => Ok(handle),
+                        Ok(Err(e)) => {
+                            handle.abort();
+                            Err(e)
+                        }
+                        Err(_) => {
+                            handle.abort();
+                            Err("metrics listener exited before binding".to_string())
+                        }
                     }
-                    let addrs = (dns_server.udp_local_addr(), dns_server.tcp_local_addr());
-                    let _ = tx.send(Ok(addrs));
-                    serve_dns_tunnel_server(dns_server, dns_egress).await;
-                }
-                Err(e) => {
-                    let msg = format!("bind Tier-4 DNS tunnel server: {e}");
-                    tracing::error!("{msg}");
-                    let _ = tx.send(Err(msg));
-                }
-            }
-        }));
-        Some(rx)
-    } else {
-        None
-    };
-
-    // --- Optional (or required for Exit) QUIC server (shares UserStore + egress) ---
-    let mut quic_candidate_cfg: Option<QuicEndpoint> = None;
-    let quic_ready_rx = if let Some(ref ql) = cfg.quic_listen {
-        let qaddr: std::net::SocketAddr = ql
-            .parse()
-            .with_context(|| format!("quic_listen addr: {ql}"))?;
-        let cert_path = cfg
-            .quic_cert_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_cert_path missing"))?;
-        let key_path = cfg
-            .quic_key_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_key_path missing"))?;
-
-        // Parse PEM cert chain.
-        let cert_pem =
-            std::fs::read(cert_path).with_context(|| format!("read quic cert {cert_path}"))?;
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .with_context(|| format!("parse quic cert PEM {cert_path}"))?;
-
-        // Parse PEM private key (first key of any supported kind).
-        let key_pem =
-            std::fs::read(key_path).with_context(|| format!("read quic key {key_path}"))?;
-        let key = PrivateKeyDer::from_pem_slice(&key_pem)
-            .with_context(|| format!("parse quic key PEM {key_path}"))?;
-
-        let domain = cfg
-            .quic_domain
-            .clone()
-            .unwrap_or_else(|| "cdn.example.com".into());
-
-        // Always derive the pin from the cert we actually loaded, so issued URIs stay
-        // consistent even if the operator rotated the cert without updating the config hash.
-        let pin = leshiy_quic::endpoint::cert_sha256(certs[0].as_ref());
-        if let Some(config_hash) = cfg.quic_cert_sha256.as_deref() {
-            let config_bytes: Option<[u8; 32]> = hex::decode(config_hash)
-                .ok()
-                .and_then(|v| v.as_slice().try_into().ok());
-            if config_bytes.as_ref() != Some(&pin) {
-                tracing::warn!(
-                    "config quic_cert_sha256 does not match the loaded cert; \
-                     using the loaded cert's fingerprint"
-                );
-            }
-        }
-        let cert_sha256 = Some(pin);
-
-        quic_candidate_cfg = Some(QuicEndpoint {
-            // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
-            addr: advertised_quic_addr(&cfg.host, ql),
-            sni: domain,
-            cert_sha256,
+                })
+            });
+            (handle, rx, restarter)
         });
 
-        let qstore: Arc<dyn UserStore> = user_store.clone();
-        let masq = match &cfg.masquerade_origin {
-            Some(origin) => leshiy_quic::masquerade::Masquerade::Reverse(origin.clone()),
-            None => leshiy_quic::masquerade::Masquerade::default(),
-        };
-        let qegress = egress.clone();
-        let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
-        spawned_handles.push(tokio::spawn(async move {
-            match leshiy_quic::endpoint::server_endpoint(qaddr, certs, key) {
-                Ok(ep) => {
-                    let local = ep.local_addr().unwrap_or(qaddr);
-                    let _ = tx.send(Ok(local));
-                    if let Err(e) =
-                        leshiy_quic::server::serve_quic_on_endpoint(ep, qstore, masq, qegress).await
-                    {
-                        tracing::error!(error = %e, "QUIC server exited");
+    // --- Optional Tier-4 DNS tunnel server (shares egress + synced per-device credentials) ---
+    let mut dns_component: Option<PendingComponent<DnsBoundAddrs>> =
+        if let Some(dns_cfg) = dns_cfg_opt.clone() {
+            let (tx, rx) = oneshot::channel();
+            let dns_egress = egress.clone();
+            let dns_creds = dns_sync.as_ref().map(|(c, _)| c.clone());
+            let dns_metrics = metrics.clone();
+            let initial_cfg = dns_cfg.clone();
+            let initial_egress = dns_egress.clone();
+            let initial_creds = dns_creds.clone();
+            let initial_metrics = dns_metrics.clone();
+            let handle = tokio::spawn(async move {
+                match leshiy_dns::DnsTunnelServer::bind(initial_cfg).await {
+                    Ok(mut dns_server) => {
+                        if let Some(creds) = initial_creds {
+                            dns_server = dns_server.with_credential_store(creds);
+                        }
+                        let addrs = (dns_server.udp_local_addr(), dns_server.tcp_local_addr());
+                        let _ = tx.send(Ok(addrs));
+                        serve_dns_tunnel_server(dns_server, initial_egress, initial_metrics).await
+                    }
+                    Err(e) => {
+                        let msg = format!("bind Tier-4 DNS tunnel server: {e}");
+                        tracing::error!("{msg}");
+                        let _ = tx.send(Err(msg.clone()));
+                        Err(anyhow::anyhow!("{msg}"))
                     }
                 }
-                Err(e) => {
-                    let msg = format!("bind QUIC endpoint on {qaddr}: {e}");
-                    tracing::error!("{msg}");
-                    let _ = tx.send(Err(msg));
+            });
+            let restarter: ComponentRestarter = Arc::new(move || {
+                let cfg_clone = dns_cfg.clone();
+                let eg = dns_egress.clone();
+                let creds = dns_creds.clone();
+                let m = dns_metrics.clone();
+                Box::pin(async move {
+                    let mut dns_server = leshiy_dns::DnsTunnelServer::bind(cfg_clone)
+                        .await
+                        .map_err(|e| format!("bind Tier-4 DNS tunnel server: {e}"))?;
+                    if let Some(c) = creds {
+                        dns_server = dns_server.with_credential_store(c);
+                    }
+                    Ok(tokio::spawn(async move {
+                        serve_dns_tunnel_server(dns_server, eg, m).await
+                    }))
+                })
+            });
+            Some((handle, rx, restarter))
+        } else {
+            None
+        };
+
+    // --- Optional (or required for Exit) QUIC server (shares UserStore + egress + metrics) ---
+    let mut quic_candidate_cfg: Option<QuicEndpoint> = None;
+    let mut quic_component: Option<PendingComponent<std::net::SocketAddr>> =
+        if let Some(ref ql) = cfg.quic_listen {
+            let qaddr: std::net::SocketAddr = ql
+                .parse()
+                .with_context(|| format!("quic_listen addr: {ql}"))?;
+            let cert_path = cfg
+                .quic_cert_path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_cert_path missing"))?;
+            let key_path = cfg
+                .quic_key_path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_key_path missing"))?;
+
+            // Parse PEM cert chain.
+            let cert_pem =
+                std::fs::read(cert_path).with_context(|| format!("read quic cert {cert_path}"))?;
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .with_context(|| format!("parse quic cert PEM {cert_path}"))?;
+
+            // Parse PEM private key (first key of any supported kind) and retain PEM bytes (zeroized)
+            // so bounded optional QUIC recovery can re-bind cleanly if the UDP endpoint drops mid-run.
+            let key_pem = Zeroizing::new(
+                std::fs::read(key_path).with_context(|| format!("read quic key {key_path}"))?,
+            );
+            let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                .with_context(|| format!("parse quic key PEM {key_path}"))?;
+
+            let domain = cfg
+                .quic_domain
+                .clone()
+                .unwrap_or_else(|| "cdn.example.com".into());
+
+            // Always derive the pin from the cert we actually loaded, so issued URIs stay
+            // consistent even if the operator rotated the cert without updating the config hash.
+            let pin = leshiy_quic::endpoint::cert_sha256(certs[0].as_ref());
+            if let Some(config_hash) = cfg.quic_cert_sha256.as_deref() {
+                let config_bytes: Option<[u8; 32]> = hex::decode(config_hash)
+                    .ok()
+                    .and_then(|v| v.as_slice().try_into().ok());
+                if config_bytes.as_ref() != Some(&pin) {
+                    tracing::warn!(
+                        "config quic_cert_sha256 does not match the loaded cert; \
+                     using the loaded cert's fingerprint"
+                    );
                 }
             }
-        }));
-        Some(rx)
-    } else {
-        None
-    };
+            let cert_sha256 = Some(pin);
 
-    // --- Primary REALITY/TCP listener (required; confirmed via oneshot) ---
+            quic_candidate_cfg = Some(QuicEndpoint {
+                // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
+                addr: advertised_quic_addr(&cfg.host, ql),
+                sni: domain,
+                cert_sha256,
+            });
+
+            let qstore: Arc<dyn UserStore> = Arc::new(MetricsQuicUserStore {
+                inner: user_store.clone(),
+                metrics: metrics.clone(),
+            });
+            let masq = match &cfg.masquerade_origin {
+                Some(origin) => leshiy_quic::masquerade::Masquerade::Reverse(origin.clone()),
+                None => leshiy_quic::masquerade::Masquerade::default(),
+            };
+            let qegress = egress.clone();
+            let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
+
+            let initial_certs = certs.clone();
+            let initial_qstore = qstore.clone();
+            let initial_masq = masq.clone();
+            let initial_qegress = qegress.clone();
+            let handle = tokio::spawn(async move {
+                match leshiy_quic::endpoint::server_endpoint(qaddr, initial_certs, key) {
+                    Ok(ep) => {
+                        let local = ep.local_addr().unwrap_or(qaddr);
+                        let _ = tx.send(Ok(local));
+                        leshiy_quic::server::serve_quic_on_endpoint(
+                            ep,
+                            initial_qstore,
+                            initial_masq,
+                            initial_qegress,
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("QUIC server exited: {e}"))
+                    }
+                    Err(e) => {
+                        let msg = format!("bind QUIC endpoint on {qaddr}: {e}");
+                        tracing::error!("{msg}");
+                        let _ = tx.send(Err(msg.clone()));
+                        Err(anyhow::anyhow!("{msg}"))
+                    }
+                }
+            });
+
+            let restarter_key_pem = Arc::new(key_pem);
+            let restarter: ComponentRestarter = Arc::new(move || {
+                let c = certs.clone();
+                let kp = restarter_key_pem.clone();
+                let qs = qstore.clone();
+                let mq = masq.clone();
+                let qe = qegress.clone();
+                Box::pin(async move {
+                    let parsed_key = PrivateKeyDer::from_pem_slice(&kp)
+                        .map_err(|e| format!("parse quic key PEM: {e}"))?;
+                    let ep = leshiy_quic::endpoint::server_endpoint(qaddr, c, parsed_key)
+                        .map_err(|e| format!("bind QUIC endpoint on {qaddr}: {e}"))?;
+                    Ok(tokio::spawn(async move {
+                        leshiy_quic::server::serve_quic_on_endpoint(ep, qs, mq, qe)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("QUIC server exited: {e}"))
+                    }))
+                })
+            });
+
+            Some((handle, rx, restarter))
+        } else {
+            None
+        };
+
+    // --- Primary REALITY/TCP listener (required; confirmed via oneshot; live MetricsSink wired) ---
     let cert = Arc::new(ServerCert::generate());
     let (reality_ready_tx, reality_ready_rx) =
         oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
@@ -1325,6 +1886,7 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         let egress = egress.clone();
         let cert = cert.clone();
         let sessions = sessions.clone();
+        let metrics = metrics.clone();
         tokio::spawn(async move {
             let listener = match bind_reality_listener(&listen_addr).await {
                 Ok(l) => l,
@@ -1338,7 +1900,10 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                 .local_addr()
                 .map_err(|e| anyhow::anyhow!("reality local_addr: {e}"))?;
             let _ = reality_ready_tx.send(Ok(local));
-            run_reality_server_with_sessions(listener, auth, user_store, egress, cert, sessions)
+            let options = RealityServerOptions::new()
+                .with_sessions(sessions)
+                .with_metrics(metrics);
+            run_reality_server_with_options(listener, auth, user_store, egress, cert, options)
                 .await
                 .map_err(|e| anyhow::anyhow!("server: {e}"))
         })
@@ -1361,12 +1926,15 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     let quic_required = effective_role == ServerRole::Exit;
     let mut required_quic_ok = true;
     let mut quic_endpoint_cfg = quic_candidate_cfg;
-    if let Some(rx) = quic_ready_rx {
+    let mut quic_running: Option<(JoinHandle<Result<()>>, ComponentRestarter)> = None;
+    if let Some((handle, rx, restarter)) = quic_component.take() {
         match rx.await {
             Ok(Ok(addr)) => {
                 tracing::info!(quic_listen = %addr, "leshiy QUIC listener bound");
+                quic_running = Some((handle, restarter));
             }
             Ok(Err(msg)) => {
+                handle.abort();
                 quic_endpoint_cfg = None;
                 if quic_required {
                     required_quic_ok = false;
@@ -1374,6 +1942,7 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                 optional_failures.push(msg);
             }
             Err(_) => {
+                handle.abort();
                 quic_endpoint_cfg = None;
                 let msg = "QUIC listener task exited before binding".to_string();
                 if quic_required {
@@ -1385,7 +1954,8 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     }
 
     let mut active_dns_cfg = dns_cfg_opt;
-    if let Some(rx) = dns_ready_rx {
+    let mut dns_running: Option<(JoinHandle<Result<()>>, ComponentRestarter)> = None;
+    if let Some((handle, rx, restarter)) = dns_component.take() {
         match rx.await {
             Ok(Ok((udp, tcp))) => {
                 if let Some(ref dc) = active_dns_cfg {
@@ -1396,25 +1966,36 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                         "leshiy Tier-4 DNS listener bound (per-device credentials active)"
                     );
                 }
+                dns_running = Some((handle, restarter));
             }
             Ok(Err(msg)) => {
+                handle.abort();
                 active_dns_cfg = None;
                 optional_failures.push(msg);
             }
             Err(_) => {
+                handle.abort();
                 active_dns_cfg = None;
                 optional_failures.push("DNS listener task exited before binding".to_string());
             }
         }
     }
 
-    if let Some(rx) = metrics_ready_rx {
+    let mut metrics_running: Option<(JoinHandle<Result<()>>, ComponentRestarter)> = None;
+    if let Some((handle, rx, restarter)) = metrics_component.take() {
         match rx.await {
             Ok(Ok(addr)) => {
                 tracing::info!(metrics_listen = %addr, "privacy-safe Prometheus metrics bound");
+                metrics_running = Some((handle, restarter));
             }
-            Ok(Err(msg)) => optional_failures.push(msg),
-            Err(_) => optional_failures.push("metrics listener task exited before binding".into()),
+            Ok(Err(msg)) => {
+                handle.abort();
+                optional_failures.push(msg);
+            }
+            Err(_) => {
+                handle.abort();
+                optional_failures.push("metrics listener task exited before binding".into());
+            }
         }
     }
 
@@ -1427,7 +2008,16 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
 
     if state == ServerReadiness::Unavailable {
         reality_handle.abort();
-        for h in spawned_handles {
+        if let Some((h, _)) = quic_running {
+            h.abort();
+        }
+        if let Some((h, _)) = dns_running {
+            h.abort();
+        }
+        if let Some((h, _)) = metrics_running {
+            h.abort();
+        }
+        for h in housekeeping_handles {
             h.abort();
         }
         let reason = primary_err.unwrap_or_else(|| readiness.degradation_reasons().join("; "));
@@ -1447,22 +2037,42 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         default_sni: cfg.server_names.first().cloned(),
     };
     let aegis_extras = build_aegis_issuer_extras(&cfg, active_dns_cfg.as_ref());
-    {
+    let control_handle = {
         let sp = sock_path.clone();
-        spawned_handles.push(tokio::spawn(async move {
-            if let Err(e) =
-                serve_control_aegis(Path::new(&sp), synced_admin, issuer, aegis_extras).await
-            {
-                tracing::error!(sock = %sp, error = %e, "control socket server exited");
-            }
-        }));
-    }
+        let adm = synced_admin.clone();
+        let iss = issuer.clone();
+        let ext = aegis_extras.clone();
+        tokio::spawn(async move {
+            serve_control_aegis(Path::new(&sp), adm, iss, ext)
+                .await
+                .map_err(|e| anyhow::anyhow!("control socket ({sp}) exited: {e}"))
+        })
+    };
+    let control_restarter: ComponentRestarter = {
+        let sp = sock_path.clone();
+        let adm = synced_admin.clone();
+        let iss = issuer.clone();
+        let ext = aegis_extras.clone();
+        Arc::new(move || {
+            let sp = sp.clone();
+            let adm = adm.clone();
+            let iss = iss.clone();
+            let ext = ext.clone();
+            Box::pin(async move {
+                Ok(tokio::spawn(async move {
+                    serve_control_aegis(Path::new(&sp), adm, iss, ext)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("control socket ({sp}) exited: {e}"))
+                }))
+            })
+        })
+    };
 
     // Periodically mirror bounded SessionRegistry stats into privacy-safe aggregate metrics.
     {
         let m = metrics.clone();
         let s = sessions.clone();
-        spawned_handles.push(tokio::spawn(async move {
+        housekeeping_handles.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tick.tick().await;
@@ -1513,13 +2123,42 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         tracing::info!("Telegram MTProxy enabled on the REALITY listener");
     }
 
-    let res = match reality_handle.await {
-        Ok(r) => r,
-        Err(e) => Err(anyhow::anyhow!("REALITY server task panicked: {e}")),
-    };
-    readiness.transition(ServerReadiness::Stopping);
-    tracing::info!(readiness = %readiness.state(), "leshiy server stopping");
-    for h in spawned_handles {
+    // --- Wave 4B / Problem #8: Continuous ComponentSupervisor over ALL spawned listeners ---
+    let mut supervisor = ComponentSupervisor::new(SupervisionPolicy::default());
+    supervisor.add_required("reality", reality_handle);
+    if let Some((qhandle, qrestarter)) = quic_running {
+        if quic_required {
+            supervisor.add_required("quic", qhandle);
+        } else {
+            supervisor.add_optional("quic", qhandle, Some(qrestarter));
+        }
+    }
+    if let Some((dhandle, drestarter)) = dns_running {
+        supervisor.add_optional("dns", dhandle, Some(drestarter));
+    }
+    if let Some((mhandle, mrestarter)) = metrics_running {
+        supervisor.add_optional("metrics", mhandle, Some(mrestarter));
+    }
+    supervisor.add_optional("control-socket", control_handle, Some(control_restarter));
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    if let Ok(mut sigs) = crate::signals::install() {
+        housekeeping_handles.push(tokio::spawn(async move {
+            let sig = sigs.recv().await;
+            tracing::info!(signal = sig, "shutdown signal received");
+            crate::sdnotify::stopping();
+            let _ = shutdown_tx.send(());
+        }));
+    } else {
+        // Keep sender alive in a parked task so shutdown_rx stays armed without triggering.
+        housekeeping_handles.push(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(shutdown_tx);
+        }));
+    }
+
+    let res = supervisor.run(&mut readiness, shutdown_rx).await;
+    for h in housekeeping_handles {
         h.abort();
     }
     res
@@ -2264,7 +2903,8 @@ mod tests {
         let udp_addr = dns_server.udp_local_addr().unwrap();
 
         let egress: Arc<dyn Egress> = Arc::new(DirectEgress::allowing_private());
-        let srv_task = tokio::spawn(serve_dns_tunnel_server(dns_server, egress));
+        let metrics = Arc::new(ServerMetrics::new());
+        let srv_task = tokio::spawn(serve_dns_tunnel_server(dns_server, egress, metrics.clone()));
 
         let client_cfg = leshiy_dns::DnsClientConfig::new(
             "t.unit.test",
@@ -2284,7 +2924,510 @@ mod tests {
             .expect("echo timed out")
             .expect("echo recv failed");
         assert_eq!(got.as_ref(), b"dns-tier4-ping");
+        let _ = stream.close().await;
+
+        // Wait briefly for server-side stream close guard to settle.
+        for _ in 0..50 {
+            if metrics.snapshot().active_streams == 0 && metrics.snapshot().bytes_downloaded >= 14 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let snap = metrics.snapshot();
+        assert!(snap.connection_attempts >= 1);
+        assert!(snap.successful_connections >= 1);
+        assert!(snap.bytes_uploaded >= 14);
+        assert!(snap.bytes_downloaded >= 14);
+        assert_eq!(snap.active_streams, 0);
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn live_loopback_reality_traffic_increments_server_metrics_and_prometheus() {
+        use leshiy_reality::config::{AegisProfile, ServerAuthConfig, format_aegis_uri};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::{
+            self,
+            pki_types::{CertificateDer, PrivateKeyDer},
+        };
+
+        // 1. Self-signed TLS 1.3 dest server for REALITY camouflage.
+        let dest_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(dest_cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(dest_cert.key_pair.serialize_der().into());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let dest_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_l.local_addr().unwrap().to_string();
+        let dest_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = dest_l.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acc.accept(sock).await;
+                });
+            }
+        });
+
+        // 2. Local TCP echo target.
+        let echo_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_l.local_addr().unwrap().to_string();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 3. REALITY server wired with SessionRegistry::from_resource_profile + live ServerMetrics.
+        let sk_bytes = [0x29u8; 32];
+        let sk = StaticSecret::from(sk_bytes);
+        let pk = PublicKey::from(&sk).to_bytes();
+        let short_id = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let auth = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(sk_bytes),
+            server_names: ["localhost".to_string()].into_iter().collect(),
+            short_ids: [short_id].into_iter().collect(),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let user_store: Arc<dyn UserStore> =
+            Arc::new(InMemoryUserStore::from_short_ids([short_id]));
+        let egress: Arc<dyn Egress> = Arc::new(DirectEgress::allowing_private());
+        let cert = Arc::new(ServerCert::generate());
+        let sessions = Arc::new(SessionRegistry::from_resource_profile(
+            leshiy_core::ResourceProfile::SmallVps,
+        ));
+        let metrics = Arc::new(ServerMetrics::new());
+        metrics.set_readiness(ServerReadiness::Ready);
+
+        let srv_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_l.local_addr().unwrap().to_string();
+        let srv_options = RealityServerOptions::new()
+            .with_sessions(sessions)
+            .with_metrics(metrics.clone());
+        let srv_task = tokio::spawn(async move {
+            let _ =
+                run_reality_server_with_options(srv_l, auth, user_store, egress, cert, srv_options)
+                    .await;
+        });
+
+        // 4. Connect a real client, send payload through the tunnel, verify round-trip, close stream.
+        let profile = AegisProfile::new(srv_addr, pk, short_id, "localhost");
+        let uri = format_aegis_uri(&profile);
+        let parsed = leshiy_reality::config::RealityUri::parse(&uri).unwrap();
+        let tunnel = leshiy_reality::client::connect_reality(&parsed.server_addr, parsed.client)
+            .await
+            .expect("REALITY client should connect");
+
+        let payload = b"wave4b-live-reality-metrics-verification-payload";
+        let stream = tunnel.open(&echo_addr).await.unwrap();
+        stream.send(payload.to_vec().into()).await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("echo timed out")
+            .expect("echo recv failed");
+        assert_eq!(echoed.as_ref(), payload);
+        let _ = stream.close().await;
+        drop(stream);
+        drop(tunnel);
+
+        // Wait until server-side stream close guard decrements active_streams back to 0.
+        for _ in 0..100 {
+            let snap = metrics.snapshot();
+            if snap.active_streams == 0
+                && snap.bytes_uploaded >= payload.len() as u64
+                && snap.bytes_downloaded >= payload.len() as u64
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let snap = metrics.snapshot();
+        assert!(
+            snap.connection_attempts >= 1,
+            "expected connection_attempts >= 1, got {snap:?}"
+        );
+        assert!(
+            snap.successful_connections >= 1,
+            "expected successful_connections >= 1, got {snap:?}"
+        );
+        assert!(
+            snap.bytes_uploaded >= payload.len() as u64,
+            "expected bytes_uploaded >= {}, got {snap:?}",
+            payload.len()
+        );
+        assert!(
+            snap.bytes_downloaded >= payload.len() as u64,
+            "expected bytes_downloaded >= {}, got {snap:?}",
+            payload.len()
+        );
+        assert_eq!(
+            snap.active_streams, 0,
+            "active_streams must balance back to 0 after stream close: {snap:?}"
+        );
+
+        let prom = metrics.render_prometheus();
+        assert!(
+            prom.contains(&format!(
+                "leshiy_successful_connections_total {}\n",
+                snap.successful_connections
+            )),
+            "prometheus output missing successful_connections:\n{prom}"
+        );
+        assert!(
+            prom.contains(&format!(
+                "leshiy_bytes_uploaded_total {}\n",
+                snap.bytes_uploaded
+            )),
+            "prometheus output missing bytes_uploaded:\n{prom}"
+        );
+        assert!(
+            prom.contains(&format!(
+                "leshiy_bytes_downloaded_total {}\n",
+                snap.bytes_downloaded
+            )),
+            "prometheus output missing bytes_downloaded:\n{prom}"
+        );
+        assert!(
+            prom.contains("leshiy_active_streams 0\n"),
+            "prometheus output missing balanced active_streams 0:\n{prom}"
+        );
+
+        srv_task.abort();
+        echo_task.abort();
+        dest_task.abort();
+    }
+
+    #[test]
+    fn metrics_quic_user_store_records_auth_outcomes_and_usage_bytes() {
+        let alice = [0xabu8; 8];
+        let unknown = [0x00u8; 8];
+        let inner: Arc<dyn UserStore> = Arc::new(InMemoryUserStore::from_short_ids([alice]));
+        let metrics = Arc::new(ServerMetrics::new());
+        let wrapped = MetricsQuicUserStore {
+            inner,
+            metrics: metrics.clone(),
+        };
+
+        assert!(wrapped.authorize(&alice, 100).is_some());
+        assert!(wrapped.authorize(&unknown, 100).is_none());
+        wrapped.add_usage(&alice, 4096, 8192);
+        assert!(wrapped.still_allowed(&alice, 100));
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.connection_attempts, 2);
+        assert_eq!(snap.successful_connections, 1);
+        assert_eq!(snap.failed_connections, 1);
+        assert_eq!(snap.bytes_uploaded, 4096);
+        assert_eq!(snap.bytes_downloaded, 8192);
+    }
+
+    #[tokio::test]
+    async fn hand_edited_exit_role_without_quic_listen_is_rejected_at_startup() {
+        let mut cfg = minimal_server_cfg();
+        cfg.role = ServerRole::Exit;
+        cfg.quic_listen = None;
+
+        let err = validate_server_startup_config(&cfg, ServerRole::Exit).unwrap_err();
+        assert!(
+            format!("{err}").contains("ServerRole::Exit requires quic_listen to be configured"),
+            "unexpected error: {err}"
+        );
+
+        // Blank/whitespace quic_listen is also rejected.
+        cfg.quic_listen = Some("   ".into());
+        assert!(validate_server_startup_config(&cfg, ServerRole::Exit).is_err());
+
+        // Configured quic_listen passes validation.
+        cfg.quic_listen = Some("0.0.0.0:443".into());
+        assert!(validate_server_startup_config(&cfg, ServerRole::Exit).is_ok());
+
+        // End-to-end startup check via run_with_overrides on a hand-edited TOML file.
+        let dir = std::env::temp_dir().join(format!(
+            "leshiy-exit-no-quic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("exit.toml");
+        cfg.quic_listen = None;
+        std::fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let run_err = run_with_overrides(cfg_path.to_str().unwrap(), ServerRunOverrides::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{run_err}").contains("ServerRole::Exit requires quic_listen to be configured"),
+            "run_with_overrides must reject Exit without quic_listen: {run_err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn supervisor_optional_quic_drop_transitions_degraded_recovering_ready_on_single() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
+        assert_eq!(
+            readiness.evaluate_startup(true, true, Vec::new(), false),
+            ServerReadiness::Ready
+        );
+
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let policy = SupervisionPolicy {
+            max_restarts: 5,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        };
+        let mut supervisor = ComponentSupervisor::new(policy).with_state_observer(state_tx);
+
+        // Required REALITY stays running cleanly.
+        supervisor.add_required(
+            "reality",
+            tokio::spawn(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        );
+
+        // Optional QUIC (Single role) drops mid-run via trigger, then recovers cleanly on restart.
+        let (drop_quic_tx, drop_quic_rx) = oneshot::channel::<()>();
+        let restart_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rc = restart_count.clone();
+        let quic_restarter: ComponentRestarter = Arc::new(move || {
+            let rc = rc.clone();
+            Box::pin(async move {
+                rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(tokio::spawn(async {
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }))
+            })
+        });
+        supervisor.add_optional(
+            "quic",
+            tokio::spawn(async move {
+                let _ = drop_quic_rx.await;
+                Err(anyhow::anyhow!("simulated QUIC UDP socket error"))
+            }),
+            Some(quic_restarter),
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let sup_task = tokio::spawn(async move {
+            let res = supervisor.run(&mut readiness, shutdown_rx).await;
+            (res, readiness.state())
+        });
+
+        // Trigger mid-run optional QUIC crash.
+        let _ = drop_quic_tx.send(());
+
+        // Deterministically verify exact state sequence: Degraded -> Recovering -> Ready.
+        let s1 = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let s2 = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let s3 = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![s1, s2, s3],
+            vec![
+                ServerReadiness::Degraded,
+                ServerReadiness::Recovering,
+                ServerReadiness::Ready,
+            ]
+        );
+        assert_eq!(metrics.readiness(), ServerReadiness::Ready);
+        assert_eq!(restart_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Shut down supervisor cleanly.
+        let _ = shutdown_tx.send(());
+        let (res, final_state) = sup_task.await.unwrap();
+        assert!(res.is_ok());
+        assert_eq!(final_state, ServerReadiness::Stopping);
+        assert_eq!(metrics.readiness(), ServerReadiness::Stopping);
+    }
+
+    #[tokio::test]
+    async fn supervisor_optional_component_stays_degraded_after_bounded_restart_exhaustion() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
+        readiness.evaluate_startup(true, true, Vec::new(), false);
+
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let policy = SupervisionPolicy {
+            max_restarts: 2,
+            initial_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(5),
+        };
+        let mut supervisor = ComponentSupervisor::new(policy).with_state_observer(state_tx);
+        supervisor.add_required(
+            "reality",
+            tokio::spawn(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        );
+
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let att_clone = attempts.clone();
+        let failing_restarter: ComponentRestarter = Arc::new(move || {
+            let a = att_clone.clone();
+            Box::pin(async move {
+                a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("port already in use".to_string())
+            })
+        });
+        supervisor.add_optional(
+            "dns",
+            tokio::spawn(async { Err(anyhow::anyhow!("DNS UDP socket closed")) }),
+            Some(failing_restarter),
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let sup_task = tokio::spawn(async move {
+            let res = supervisor.run(&mut readiness, shutdown_rx).await;
+            (res, readiness.state())
+        });
+
+        // Initial exit -> Degraded, attempt 1 -> Recovering -> Degraded, attempt 2 -> Recovering -> Degraded.
+        let mut observed = Vec::new();
+        for _ in 0..5 {
+            observed.push(
+                tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            observed,
+            vec![
+                ServerReadiness::Degraded,
+                ServerReadiness::Recovering,
+                ServerReadiness::Degraded,
+                ServerReadiness::Recovering,
+                ServerReadiness::Degraded,
+            ]
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(metrics.readiness(), ServerReadiness::Degraded);
+
+        // No further recovery attempts after budget exhaustion.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), state_rx.recv())
+                .await
+                .is_err(),
+            "supervisor must not retry beyond max_restarts"
+        );
+
+        let _ = shutdown_tx.send(());
+        let (res, _) = sup_task.await.unwrap();
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn supervisor_required_exit_quic_drop_immediately_marks_unavailable_and_aborts_siblings()
+    {
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
+        readiness.evaluate_startup(true, true, Vec::new(), false);
+
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let mut supervisor =
+            ComponentSupervisor::new(SupervisionPolicy::default()).with_state_observer(state_tx);
+
+        // Sibling REALITY task tracks whether it was aborted on Exit QUIC crash.
+        let sibling_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let flag = sibling_dropped.clone();
+        supervisor.add_required(
+            "reality",
+            tokio::spawn(async move {
+                let _guard = DropFlag(flag);
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        );
+
+        // On ServerRole::Exit, QUIC is registered as Required!
+        let (drop_quic_tx, drop_quic_rx) = oneshot::channel::<()>();
+        supervisor.add_required(
+            "quic",
+            tokio::spawn(async move {
+                let _ = drop_quic_rx.await;
+                Err(anyhow::anyhow!("Exit QUIC endpoint crashed"))
+            }),
+        );
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let sup_task = tokio::spawn(async move {
+            let res = supervisor.run(&mut readiness, shutdown_rx).await;
+            (res, readiness.state())
+        });
+
+        let _ = drop_quic_tx.send(());
+
+        let st = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st, ServerReadiness::Unavailable);
+
+        let (res, final_state) = tokio::time::timeout(Duration::from_secs(2), sup_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = res.expect_err("required Exit QUIC drop must return Err");
+        assert!(format!("{err}").contains("required component 'quic' exited"));
+        assert_eq!(final_state, ServerReadiness::Unavailable);
+        assert_eq!(metrics.readiness(), ServerReadiness::Unavailable);
+
+        // Verify sibling REALITY task was cleanly aborted.
+        for _ in 0..50 {
+            if sibling_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            sibling_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "sibling tasks must be aborted when a required component fails"
+        );
     }
 }

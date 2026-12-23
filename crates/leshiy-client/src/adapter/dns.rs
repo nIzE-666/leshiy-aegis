@@ -150,11 +150,16 @@ pub struct DnsTunnel {
     closed: watch::Receiver<bool>,
     stats: Option<TunnelStatsHandle>,
     session_id: u32,
+    primary_resolver: Option<SocketAddr>,
 }
 
 impl DnsTunnel {
     /// Connect using an explicit [`DnsClientConfig`] and start the [`Mux`] session.
     pub async fn connect_config(config: DnsClientConfig) -> Result<Self> {
+        let primary_resolver = match &config.mode {
+            DnsTransportMode::Udp(addr) | DnsTransportMode::Tcp(addr) => Some(*addr),
+            DnsTransportMode::Multipath(eps) => eps.first().map(|e| e.addr),
+        };
         let stream = DnsTunnelClient::connect(config)
             .await
             .map_err(|_| ClientError::ConnectFailed)?;
@@ -174,6 +179,7 @@ impl DnsTunnel {
             closed,
             stats,
             session_id,
+            primary_resolver,
         })
     }
 
@@ -270,6 +276,55 @@ impl Tunnel for DnsTunnel {
             None
         }
     }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        if let Some(stats) = self.stats.as_ref().map(TunnelStatsHandle::snapshot) {
+            if let Some(best) = stats
+                .resolvers
+                .iter()
+                .filter(|r| r.healthy && r.total_successes > 0)
+                .min_by(|a, b| {
+                    let ra = if a.ewma_rtt_ms.is_finite() {
+                        a.ewma_rtt_ms
+                    } else {
+                        f64::INFINITY
+                    };
+                    let rb = if b.ewma_rtt_ms.is_finite() {
+                        b.ewma_rtt_ms
+                    } else {
+                        f64::INFINITY
+                    };
+                    ra.total_cmp(&rb)
+                })
+            {
+                return Some(best.addr);
+            }
+            if let Some(healthy) = stats.resolvers.iter().find(|r| r.healthy) {
+                return Some(healthy.addr);
+            }
+            if let Some(first) = stats.resolvers.first() {
+                return Some(first.addr);
+            }
+        }
+        self.primary_resolver
+    }
+
+    fn transport_kind(&self) -> Option<crate::health::TransportKind> {
+        if let Some(stats) = self.stats.as_ref().map(TunnelStatsHandle::snapshot)
+            && let Some(active) = stats
+                .resolvers
+                .iter()
+                .filter(|r| r.healthy && r.total_successes > 0)
+                .min_by(|a, b| a.ewma_rtt_ms.total_cmp(&b.ewma_rtt_ms))
+        {
+            return Some(if active.using_tcp {
+                crate::health::TransportKind::Tcp
+            } else {
+                crate::health::TransportKind::Udp
+            });
+        }
+        Some(crate::health::TransportKind::Udp)
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +405,11 @@ mod tests {
             .await
             .expect("DnsTunnel::connect over loopback UDP/53");
         assert_ne!(tunnel.session_id(), 0);
+        assert_eq!(
+            tunnel.remote_addr(),
+            Some(addr),
+            "DnsTunnel::remote_addr() must report the active resolver SocketAddr"
+        );
         assert!(
             tunnel.rtt_micros().is_some(),
             "DnsTunnel must report RTT immediately after handshake"

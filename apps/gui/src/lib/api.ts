@@ -23,6 +23,7 @@ export const api = {
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   reconnect: () => invoke<void>("reconnect"),
+  restoreNetwork: () => invoke<void>("restore_network"),
   getStatus: () => invoke<GuiStatusSnapshot>("get_status"),
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings: Settings) => invoke<SettingsApplyStatus>("set_settings", { settings }),
@@ -30,7 +31,10 @@ export const api = {
   getStartupWarnings: () => invoke<string[]>("get_startup_warnings"),
   dismissStartupWarnings: () => invoke<void>("dismiss_startup_warnings"),
   readClipboard: () => invoke<string>("read_clipboard"),
-  measureLatency: () => invoke<number>("measure_latency"),
+  measureLatency: (profileId?: string) =>
+    profileId
+      ? invoke<number>("measure_latency", { profileId })
+      : invoke<number>("measure_latency"),
   listApps: () => invoke<AppInfo[]>("list_apps"),
   validateSplitRules: (mode: SplitMode, format: "lines" | "hosts", text: string) =>
     invoke<SplitTunnel>("validate_split_rules", { mode, format, text }),

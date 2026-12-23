@@ -219,6 +219,11 @@ async fn auto_ladder_defeats_sni_rst_with_combined_desync_and_caches_it() {
         .dial(&uri, TransportPref::Auto)
         .await
         .expect("Auto ladder must recover from SNI RST via DesyncMode::Combined");
+    assert_eq!(
+        tunnel.remote_addr(),
+        Some(dpi_addr.parse().unwrap()),
+        "L2 FreezeDetectingTunnel/RealityTunnel must report connected peer SocketAddr"
+    );
     assert!(
         cache.is_sni_rst(&dpi_addr),
         "cache must remember sni_rst for 2 hours after successful Combined escalation"
@@ -322,6 +327,11 @@ async fn micropool_pref_transfers_over_28kb_across_rotated_carriers() {
         .dial(&uri, TransportPref::MicroPool)
         .await
         .expect("TransportPref::MicroPool must establish a micro-session tunnel");
+    assert_eq!(
+        tunnel.remote_addr(),
+        Some(real_srv.parse().unwrap()),
+        "MicroPoolTunnel::remote_addr() must expose current server SocketAddr"
+    );
 
     let stream = tunnel.open(&echo).await.unwrap();
     // Send 28 KiB (> 2x the 12 KiB per-carrier cap) to exercise live carrier rotation.
@@ -390,6 +400,11 @@ async fn quic_pref_forwards_rtt_and_dead_udp_caches_udp_dead_in_auto() {
         .dial(&uri, TransportPref::Quic)
         .await
         .expect("TransportPref::Quic must connect to QUICv2 server");
+    assert_eq!(
+        tunnel.remote_addr(),
+        Some(quic_addr),
+        "QuicTunnel::remote_addr() must expose connected QUIC SocketAddr"
+    );
     assert!(
         tunnel.rtt_micros().is_some(),
         "QuicTunnel::rtt_micros() must expose QuicConn smoothed RTT"

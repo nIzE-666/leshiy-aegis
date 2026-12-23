@@ -13,6 +13,8 @@ const DEFAULTS: Settings = {
   vpn_ipv6: false,
   ipv6_policy: "ipv4-only",
   suppress_aaaa: true,
+  selector_mode: "auto",
+  usage_profile: "auto",
   socks_port: 1080,
   start_minimized: false,
   close_behavior: "ask",

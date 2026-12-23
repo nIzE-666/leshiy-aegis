@@ -6,11 +6,15 @@ set -eu
 REPO="${LESHIY_REPO:-nIzE-666/leshiy-aegis}"    # override with LESHIY_REPO or --upstream-leshiy
 BINDIR="${LESHIY_BINDIR:-/usr/local/bin}"
 CFGDIR="/etc/leshiy"
-# Embedded minisign public key — the base64 key line of scripts/minisign.pub.
-MINISIGN_PUB="RWTdtVTZBm+928JVtALfb1pBJf013uPjatAh3WwNV20EqaEoQmulZgXU"
+# Fork's own minisign public key (bare base64 key line). Empty by default in git;
+# .github/workflows/release.yml embeds the fork's MINISIGN_PUBKEY into released assets,
+# or callers can export AEGIS_MINISIGN_PUBKEY=<base64-key>.
+# NEVER trusts upstream bigunmd/leshiy's signing key for AEGIS binaries.
+AEGIS_MINISIGN_PUBKEY="${AEGIS_MINISIGN_PUBKEY:-}"
 
 DOCKER=0; ASSUME_YES=0; HOST=""; DEST=""; QUIC=0; VERSION="latest"
 ROLE="single"; EXIT_URI=""; QUIC_SNI=""; PORT=443; QUIC_PORT=""
+ALLOW_UNSIGNED_PRERELEASE=0; UPSTREAM_LESHIY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --docker) DOCKER=1 ;;
@@ -32,8 +36,13 @@ while [ $# -gt 0 ]; do
     --version) VERSION="$2"; shift ;;
     --role) ROLE="$2"; shift ;;
     --exit-uri) EXIT_URI="$2"; shift ;;
+    # Dev/local prerelease testing ONLY — refused for stable tags (vX.Y.Z without '-').
+    --allow-unsigned-prerelease) ALLOW_UNSIGNED_PRERELEASE=1 ;;
     # Explicit opt-in for upstream compatibility testing only — never falls back silently.
-    --upstream-leshiy) REPO="bigunmd/leshiy" ;;
+    --upstream-leshiy)
+      REPO="bigunmd/leshiy"
+      UPSTREAM_LESHIY=1
+      ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
   shift
@@ -44,6 +53,65 @@ done
 die() { echo "error: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+gh_token() {
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    printf '%s' "$GITHUB_TOKEN"
+  elif [ -n "${GH_TOKEN:-}" ]; then
+    printf '%s' "$GH_TOKEN"
+  fi
+}
+
+# Only send Authorization: Bearer to GitHub's own release/API origins — never to mirrors,
+# local test servers, or third-party hosts. (curl also drops Authorization on cross-host
+# redirects such as api.github.com -> objects.githubusercontent.com unless --location-trusted
+# is passed, which we never pass.)
+is_github_endpoint() {
+  case "$1" in
+    https://api.github.com/*|https://github.com/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+die_private_repo_hint() {  # $1 = HTTP status code, $2 = URL or resource description
+  _dp_code="$1"; _dp_ctx="$2"
+  _dp_tok="$(gh_token)"
+  if [ -z "$_dp_tok" ]; then
+    die "GitHub returned HTTP $_dp_code for $_dp_ctx.
+$REPO may be a private repository. Export a GitHub PAT (with 'Contents: Read') and retry:
+    export GITHUB_TOKEN=<pat>
+    sudo -E sh install.sh ...
+(GH_TOKEN is also accepted; note 'sudo' drops env vars unless you pass -E or GITHUB_TOKEN=\"\$GITHUB_TOKEN\".)
+Alternatively, make the repository public or install from a local release directory:
+    LESHIY_BASE_URL=file:///path/to/release-dir sudo -E sh install.sh --version vX.Y.Z"
+  else
+    die "GitHub returned HTTP $_dp_code for $_dp_ctx even with GITHUB_TOKEN/GH_TOKEN set.
+Verify that the token is valid, has 'Contents: Read' permission on $REPO, and that the release/asset exists."
+  fi
+}
+
+resolve_minisign_pubkey() {
+  if [ "$UPSTREAM_LESHIY" -eq 1 ] && [ "$REPO" = "bigunmd/leshiy" ]; then
+    # Explicit --upstream-leshiy compatibility mode ONLY: trust upstream's key unless overridden.
+    if [ -n "$AEGIS_MINISIGN_PUBKEY" ]; then
+      printf '%s' "$AEGIS_MINISIGN_PUBKEY"
+    else
+      printf '%s' "RWTdtVTZBm+928JVtALfb1pBJf013uPjatAh3WwNV20EqaEoQmulZgXU"
+    fi
+    return 0
+  fi
+  printf '%s' "$AEGIS_MINISIGN_PUBKEY"
+}
+
+is_unsigned_prerelease_allowed() {  # $1 = resolved version tag
+  case "$1" in
+    *-*) return 0 ;;
+  esac
+  case "${LESHIY_BASE_URL:-}" in
+    http://127.0.0.1*|http://localhost*|file://*) return 0 ;;
+  esac
+  return 1
+}
 
 detect_target() {
   case "$(uname -m)" in
@@ -60,38 +128,216 @@ resolve_version() {
     # plus desktop-v* and android-v*. /releases/latest can therefore resolve to a desktop or
     # android tag that has none of our assets. List releases (newest first) and pick the newest
     # server-train tag instead — `^v[0-9]` matches vX.Y.Z but not desktop-v*/android-v*.
-    v="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100" \
-      | grep '"tag_name"' | cut -d'"' -f4 | grep -m1 '^v[0-9]')"
-    [ -n "$v" ] || die "could not resolve a server release (vX.Y.Z) for $REPO (try --version vX.Y.Z)"
-    echo "$v"
+    _rv_url="https://api.github.com/repos/$REPO/releases?per_page=100"
+    _rv_tok="$(gh_token)"
+    _rv_tmp="$(mktemp)"
+    if [ -n "$_rv_tok" ]; then
+      _rv_code="$(curl -sS -L -H "Authorization: Bearer $_rv_tok" \
+        -H "Accept: application/vnd.github+json" \
+        -w '%{http_code}' -o "$_rv_tmp" "$_rv_url")" || { rm -f "$_rv_tmp"; die "network error querying $_rv_url"; }
+    else
+      _rv_code="$(curl -sS -L -H "Accept: application/vnd.github+json" \
+        -w '%{http_code}' -o "$_rv_tmp" "$_rv_url")" || { rm -f "$_rv_tmp"; die "network error querying $_rv_url"; }
+    fi
+    case "$_rv_code" in
+      200) ;;
+      401|403|404) rm -f "$_rv_tmp"; die_private_repo_hint "$_rv_code" "$_rv_url" ;;
+      *) rm -f "$_rv_tmp"; die "GitHub API returned HTTP $_rv_code for $_rv_url" ;;
+    esac
+    _rv_v="$(grep '"tag_name"' "$_rv_tmp" | cut -d'"' -f4 | grep -m1 '^v[0-9]' || true)"
+    rm -f "$_rv_tmp"
+    [ -n "$_rv_v" ] || die "could not resolve a server release (vX.Y.Z) for $REPO (try --version vX.Y.Z)"
+    echo "$_rv_v"
   else
     echo "$VERSION"
   fi
 }
 
+fetch_release_json() {  # $1 = version tag, $2 = destination JSON path
+  _fr_ver="$1"; _fr_out="$2"
+  _fr_url="https://api.github.com/repos/$REPO/releases/tags/$_fr_ver"
+  _fr_tok="$(gh_token)"
+  if [ -n "$_fr_tok" ]; then
+    _fr_code="$(curl -sS -L -H "Authorization: Bearer $_fr_tok" \
+      -H "Accept: application/vnd.github+json" \
+      -w '%{http_code}' -o "$_fr_out" "$_fr_url")" || die "network error querying $_fr_url"
+  else
+    _fr_code="$(curl -sS -L -H "Accept: application/vnd.github+json" \
+      -w '%{http_code}' -o "$_fr_out" "$_fr_url")" || die "network error querying $_fr_url"
+  fi
+  case "$_fr_code" in
+    200) return 0 ;;
+    401|403|404) die_private_repo_hint "$_fr_code" "release $_fr_ver on $REPO" ;;
+    *) die "GitHub API returned HTTP $_fr_code for $_fr_url" ;;
+  esac
+}
+
+find_asset_api_url() {  # $1 = release JSON path, $2 = asset filename
+  tr ',' '\n' < "$1" | awk -v want="$2" '
+    /"url"[[:space:]]*:[[:space:]]*"https:\/\/api\.github\.com\/repos\/[^"]+\/releases\/assets\/[0-9]+"/ {
+      u = $0
+      sub(/^.*"url"[[:space:]]*:[[:space:]]*"/, "", u)
+      sub(/".*$/, "", u)
+      asset_url = u
+      next
+    }
+    asset_url != "" && /"name"[[:space:]]*:[[:space:]]*"/ {
+      n = $0
+      sub(/^.*"name"[[:space:]]*:[[:space:]]*"/, "", n)
+      sub(/".*$/, "", n)
+      if (n == want) {
+        print asset_url
+        exit 0
+      }
+      asset_url = ""
+    }
+  '
+}
+
+# Download a release asset ($2) for tag ($1) into ($3), using optional cached release JSON ($4).
+# Returns 0 on success; if $5 = "optional", returns 1 instead of dying when asset is missing.
+download_release_asset() {
+  _dra_ver="$1"; _dra_asset="$2"; _dra_out="$3"; _dra_json="${4:-}"; _dra_opt="${5:-required}"
+  _dra_tok="$(gh_token)"
+
+  if [ -n "${LESHIY_BASE_URL:-}" ]; then
+    _dra_url="${LESHIY_BASE_URL%/}/$_dra_asset"
+    case "$_dra_url" in
+      file://*)
+        if curl -fsSL "$_dra_url" -o "$_dra_out"; then
+          return 0
+        fi
+        [ "$_dra_opt" = "optional" ] && return 1
+        die "failed to read local release asset $_dra_url"
+        ;;
+    esac
+    if [ -n "$_dra_tok" ] && is_github_endpoint "$_dra_url"; then
+      _dra_code="$(curl -sS -L -H "Authorization: Bearer $_dra_tok" \
+        -w '%{http_code}' -o "$_dra_out" "$_dra_url")" || {
+          [ "$_dra_opt" = "optional" ] && return 1
+          die "network error downloading $_dra_url"
+        }
+    else
+      _dra_code="$(curl -sS -L -w '%{http_code}' -o "$_dra_out" "$_dra_url")" || {
+        [ "$_dra_opt" = "optional" ] && return 1
+        die "network error downloading $_dra_url"
+      }
+    fi
+    case "$_dra_code" in
+      200) return 0 ;;
+      401|403|404)
+        [ "$_dra_opt" = "optional" ] && return 1
+        if is_github_endpoint "$_dra_url"; then
+          die_private_repo_hint "$_dra_code" "$_dra_url"
+        fi
+        die "failed to download $_dra_url (HTTP $_dra_code)"
+        ;;
+      *)
+        [ "$_dra_opt" = "optional" ] && return 1
+        die "failed to download $_dra_url (HTTP $_dra_code)"
+        ;;
+    esac
+  fi
+
+  if [ -n "$_dra_tok" ]; then
+    # Private (or authenticated) GitHub release downloads MUST fetch the asset via the
+    # REST API asset URL with `Accept: application/octet-stream`; github.com/releases/download
+    # returns 404 for Bearer PATs on private repositories.
+    if [ -z "$_dra_json" ] || [ ! -s "$_dra_json" ]; then
+      die "internal error: release JSON cache path missing for authenticated download"
+    fi
+    _dra_api_url="$(find_asset_api_url "$_dra_json" "$_dra_asset")"
+    if [ -z "$_dra_api_url" ]; then
+      [ "$_dra_opt" = "optional" ] && return 1
+      die "asset '$_dra_asset' not found in release $_dra_ver of $REPO"
+    fi
+    is_github_endpoint "$_dra_api_url" || die "refusing to send GitHub token to unexpected host: $_dra_api_url"
+    _dra_code="$(curl -sS -L -H "Authorization: Bearer $_dra_tok" \
+      -H "Accept: application/octet-stream" \
+      -w '%{http_code}' -o "$_dra_out" "$_dra_api_url")" || {
+        [ "$_dra_opt" = "optional" ] && return 1
+        die "network error downloading $_dra_asset from GitHub API"
+      }
+    case "$_dra_code" in
+      200) return 0 ;;
+      401|403|404)
+        [ "$_dra_opt" = "optional" ] && return 1
+        die_private_repo_hint "$_dra_code" "$_dra_asset ($_dra_ver)"
+        ;;
+      *)
+        [ "$_dra_opt" = "optional" ] && return 1
+        die "failed to download $_dra_asset (HTTP $_dra_code)"
+        ;;
+    esac
+  fi
+
+  _dra_url="https://github.com/$REPO/releases/download/$_dra_ver/$_dra_asset"
+  _dra_code="$(curl -sS -L -w '%{http_code}' -o "$_dra_out" "$_dra_url")" || {
+    [ "$_dra_opt" = "optional" ] && return 1
+    die "network error downloading $_dra_url"
+  }
+  case "$_dra_code" in
+    200) return 0 ;;
+    401|403|404)
+      [ "$_dra_opt" = "optional" ] && return 1
+      die_private_repo_hint "$_dra_code" "$_dra_url"
+      ;;
+    *)
+      [ "$_dra_opt" = "optional" ] && return 1
+      die "failed to download $_dra_url (HTTP $_dra_code)"
+      ;;
+  esac
+}
+
 verify_and_install_binary() {
   target="$(detect_target)"
+  pubkey="$(resolve_minisign_pubkey)"
+  if [ -z "$pubkey" ] && [ "$ALLOW_UNSIGNED_PRERELEASE" -ne 1 ]; then
+    die "refusing unsigned install: AEGIS_MINISIGN_PUBKEY is not configured.
+Leshiy-AEGIS never trusts upstream bigunmd/leshiy's signing key for AEGIS binaries.
+Options:
+  1. Use install.sh downloaded from a signed $REPO release (which embeds the fork key), OR
+  2. Export AEGIS_MINISIGN_PUBKEY='<base64-pubkey>' (see scripts/RELEASE.md), OR
+  3. For local/dev prerelease testing ONLY, pass --allow-unsigned-prerelease with a prerelease tag (e.g. --version v2.0.0-rc.1), OR
+  4. For upstream compatibility testing ONLY, pass --upstream-leshiy."
+  fi
   ver="$(resolve_version)"
-  base="${LESHIY_BASE_URL:-https://github.com/$REPO/releases/download/$ver}"
+  if [ -z "$pubkey" ]; then
+    if ! is_unsigned_prerelease_allowed "$ver"; then
+      die "--allow-unsigned-prerelease is only permitted for prerelease tags containing '-' (e.g. v2.0.0-rc.1) or local LESHIY_BASE_URL testing; stable release '$ver' requires a verified AEGIS_MINISIGN_PUBKEY."
+    fi
+    echo "WARNING: --allow-unsigned-prerelease active for $ver — skipping minisign signature verification (SHA256 checksum still enforced)." >&2
+  fi
   tarball="leshiy-$ver-$target.tar.gz"
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  rel_json=""
+  if [ -z "${LESHIY_BASE_URL:-}" ] && [ -n "$(gh_token)" ]; then
+    rel_json="$tmp/release.json"
+    fetch_release_json "$ver" "$rel_json"
+  fi
   echo "downloading leshiy $ver ($target)..."
   # Download under the REAL artifact name so `sha256sum -c` (which checks the names listed
   # inside SHA256SUMS) can find the file.
-  curl -fsSL "$base/$tarball" -o "$tmp/$tarball"
-  curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
-  curl -fsSL "$base/SHA256SUMS.minisig" -o "$tmp/SHA256SUMS.minisig"
-  # 1) signature over the checksum file — pass the pubkey as a base64 string via -P (no file;
-  #    minisign -p expects a 2-line key FILE, -P takes the bare key line we embed above).
-  have minisign || install_pkg minisign
-  minisign -Vm "$tmp/SHA256SUMS" -P "$MINISIGN_PUB" -x "$tmp/SHA256SUMS.minisig" \
-    || die "signature verification FAILED — aborting"
-  # 2) checksum over the artifact we actually downloaded
-  ( cd "$tmp" && grep "$tarball" SHA256SUMS | sha256sum -c - ) \
+  download_release_asset "$ver" "$tarball" "$tmp/$tarball" "$rel_json"
+  download_release_asset "$ver" "SHA256SUMS" "$tmp/SHA256SUMS" "$rel_json"
+  if [ -n "$pubkey" ]; then
+    download_release_asset "$ver" "SHA256SUMS.minisig" "$tmp/SHA256SUMS.minisig" "$rel_json"
+    # 1) signature over the checksum file — pass the pubkey as a base64 string via -P (no file;
+    #    minisign -p expects a 2-line key FILE, -P takes the bare key line we embed above).
+    have minisign || install_pkg minisign
+    minisign -Vm "$tmp/SHA256SUMS" -P "$pubkey" -x "$tmp/SHA256SUMS.minisig" \
+      || die "signature verification FAILED — aborting"
+  fi
+  # 2) checksum over the exact artifact we actually downloaded
+  csum_line="$(awk -v f="$tarball" '$2 == f || $2 == ("*" f)' "$tmp/SHA256SUMS")"
+  [ -n "$csum_line" ] || die "SHA256SUMS has no entry for $tarball — aborting"
+  ( cd "$tmp" && printf '%s\n' "$csum_line" | sha256sum -c - ) \
     || die "checksum mismatch — aborting"
   tar -C "$tmp" -xzf "$tmp/$tarball"
   install -Dm755 "$tmp/leshiy" "$BINDIR/leshiy"
+  rm -rf "$tmp"
+  trap - EXIT
   echo "installed $BINDIR/leshiy"
 }
 
@@ -124,14 +370,20 @@ run_server_container() {  # $1 = image ref
 
 install_leshiyctl() {  # day-2 dispatcher, published alongside install.sh in each server release
   # Resolve the server train explicitly (NOT /releases/latest, which may be a desktop/android
-  # release without leshiyctl); honor LESHIY_BASE_URL so the smoke test / mirrors still work.
+  # release without leshiyctl); honor LESHIY_BASE_URL and GITHUB_TOKEN/GH_TOKEN.
   lver="$(resolve_version)"
-  lbase="${LESHIY_BASE_URL:-https://github.com/$REPO/releases/download/$lver}"
-  if curl -fsSL "$lbase/leshiyctl" -o /usr/local/bin/leshiyctl 2>/dev/null; then
-    chmod +x /usr/local/bin/leshiyctl
+  ltmp="$(mktemp -d)"
+  ljson=""
+  if [ -z "${LESHIY_BASE_URL:-}" ] && [ -n "$(gh_token)" ]; then
+    ljson="$ltmp/release.json"
+    fetch_release_json "$lver" "$ljson"
+  fi
+  if download_release_asset "$lver" "leshiyctl" "$ltmp/leshiyctl" "$ljson" "optional"; then
+    install -Dm755 "$ltmp/leshiyctl" /usr/local/bin/leshiyctl
   else
     echo "note: leshiyctl not fetched (older release?); manage directly instead"
   fi
+  rm -rf "$ltmp"
 }
 
 # Let the server open unprivileged ICMP echo sockets, so `ping` works through the tunnel

@@ -127,4 +127,20 @@ object AppPrefs {
 
     fun setDismissedUpdateVersion(context: Context, value: String) =
         prefs(context).edit().putString("dismissed_update_version", value).apply()
+
+    /**
+     * Optional user-supplied GitHub token for private-repository release checks. Stored only in
+     * app-private SharedPreferences (never hardcoded in the APK) and sent exclusively to
+     * `https://api.github.com`.
+     */
+    fun githubUpdateToken(context: Context): String? =
+        prefs(context).getString("github_update_token", null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun setGithubUpdateToken(context: Context, token: String?) {
+        val trimmed = token?.trim()?.takeIf { it.isNotEmpty() }
+        prefs(context).edit().apply {
+            if (trimmed == null) remove("github_update_token")
+            else putString("github_update_token", trimmed)
+        }.apply()
+    }
 }

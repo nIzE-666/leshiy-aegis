@@ -124,7 +124,7 @@ pub fn format_tray_presentation(
     };
 
     let summary = format!("{phase_label} ({detail})");
-    let tooltip = format!("Leshiy — {summary}");
+    let tooltip = format!("Leshiy AEGIS — {summary}");
     let status_label = format!("Status: {summary}");
 
     let is_idle = matches!(snapshot.state.as_str(), "Disconnected" | "Error");
@@ -346,7 +346,7 @@ mod tests {
         let mut snap = GuiStatusSnapshot::disconnected(&settings, &SubscriptionCache::default());
 
         let idle = format_tray_presentation(&snap, true);
-        assert_eq!(idle.tooltip, "Leshiy — Disconnected (VPN)");
+        assert_eq!(idle.tooltip, "Leshiy AEGIS — Disconnected (VPN)");
         assert_eq!(idle.status_label, "Status: Disconnected (VPN)");
         assert!(idle.connect_enabled);
         assert!(!idle.reconnect_enabled);
@@ -361,7 +361,7 @@ mod tests {
         snap.state = "Connecting".into();
         snap.telemetry.phase = GuiPhase::ConfiguringInterface;
         let cfg = format_tray_presentation(&snap, true);
-        assert_eq!(cfg.tooltip, "Leshiy — Configuring interface (VPN)");
+        assert_eq!(cfg.tooltip, "Leshiy AEGIS — Configuring interface (VPN)");
         assert!(!cfg.connect_enabled);
         assert!(cfg.reconnect_enabled);
         assert!(cfg.disconnect_enabled);
@@ -371,7 +371,7 @@ mod tests {
         snap.telemetry.phase = GuiPhase::Connected;
         snap.telemetry.rtt_ms = Some(37);
         let live = format_tray_presentation(&snap, true);
-        assert_eq!(live.tooltip, "Leshiy — Connected (VPN · 37 ms)");
+        assert_eq!(live.tooltip, "Leshiy AEGIS — Connected (VPN · 37 ms)");
         assert_eq!(live.status_label, "Status: Connected (VPN · 37 ms)");
         assert!(!live.connect_enabled);
         assert!(live.reconnect_enabled);
@@ -381,12 +381,12 @@ mod tests {
         snap.telemetry.phase = GuiPhase::Degraded;
         snap.telemetry.rtt_ms = Some(215);
         let deg = format_tray_presentation(&snap, true);
-        assert_eq!(deg.tooltip, "Leshiy — Degraded (VPN · 215 ms)");
+        assert_eq!(deg.tooltip, "Leshiy AEGIS — Degraded (VPN · 215 ms)");
 
         // Disconnecting disables all actions until teardown completes
         snap.set_disconnecting();
         let disc = format_tray_presentation(&snap, true);
-        assert_eq!(disc.tooltip, "Leshiy — Restoring network (VPN)");
+        assert_eq!(disc.tooltip, "Leshiy AEGIS — Restoring network (VPN)");
         assert!(!disc.connect_enabled);
         assert!(!disc.reconnect_enabled);
         assert!(!disc.disconnect_enabled);

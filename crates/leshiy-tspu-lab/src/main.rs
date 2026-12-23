@@ -97,9 +97,9 @@ enum Command {
         stats_interval_secs: u64,
     },
 
-    /// Execute the built-in end-to-end selftest across all 7 TSPU modes, Aparecium probe,
-    /// organic 16 KiB freeze auto-promotion (empty cache), idle-stream negative control,
-    /// and per-network isolation check.
+    /// Execute the built-in 13-scenario end-to-end selftest across all 7 TSPU modes, Aparecium
+    /// probe, organic 16 KiB freeze auto-promotion (empty cache), idle-stream negative control,
+    /// per-network isolation, live ConnectionManager race + failover, and 10x single-stream roam.
     Selftest {
         /// Output machine-readable JSON instead of a terminal table.
         #[arg(long, default_value_t = false)]

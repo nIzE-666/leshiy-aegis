@@ -46,6 +46,7 @@ impl ProxyStream for MuxProxyStream {
 /// A live REALITY tunnel.
 pub struct RealityTunnel {
     pub(crate) conn: RealityConn,
+    pub(crate) remote_addr: Option<std::net::SocketAddr>,
 }
 
 #[async_trait]
@@ -79,5 +80,11 @@ impl Tunnel for RealityTunnel {
     }
     fn rtt_micros(&self) -> Option<u64> {
         self.conn.rtt_micros()
+    }
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.remote_addr
+    }
+    fn transport_kind(&self) -> Option<crate::health::TransportKind> {
+        Some(crate::health::TransportKind::Tcp)
     }
 }

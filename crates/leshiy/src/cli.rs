@@ -267,6 +267,15 @@ pub enum Cmd {
         /// Synthesize empty DNS NOERROR replies for AAAA queries while IPv4-only (AEGIS hardening).
         #[arg(long)]
         suppress_aaaa: bool,
+        /// Additional backup `leshiy://` server URI for automatic failover (repeatable).
+        #[arg(long = "failover-uri", value_name = "URI")]
+        failover_uris: Vec<String>,
+        /// Endpoint failover selector mode: auto, manual, or disabled.
+        #[arg(long)]
+        selector_mode: Option<CliSelectorMode>,
+        /// Traffic optimization usage profile: auto, gaming, video, work, or battery-saver.
+        #[arg(long)]
+        usage_profile: Option<CliUsageProfile>,
         /// Ask for whatever was not passed as a flag.
         #[arg(short = 'i', long)]
         interactive: bool,
@@ -349,6 +358,10 @@ pub enum Cmd {
         /// Release tag to install (e.g. v0.2.0). Defaults to the latest release.
         #[arg(long)]
         version: Option<String>,
+        /// Allow installing an unsigned prerelease (tag containing '-') when
+        /// AEGIS_MINISIGN_PUBKEY is not configured. Always refused for stable tags.
+        #[arg(long)]
+        allow_unsigned_prerelease: bool,
     },
     /// Update this client: verify the release signature and replace the running binary.
     ///
@@ -369,6 +382,10 @@ pub enum Cmd {
         /// signature cannot distinguish a legitimate rollback from a forced downgrade.
         #[arg(long)]
         force: bool,
+        /// Allow installing an unsigned prerelease (tag containing '-') when
+        /// AEGIS_MINISIGN_PUBKEY is not configured. Always refused for stable tags.
+        #[arg(long)]
+        allow_unsigned_prerelease: bool,
     },
     /// Provision and manage remote leshiy servers.
     Remote {
@@ -465,6 +482,15 @@ pub enum VpnCmd {
     },
     /// Ask the running `leshiy-helper` daemon to stop the active VPN session.
     Stop {
+        /// Path to the helper's control socket [default: /run/leshiy/helper.sock].
+        #[arg(long)]
+        socket: Option<String>,
+    },
+    /// Emergency recovery: clear stale OS kill-switch firewall rules and policy routing.
+    ///
+    /// Tries `leshiy-helper` first, then falls back to direct local OS cleanup if the helper
+    /// is stopped or unreachable.
+    RestoreNetwork {
         /// Path to the helper's control socket [default: /run/leshiy/helper.sock].
         #[arg(long)]
         socket: Option<String>,
@@ -599,6 +625,55 @@ impl CliIpv6Policy {
             Self::Ipv4Only => leshiy_tun::Ipv6Policy::Ipv4Only,
             Self::DualStackVpn => leshiy_tun::Ipv6Policy::DualStackVpn,
             Self::BlockIpv6 => leshiy_tun::Ipv6Policy::BlockIpv6,
+        }
+    }
+}
+
+/// CLI selector for endpoint failover mode (`--selector-mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliSelectorMode {
+    /// Automatically score and fail over across configured server URIs.
+    Auto,
+    /// Pin to the primary server unless switched manually.
+    Manual,
+    /// Disable automatic endpoint selection/failover.
+    Disabled,
+}
+
+impl CliSelectorMode {
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// CLI selector for VPN traffic optimization profile (`--usage-profile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliUsageProfile {
+    /// Balanced automatic selection (default).
+    Auto,
+    /// Prefer lowest RTT and jitter.
+    Gaming,
+    /// Prefer sustained download throughput.
+    Video,
+    /// Prefer stability and low packet loss.
+    Work,
+    /// Minimize probing overhead and background wakeups.
+    #[value(name = "battery-saver")]
+    BatterySaver,
+}
+
+impl CliUsageProfile {
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gaming => "gaming",
+            Self::Video => "video",
+            Self::Work => "work",
+            Self::BatterySaver => "battery-saver",
         }
     }
 }
@@ -1838,6 +1913,157 @@ mod tests {
                 assert_eq!(resource_profile, Some(CliResourceProfile::Performance));
             }
             _ => panic!("expected ServerInit"),
+        }
+    }
+
+    #[test]
+    fn vpn_parses_failover_uris_selector_mode_usage_profile_and_restore_network() {
+        let cli = Cli::try_parse_from([
+            "leshiy",
+            "vpn",
+            "--uri",
+            "leshiy://primary@1.2.3.4:443?sni=x&sid=0102030405060708#Primary",
+            "--failover-uri",
+            "leshiy://b1@5.6.7.8:443?sni=y&sid=0102030405060708#Frankfurt",
+            "--failover-uri",
+            "leshiy://b2@9.10.11.12:443?sni=z&sid=0102030405060708#Tokyo",
+            "--selector-mode",
+            "auto",
+            "--usage-profile",
+            "battery-saver",
+        ])
+        .expect("vpn failover flags should parse");
+        match cli.cmd {
+            Cmd::Vpn {
+                cmd,
+                failover_uris,
+                selector_mode,
+                usage_profile,
+                ..
+            } => {
+                assert!(cmd.is_none());
+                assert_eq!(failover_uris.len(), 2);
+                assert!(failover_uris[0].ends_with("#Frankfurt"));
+                assert!(failover_uris[1].ends_with("#Tokyo"));
+                assert_eq!(selector_mode, Some(CliSelectorMode::Auto));
+                assert_eq!(usage_profile, Some(CliUsageProfile::BatterySaver));
+            }
+            _ => panic!("expected Vpn"),
+        }
+
+        // Verify all valid selector-mode and usage-profile values parse.
+        for (raw, want) in [
+            ("auto", CliSelectorMode::Auto),
+            ("manual", CliSelectorMode::Manual),
+            ("disabled", CliSelectorMode::Disabled),
+        ] {
+            let c = Cli::try_parse_from([
+                "leshiy",
+                "vpn",
+                "--uri",
+                "leshiy://a@1.2.3.4:443?sni=x&sid=00",
+                "--selector-mode",
+                raw,
+            ])
+            .unwrap();
+            let Cmd::Vpn { selector_mode, .. } = c.cmd else {
+                panic!("expected Vpn");
+            };
+            assert_eq!(selector_mode, Some(want));
+            assert_eq!(want.as_flag(), raw);
+        }
+
+        for (raw, want) in [
+            ("auto", CliUsageProfile::Auto),
+            ("gaming", CliUsageProfile::Gaming),
+            ("video", CliUsageProfile::Video),
+            ("work", CliUsageProfile::Work),
+            ("battery-saver", CliUsageProfile::BatterySaver),
+        ] {
+            let c = Cli::try_parse_from([
+                "leshiy",
+                "vpn",
+                "--uri",
+                "leshiy://a@1.2.3.4:443?sni=x&sid=00",
+                "--usage-profile",
+                raw,
+            ])
+            .unwrap();
+            let Cmd::Vpn { usage_profile, .. } = c.cmd else {
+                panic!("expected Vpn");
+            };
+            assert_eq!(usage_profile, Some(want));
+            assert_eq!(want.as_flag(), raw);
+        }
+
+        // Parse `leshiy vpn restore-network` (both with default socket and explicit --socket).
+        let rn = Cli::try_parse_from(["leshiy", "vpn", "restore-network"])
+            .expect("vpn restore-network should parse");
+        match rn.cmd {
+            Cmd::Vpn {
+                cmd: Some(VpnCmd::RestoreNetwork { socket }),
+                ..
+            } => assert!(socket.is_none()),
+            _ => panic!("expected Vpn::RestoreNetwork"),
+        }
+
+        let rn_sock = Cli::try_parse_from([
+            "leshiy",
+            "vpn",
+            "restore-network",
+            "--socket",
+            "/tmp/custom-helper.sock",
+        ])
+        .expect("vpn restore-network --socket should parse");
+        match rn_sock.cmd {
+            Cmd::Vpn {
+                cmd: Some(VpnCmd::RestoreNetwork { socket }),
+                ..
+            } => assert_eq!(socket.as_deref(), Some("/tmp/custom-helper.sock")),
+            _ => panic!("expected Vpn::RestoreNetwork"),
+        }
+    }
+
+    #[test]
+    fn upgrade_and_update_parse_allow_unsigned_prerelease_flag() {
+        let upg = Cli::try_parse_from([
+            "leshiy",
+            "upgrade",
+            "--version",
+            "v2.0.0-rc.1",
+            "--allow-unsigned-prerelease",
+        ])
+        .expect("upgrade --allow-unsigned-prerelease");
+        match upg.cmd {
+            Cmd::Upgrade {
+                version,
+                allow_unsigned_prerelease,
+                ..
+            } => {
+                assert_eq!(version.as_deref(), Some("v2.0.0-rc.1"));
+                assert!(allow_unsigned_prerelease);
+            }
+            _ => panic!("expected Upgrade"),
+        }
+
+        let upd = Cli::try_parse_from([
+            "leshiy",
+            "update",
+            "--version",
+            "v2.0.0-rc.1",
+            "--allow-unsigned-prerelease",
+        ])
+        .expect("update --allow-unsigned-prerelease");
+        match upd.cmd {
+            Cmd::Update {
+                version,
+                allow_unsigned_prerelease,
+                ..
+            } => {
+                assert_eq!(version.as_deref(), Some("v2.0.0-rc.1"));
+                assert!(allow_unsigned_prerelease);
+            }
+            _ => panic!("expected Update"),
         }
     }
 }

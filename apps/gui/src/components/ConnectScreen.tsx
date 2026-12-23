@@ -5,6 +5,7 @@ import type {
   Profile,
   Rates,
   RoutingModeSummary,
+  RttSource,
   SettingsApplyStatus,
   StatusTelemetry,
   TunnelState,
@@ -20,6 +21,9 @@ interface Props {
   rates: Rates;
   telemetry: StatusTelemetry;
   routingMode: RoutingModeSummary;
+  rttSource: RttSource | null;
+  activeServerLabel: string | null;
+  decisionLogTail: string[];
   active: Profile | null;
   mode: Mode;
   applyStatus: SettingsApplyStatus;
@@ -110,6 +114,9 @@ export function ConnectScreen(p: Props) {
             mode={p.mode}
             routingMode={p.routingMode}
             telemetry={p.telemetry}
+            rttSource={p.rttSource}
+            activeServerLabel={p.activeServerLabel}
+            decisionLogTail={p.decisionLogTail}
           />
         </motion.div>
         {idle && (

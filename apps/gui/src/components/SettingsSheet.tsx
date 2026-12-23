@@ -11,9 +11,11 @@ import type {
   CloseBehavior,
   Ipv6Policy,
   KillSwitchMode,
+  SelectorMode,
   Settings,
   SettingsApplyStatus,
   TransportPref,
+  UsageProfile,
 } from "@/lib/types";
 
 interface Props {
@@ -30,6 +32,9 @@ interface Props {
   isConnected: boolean;
   reconnecting: boolean;
   onReconnect: () => void;
+  restoringNetwork: boolean;
+  restoreFeedback: { ok: boolean; text: string } | null;
+  onRestoreNetwork: () => void;
   /** Android: hide desktop-only rows (window-close behavior — Android has no window). */
   isAndroid?: boolean;
   /** Android: open the per-app split-tunnel picker. */
@@ -42,6 +47,8 @@ export function SettingsSheet(p: Props) {
   const closeBehaviors: CloseBehavior[] = ["ask", "quit", "minimize"];
   const killSwitchModes: KillSwitchMode[] = ["off", "session", "always-on", "strict"];
   const ipv6Policies: Ipv6Policy[] = ["ipv4-only", "auto", "dual-stack-vpn", "block-ipv6"];
+  const selectorModes: SelectorMode[] = ["auto", "manual", "disabled"];
+  const usageProfiles: UsageProfile[] = ["auto", "gaming", "video", "work", "battery-saver"];
   const vpn = isVpn(p.settings.mode);
   const row = "flex items-center justify-between gap-2 border-b border-border py-3";
 
@@ -150,6 +157,44 @@ export function SettingsSheet(p: Props) {
                 {transports.map((tr) => (
                   <SelectItem key={tr} value={tr}>
                     {t(`settings.tr_${tr}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className={row}>
+            <Label className="text-[13px]">{t("settings.selectorMode")}</Label>
+            <Select
+              value={p.settings.selector_mode}
+              onValueChange={(v) => {
+                if (v) p.onChange({ selector_mode: v as SelectorMode });
+              }}
+            >
+              <SelectTrigger className="w-40 bg-bg1 font-mono text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {selectorModes.map((sm) => (
+                  <SelectItem key={sm} value={sm}>
+                    {t(`settings.sel_${sm}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className={row}>
+            <Label className="text-[13px]">{t("settings.usageProfile")}</Label>
+            <Select
+              value={p.settings.usage_profile}
+              onValueChange={(v) => {
+                if (v) p.onChange({ usage_profile: v as UsageProfile });
+              }}
+            >
+              <SelectTrigger className="w-40 bg-bg1 font-mono text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {usageProfiles.map((up) => (
+                  <SelectItem key={up} value={up}>
+                    {t(`settings.profile_${up}`)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -296,6 +341,40 @@ export function SettingsSheet(p: Props) {
                   if (Number.isFinite(parsed)) p.onChange({ socks_port: parsed });
                 }}
               />
+            </div>
+          )}
+
+          <div className={row}>
+            <div className="flex flex-col">
+              <Label className="text-[13px]">{t("settings.restoreNetwork")}</Label>
+              <span className="font-mono text-[10px] text-dim/70">
+                {t("settings.restoreNetworkHint")}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={p.restoringNetwork}
+              className="font-mono text-[10px] uppercase tracking-widest text-warn hover:text-warn-bright"
+              onClick={p.onRestoreNetwork}
+            >
+              {p.restoringNetwork
+                ? t("settings.restoringNetwork")
+                : t("settings.restoreNetworkAction")}
+            </Button>
+          </div>
+
+          {p.restoreFeedback && (
+            <div
+              role={p.restoreFeedback.ok ? "status" : "alert"}
+              className={cn(
+                "mt-2 rounded-md border px-2.5 py-1.5 font-mono text-[10px] leading-snug",
+                p.restoreFeedback.ok
+                  ? "border-wisp/35 bg-bg1 text-wisp-bright"
+                  : "border-warn/40 bg-warn/10 text-warn-bright",
+              )}
+            >
+              {p.restoreFeedback.text}
             </div>
           )}
 

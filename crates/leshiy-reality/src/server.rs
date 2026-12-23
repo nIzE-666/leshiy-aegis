@@ -95,12 +95,14 @@ pub fn classify(ch: &[u8], cfg: &ServerAuthConfig, now_secs: u32) -> Classificat
 
 use crate::egress::Egress;
 use crate::handshake::ServerCert;
+use crate::metrics::{MetricsSink, NoopMetricsSink};
 use crate::micro_pool::{MICRO_POOL_MAX_DATA_CHUNK, derive_resume_key};
+use crate::session_registry::LifecycleError;
 pub use crate::session_registry::{RegistryLimits, SessionRegistry};
 use crate::tunnel::{DEFAULT_POST_HANDSHAKE_TICKETS, establish_server, into_transport};
 use crate::user::{UserLimits, UserStore};
 use leshiy_core::continuity::{
-    ContinuityConfig, ContinuityTransport, ResumeAckPayload, ResumeToken,
+    ContinuityConfig, ContinuityState, ContinuityTransport, ResumeAckPayload, ResumeToken,
 };
 use leshiy_core::frame::{Frame, FrameType, base_type};
 use leshiy_core::handshake::PROTOCOL_MAJOR;
@@ -111,6 +113,111 @@ use leshiy_tls::record::{read_client_hello_message, read_record};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+static NOOP_METRICS: NoopMetricsSink = NoopMetricsSink;
+
+/// Runtime options for [`run_reality_server_with_options`] and
+/// [`serve_connection_with_options`].
+#[derive(Clone)]
+pub struct RealityServerOptions {
+    /// Shared [`SessionRegistry`] tracking continuity sessions and Qeli lifecycle states.
+    pub sessions: Arc<SessionRegistry>,
+    /// Optional zero-allocation [`MetricsSink`] receiving live server telemetry hooks.
+    pub metrics: Option<Arc<dyn MetricsSink>>,
+}
+
+impl Default for RealityServerOptions {
+    fn default() -> Self {
+        Self {
+            sessions: Arc::new(SessionRegistry::new()),
+            metrics: None,
+        }
+    }
+}
+
+impl RealityServerOptions {
+    /// Create default options with a fresh Small-VPS [`SessionRegistry`] and no metrics sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use a caller-supplied [`SessionRegistry`].
+    pub fn with_sessions(mut self, sessions: Arc<SessionRegistry>) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    /// Attach a zero-allocation [`MetricsSink`] for hot-path telemetry callbacks.
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsSink>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+}
+
+/// Zero-allocation RAII guard ensuring every connection attempt records exactly one
+/// `on_connection_success` or `on_connection_failure`, even on early error returns or cancellation.
+struct ConnectionOutcomeGuard<'a> {
+    metrics: &'a dyn MetricsSink,
+    resolved: bool,
+}
+
+impl<'a> ConnectionOutcomeGuard<'a> {
+    #[inline]
+    fn new(metrics: &'a dyn MetricsSink) -> Self {
+        metrics.on_connection_attempt();
+        Self {
+            metrics,
+            resolved: false,
+        }
+    }
+
+    #[inline]
+    fn mark_success(&mut self) {
+        if !self.resolved {
+            self.resolved = true;
+            self.metrics.on_connection_success();
+        }
+    }
+
+    #[inline]
+    fn mark_failure(&mut self) {
+        if !self.resolved {
+            self.resolved = true;
+            self.metrics.on_connection_failure();
+        }
+    }
+}
+
+impl Drop for ConnectionOutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.metrics.on_connection_failure();
+        }
+    }
+}
+
+/// RAII guard guaranteeing every `on_stream_open` is paired with exactly one `on_stream_close`.
+struct StreamMetricsGuard {
+    metrics: Option<Arc<dyn MetricsSink>>,
+}
+
+impl StreamMetricsGuard {
+    #[inline]
+    fn open(metrics: Option<Arc<dyn MetricsSink>>) -> Self {
+        if let Some(ref m) = metrics {
+            m.on_stream_open();
+        }
+        Self { metrics }
+    }
+}
+
+impl Drop for StreamMetricsGuard {
+    fn drop(&mut self) {
+        if let Some(ref m) = self.metrics {
+            m.on_stream_close();
+        }
+    }
+}
 
 pub(crate) fn server_hello() -> Hello {
     Hello {
@@ -154,6 +261,7 @@ async fn serve_mux_streams(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     download_chunk: usize,
+    metrics: Option<Arc<dyn MetricsSink>>,
 ) -> crate::Result<()> {
     loop {
         let mut stream = mux
@@ -164,17 +272,22 @@ async fn serve_mux_streams(
         let lim = limits.clone();
         let st = store.clone();
         let eg = egress.clone();
+        let stream_guard = StreamMetricsGuard::open(metrics.clone());
+        let stream_metrics = metrics.clone();
         tokio::spawn(async move {
+            let _stream_guard = stream_guard;
+            let sink: &dyn MetricsSink = stream_metrics.as_deref().unwrap_or(&NOOP_METRICS);
             match stream.kind {
                 leshiy_core::mux::StreamKind::Udp => {
-                    let _ = relay_datagram(&mut stream, sid, lim, st, eg).await;
+                    let _ = relay_datagram(&mut stream, sid, lim, st, eg, sink).await;
                 }
                 leshiy_core::mux::StreamKind::Tcp => {
                     let _ =
-                        relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk).await;
+                        relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk, sink)
+                            .await;
                 }
                 leshiy_core::mux::StreamKind::Icmp => {
-                    let _ = relay_icmp(&mut stream, sid, lim, st, eg).await;
+                    let _ = relay_icmp(&mut stream, sid, lim, st, eg, sink).await;
                 }
             }
             let _ = stream.close().await;
@@ -197,7 +310,7 @@ pub async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with_sessions(
+    serve_connection_with_metrics(
         client,
         cfg,
         store,
@@ -206,6 +319,7 @@ where
         replay,
         now_secs,
         Arc::new(SessionRegistry::new()),
+        None,
     )
     .await
 }
@@ -215,7 +329,7 @@ where
 /// `epoch >= 1`).
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection_with_sessions<S>(
-    mut client: S,
+    client: S,
     cfg: Arc<ServerAuthConfig>,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
@@ -227,6 +341,62 @@ pub async fn serve_connection_with_sessions<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_connection_with_metrics(
+        client, cfg, store, egress, cert, replay, now_secs, sessions, None,
+    )
+    .await
+}
+
+/// Like [`serve_connection`], configured via [`RealityServerOptions`] (shared
+/// [`SessionRegistry`] and optional [`MetricsSink`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_connection_with_options<S>(
+    client: S,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    replay: Arc<crate::replay::ReplayGuard>,
+    now_secs: u32,
+    options: RealityServerOptions,
+) -> crate::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection_with_metrics(
+        client,
+        cfg,
+        store,
+        egress,
+        cert,
+        replay,
+        now_secs,
+        options.sessions,
+        options.metrics,
+    )
+    .await
+}
+
+/// Like [`serve_connection_with_sessions`], additionally invoking zero-allocation [`MetricsSink`]
+/// hooks on connection attempts/outcomes, stream open/close, transferred bytes, reconnects, and
+/// session resume attempts.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_connection_with_metrics<S>(
+    mut client: S,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    replay: Arc<crate::replay::ReplayGuard>,
+    now_secs: u32,
+    sessions: Arc<SessionRegistry>,
+    metrics: Option<Arc<dyn MetricsSink>>,
+) -> crate::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let sink: &dyn MetricsSink = metrics.as_deref().unwrap_or(&NOOP_METRICS);
+    let mut outcome = ConnectionOutcomeGuard::new(sink);
     // 1. Read the client's initial ClientHello handshake message (transparently reassembling
     //    multi-record ClientHellos from TlsRecordSplit / Combined desync), bounded so a peer
     //    that completes TCP and stalls can't pin its ConnLimiter slot forever (H1).
@@ -287,8 +457,10 @@ where
                 })
             };
             if let Some(auth) = mtproxy.filter(fresh) {
+                outcome.mark_success();
                 return crate::mtproxy::serve(client, dest, auth, egress).await;
             }
+            outcome.mark_failure();
             let _ = tokio::io::copy_bidirectional(&mut client, &mut dest).await;
             Ok(())
         }
@@ -304,6 +476,7 @@ where
                 && let Some(key) = crate::replay::replay_key(&f.random, &f.session_id)
                 && replay.check_and_record(key, now_secs as u64)
             {
+                outcome.mark_failure();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut dest).await;
                 return Ok(());
             }
@@ -314,6 +487,7 @@ where
                 Some(l) => l,
                 None => {
                     // dest is still alive (we only read the ServerHello in the authed-ok branch below)
+                    outcome.mark_failure();
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut dest).await;
                     return Ok(());
                 }
@@ -356,10 +530,10 @@ where
             if bt == FrameType::Resume as u8 {
                 let token = ResumeToken::decode(&first_frame.payload)
                     .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                let server_public =
+                    PublicKey::from(&StaticSecret::from(*cfg.static_secret)).to_bytes();
+                let resume_key = derive_resume_key(&server_public, &short_id, token.session_id);
                 if token.epoch == 0 {
-                    let server_public =
-                        PublicKey::from(&StaticSecret::from(*cfg.static_secret)).to_bytes();
-                    let resume_key = derive_resume_key(&server_public, &short_id, token.session_id);
                     if !token.verify(&resume_key) {
                         let nack = ResumeAckPayload {
                             session_id: token.session_id,
@@ -379,8 +553,9 @@ where
                         ));
                     }
 
-                    let cont_cfg =
+                    let mut cont_cfg =
                         ContinuityConfig::new(token.session_id, resume_key, Role::Server);
+                    cont_cfg.migrate_timeout = sessions.limits().orphan_ttl;
                     let (cont_r, mut cont_w, controller) =
                         ContinuityTransport::new(tr, tw, cont_cfg).into_parts();
 
@@ -433,6 +608,7 @@ where
                     .await;
                     let res = match mux_res {
                         Ok(mux) => {
+                            outcome.mark_success();
                             let download_chunk = if mux.negotiated.capabilities
                                 & leshiy_core::version::CAP_MICRO_POOL
                                 != 0
@@ -441,33 +617,149 @@ where
                             } else {
                                 leshiy_core::frame::MAX_FRAME_PAYLOAD
                             };
-                            serve_mux_streams(mux, short_id, limits, store, egress, download_chunk)
-                                .await
+                            // Watch carrier drops in real time to drive Qeli Active -> Detached
+                            // transitions through OrphanLimiter and arm generation-guarded reap.
+                            let orphan_watcher = {
+                                let sessions = sessions.clone();
+                                let controller = controller.clone();
+                                let sid = token.session_id;
+                                let orphan_ttl = sessions.limits().orphan_ttl;
+                                tokio::spawn(async move {
+                                    let mut rx = controller.state_receiver();
+                                    let mut reap_handle: Option<tokio::task::JoinHandle<()>> = None;
+                                    loop {
+                                        if rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                        let current_state = *rx.borrow();
+                                        match current_state {
+                                            ContinuityState::WaitingForCarrier { .. } => {
+                                                if let Some(h) = reap_handle.take() {
+                                                    h.abort();
+                                                }
+                                                let buffered = controller.buffered_bytes();
+                                                match sessions.detach_session(&sid, buffered) {
+                                                    Ok(ticket) => {
+                                                        let reap_sessions = sessions.clone();
+                                                        reap_handle = Some(tokio::spawn(async move {
+                                                            tokio::time::sleep(orphan_ttl).await;
+                                                            let _ = reap_sessions
+                                                                .try_reap_session(ticket);
+                                                        }));
+                                                    }
+                                                    Err(
+                                                        LifecycleError::OrphanTotalLimitExceeded { .. }
+                                                        | LifecycleError::OrphanPerUserLimitExceeded {
+                                                            ..
+                                                        }
+                                                        | LifecycleError::OrphanBufferLimitExceeded {
+                                                            ..
+                                                        },
+                                                    ) => {
+                                                        sessions.remove(&sid);
+                                                        controller.close().await;
+                                                        break;
+                                                    }
+                                                    Err(_) => {}
+                                                }
+                                            }
+                                            ContinuityState::Connected { .. } => {
+                                                if let Some(h) = reap_handle.take() {
+                                                    h.abort();
+                                                }
+                                            }
+                                            ContinuityState::Closed => break,
+                                        }
+                                    }
+                                    if let Some(h) = reap_handle.take() {
+                                        h.abort();
+                                    }
+                                })
+                            };
+                            let serve_res = serve_mux_streams(
+                                mux,
+                                short_id,
+                                limits,
+                                store,
+                                egress,
+                                download_chunk,
+                                metrics.clone(),
+                            )
+                            .await;
+                            orphan_watcher.abort();
+                            serve_res
                         }
                         Err(e) => Err(crate::RealityError::Malformed(e.to_string())),
                     };
                     sessions.remove(&token.session_id);
                     controller.close().await;
                     res
-                } else if let Some(controller) = sessions.get_for_user(&token.session_id, &short_id)
-                {
-                    let _ = controller.accept_resumed_carrier(tr, tw, token).await;
-                    Ok(())
                 } else {
-                    let nack = ResumeAckPayload {
-                        session_id: token.session_id,
-                        epoch: token.epoch,
-                        peer_last_recv_seq: 0,
-                        accepted: false,
-                    };
-                    let _ = tw
-                        .write_frame(&Frame {
-                            stream_id: 0,
-                            ftype: FrameType::ResumeAck as u8,
-                            payload: bytes::Bytes::from(nack.encode()),
-                        })
-                        .await;
-                    Ok(())
+                    // Verify ResumeToken HMAC BEFORE acquiring a lifecycle reservation so a
+                    // forged/corrupt token can never disturb an Active or Detached session.
+                    if !token.verify(&resume_key) {
+                        sink.on_resume_attempt(false);
+                        let nack = ResumeAckPayload {
+                            session_id: token.session_id,
+                            epoch: token.epoch,
+                            peer_last_recv_seq: 0,
+                            accepted: false,
+                        };
+                        let _ = tw
+                            .write_frame(&Frame {
+                                stream_id: 0,
+                                ftype: FrameType::ResumeAck as u8,
+                                payload: bytes::Bytes::from(nack.encode()),
+                            })
+                            .await;
+                        return Ok(());
+                    }
+
+                    match sessions.begin_resume_session(
+                        &token.session_id,
+                        &short_id,
+                        u64::from(token.epoch),
+                    ) {
+                        Ok((reservation, controller)) => {
+                            match controller.accept_resumed_carrier(tr, tw, token).await {
+                                Ok(()) => match sessions.commit_resume_session(reservation) {
+                                    Ok(()) => {
+                                        outcome.mark_success();
+                                        sink.on_reconnect();
+                                        sink.on_resume_attempt(true);
+                                    }
+                                    Err(_) => {
+                                        // User was revoked while resume was in flight: shut down
+                                        // the newly attached carrier immediately.
+                                        controller.close().await;
+                                        sink.on_resume_attempt(false);
+                                    }
+                                },
+                                Err(_) => {
+                                    let _ = sessions.abort_resume_session(reservation);
+                                    sink.on_resume_attempt(false);
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(_) => {
+                            sink.on_resume_attempt(false);
+                            let nack = ResumeAckPayload {
+                                session_id: token.session_id,
+                                epoch: token.epoch,
+                                peer_last_recv_seq: 0,
+                                accepted: false,
+                            };
+                            let _ = tw
+                                .write_frame(&Frame {
+                                    stream_id: 0,
+                                    ftype: FrameType::ResumeAck as u8,
+                                    payload: bytes::Bytes::from(nack.encode()),
+                                })
+                                .await;
+                            Ok(())
+                        }
+                    }
                 }
             } else if bt == FrameType::Hello as u8 {
                 let reader = PrependFrameReader {
@@ -483,6 +775,7 @@ where
                 )
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                outcome.mark_success();
                 serve_mux_streams(
                     mux,
                     short_id,
@@ -490,6 +783,7 @@ where
                     store,
                     egress,
                     leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                    metrics.clone(),
                 )
                 .await
             } else {
@@ -566,6 +860,7 @@ async fn relay_stream(
         store,
         egress,
         leshiy_core::frame::MAX_FRAME_PAYLOAD,
+        &NOOP_METRICS,
     )
     .await
 }
@@ -577,6 +872,7 @@ async fn relay_stream_chunked(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     max_download_chunk: usize,
+    metrics: &dyn MetricsSink,
 ) -> crate::Result<()> {
     let download_chunk = max_download_chunk.clamp(1, leshiy_core::frame::MAX_FRAME_PAYLOAD);
     let (mut ur, mut uw) = egress
@@ -596,11 +892,13 @@ async fn relay_stream_chunked(
         let upload = async {
             // client → target = UP
             while let Ok(b) = stream.recv().await {
+                let blen = b.len() as u64;
                 if let Some(tb) = &limits.up {
-                    tb.consume(b.len() as u64).await;
+                    tb.consume(blen).await;
                 }
                 uw.write_all(&b).await.map_err(crate::RealityError::Io)?;
-                acc_up += b.len() as u64;
+                metrics.on_bytes_transferred(blen, 0);
+                acc_up += blen;
                 if acc_up >= FLUSH {
                     store.add_usage(&short_id, acc_up, 0);
                     acc_up = 0;
@@ -630,6 +928,7 @@ async fn relay_stream_chunked(
                     .send(b.into())
                     .await
                     .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                metrics.on_bytes_transferred(0, blen);
                 acc_down += blen;
                 if acc_down >= FLUSH {
                     store.add_usage(&short_id, 0, acc_down);
@@ -671,6 +970,7 @@ async fn relay_datagram(
     limits: UserLimits,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
+    metrics: &dyn MetricsSink,
 ) -> crate::Result<()> {
     let udp = egress.open_udp(&stream.target).await?;
     let stream = &*stream;
@@ -683,6 +983,7 @@ async fn relay_datagram(
             }
             if let Ok(n) = udp.send(&b).await {
                 store.add_usage(&short_id, n as u64, 0);
+                metrics.on_bytes_transferred(n as u64, 0);
             }
         }
         Ok(())
@@ -699,6 +1000,7 @@ async fn relay_datagram(
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
             store.add_usage(&short_id, 0, n as u64);
+            metrics.on_bytes_transferred(0, n as u64);
         }
         Ok(())
     };
@@ -729,6 +1031,7 @@ async fn relay_icmp(
     limits: UserLimits,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
+    metrics: &dyn MetricsSink,
 ) -> crate::Result<()> {
     let v6 = stream
         .target
@@ -751,6 +1054,7 @@ async fn relay_icmp(
             }
             if let Ok(n) = icmp.send(&b).await {
                 store.add_usage(&short_id, n as u64, 0);
+                metrics.on_bytes_transferred(n as u64, 0);
             }
         }
         Ok(())
@@ -774,6 +1078,7 @@ async fn relay_icmp(
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
             store.add_usage(&short_id, 0, n as u64);
+            metrics.on_bytes_transferred(0, n as u64);
         }
         Ok(())
     };
@@ -828,7 +1133,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Accept loop: spawn `serve_connection_with_sessions` per connection with a shared
+/// Accept loop: spawn `serve_connection_with_metrics` per connection with a shared
 /// [`SessionRegistry`] and the current wall-clock seconds.
 pub async fn run_reality_server(
     listener: tokio::net::TcpListener,
@@ -837,13 +1142,14 @@ pub async fn run_reality_server(
     egress: Arc<dyn Egress>,
     cert: Arc<ServerCert>,
 ) -> crate::Result<()> {
-    run_reality_server_with_sessions(
+    run_reality_server_with_metrics(
         listener,
         cfg,
         store,
         egress,
         cert,
         Arc::new(SessionRegistry::new()),
+        None,
     )
     .await
 }
@@ -857,6 +1163,42 @@ pub async fn run_reality_server_with_sessions(
     egress: Arc<dyn Egress>,
     cert: Arc<ServerCert>,
     sessions: Arc<SessionRegistry>,
+) -> crate::Result<()> {
+    run_reality_server_with_metrics(listener, cfg, store, egress, cert, sessions, None).await
+}
+
+/// Like [`run_reality_server`], configured via [`RealityServerOptions`] (shared
+/// [`SessionRegistry`] and optional zero-allocation [`MetricsSink`]).
+pub async fn run_reality_server_with_options(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    options: RealityServerOptions,
+) -> crate::Result<()> {
+    run_reality_server_with_metrics(
+        listener,
+        cfg,
+        store,
+        egress,
+        cert,
+        options.sessions,
+        options.metrics,
+    )
+    .await
+}
+
+/// Like [`run_reality_server_with_sessions`], additionally attaching an optional zero-allocation
+/// [`MetricsSink`] invoked on every connection, stream, transfer chunk, reconnect, and resume.
+pub async fn run_reality_server_with_metrics(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    sessions: Arc<SessionRegistry>,
+    metrics: Option<Arc<dyn MetricsSink>>,
 ) -> crate::Result<()> {
     // One replay guard for the whole listener; TTL covers the full acceptance
     // window (±max_time_diff each side) so a replayed authed CH is caught for as
@@ -898,6 +1240,10 @@ pub async fn run_reality_server_with_sessions(
         // the socket is dropped immediately. Normalize a v4-mapped peer (dual-stack
         // listener) so a v4 client isn't limited separately from its `::ffff:` form.
         let Some(guard) = limiter.try_acquire(crate::netguard::canonical_ip(peer.ip())) else {
+            if let Some(ref m) = metrics {
+                m.on_connection_attempt();
+                m.on_connection_failure();
+            }
             continue;
         };
         sock.set_nodelay(true).ok();
@@ -911,13 +1257,14 @@ pub async fn run_reality_server_with_sessions(
             .with_time(KEEPALIVE_IDLE)
             .with_interval(KEEPALIVE_INTERVAL);
         socket2::SockRef::from(&sock).set_tcp_keepalive(&ka).ok();
-        let (c, st, eg, ce, rp, sess) = (
+        let (c, st, eg, ce, rp, sess, m) = (
             cfg.clone(),
             store.clone(),
             egress.clone(),
             cert.clone(),
             replay.clone(),
             sessions.clone(),
+            metrics.clone(),
         );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection finishes
@@ -925,7 +1272,7 @@ pub async fn run_reality_server_with_sessions(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as u32)
                 .unwrap_or(0);
-            let _ = serve_connection_with_sessions(sock, c, st, eg, ce, rp, now, sess).await;
+            let _ = serve_connection_with_metrics(sock, c, st, eg, ce, rp, now, sess, m).await;
         });
     }
 }
@@ -1333,6 +1680,7 @@ mod tests {
                 },
                 store,
                 egress,
+                &NOOP_METRICS,
             )
             .await
         });

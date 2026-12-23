@@ -1,14 +1,16 @@
 //! Tauri shell: bridges the webview and system tray to the `leshiy-client` supervisor (proxy mode)
 //! and to the privileged `leshiy-helper` daemon (VPN mode), propagating full AEGIS settings and
 //! live engine telemetry (`StatusTelemetry`).
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use leshiy_client::adapter::RealTransport;
 use leshiy_client::{
-    spawn_supervisor, system_proxy, Mode, Profile, ProfileStore, SupervisorConfig, SupervisorHandle,
+    spawn_supervisor_with_failover, system_proxy, FailoverCandidate, FailoverPool, Mode,
+    NetworkProfileCache, Profile, ProfileStore, SupervisorConfig, SupervisorHandle,
 };
 // Desktop VPN goes through the privileged `leshiy-helper` (elevation). On Android the VPN runs
 // in-process via `VpnService` (see `mobile`), so the helper isn't compiled there.
@@ -25,8 +27,9 @@ mod tray;
 #[cfg(not(target_os = "android"))]
 use crate::settings::build_start_params;
 use crate::settings::{
-    diff_settings, load_settings, sanitize_error_with_uri, save_settings_atomic,
-    AppliedSessionSettings, GuiSettings, SettingsApplyStatus,
+    diff_settings, load_settings, normalize_selector_mode, parse_selector_mode,
+    parse_usage_profile, sanitize_error_with_uri, save_settings_atomic, AppliedSessionSettings,
+    GuiSettings, SettingsApplyStatus,
 };
 use crate::telemetry::GuiStatusSnapshot;
 use crate::tray::{
@@ -89,11 +92,17 @@ pub(crate) struct AppState {
     launch_settings: GuiSettings,
     /// Settings snapshot captured when the currently running tunnel session started.
     applied_session: Mutex<Option<AppliedSessionSettings>>,
+    /// Profile ID that initiated the currently running VPN or Proxy session.
+    connected_profile_id: Mutex<Option<String>>,
+    /// Shared per-network DPI/route observation cache for Proxy-mode [`FailoverPool`]s.
+    network_cache: Arc<NetworkProfileCache>,
     /// Authoritative live status + engine telemetry snapshot.
     live_status: Mutex<GuiStatusSnapshot>,
-    /// Startup recovery warnings (e.g. corrupt `settings.json` / `profiles.json` backed up).
+    /// Startup recovery warnings (e.g. corrupt `settings.json` / profile store backed up).
     startup_warnings: Mutex<Vec<String>>,
-    profiles_path: PathBuf,
+    /// Config directory containing encrypted split profile files (`profiles.meta.json` +
+    /// `profiles.secrets.enc` + `.aegis-profile.key`).
+    profiles_dir: PathBuf,
     settings_path: PathBuf,
     /// Lazily-connected privileged-helper client; `None` until VPN mode connects. Desktop-only.
     #[cfg(not(target_os = "android"))]
@@ -119,7 +128,7 @@ impl AppState {
         self.profiles
             .lock()
             .unwrap()
-            .save(&self.profiles_path)
+            .save_split_default(&self.profiles_dir, None)
             .map_err(|e| sanitize_error_with_uri(&e.to_string(), None))
     }
     fn save_settings(&self) -> Result<(), String> {
@@ -245,19 +254,110 @@ fn vpn_active(handle: &tauri::AppHandle) -> bool {
     mode_uses_helper(mode)
 }
 
+/// Build a [`FailoverPool`] for Proxy mode from saved profiles, placing the active profile first
+/// and honoring `settings.selector_mode` (`"auto"` / `"manual"` / `"disabled"`) and
+/// `settings.usage_profile`. Persists health history atomically to `<cfg_dir>/health.json`.
+pub(crate) fn build_proxy_failover_pool(
+    profiles: &ProfileStore,
+    settings: &GuiSettings,
+    cfg_dir: &Path,
+    network_cache: &Arc<NetworkProfileCache>,
+) -> Option<Arc<FailoverPool>> {
+    let active = profiles.active()?;
+    let mode_str = normalize_selector_mode(&settings.selector_mode);
+    let label_for = |p: &Profile| {
+        let trimmed = p.name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            server_addr_from_uri(&p.uri).unwrap_or_else(|| p.id.clone())
+        }
+    };
+
+    let mut seen_uris = HashSet::new();
+    let mut candidates = Vec::new();
+    let active_uri = active.uri.trim();
+    if active_uri.is_empty() {
+        return None;
+    }
+    seen_uris.insert(active_uri.to_string());
+    candidates.push(FailoverCandidate::new(
+        active.id.clone(),
+        label_for(active),
+        active_uri.to_string(),
+    ));
+
+    if mode_str != "disabled" {
+        for p in profiles.list() {
+            if p.id == active.id {
+                continue;
+            }
+            let u = p.uri.trim();
+            if !u.is_empty() && seen_uris.insert(u.to_string()) {
+                candidates.push(FailoverCandidate::new(
+                    p.id.clone(),
+                    label_for(p),
+                    u.to_string(),
+                ));
+            }
+        }
+    }
+
+    let selector_mode = parse_selector_mode(&mode_str, Some(&active.id));
+    let usage_profile = parse_usage_profile(&settings.usage_profile);
+    let mut pool = FailoverPool::new(
+        candidates,
+        selector_mode,
+        usage_profile,
+        Arc::clone(network_cache),
+    )
+    .with_persistence(cfg_dir.join("health.json"));
+    if mode_str == "auto" {
+        pool = pool.with_preferred_server(Some(active.id.clone()));
+    }
+    Some(Arc::new(pool))
+}
+
+/// Sync live Proxy-mode metrics from [`SupervisorHandle`] (real tunnel `rtt_micros()`,
+/// `remote_addr()`, active failover server label, and `DecisionLog` tail) into `snap`.
+fn sync_proxy_live_telemetry(snap: &mut GuiStatusSnapshot, supervisor: &SupervisorHandle) {
+    let rtt_micros = supervisor.rtt_micros();
+    let remote_ip = supervisor.remote_addr().map(|a| a.ip().to_string());
+    let (server_label, decision_log_tail) = if let Some(pool) = supervisor.failover_pool() {
+        let label = supervisor
+            .active_server_id()
+            .and_then(|id| pool.candidate_by_id(&id))
+            .or_else(|| pool.active_candidate())
+            .map(|c| c.label);
+        let tail = pool
+            .decision_log_snapshot(10)
+            .into_iter()
+            .map(|ev| ev.summary)
+            .collect();
+        (label, tail)
+    } else {
+        (None, Vec::new())
+    };
+    snap.apply_proxy_live_telemetry(rtt_micros, remote_ip, server_label, decision_log_tail);
+}
+
 /// Unified connect path shared by the main UI `connect` command and the system tray Connect item.
 pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String> {
     let st = app.state::<AppState>();
-    let (uri, settings, cache) = {
+    let (active_id, uri, all_profiles, settings, cache) = {
         let prof = st.profiles.lock().unwrap();
-        let uri = prof
+        let active = prof
             .active()
-            .map(|p| p.uri.clone())
             .ok_or_else(|| "no active profile".to_string())?;
+        let active_id = active.id.clone();
+        let uri = active.uri.clone();
+        let all_profiles = prof.list().to_vec();
         let settings = st.settings.lock().unwrap().clone();
         let cache = st.sub_cache.lock().unwrap().clone();
-        (uri, settings, cache)
+        (active_id, uri, all_profiles, settings, cache)
     };
+    #[cfg(target_os = "android")]
+    let _ = &all_profiles;
 
     let target = match plan_control_dispatch(TrayAction::Connect, settings.mode, None) {
         Some(ControlDispatchPlan::Connect(target)) => target,
@@ -269,6 +369,7 @@ pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String>
                 mode: Mode::Vpn,
                 settings: settings.clone(),
             });
+            *st.connected_profile_id.lock().unwrap() = Some(active_id);
             let snap = {
                 let mut guard = st.live_status.lock().unwrap();
                 guard.begin_vpn_connect(&settings, &cache);
@@ -343,13 +444,14 @@ pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String>
                         if snap.state == "Disconnected" || snap.state == "Error" {
                             let state = app_ev.state::<AppState>();
                             *state.applied_session.lock().unwrap() = None;
+                            *state.connected_profile_id.lock().unwrap() = None;
                             let _ = publish_apply_status(&app_ev);
                         }
                         publish_snapshot(&app_ev, &snap);
                     }
                 });
 
-                let params = build_start_params(uri.clone(), &settings, &cache);
+                let params = build_start_params(uri.clone(), &all_profiles, &settings, &cache);
                 // Single start. We deliberately do NOT retry with an in-process stop+start: on
                 // Windows that creates a second Wintun session before the first is released.
                 let start_res = client.start_vpn(params).await;
@@ -396,6 +498,11 @@ pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String>
                 mode: Mode::Proxy,
                 settings: settings.clone(),
             });
+            *st.connected_profile_id.lock().unwrap() = Some(active_id);
+            let pool = {
+                let profs = st.profiles.lock().unwrap();
+                build_proxy_failover_pool(&profs, &settings, &st.profiles_dir, &st.network_cache)
+            };
             let snap = {
                 let mut guard = st.live_status.lock().unwrap();
                 guard.apply_proxy_state(leshiy_client::State::Connecting, &settings);
@@ -403,7 +510,11 @@ pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String>
             };
             publish_snapshot(app, &snap);
             let _ = publish_apply_status(app);
-            st.supervisor.connect(uri);
+            if let Some(pool) = pool {
+                st.supervisor.connect_failover(pool);
+            } else {
+                st.supervisor.connect(uri);
+            }
         }
     }
     Ok(())
@@ -412,6 +523,7 @@ pub(crate) async fn connect_active(app: &tauri::AppHandle) -> Result<(), String>
 fn record_connect_error(app: &tauri::AppHandle, reason: String) {
     let st = app.state::<AppState>();
     *st.applied_session.lock().unwrap() = None;
+    *st.connected_profile_id.lock().unwrap() = None;
     let snap = {
         let mut guard = st.live_status.lock().unwrap();
         guard.set_error(reason);
@@ -467,6 +579,7 @@ pub(crate) async fn disconnect_active(app: &tauri::AppHandle) -> Result<(), Stri
     }
 
     *st.applied_session.lock().unwrap() = None;
+    *st.connected_profile_id.lock().unwrap() = None;
     let (settings, cache) = {
         let s = st.settings.lock().unwrap().clone();
         let c = st.sub_cache.lock().unwrap().clone();
@@ -533,9 +646,85 @@ async fn reconnect(app: tauri::AppHandle) -> Result<(), String> {
     reconnect_active(&app).await
 }
 
+/// Emergency 1-click network recovery: clears stale OS kill-switch firewall rules, policy routing,
+/// and system proxy settings via `HelperClient::restore_network()` (or `leshiy_tun::emergency_restore_network()`
+/// fallback) if a Strict Kill Switch session ever crashed.
+#[tauri::command]
+async fn restore_network(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        // 1. Prefer an active helper client or an already-running helper daemon.
+        let active_client = state.helper.lock().unwrap().take();
+        let helper_restored = if let Some(client) = active_client {
+            let res = client.restore_network().await;
+            let _ = client.shutdown().await;
+            res.is_ok()
+        } else {
+            let probe = HelperClient::connect(leshiy_helper::default_endpoint());
+            probe.restore_network().await.is_ok()
+        };
+
+        // 2. If no helper answered, try local `leshiy_tun::emergency_restore_network()`, and if
+        //    that fails (e.g. unprivileged GUI cannot remove root firewall rules), launch an
+        //    ephemeral elevated helper to perform the cleanup.
+        if !helper_restored {
+            let direct_res = tokio::task::spawn_blocking(leshiy_tun::emergency_restore_network)
+                .await
+                .map_err(|e| format!("restore network task failed: {e}"))?;
+            if let Err(direct_err) = direct_res {
+                let bin = helper_sidecar_path().map_err(|_| direct_err.to_string())?;
+                leshiy_helper::elevate::ensure_running(&bin)
+                    .await
+                    .map_err(|e| {
+                        format!("failed to restore network ({direct_err}; elevate: {e})")
+                    })?;
+                let client = HelperClient::connect(leshiy_helper::default_endpoint());
+                let res = client.restore_network().await;
+                let _ = client.shutdown().await;
+                res.map_err(|e| sanitize_error_with_uri(&e.to_string(), None))?;
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if state.android_vpn.lock().unwrap().is_some() {
+            mobile::disconnect(state.inner()).await?;
+        }
+        let _ = leshiy_tun::emergency_restore_network();
+    }
+
+    // Also clear any proxy state / stale proxy marker so OS network access is fully restored.
+    if state.supervisor.state() != leshiy_client::State::Disconnected {
+        state.supervisor.disconnect();
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let _ = system_proxy().clear();
+        let _ = std::fs::remove_file(state.settings_path.with_file_name(".proxy-active"));
+    }
+
+    *state.applied_session.lock().unwrap() = None;
+    *state.connected_profile_id.lock().unwrap() = None;
+    let (settings, cache) = {
+        let s = state.settings.lock().unwrap().clone();
+        let c = state.sub_cache.lock().unwrap().clone();
+        (s, c)
+    };
+    let snap = {
+        let mut guard = state.live_status.lock().unwrap();
+        *guard = GuiStatusSnapshot::disconnected(&settings, &cache);
+        guard.clone()
+    };
+    publish_snapshot(&app, &snap);
+    let _ = publish_apply_status(&app);
+    Ok(())
+}
+
 /// Return the authoritative live status + engine telemetry snapshot. When the desktop VPN helper
 /// is running, refreshes directly from `HelperClient::get_status()` so late-mounted views never
-/// observe stale or fabricated telemetry.
+/// observe stale or fabricated telemetry. In Proxy mode, refreshes live tunnel RTT, peer IP,
+/// active server label, and decision log tail directly from the proxy supervisor.
 #[tauri::command]
 async fn get_status(
     app: tauri::AppHandle,
@@ -556,7 +745,16 @@ async fn get_status(
             }
         }
     }
-    let _ = &app;
+    if !vpn_active(&app) {
+        let snap = {
+            let mut guard = state.live_status.lock().unwrap();
+            sync_proxy_live_telemetry(&mut guard, &state.supervisor);
+            guard.clone()
+        };
+        #[cfg(not(target_os = "android"))]
+        sync_tray_with_snapshot(&app, &snap);
+        return Ok(snap);
+    }
     Ok(state.live_status.lock().unwrap().clone())
 }
 
@@ -666,20 +864,128 @@ fn server_addr_from_uri(uri: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-/// Measure round-trip latency to the active profile's server (a timed TCP connect to host:port).
-/// Updates live telemetry RTT and desktop tray tooltip when connected.
-#[tauri::command]
-async fn measure_latency(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<u32, String> {
-    let uri = {
-        state
-            .profiles
-            .lock()
-            .unwrap()
-            .active()
-            .map(|p| p.uri.clone())
+/// Decision for whether `measure_latency` can serve live active tunnel RTT directly or needs to
+/// open a synthetic TCP probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveRttResolution {
+    /// Active tunnel already reports live RTT (in ms) for the requested profile — no extra probe.
+    Tunnel(u32),
+    /// Requested profile is disconnected, not the active connected server, or has no live RTT yet.
+    NeedsProbe,
+}
+
+/// Prefer live active tunnel RTT (`telemetry.rtt_ms` in VPN mode or `supervisor.rtt_micros()` in
+/// Proxy mode) whenever measuring the currently connected profile instead of opening a synthetic
+/// TCP socket.
+pub(crate) fn resolve_live_tunnel_rtt(
+    snapshot: &GuiStatusSnapshot,
+    connected_profile_id: Option<&str>,
+    requested_profile_id: &str,
+    proxy_rtt_micros: Option<u64>,
+    active_failover_server_id: Option<&str>,
+) -> LiveRttResolution {
+    if snapshot.state != "Connected" {
+        return LiveRttResolution::NeedsProbe;
     }
-    .ok_or_else(|| "no active profile".to_string())?;
-    let addr = server_addr_from_uri(&uri).ok_or_else(|| "no server in uri".to_string())?;
+    let is_connected_target = connected_profile_id == Some(requested_profile_id)
+        || active_failover_server_id == Some(requested_profile_id);
+    if !is_connected_target {
+        return LiveRttResolution::NeedsProbe;
+    }
+    match snapshot.mode {
+        Mode::Vpn => snapshot
+            .telemetry
+            .rtt_ms
+            .map(|ms| LiveRttResolution::Tunnel(ms.min(u32::MAX as u64) as u32))
+            .unwrap_or(LiveRttResolution::NeedsProbe),
+        Mode::Proxy => {
+            if let Some(us) = proxy_rtt_micros {
+                let ms = (us.saturating_add(500) / 1000).min(u32::MAX as u64) as u32;
+                return LiveRttResolution::Tunnel(ms);
+            }
+            if snapshot.rtt_source.as_deref() == Some("tunnel") {
+                if let Some(ms) = snapshot.telemetry.rtt_ms {
+                    return LiveRttResolution::Tunnel(ms.min(u32::MAX as u64) as u32);
+                }
+            }
+            LiveRttResolution::NeedsProbe
+        }
+    }
+}
+
+/// Measure round-trip latency for the active (or specified) profile.
+///
+/// When measuring the currently connected profile, returns the live active tunnel RTT
+/// (`telemetry.rtt_ms` in VPN mode or `supervisor.rtt_micros()` in Proxy mode) with
+/// `rtt_source = "tunnel"` instead of opening a separate synthetic TCP probe. Falls back to a
+/// timed TCP connect probe (`rtt_source = "probe"`) only when disconnected, probing a non-active
+/// profile, or before live tunnel RTT is available.
+#[tauri::command]
+async fn measure_latency(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<u32, String> {
+    let target = {
+        let profs = state.profiles.lock().unwrap();
+        match profile_id.as_deref() {
+            Some(id) => profs
+                .list()
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+                .ok_or_else(|| "profile not found".to_string())?,
+            None => profs
+                .active()
+                .cloned()
+                .ok_or_else(|| "no active profile".to_string())?,
+        }
+    };
+
+    // In VPN mode, refresh live status from the privileged helper first so we observe the latest
+    // real tunnel RTT instead of falling back to a synthetic probe.
+    #[cfg(not(target_os = "android"))]
+    {
+        let helper_client = state.helper.lock().unwrap().clone();
+        let connected_id = state.connected_profile_id.lock().unwrap().clone();
+        if connected_id.as_deref() == Some(target.id.as_str()) {
+            if let Some(c) = helper_client {
+                if let Ok(status) = c.get_status().await {
+                    let mut guard = state.live_status.lock().unwrap();
+                    guard.apply_helper_status(status);
+                }
+            }
+        }
+    }
+
+    let live_resolution = {
+        let snap = state.live_status.lock().unwrap();
+        let connected_id = state.connected_profile_id.lock().unwrap();
+        let proxy_rtt_us = state.supervisor.rtt_micros();
+        let active_failover_id = state.supervisor.active_server_id();
+        resolve_live_tunnel_rtt(
+            &snap,
+            connected_id.as_deref(),
+            &target.id,
+            proxy_rtt_us,
+            active_failover_id.as_deref(),
+        )
+    };
+
+    if let LiveRttResolution::Tunnel(ms) = live_resolution {
+        let snap = {
+            let mut guard = state.live_status.lock().unwrap();
+            if guard.mode == Mode::Proxy {
+                sync_proxy_live_telemetry(&mut guard, &state.supervisor);
+            }
+            guard.set_rtt_with_source(u64::from(ms), "tunnel");
+            guard.clone()
+        };
+        publish_snapshot(&app, &snap);
+        return Ok(ms);
+    }
+
+    let addr = server_addr_from_uri(&target.uri).ok_or_else(|| "no server in uri".to_string())?;
     let start = std::time::Instant::now();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -687,15 +993,22 @@ async fn measure_latency(app: tauri::AppHandle, state: State<'_, AppState>) -> R
     )
     .await
     .map_err(|_| "timed out".to_string())?
-    .map_err(|e| sanitize_error_with_uri(&e.to_string(), Some(&uri)))?;
+    .map_err(|e| sanitize_error_with_uri(&e.to_string(), Some(&target.uri)))?;
     let ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
-    let snap = {
+    let maybe_snap = {
+        let connected_id = state.connected_profile_id.lock().unwrap();
         let mut guard = state.live_status.lock().unwrap();
-        guard.set_rtt_ms(u64::from(ms));
-        guard.clone()
+        let is_connected_target =
+            guard.state == "Connected" && connected_id.as_deref() == Some(target.id.as_str());
+        if is_connected_target && guard.rtt_source.as_deref() != Some("tunnel") {
+            guard.set_rtt_with_source(u64::from(ms), "probe");
+            Some(guard.clone())
+        } else {
+            None
+        }
     };
-    if snap.state == "Connected" {
+    if let Some(snap) = maybe_snap {
         publish_snapshot(&app, &snap);
     }
     Ok(ms)
@@ -1008,14 +1321,65 @@ where
     }
 }
 
-/// Resolve the config directory. Desktop keeps its historical `directories` path so existing
-/// users don't lose settings; Android uses Tauri's app-private `app_config_dir`.
+/// One-time non-destructive migration from the legacy `Leshiy` desktop config directory to the
+/// dedicated `Leshiy-AEGIS` config directory.
+///
+/// Only runs when `target_dir` does not yet exist and `legacy_dir` contains at least one legacy
+/// file (`settings.json`, `profiles.json`, or `subscriptions_cache.json`). Copies files into
+/// `target_dir` without modifying or deleting anything inside `legacy_dir`.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn migrate_legacy_config_dir(legacy_dir: &Path, target_dir: &Path) -> bool {
+    if target_dir.exists() || !legacy_dir.exists() {
+        return false;
+    }
+    const LEGACY_FILES: &[&str] = &["settings.json", "profiles.json", "subscriptions_cache.json"];
+    let present: Vec<&str> = LEGACY_FILES
+        .iter()
+        .copied()
+        .filter(|name| legacy_dir.join(name).is_file())
+        .collect();
+    if present.is_empty() {
+        return false;
+    }
+    if std::fs::create_dir_all(target_dir).is_err() {
+        return false;
+    }
+    let mut copied_any = false;
+    for name in present {
+        let src = legacy_dir.join(name);
+        let dst = target_dir.join(name);
+        if std::fs::copy(&src, &dst).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+            copied_any = true;
+        }
+    }
+    copied_any
+}
+
+/// Resolve the config directory. Desktop stores AEGIS config and encrypted split profiles in its
+/// dedicated `Leshiy-AEGIS` directory, performing a one-time non-destructive migration from the
+/// legacy `Leshiy` directory when `Leshiy-AEGIS` does not yet exist. Android uses Tauri's
+/// app-private `app_config_dir`.
 #[cfg(not(target_os = "android"))]
 fn config_dir(_app: &tauri::App) -> PathBuf {
-    directories::ProjectDirs::from("app", "leshiy", "Leshiy")
+    let new_dir = directories::ProjectDirs::from("app", "leshiy", "Leshiy-AEGIS")
         .expect("could not resolve a config directory")
         .config_dir()
-        .to_path_buf()
+        .to_path_buf();
+    if let Some(legacy_dirs) = directories::ProjectDirs::from("app", "leshiy", "Leshiy") {
+        if migrate_legacy_config_dir(legacy_dirs.config_dir(), &new_dir) {
+            tracing::info!(
+                from = %legacy_dirs.config_dir().display(),
+                to = %new_dir.display(),
+                "migrated legacy Leshiy config to Leshiy-AEGIS"
+            );
+        }
+    }
+    new_dir
 }
 
 #[cfg(target_os = "android")]
@@ -1025,12 +1389,12 @@ fn config_dir(app: &tauri::App) -> PathBuf {
         .expect("could not resolve the app config directory")
 }
 
-/// Build the managed application state: load persisted profiles/settings/subscription cache from
-/// `cfg_dir`, capturing any corrupt-file recovery errors into `startup_warnings` instead of
-/// silently swallowing them, and spawn the proxy supervisor on a fresh tokio runtime.
+/// Build the managed application state: load persisted encrypted split profiles, settings, and
+/// subscription cache from `cfg_dir`, capturing any corrupt-file recovery errors into
+/// `startup_warnings` instead of silently swallowing them, and spawn the failover-capable proxy
+/// supervisor on a fresh tokio runtime.
 fn build_app_state(cfg_dir: PathBuf) -> AppState {
     std::fs::create_dir_all(&cfg_dir).ok();
-    let profiles_path = cfg_dir.join("profiles.json");
     let settings_path = cfg_dir.join("settings.json");
     let sub_cache_path = cfg_dir.join("subscriptions_cache.json");
 
@@ -1046,12 +1410,21 @@ fn build_app_state(cfg_dir: PathBuf) -> AppState {
         }
     };
 
-    let profiles = match ProfileStore::load(&profiles_path) {
-        Ok(p) => p,
+    let profiles = match ProfileStore::load_or_migrate_split(&cfg_dir, None) {
+        Ok((p, migrated)) => {
+            if migrated {
+                tracing::info!(
+                    dir = %cfg_dir.display(),
+                    count = p.list().len(),
+                    "migrated legacy plaintext profiles.json to encrypted split storage"
+                );
+            }
+            p
+        }
         Err(err) => {
             let msg = sanitize_error_with_uri(&err.to_string(), None);
             tracing::warn!("profiles load recovered with empty store: {msg}");
-            startup_warnings.push(msg);
+            startup_warnings.push(format!("Profile store error: {msg}"));
             ProfileStore::default()
         }
     };
@@ -1085,6 +1458,9 @@ fn build_app_state(cfg_dir: PathBuf) -> AppState {
         .build()
         .expect("failed to build tokio runtime");
 
+    let network_cache = Arc::new(NetworkProfileCache::new());
+    let initial_pool = build_proxy_failover_pool(&profiles, &settings, &cfg_dir, &network_cache);
+
     let supervisor = {
         let _guard = runtime.enter();
         let sup_cfg = SupervisorConfig {
@@ -1096,7 +1472,7 @@ fn build_app_state(cfg_dir: PathBuf) -> AppState {
             kill_switch: settings.kill_switch,
             ..SupervisorConfig::default()
         };
-        spawn_supervisor(RealTransport, system_proxy(), sup_cfg)
+        spawn_supervisor_with_failover(RealTransport, system_proxy(), sup_cfg, initial_pool)
     };
 
     let initial_status = GuiStatusSnapshot::disconnected(&settings, &sub_cache);
@@ -1108,9 +1484,11 @@ fn build_app_state(cfg_dir: PathBuf) -> AppState {
         settings: Mutex::new(settings),
         launch_settings,
         applied_session: Mutex::new(None),
+        connected_profile_id: Mutex::new(None),
+        network_cache,
         live_status: Mutex::new(initial_status),
         startup_warnings: Mutex::new(startup_warnings),
-        profiles_path,
+        profiles_dir: cfg_dir,
         settings_path,
         #[cfg(not(target_os = "android"))]
         helper: Mutex::new(None),
@@ -1162,6 +1540,7 @@ pub fn run() {
             connect,
             disconnect,
             reconnect,
+            restore_network,
             get_status,
             get_settings,
             set_settings,
@@ -1190,11 +1569,12 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let _ = app.state::<AppState>().app_handle.set(handle.clone());
-            let (mut state_rx, mut stats_rx) = {
+            let (mut state_rx, mut stats_rx, mut server_ip_rx) = {
                 let st = app.state::<AppState>();
                 (
                     st.supervisor.subscribe_state(),
                     st.supervisor.subscribe_stats(),
+                    st.supervisor.subscribe_server_ip(),
                 )
             };
             tauri::async_runtime::spawn(async move {
@@ -1210,10 +1590,13 @@ pub fn run() {
                                     let current = st.settings.lock().unwrap().clone();
                                     let mut guard = st.live_status.lock().unwrap();
                                     guard.apply_proxy_state(s, &current);
+                                    sync_proxy_live_telemetry(&mut guard, &st.supervisor);
                                     guard.clone()
                                 };
                                 if matches!(s, leshiy_client::State::Disconnected | leshiy_client::State::Error) {
-                                    *handle.state::<AppState>().applied_session.lock().unwrap() = None;
+                                    let st = handle.state::<AppState>();
+                                    *st.applied_session.lock().unwrap() = None;
+                                    *st.connected_profile_id.lock().unwrap() = None;
                                     let _ = publish_apply_status(&handle);
                                 }
                                 publish_snapshot(&handle, &snap);
@@ -1227,6 +1610,20 @@ pub fn run() {
                                     let st = handle.state::<AppState>();
                                     let mut guard = st.live_status.lock().unwrap();
                                     guard.apply_rates(rates);
+                                    sync_proxy_live_telemetry(&mut guard, &st.supervisor);
+                                    guard.clone()
+                                };
+                                publish_snapshot(&handle, &snap);
+                            }
+                        }
+                        r = server_ip_rx.changed() => {
+                            if r.is_err() { break; }
+                            let _ = *server_ip_rx.borrow();
+                            if !vpn_active(&handle) {
+                                let snap = {
+                                    let st = handle.state::<AppState>();
+                                    let mut guard = st.live_status.lock().unwrap();
+                                    sync_proxy_live_telemetry(&mut guard, &st.supervisor);
                                     guard.clone()
                                 };
                                 publish_snapshot(&handle, &snap);
@@ -1264,12 +1661,30 @@ pub fn run() {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use leshiy_client::{
+        Mode, NetworkProfileCache, ProfileStore, SelectorMode, SubscriptionCache, UsageProfile,
+        LEGACY_PROFILES_FILENAME, LOCAL_PROFILE_KEY_FILENAME, SPLIT_META_FILENAME,
+        SPLIT_SECRETS_FILENAME,
+    };
+
+    use crate::settings::GuiSettings;
+    use crate::telemetry::GuiStatusSnapshot;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("leshiy-gui-{label}-{}-{seq}", std::process::id()))
+    }
+
+    /// Valid AEGIS URI with embedded public key, short_id (`deadbeef11223344`), and DNS PSK.
+    const SAMPLE_URI_1: &str = "leshiy://BwgHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc@198.51.100.11:443?sni=www.example.com&sid=deadbeef11223344&dns=t.example.org&dnsr=1.1.1.1:53&dnsk=abababababababababababababababababababababababababababababababab";
+    const SAMPLE_URI_2: &str = "leshiy://CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg@198.51.100.22:443?sni=www.example.net&sid=1122334455667788";
+
     #[test]
     fn vpn_mode_branch_selects_helper() {
-        use leshiy_client::Mode;
         assert!(super::mode_uses_helper(Mode::Vpn));
         assert!(!super::mode_uses_helper(Mode::Proxy));
     }
@@ -1291,9 +1706,7 @@ mod tests {
 
     #[test]
     fn build_app_state_surfaces_corrupt_settings_warning_instead_of_swallowing() {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir: PathBuf =
-            std::env::temp_dir().join(format!("leshiy-gui-appstate-{}-{seq}", std::process::id()));
+        let dir = temp_dir("appstate-settings");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.json"), b"{corrupt").unwrap();
 
@@ -1305,6 +1718,291 @@ mod tests {
             state.settings.lock().unwrap().vpn_mtu,
             leshiy_tun::AEGIS_SAFE_MTU
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_app_state_migrates_plaintext_profiles_to_encrypted_split_without_leaking_secrets() {
+        let dir = temp_dir("split-migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut legacy = ProfileStore::default();
+        let id = legacy.import(SAMPLE_URI_1, "Frankfurt-AEGIS").unwrap();
+        legacy.set_active(&id);
+        let legacy_path = dir.join(LEGACY_PROFILES_FILENAME);
+        legacy.save(&legacy_path).unwrap();
+        assert!(legacy_path.exists());
+
+        let state = super::build_app_state(dir.clone());
+        assert!(state.startup_warnings.lock().unwrap().is_empty());
+        {
+            let profs = state.profiles.lock().unwrap();
+            assert_eq!(profs.list().len(), 1);
+            assert_eq!(profs.active().unwrap().id, id);
+            assert_eq!(profs.active().unwrap().uri, SAMPLE_URI_1);
+        }
+
+        // Legacy plaintext profiles.json must be removed and replaced by encrypted split files.
+        assert!(!legacy_path.exists());
+        let meta_path = dir.join(SPLIT_META_FILENAME);
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        let key_path = dir.join(LOCAL_PROFILE_KEY_FILENAME);
+        assert!(meta_path.exists());
+        assert!(secrets_path.exists());
+        assert!(key_path.exists());
+
+        // ZERO plaintext secrets anywhere on disk in profiles.meta.json or profiles.secrets.enc!
+        let meta_text = std::fs::read_to_string(&meta_path).unwrap();
+        let secrets_text = std::fs::read_to_string(&secrets_path).unwrap();
+        assert!(meta_text.contains("Frankfurt-AEGIS"));
+        assert!(meta_text.contains("198.51.100.11:443"));
+        for secret in [
+            "BwgHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+            "deadbeef11223344",
+            "abababababababab",
+            SAMPLE_URI_1,
+        ] {
+            assert!(
+                !meta_text.contains(secret),
+                "profiles.meta.json leaked secret {secret}"
+            );
+            assert!(
+                !secrets_text.contains(secret),
+                "profiles.secrets.enc leaked plaintext {secret}"
+            );
+        }
+        assert!(!secrets_text.contains("198.51.100.11"));
+
+        // Saving an additional profile writes back cleanly via `save_split_default` without recreating profiles.json.
+        {
+            let mut profs = state.profiles.lock().unwrap();
+            profs.import(SAMPLE_URI_2, "Tokyo-AEGIS").unwrap();
+        }
+        state.save_profiles().unwrap();
+        assert!(!legacy_path.exists());
+        let (reloaded, migrated_again) = ProfileStore::load_or_migrate_split(&dir, None).unwrap();
+        assert!(!migrated_again);
+        assert_eq!(reloaded.list().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_app_state_surfaces_corrupt_profile_store_warning_instead_of_swallowing() {
+        let dir = temp_dir("corrupt-profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = ProfileStore::default();
+        let id = store.import(SAMPLE_URI_1, "Zurich").unwrap();
+        store.set_active(&id);
+        store.save_split_default(&dir, None).unwrap();
+
+        // Corrupt the encrypted secrets file on disk.
+        let secrets_path = dir.join(SPLIT_SECRETS_FILENAME);
+        std::fs::write(&secrets_path, b"{truncated corrupt secrets").unwrap();
+
+        let state = super::build_app_state(dir.clone());
+        let warnings = state.startup_warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("corrupt"));
+        assert!(state.profiles.lock().unwrap().list().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn legacy_config_dir_migrates_non_destructively_once() {
+        let root = temp_dir("legacy-dir");
+        let legacy_dir = root.join("Leshiy");
+        let target_dir = root.join("Leshiy-AEGIS");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let legacy_settings = br#"{"language":"ru","mode":"vpn","vpn_mtu":1320}"#;
+        std::fs::write(legacy_dir.join("settings.json"), legacy_settings).unwrap();
+
+        let mut legacy_store = ProfileStore::default();
+        let id = legacy_store.import(SAMPLE_URI_1, "LegacyNode").unwrap();
+        legacy_store.set_active(&id);
+        legacy_store
+            .save(&legacy_dir.join("profiles.json"))
+            .unwrap();
+        let original_profiles_bytes = std::fs::read(legacy_dir.join("profiles.json")).unwrap();
+
+        // First migration copies files non-destructively into Leshiy-AEGIS.
+        assert!(super::migrate_legacy_config_dir(&legacy_dir, &target_dir));
+        assert!(target_dir.join("settings.json").exists());
+        assert!(target_dir.join("profiles.json").exists());
+        // Legacy directory remains completely untouched!
+        assert_eq!(
+            std::fs::read(legacy_dir.join("settings.json")).unwrap(),
+            legacy_settings
+        );
+        assert_eq!(
+            std::fs::read(legacy_dir.join("profiles.json")).unwrap(),
+            original_profiles_bytes
+        );
+
+        // Launching AppState on `target_dir` loads migrated settings AND upgrades profiles to split encrypted store.
+        let state = super::build_app_state(target_dir.clone());
+        assert_eq!(state.settings.lock().unwrap().language, "ru");
+        assert_eq!(state.settings.lock().unwrap().vpn_mtu, 1320);
+        assert_eq!(
+            state.profiles.lock().unwrap().active().unwrap().name,
+            "LegacyNode"
+        );
+        assert!(target_dir.join(SPLIT_SECRETS_FILENAME).exists());
+        assert!(!target_dir.join(LEGACY_PROFILES_FILENAME).exists());
+        // Legacy `Leshiy/profiles.json` is STILL intact!
+        assert!(legacy_dir.join(LEGACY_PROFILES_FILENAME).exists());
+
+        // Subsequent migration calls are a no-op because `target_dir` already exists.
+        std::fs::write(target_dir.join("settings.json"), br#"{"language":"en"}"#).unwrap();
+        assert!(!super::migrate_legacy_config_dir(&legacy_dir, &target_dir));
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("settings.json")).unwrap(),
+            r#"{"language":"en"}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_tunnel_rtt_preferred_over_synthetic_probe_in_vpn_and_proxy_modes() {
+        // 1. VPN mode connected with real helper RTT -> returns Tunnel(42) without probing.
+        let vpn_settings = GuiSettings {
+            mode: Mode::Vpn,
+            ..GuiSettings::default()
+        };
+        let mut vpn_snap =
+            GuiStatusSnapshot::disconnected(&vpn_settings, &SubscriptionCache::default());
+        vpn_snap.state = "Connected".into();
+        vpn_snap.telemetry.rtt_ms = Some(42);
+        vpn_snap.rtt_source = Some("tunnel".into());
+
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(&vpn_snap, Some("prof-1"), "prof-1", None, None),
+            super::LiveRttResolution::Tunnel(42)
+        );
+        // Probing a DIFFERENT inactive profile still runs a synthetic TCP probe.
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(&vpn_snap, Some("prof-1"), "prof-2", None, None),
+            super::LiveRttResolution::NeedsProbe
+        );
+
+        // 2. Proxy mode connected with live supervisor `rtt_micros()` -> rounds to ms without probing.
+        let proxy_settings = GuiSettings {
+            mode: Mode::Proxy,
+            ..GuiSettings::default()
+        };
+        let mut proxy_snap =
+            GuiStatusSnapshot::disconnected(&proxy_settings, &SubscriptionCache::default());
+        proxy_snap.state = "Connected".into();
+
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(
+                &proxy_snap,
+                Some("prof-1"),
+                "prof-1",
+                Some(33_600),
+                Some("prof-1"),
+            ),
+            super::LiveRttResolution::Tunnel(34)
+        );
+        // After automatic failover to prof-2, requesting prof-2 ALSO uses live tunnel RTT!
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(
+                &proxy_snap,
+                Some("prof-1"),
+                "prof-2",
+                Some(18_200),
+                Some("prof-2"),
+            ),
+            super::LiveRttResolution::Tunnel(18)
+        );
+        // When supervisor has no live RTT yet, falls back to synthetic probe.
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(&proxy_snap, Some("prof-1"), "prof-1", None, None),
+            super::LiveRttResolution::NeedsProbe
+        );
+
+        // 3. Disconnected always needs probe.
+        proxy_snap.state = "Disconnected".into();
+        assert_eq!(
+            super::resolve_live_tunnel_rtt(
+                &proxy_snap,
+                Some("prof-1"),
+                "prof-1",
+                Some(12_000),
+                Some("prof-1"),
+            ),
+            super::LiveRttResolution::NeedsProbe
+        );
+    }
+
+    #[test]
+    fn proxy_failover_pool_respects_selector_mode_and_usage_profile() {
+        let dir = temp_dir("proxy-pool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+
+        let mut store = ProfileStore::default();
+        let id1 = store.import(SAMPLE_URI_1, "Primary").unwrap();
+        let id2 = store.import(SAMPLE_URI_2, "Backup").unwrap();
+        store.set_active(&id1);
+
+        // Auto mode includes both active and backup profiles, preferring active.
+        let auto_settings = GuiSettings {
+            selector_mode: "auto".into(),
+            usage_profile: "gaming".into(),
+            ..GuiSettings::default()
+        };
+        let auto_pool =
+            super::build_proxy_failover_pool(&store, &auto_settings, &dir, &cache).unwrap();
+        assert_eq!(auto_pool.candidates().len(), 2);
+        assert_eq!(auto_pool.candidates()[0].id, id1);
+        assert_eq!(auto_pool.candidates()[1].id, id2);
+        {
+            let sel = auto_pool.selector();
+            let guard = sel.lock().unwrap();
+            assert_eq!(guard.mode(), &SelectorMode::Auto);
+            assert_eq!(guard.profile(), UsageProfile::Gaming);
+            assert_eq!(guard.preferred_server(), Some(id1.as_str()));
+        }
+
+        // Manual mode pins to the active profile.
+        let manual_settings = GuiSettings {
+            selector_mode: "manual".into(),
+            usage_profile: "work".into(),
+            ..GuiSettings::default()
+        };
+        let manual_pool =
+            super::build_proxy_failover_pool(&store, &manual_settings, &dir, &cache).unwrap();
+        assert_eq!(manual_pool.candidates().len(), 2);
+        {
+            let sel = manual_pool.selector();
+            let guard = sel.lock().unwrap();
+            assert_eq!(guard.mode(), &SelectorMode::ManualPinned(id1.clone()));
+            assert_eq!(guard.profile(), UsageProfile::Work);
+        }
+
+        // Disabled mode keeps only the active profile with SelectorMode::Disabled.
+        let disabled_settings = GuiSettings {
+            selector_mode: "disabled".into(),
+            usage_profile: "battery-saver".into(),
+            ..GuiSettings::default()
+        };
+        let disabled_pool =
+            super::build_proxy_failover_pool(&store, &disabled_settings, &dir, &cache).unwrap();
+        assert_eq!(disabled_pool.candidates().len(), 1);
+        assert_eq!(disabled_pool.candidates()[0].id, id1);
+        {
+            let sel = disabled_pool.selector();
+            let guard = sel.lock().unwrap();
+            assert_eq!(guard.mode(), &SelectorMode::Disabled);
+            assert_eq!(guard.profile(), UsageProfile::BatterySaver);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

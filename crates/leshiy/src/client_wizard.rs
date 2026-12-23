@@ -71,6 +71,9 @@ pub struct ClientPlan {
     pub kill_switch: leshiy_tun::KillSwitchMode,
     pub ipv6_policy: leshiy_tun::Ipv6Policy,
     pub suppress_aaaa: bool,
+    pub failover_uris: Vec<String>,
+    pub selector_mode: Option<cli::CliSelectorMode>,
+    pub usage_profile: Option<cli::CliUsageProfile>,
     pub socket: String,
 }
 
@@ -101,6 +104,9 @@ pub struct ClientFlags {
     pub kill_switch: Option<cli::CliKillSwitchMode>,
     pub ipv6_policy: Option<cli::CliIpv6Policy>,
     pub suppress_aaaa: bool,
+    pub failover_uris: Vec<String>,
+    pub selector_mode: Option<cli::CliSelectorMode>,
+    pub usage_profile: Option<cli::CliUsageProfile>,
     pub socket: Option<String>,
 }
 
@@ -264,6 +270,9 @@ pub fn plan_from_flags(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> {
         kill_switch,
         ipv6_policy,
         suppress_aaaa: flags.suppress_aaaa,
+        failover_uris: flags.failover_uris,
+        selector_mode: flags.selector_mode,
+        usage_profile: flags.usage_profile,
         socket: flags
             .socket
             .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string()),
@@ -357,6 +366,9 @@ pub fn plan_interactively(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> 
         kill_switch,
         ipv6_policy,
         suppress_aaaa: flags.suppress_aaaa,
+        failover_uris: flags.failover_uris,
+        selector_mode: flags.selector_mode,
+        usage_profile: flags.usage_profile,
         socket,
     };
 
@@ -727,6 +739,15 @@ fn build_command(plan: &ClientPlan, mode: Mode, uri_file: Option<&str>) -> wizar
                     "--ipv6-policy",
                     Some(crate::vpn::ipv6_policy_label(plan.ipv6_policy)),
                 );
+            }
+            for _ in &plan.failover_uris {
+                c.opt("--failover-uri", Some("<failover leshiy:// URI>"));
+            }
+            if let Some(mode) = plan.selector_mode {
+                c.opt("--selector-mode", Some(mode.as_flag()));
+            }
+            if let Some(profile) = plan.usage_profile {
+                c.opt("--usage-profile", Some(profile.as_flag()));
             }
             if plan.socket != cli::DEFAULT_HELPER_SOCKET {
                 c.opt("--socket", Some(plan.socket.as_str()));
@@ -1202,5 +1223,27 @@ mod tests {
             args.contains(&"--suppress-aaaa".to_string()),
             "suppress_aaaa must survive sudo re-exec: {args:?}"
         );
+    }
+
+    #[test]
+    fn equivalent_command_redacts_failover_uris_and_emits_selector_and_profile() {
+        let mut p = plan(Mode::Vpn);
+        p.failover_uris = vec![
+            "leshiy://BACKUPSECRET@5.6.7.8:443?sni=y&sid=deadbeefcafebabe#Frankfurt".to_string(),
+        ];
+        p.selector_mode = Some(cli::CliSelectorMode::Auto);
+        p.usage_profile = Some(cli::CliUsageProfile::Gaming);
+        let out = equivalent_command(&p, Mode::Vpn);
+        assert!(out.contains("--failover-uri"), "got: {out}");
+        assert!(
+            !out.contains("BACKUPSECRET"),
+            "must never leak failover URI credentials: {out}"
+        );
+        assert!(
+            !out.contains("deadbeefcafebabe"),
+            "must never leak failover short_id: {out}"
+        );
+        assert!(out.contains("--selector-mode auto"), "got: {out}");
+        assert!(out.contains("--usage-profile gaming"), "got: {out}");
     }
 }

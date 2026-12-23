@@ -34,5 +34,5 @@ pub use server::{Auth, ServeMode, serve_control};
 pub use transport::Endpoint;
 
 // Re-exported so callers speak the same state/stats/policy vocabulary as the supervisor and TUN.
-pub use leshiy_client::{Rates, State};
+pub use leshiy_client::{NetworkFingerprint, Rates, State};
 pub use leshiy_tun::{Ipv6Policy, KillSwitchMode};

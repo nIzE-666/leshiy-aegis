@@ -53,6 +53,9 @@ async fn helper_brings_up_real_tun() {
             kill_switch: leshiy_tun::KillSwitchMode::default(),
             ipv6_policy: leshiy_tun::Ipv6Policy::default(),
             suppress_aaaa: true,
+            failover_uris: Vec::new(),
+            selector_mode: None,
+            usage_profile: None,
         })
         .await
         .expect("start_vpn");
