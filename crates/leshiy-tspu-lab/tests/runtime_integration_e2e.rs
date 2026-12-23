@@ -624,8 +624,17 @@ async fn real_transport_auto_races_via_connection_manager_under_udp_blackhole() 
 async fn endpoint_selector_auto_fails_over_from_dead_server_a_to_server_b() {
     let (echo_addr, echo_task) = spawn_tcp_echo().await;
 
-    // Bind Server A on 127.0.0.1 and Server B on 127.0.0.2 (distinct loopback IPs so
-    // `subscribe_server_ip()` observes a genuine IP transition on failover!).
+    // Bind Server A on 127.0.0.1 and Server B on a distinct loopback IP so
+    // `subscribe_server_ip()` observes a genuine IP transition on failover.
+    // Linux allows 127.0.0.2/8 out of the box; macOS lo0 only binds 127.0.0.1 and ::1.
+    let server_b_bind = if TcpListener::bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)))
+        .await
+        .is_ok()
+    {
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+    };
     let server_a = spawn_abortable_reality_on(
         SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 0)),
         "ams.example.com",
@@ -635,13 +644,18 @@ async fn endpoint_selector_auto_fails_over_from_dead_server_a_to_server_b() {
     )
     .await;
     let server_b = spawn_abortable_reality_on(
-        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)),
+        server_b_bind,
         "tok.example.com",
         [0x42u8; 32],
         [0xB2; 8],
         RealityServerOptions::new(),
     )
     .await;
+    assert_ne!(
+        server_a.addr.ip(),
+        server_b.addr.ip(),
+        "Server A and Server B must bind distinct loopback IPs"
+    );
 
     let uri_a = format_reality_uri_aegis(
         &server_a.public_key,
