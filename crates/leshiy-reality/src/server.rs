@@ -124,6 +124,17 @@ pub struct RealityServerOptions {
     pub sessions: Arc<SessionRegistry>,
     /// Optional zero-allocation [`MetricsSink`] receiving live server telemetry hooks.
     pub metrics: Option<Arc<dyn MetricsSink>>,
+    /// Optional cross-transport (L1 QUIC + L2 REALITY) global session admission semaphore.
+    ///
+    /// When configured, direct L2 sessions and newly registered continuity L2 sessions
+    /// (`epoch == 0`) acquire an RAII [`tokio::sync::OwnedSemaphorePermit`] for the session
+    /// lifetime and reject cleanly when exhausted.
+    pub shared_session_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    /// Optional cross-transport (L1 QUIC + L2 REALITY) global active egress relay semaphore.
+    ///
+    /// When configured, every active egress relay acquires an RAII
+    /// [`tokio::sync::OwnedSemaphorePermit`] prior to opening egress and releases it on drop.
+    pub shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Default for RealityServerOptions {
@@ -131,6 +142,8 @@ impl Default for RealityServerOptions {
         Self {
             sessions: Arc::new(SessionRegistry::new()),
             metrics: None,
+            shared_session_semaphore: None,
+            shared_egress_semaphore: None,
         }
     }
 }
@@ -150,6 +163,18 @@ impl RealityServerOptions {
     /// Attach a zero-allocation [`MetricsSink`] for hot-path telemetry callbacks.
     pub fn with_metrics(mut self, metrics: Arc<dyn MetricsSink>) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Attach an optional cross-transport global session admission semaphore shared with L1/QUIC.
+    pub fn with_shared_session_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.shared_session_semaphore = Some(semaphore);
+        self
+    }
+
+    /// Attach an optional cross-transport global active egress relay semaphore shared with L1/QUIC.
+    pub fn with_shared_egress_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.shared_egress_semaphore = Some(semaphore);
         self
     }
 }
@@ -418,6 +443,15 @@ fn spawn_controller_revocation_bridge(
     }))
 }
 
+fn try_acquire_optional_permit(
+    semaphore: &Option<Arc<tokio::sync::Semaphore>>,
+) -> std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+    match semaphore {
+        Some(sem) => sem.clone().try_acquire_owned().map(Some).map_err(|_| ()),
+        None => Ok(None),
+    }
+}
+
 /// Drive the per-session stream accept loop on an established server [`Mux`].
 #[allow(clippy::too_many_arguments)]
 async fn serve_mux_streams(
@@ -428,6 +462,7 @@ async fn serve_mux_streams(
     egress: Arc<dyn Egress>,
     download_chunk: usize,
     metrics: Option<Arc<dyn MetricsSink>>,
+    shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     revoked_tx: tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
@@ -472,6 +507,18 @@ async fn serve_mux_streams(
             return Ok(());
         }
 
+        // H5: enforce optional cross-transport global active egress cap before spawning or
+        // opening any egress socket; reject excess streams cleanly without killing the session.
+        let Ok(egress_permit) = try_acquire_optional_permit(&shared_egress_semaphore) else {
+            tracing::debug!(
+                stream_id = stream.id(),
+                "rejecting mux stream: shared egress admission limit reached"
+            );
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(50), stream.reset()).await;
+            continue;
+        };
+
         let sid = short_id;
         let lim = limits.clone();
         let st = store.clone();
@@ -482,6 +529,7 @@ async fn serve_mux_streams(
         let stream_revoked_rx = revoked_rx.clone();
         tokio::spawn(async move {
             let _stream_guard = stream_guard;
+            let egress_permit = egress_permit;
             let sink: &dyn MetricsSink = stream_metrics.as_deref().unwrap_or(&NOOP_METRICS);
             let (clean, policy_denied) = match stream.kind {
                 leshiy_core::mux::StreamKind::Udp => match relay_datagram_with_revocation(
@@ -551,6 +599,7 @@ async fn serve_mux_streams(
                     | Err(_) => (false, false),
                 },
             };
+            drop(egress_permit);
             if let Err(err) =
                 finish_mux_stream_cleanup(&stream, clean, SERVER_STREAM_CLEANUP_TIMEOUT).await
             {
@@ -662,7 +711,7 @@ pub async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with_metrics(
+    serve_connection_with_options(
         client,
         cfg,
         store,
@@ -670,8 +719,7 @@ where
         cert,
         replay,
         now_secs,
-        Arc::new(SessionRegistry::new()),
-        None,
+        RealityServerOptions::default(),
     )
     .await
 }
@@ -693,29 +741,7 @@ pub async fn serve_connection_with_sessions<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with_metrics(
-        client, cfg, store, egress, cert, replay, now_secs, sessions, None,
-    )
-    .await
-}
-
-/// Like [`serve_connection`], configured via [`RealityServerOptions`] (shared
-/// [`SessionRegistry`] and optional [`MetricsSink`]).
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_connection_with_options<S>(
-    client: S,
-    cfg: Arc<ServerAuthConfig>,
-    store: Arc<dyn UserStore>,
-    egress: Arc<dyn Egress>,
-    cert: Arc<ServerCert>,
-    replay: Arc<crate::replay::ReplayGuard>,
-    now_secs: u32,
-    options: RealityServerOptions,
-) -> crate::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    serve_connection_with_metrics(
+    serve_connection_with_options(
         client,
         cfg,
         store,
@@ -723,8 +749,7 @@ where
         cert,
         replay,
         now_secs,
-        options.sessions,
-        options.metrics,
+        RealityServerOptions::new().with_sessions(sessions),
     )
     .await
 }
@@ -734,7 +759,7 @@ where
 /// session resume attempts.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection_with_metrics<S>(
-    mut client: S,
+    client: S,
     cfg: Arc<ServerAuthConfig>,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
@@ -747,6 +772,36 @@ pub async fn serve_connection_with_metrics<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut opts = RealityServerOptions::new().with_sessions(sessions);
+    if let Some(m) = metrics {
+        opts = opts.with_metrics(m);
+    }
+    serve_connection_with_options(client, cfg, store, egress, cert, replay, now_secs, opts).await
+}
+
+/// Like [`serve_connection`], configured via [`RealityServerOptions`] (shared
+/// [`SessionRegistry`], optional [`MetricsSink`], and optional cross-transport session/egress
+/// admission semaphores).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_connection_with_options<S>(
+    mut client: S,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    replay: Arc<crate::replay::ReplayGuard>,
+    now_secs: u32,
+    options: RealityServerOptions,
+) -> crate::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let RealityServerOptions {
+        sessions,
+        metrics,
+        shared_session_semaphore,
+        shared_egress_semaphore,
+    } = options;
     let sink: &dyn MetricsSink = metrics.as_deref().unwrap_or(&NOOP_METRICS);
     let mut outcome = ConnectionOutcomeGuard::new(sink);
     // 1. Read the client's initial ClientHello handshake message (transparently reassembling
@@ -809,6 +864,12 @@ where
                 })
             };
             if let Some(auth) = mtproxy.filter(fresh) {
+                let Ok(_egress_permit) = try_acquire_optional_permit(&shared_egress_semaphore)
+                else {
+                    outcome.mark_failure();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut dest).await;
+                    return Ok(());
+                };
                 outcome.mark_success();
                 return crate::mtproxy::serve(client, dest, auth, egress).await;
             }
@@ -904,6 +965,27 @@ where
                             "invalid continuity registration HMAC".into(),
                         ));
                     }
+
+                    let Ok(_shared_session_permit) =
+                        try_acquire_optional_permit(&shared_session_semaphore)
+                    else {
+                        let nack = ResumeAckPayload {
+                            session_id: token.session_id,
+                            epoch: 0,
+                            peer_last_recv_seq: 0,
+                            accepted: false,
+                        };
+                        let _ = tw
+                            .write_frame(&Frame {
+                                stream_id: 0,
+                                ftype: FrameType::ResumeAck as u8,
+                                payload: bytes::Bytes::from(nack.encode()),
+                            })
+                            .await;
+                        return Err(crate::RealityError::Malformed(
+                            "shared session admission limit reached".into(),
+                        ));
+                    };
 
                     let mut cont_cfg =
                         ContinuityConfig::new(token.session_id, resume_key, Role::Server);
@@ -1047,6 +1129,7 @@ where
                                 egress,
                                 download_chunk,
                                 metrics.clone(),
+                                shared_egress_semaphore.clone(),
                                 revoked_tx.clone(),
                                 revoked_rx,
                             )
@@ -1131,6 +1214,12 @@ where
                 if !store.still_allowed(&short_id, now64) {
                     return Err(crate::RealityError::Malformed("user policy denied".into()));
                 }
+                let _shared_session_permit = try_acquire_optional_permit(&shared_session_semaphore)
+                    .map_err(|()| {
+                        crate::RealityError::Malformed(
+                            "shared session admission limit reached".into(),
+                        )
+                    })?;
                 let direct_guard = DirectSessionGuard::try_register(sessions.clone(), short_id)
                     .map_err(|e| {
                         crate::RealityError::Malformed(format!("direct session rejected: {e}"))
@@ -1169,6 +1258,7 @@ where
                     egress,
                     leshiy_core::frame::MAX_FRAME_PAYLOAD,
                     metrics.clone(),
+                    shared_egress_semaphore.clone(),
                     revoked_tx.clone(),
                     revoked_rx,
                 )
@@ -1176,6 +1266,7 @@ where
                 let _ = revoked_tx.send(true);
                 drop(_revoke_bridge);
                 drop(direct_guard);
+                drop(_shared_session_permit);
                 res
             } else {
                 Err(crate::RealityError::Malformed(format!(
@@ -1978,7 +2069,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Accept loop: spawn `serve_connection_with_metrics` per connection with a shared
+/// Accept loop: spawn `serve_connection_with_options` per connection with a shared
 /// [`SessionRegistry`] and the current wall-clock seconds.
 pub async fn run_reality_server(
     listener: tokio::net::TcpListener,
@@ -1987,14 +2078,13 @@ pub async fn run_reality_server(
     egress: Arc<dyn Egress>,
     cert: Arc<ServerCert>,
 ) -> crate::Result<()> {
-    run_reality_server_with_metrics(
+    run_reality_server_with_options(
         listener,
         cfg,
         store,
         egress,
         cert,
-        Arc::new(SessionRegistry::new()),
-        None,
+        RealityServerOptions::default(),
     )
     .await
 }
@@ -2009,27 +2099,13 @@ pub async fn run_reality_server_with_sessions(
     cert: Arc<ServerCert>,
     sessions: Arc<SessionRegistry>,
 ) -> crate::Result<()> {
-    run_reality_server_with_metrics(listener, cfg, store, egress, cert, sessions, None).await
-}
-
-/// Like [`run_reality_server`], configured via [`RealityServerOptions`] (shared
-/// [`SessionRegistry`] and optional zero-allocation [`MetricsSink`]).
-pub async fn run_reality_server_with_options(
-    listener: tokio::net::TcpListener,
-    cfg: Arc<ServerAuthConfig>,
-    store: Arc<dyn UserStore>,
-    egress: Arc<dyn Egress>,
-    cert: Arc<ServerCert>,
-    options: RealityServerOptions,
-) -> crate::Result<()> {
-    run_reality_server_with_metrics(
+    run_reality_server_with_options(
         listener,
         cfg,
         store,
         egress,
         cert,
-        options.sessions,
-        options.metrics,
+        RealityServerOptions::new().with_sessions(sessions),
     )
     .await
 }
@@ -2045,6 +2121,24 @@ pub async fn run_reality_server_with_metrics(
     sessions: Arc<SessionRegistry>,
     metrics: Option<Arc<dyn MetricsSink>>,
 ) -> crate::Result<()> {
+    let mut opts = RealityServerOptions::new().with_sessions(sessions);
+    if let Some(m) = metrics {
+        opts = opts.with_metrics(m);
+    }
+    run_reality_server_with_options(listener, cfg, store, egress, cert, opts).await
+}
+
+/// Like [`run_reality_server`], configured via [`RealityServerOptions`] (shared
+/// [`SessionRegistry`], optional zero-allocation [`MetricsSink`], and optional cross-transport
+/// session/egress admission semaphores).
+pub async fn run_reality_server_with_options(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    options: RealityServerOptions,
+) -> crate::Result<()> {
     // One replay guard for the whole listener; TTL covers the full acceptance
     // window (±max_time_diff each side) so a replayed authed CH is caught for as
     // long as it would still classify as Authed.
@@ -2054,7 +2148,7 @@ pub async fn run_reality_server_with_metrics(
     // Pre-auth admission control (H3): tie total pre-auth connection capacity to the configured
     // `ResourceProfile` (`SessionRegistry::limits().max_sessions`) and cap remote source IPs at
     // `MAX_CONNS_PER_IP` without breaking localhost `nginx` reverse proxies (`127.0.0.1` / `::1`).
-    let admission = PreAuthAdmission::for_registry_limits(sessions.limits());
+    let admission = PreAuthAdmission::for_registry_limits(options.sessions.limits());
     let mut backoff = crate::acceptloop::AcceptBackoff::new();
     loop {
         // A per-connection accept() error (EMFILE/ENFILE under FD pressure, or a peer that
@@ -2085,7 +2179,7 @@ pub async fn run_reality_server_with_metrics(
         // the socket is dropped immediately. Normalize a v4-mapped peer (dual-stack
         // listener) so a v4 client isn't limited separately from its `::ffff:` form.
         let Some(guard) = admission.try_acquire(peer.ip()) else {
-            if let Some(ref m) = metrics {
+            if let Some(ref m) = options.metrics {
                 m.on_connection_attempt();
                 m.on_connection_failure();
             }
@@ -2102,14 +2196,13 @@ pub async fn run_reality_server_with_metrics(
             .with_time(KEEPALIVE_IDLE)
             .with_interval(KEEPALIVE_INTERVAL);
         socket2::SockRef::from(&sock).set_tcp_keepalive(&ka).ok();
-        let (c, st, eg, ce, rp, sess, m) = (
+        let (c, st, eg, ce, rp, opts) = (
             cfg.clone(),
             store.clone(),
             egress.clone(),
             cert.clone(),
             replay.clone(),
-            sessions.clone(),
-            metrics.clone(),
+            options.clone(),
         );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection finishes
@@ -2117,7 +2210,7 @@ pub async fn run_reality_server_with_metrics(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as u32)
                 .unwrap_or(0);
-            let _ = serve_connection_with_metrics(sock, c, st, eg, ce, rp, now, sess, m).await;
+            let _ = serve_connection_with_options(sock, c, st, eg, ce, rp, now, opts).await;
         });
     }
 }
@@ -3882,5 +3975,247 @@ mod tests {
             err_res.is_ok(),
             "secondary reset() error after abnormal relay must not mask primary failure, got {err_res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_session_and_egress_semaphores_enforce_caps_and_release_on_drop() {
+        use crate::client::{ClientDialOptions, connect_reality_with_options};
+        use crate::micro_pool::{MicroPoolConfig, connect_reality_micro_pool};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BlockingRead;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for BlockingRead {
+            async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        struct BlockingWrite;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for BlockingWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CountingEgress {
+            opens: Arc<AtomicUsize>,
+            opened_notify: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl Egress for CountingEgress {
+            async fn open(
+                &self,
+                _target: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                self.opened_notify.notify_waiters();
+                Ok((Box::new(BlockingRead), Box::new(BlockingWrite)))
+            }
+        }
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let server_secret = [0x82u8; 32];
+        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let user_id = [0x42u8; 8];
+
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(server_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_id]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([user_id]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opened_notify = Arc::new(tokio::sync::Notify::new());
+        let egress: Arc<dyn Egress> = Arc::new(CountingEgress {
+            opens: opens.clone(),
+            opened_notify: opened_notify.clone(),
+        });
+
+        // Generous SessionRegistry limits so ONLY the shared semaphores enforce caps.
+        let sessions = Arc::new(SessionRegistry::with_limits(RegistryLimits {
+            max_sessions: 10,
+            max_total_buffer_bytes: 10 * crate::session_registry::DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 10,
+            max_orphaned_sessions: 10,
+            orphan_ttl: Duration::from_millis(120),
+        }));
+        let shared_sessions = Arc::new(tokio::sync::Semaphore::new(2));
+        let shared_egress = Arc::new(tokio::sync::Semaphore::new(2));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr = listener.local_addr().unwrap().to_string();
+
+        let srv_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let shared_sessions = shared_sessions.clone();
+            let shared_egress = shared_egress.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new()
+                        .with_sessions(sessions)
+                        .with_shared_session_semaphore(shared_sessions)
+                        .with_shared_egress_semaphore(shared_egress),
+                )
+                .await;
+            }
+        });
+
+        let client_cfg = || ClientAuthConfig {
+            server_public,
+            short_id: user_id,
+            sni: sni.into(),
+        };
+
+        // --- 1. Shared session semaphore enforcement (Direct L2 + Continuity L2) ---
+        // Simulate an active L1 QUIC session holding 1 of the 2 shared session permits.
+        let l1_session_permit = shared_sessions.clone().try_acquire_owned().unwrap();
+        assert_eq!(shared_sessions.available_permits(), 1);
+
+        // First direct L2 session consumes the remaining permit.
+        let conn_direct =
+            connect_reality_with_options(&saddr, client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("direct L2 session must be admitted while 1 shared permit remains");
+        assert_eq!(
+            shared_sessions.available_permits(),
+            0,
+            "admitted direct L2 session must hold a shared session permit"
+        );
+
+        // Excess direct L2 and continuity L2 sessions must be rejected cleanly when exhausted.
+        assert!(
+            connect_reality_with_options(&saddr, client_cfg(), ClientDialOptions::default())
+                .await
+                .is_err(),
+            "direct L2 session must be rejected when shared session semaphore is exhausted"
+        );
+        assert!(
+            connect_reality_micro_pool(
+                &saddr,
+                client_cfg(),
+                ClientDialOptions::default(),
+                MicroPoolConfig::default(),
+            )
+            .await
+            .is_err(),
+            "continuity L2 session must be rejected when shared session semaphore is exhausted"
+        );
+
+        // Releasing the simulated L1 permit allows a continuity L2 session (epoch == 0) to connect.
+        drop(l1_session_permit);
+        assert_eq!(shared_sessions.available_permits(), 1);
+        let conn_continuity = connect_reality_micro_pool(
+            &saddr,
+            client_cfg(),
+            ClientDialOptions::default(),
+            MicroPoolConfig::default(),
+        )
+        .await
+        .expect("continuity L2 session must be admitted once shared permit is available");
+        assert_eq!(
+            shared_sessions.available_permits(),
+            0,
+            "admitted continuity L2 session must hold a shared session permit"
+        );
+
+        // --- 2. Shared egress semaphore enforcement & release ---
+        // Simulate an active L1 egress relay holding 1 of the 2 shared egress permits.
+        let l1_egress_permit = shared_egress.clone().try_acquire_owned().unwrap();
+        assert_eq!(shared_egress.available_permits(), 1);
+
+        // Stream #1 on direct L2 acquires the remaining egress permit.
+        let s1 = conn_direct.open("egress-1.example:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while opens.load(Ordering::SeqCst) < 1 {
+                opened_notify.notified().await;
+            }
+        })
+        .await
+        .expect("first egress relay must open");
+        assert_eq!(
+            shared_egress.available_permits(),
+            0,
+            "active egress relay must hold a shared egress permit"
+        );
+
+        // Stream #2 must be rejected cleanly via stream reset WITHOUT opening egress or killing
+        // the live L2 session.
+        let s2 = conn_direct.open("egress-2.example:443").await.unwrap();
+        let s2_res = tokio::time::timeout(Duration::from_secs(2), s2.recv_chunk())
+            .await
+            .expect("rejected stream must terminate promptly");
+        assert!(
+            s2_res.is_err(),
+            "stream rejected by exhausted shared egress semaphore must reset cleanly, got {s2_res:?}"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "rejected stream must NEVER invoke egress.open()"
+        );
+
+        // Releasing the simulated L1 egress permit allows stream #3 on the same session to open.
+        drop(l1_egress_permit);
+        assert_eq!(shared_egress.available_permits(), 1);
+        let s3 = conn_direct.open("egress-3.example:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while opens.load(Ordering::SeqCst) < 2 {
+                opened_notify.notified().await;
+            }
+        })
+        .await
+        .expect("third stream must open once L1 egress permit is released");
+        assert_eq!(shared_egress.available_permits(), 0);
+
+        // Resetting/dropping active streams must release both egress permits back to 2.
+        let _ = s1.reset().await;
+        let _ = s3.reset().await;
+        drop((s1, s2, s3));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared_egress.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping active relays must release all shared egress permits");
+
+        // --- 3. Dropping direct & continuity L2 sessions releases all shared session permits ---
+        drop(conn_direct);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared_sessions.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping direct L2 session must release its shared session permit");
+
+        drop(conn_continuity);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared_sessions.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reaped continuity L2 session must release its shared session permit");
+
+        srv_task.abort();
+        dest_task.abort();
     }
 }
