@@ -1967,10 +1967,10 @@ pub async fn run_reality_server_with_metrics(
     let replay = Arc::new(crate::replay::ReplayGuard::new(
         cfg.max_time_diff.saturating_mul(2),
     ));
-    // Pre-auth admission control (H3): bound total + per-IP concurrent
-    // connections so an unauthenticated flood can neither exhaust the server
-    // nor reflect onto dest.
-    let limiter = crate::connlimit::ConnLimiter::new(MAX_TOTAL_CONNS, MAX_CONNS_PER_IP);
+    // Pre-auth admission control (H3): tie total pre-auth connection capacity to the configured
+    // `ResourceProfile` (`SessionRegistry::limits().max_sessions`) and cap remote source IPs at
+    // `MAX_CONNS_PER_IP` without breaking localhost `nginx` reverse proxies (`127.0.0.1` / `::1`).
+    let admission = PreAuthAdmission::for_registry_limits(sessions.limits());
     let mut backoff = crate::acceptloop::AcceptBackoff::new();
     loop {
         // A per-connection accept() error (EMFILE/ENFILE under FD pressure, or a peer that
@@ -2000,7 +2000,7 @@ pub async fn run_reality_server_with_metrics(
         // Admit before doing any work (including the dial to dest). On rejection
         // the socket is dropped immediately. Normalize a v4-mapped peer (dual-stack
         // listener) so a v4 client isn't limited separately from its `::ffff:` form.
-        let Some(guard) = limiter.try_acquire(crate::netguard::canonical_ip(peer.ip())) else {
+        let Some(guard) = admission.try_acquire(peer.ip()) else {
             if let Some(ref m) = metrics {
                 m.on_connection_attempt();
                 m.on_connection_failure();
@@ -2044,7 +2044,7 @@ const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 /// reaped in a few minutes, which is what returns its FD and its admission slot.
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Total concurrent connections the listener will service at once (H3).
+/// Hard ceiling on total concurrent connections the listener will service at once (H3).
 ///
 /// NOTE: this bounds *connections*, not file descriptors, and each connection costs at least two
 /// (the client socket plus the dest/egress socket). It is therefore only meaningful if the process
@@ -2052,8 +2052,80 @@ const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3
 /// ceiling is hit first and `accept()` fails with EMFILE long before this cap engages. The shipped
 /// unit sets `LimitNOFILE=65535` for exactly this reason.
 const MAX_TOTAL_CONNS: usize = 4096;
-/// Concurrent connections allowed from a single source IP (H3).
+/// Concurrent pre-auth connections allowed from a single non-loopback source IP (H3).
 const MAX_CONNS_PER_IP: usize = 64;
+/// Minimum pre-auth total connection allowance so small custom test registries still permit
+/// concurrent handshake attempts before hitting post-auth [`SessionRegistry`] caps.
+const MIN_PRE_AUTH_TOTAL_CONNS: usize = 64;
+
+/// Derive the pre-auth TCP connection ceiling from [`RegistryLimits`] (`ResourceProfile`):
+/// `4 * max_sessions`, clamped to `[64, 4096]`.
+///
+/// - `SmallVps` (`max_sessions = 128`) -> `512` (leaves headroom for rotations & dest probes
+///   without letting a 2 GB VPS accept 4096 sockets).
+/// - `StandardVps` (`max_sessions = 512`) -> `2048`.
+/// - `PerformanceVps` (`max_sessions = 1024`) -> `4096`.
+const fn pre_auth_total_conn_cap(limits: RegistryLimits) -> usize {
+    let scaled = limits.max_sessions.saturating_mul(4);
+    if scaled < MIN_PRE_AUTH_TOTAL_CONNS {
+        MIN_PRE_AUTH_TOTAL_CONNS
+    } else if scaled > MAX_TOTAL_CONNS {
+        MAX_TOTAL_CONNS
+    } else {
+        scaled
+    }
+}
+
+/// Profile-aware pre-auth admission controller (H3).
+///
+/// Enforces a `ResourceProfile`-scaled total TCP connection cap across all peers, applies
+/// [`MAX_CONNS_PER_IP`] per remote source IPv4 `/32` or IPv6 `/64`, and exempts loopback peers
+/// (`127.0.0.1` / `::1`) from the 64-per-IP bucket so a localhost `nginx` stream reverse proxy
+/// multiplexing many users onto loopback is never prematurely blocked — while authenticated
+/// direct L2 and continuity sessions remain strictly bounded by `ResourceProfile`'s
+/// `max_sessions` and `max_sessions_per_user` inside [`SessionRegistry`].
+struct PreAuthAdmission {
+    #[cfg(test)]
+    max_total: usize,
+    total_sem: Arc<tokio::sync::Semaphore>,
+    remote_per_ip: crate::connlimit::ConnLimiter,
+}
+
+struct PreAuthGuard {
+    _total_permit: tokio::sync::OwnedSemaphorePermit,
+    _remote_guard: Option<crate::connlimit::ConnGuard>,
+}
+
+impl PreAuthAdmission {
+    fn for_registry_limits(limits: RegistryLimits) -> Self {
+        let max_total = pre_auth_total_conn_cap(limits);
+        Self {
+            #[cfg(test)]
+            max_total,
+            total_sem: Arc::new(tokio::sync::Semaphore::new(max_total)),
+            remote_per_ip: crate::connlimit::ConnLimiter::new(max_total, MAX_CONNS_PER_IP),
+        }
+    }
+
+    #[cfg(test)]
+    fn max_total(&self) -> usize {
+        self.max_total
+    }
+
+    fn try_acquire(&self, peer_ip: std::net::IpAddr) -> Option<PreAuthGuard> {
+        let ip = crate::netguard::canonical_ip(peer_ip);
+        let total_permit = self.total_sem.clone().try_acquire_owned().ok()?;
+        let remote_guard = if ip.is_loopback() {
+            None
+        } else {
+            Some(self.remote_per_ip.try_acquire(ip)?)
+        };
+        Some(PreAuthGuard {
+            _total_permit: total_permit,
+            _remote_guard: remote_guard,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3422,6 +3494,249 @@ mod tests {
         assert!(
             res.is_err(),
             "UDP relay policy revocation must return Err (so serve_mux_streams calls stream.reset()), not Ok(())"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_l2_enforces_resource_profile_caps_and_releases_on_disconnect() {
+        use crate::client::{ClientDialOptions, connect_reality_with_options};
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let server_secret = [0x61u8; 32];
+        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let user_a = [0x11u8; 8];
+        let user_b = [0x22u8; 8];
+        let user_c = [0x33u8; 8];
+
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(server_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_a, user_b, user_c]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([user_a, user_b, user_c]));
+        let egress: Arc<dyn Egress> = Arc::new(crate::DirectEgress::allowing_private());
+        let sessions = Arc::new(SessionRegistry::with_limits(RegistryLimits {
+            max_sessions: 3,
+            max_total_buffer_bytes: 3 * crate::session_registry::DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 2,
+            max_orphaned_sessions: 2,
+            orphan_ttl: Duration::from_secs(30),
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr = listener.local_addr().unwrap().to_string();
+
+        let srv_task = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new().with_sessions(sessions),
+                )
+                .await;
+            }
+        });
+
+        let dial = |sid: [u8; 8]| {
+            let saddr = saddr.clone();
+            async move {
+                connect_reality_with_options(
+                    &saddr,
+                    ClientAuthConfig {
+                        server_public,
+                        short_id: sid,
+                        sni: sni.into(),
+                    },
+                    ClientDialOptions::default(),
+                )
+                .await
+            }
+        };
+
+        // 1. User A opens 2 direct L2 sessions (hits per-user cap = 2).
+        let conn_a1 = dial(user_a).await.expect("user A session 1 admitted");
+        let conn_a2 = dial(user_a).await.expect("user A session 2 admitted");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions.user_session_count(&user_a), 2);
+
+        // 2. User A's 3rd concurrent direct L2 session is rejected by per-user cap.
+        assert!(
+            dial(user_a).await.is_err(),
+            "user A 3rd direct L2 session must be rejected by max_sessions_per_user"
+        );
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions.user_session_count(&user_a), 2);
+
+        // 3. User B is unaffected by user A's per-user cap and fills global max_sessions (3).
+        let conn_b1 = dial(user_b).await.expect("user B session 1 admitted");
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions.user_session_count(&user_b), 1);
+
+        // 4. User C is rejected by global ResourceProfile max_sessions (3).
+        assert!(
+            dial(user_c).await.is_err(),
+            "user C direct L2 session must be rejected by global max_sessions"
+        );
+        assert_eq!(sessions.len(), 3);
+
+        // 5. Dropping conn_a1 releases its slot promptly so user C can now connect.
+        drop(conn_a1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sessions.len() != 2 || sessions.user_session_count(&user_a) != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnecting direct L2 session must release SessionRegistry slot");
+
+        let conn_c1 = dial(user_c)
+            .await
+            .expect("user C admitted once user A freed a slot");
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions.user_session_count(&user_c), 1);
+
+        // 6. Dropping all remaining connections releases every slot back to 0.
+        drop((conn_a2, conn_b1, conn_c1));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sessions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all disconnected direct L2 sessions must release slots");
+
+        srv_task.abort();
+        dest_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_nginx_proxy_connections_not_capped_at_64_per_ip_on_small_vps() {
+        use tokio::io::AsyncReadExt;
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new([0x71u8; 32]),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([[1u8; 8]]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([[1u8; 8]]));
+        let egress: Arc<dyn Egress> = Arc::new(crate::DirectEgress::allowing_private());
+        let sessions = Arc::new(SessionRegistry::from_resource_profile(
+            leshiy_core::ResourceProfile::SmallVps,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let _ = run_reality_server_with_options(
+                listener,
+                scfg,
+                store,
+                egress,
+                cert,
+                RealityServerOptions::new().with_sessions(sessions),
+            )
+            .await;
+        });
+
+        // Simulate a localhost nginx stream proxy forwarding 70 simultaneous client sockets from
+        // 127.0.0.1 (exceeds MAX_CONNS_PER_IP = 64, well within SmallVps max_sessions = 128).
+        let mut conns = Vec::with_capacity(70);
+        for _ in 0..70 {
+            let s = TcpStream::connect(saddr).await.unwrap();
+            conns.push(s);
+        }
+        // Give the accept loop a moment to process all 70 sockets.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Socket #69 (the 70th loopback connection) must NOT have been immediately dropped by
+        // the 64-per-IP remote flood limiter.
+        let mut probe = [0u8; 1];
+        let read_res =
+            tokio::time::timeout(Duration::from_millis(100), conns[69].read(&mut probe)).await;
+        assert!(
+            read_res.is_err(),
+            "70th loopback connection behind localhost nginx must stay open awaiting ClientHello, got {read_res:?}"
+        );
+
+        drop(conns);
+        srv_task.abort();
+        dest_task.abort();
+    }
+
+    #[test]
+    fn pre_auth_admission_scales_with_resource_profile_and_distinguishes_loopback_vs_remote() {
+        use leshiy_core::ResourceProfile;
+
+        let small = PreAuthAdmission::for_registry_limits(RegistryLimits::from_resource_profile(
+            ResourceProfile::SmallVps,
+        ));
+        let standard = PreAuthAdmission::for_registry_limits(
+            RegistryLimits::from_resource_profile(ResourceProfile::StandardVps),
+        );
+        let perf = PreAuthAdmission::for_registry_limits(RegistryLimits::from_resource_profile(
+            ResourceProfile::PerformanceVps,
+        ));
+        assert_eq!(small.max_total(), 512);
+        assert_eq!(standard.max_total(), 2048);
+        assert_eq!(perf.max_total(), 4096);
+
+        // Remote IP is strictly capped at MAX_CONNS_PER_IP (64), while another remote IP succeeds.
+        let remote_a: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let remote_b: std::net::IpAddr = "203.0.113.20".parse().unwrap();
+        let mut remote_guards = Vec::new();
+        for _ in 0..MAX_CONNS_PER_IP {
+            remote_guards.push(
+                small
+                    .try_acquire(remote_a)
+                    .expect("remote IP admitted up to MAX_CONNS_PER_IP"),
+            );
+        }
+        assert!(
+            small.try_acquire(remote_a).is_none(),
+            "remote IP past MAX_CONNS_PER_IP must be rejected"
+        );
+        assert!(
+            small.try_acquire(remote_b).is_some(),
+            "distinct remote IP must remain unaffected"
+        );
+        drop(remote_guards);
+
+        // Loopback (e.g. localhost nginx proxy) is NOT capped at 64, and IS bounded by max_total.
+        let lo_v4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let lo_v6: std::net::IpAddr = "::1".parse().unwrap();
+        let mut lo_guards = Vec::new();
+        for i in 0..small.max_total() {
+            let ip = if i % 2 == 0 { lo_v4 } else { lo_v6 };
+            lo_guards.push(
+                small
+                    .try_acquire(ip)
+                    .expect("loopback connections admitted up to profile total cap"),
+            );
+        }
+        assert!(
+            small.try_acquire(lo_v4).is_none(),
+            "loopback must still respect profile max_total ceiling"
+        );
+        drop(lo_guards);
+        assert!(
+            small.try_acquire(lo_v4).is_some(),
+            "dropping guards must release all admission slots"
         );
     }
 }

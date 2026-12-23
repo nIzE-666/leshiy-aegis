@@ -225,12 +225,71 @@ async fn read_socks_addr<S: AsyncRead + Unpin>(io: &mut S, atyp: u8) -> crate::R
     })
 }
 
+/// RAII guard that signals the direct L2 client's frame reader/writer to close when the
+/// [`RealityConn`] is dropped, ensuring the underlying TCP socket closes promptly instead of
+/// lingering until the peer's idle timeout expires (H3).
+struct ConnCloseGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for ConnCloseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+struct CloseOnDropFrameRead<R> {
+    inner: R,
+    closed: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<R: leshiy_core::transport::FrameRead + Send> leshiy_core::transport::FrameRead
+    for CloseOnDropFrameRead<R>
+{
+    async fn read_frame(&mut self) -> leshiy_core::Result<leshiy_core::frame::Frame> {
+        if *self.closed.borrow_and_update() {
+            return Err(leshiy_core::Error::Closed);
+        }
+        tokio::select! {
+            biased;
+            res = self.closed.wait_for(|c| *c) => {
+                let _ = res;
+                Err(leshiy_core::Error::Closed)
+            }
+            frame = self.inner.read_frame() => frame,
+        }
+    }
+}
+
+struct CloseOnDropFrameWrite<W> {
+    inner: W,
+    closed: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<W: leshiy_core::transport::FrameWrite + Send> leshiy_core::transport::FrameWrite
+    for CloseOnDropFrameWrite<W>
+{
+    async fn write_frame(&mut self, frame: &leshiy_core::frame::Frame) -> leshiy_core::Result<()> {
+        if *self.closed.borrow_and_update() {
+            return Err(leshiy_core::Error::Closed);
+        }
+        tokio::select! {
+            biased;
+            res = self.closed.wait_for(|c| *c) => {
+                let _ = res;
+                Err(leshiy_core::Error::Closed)
+            }
+            res = self.inner.write_frame(frame) => res,
+        }
+    }
+}
+
 /// An established REALITY tunnel, ready for SOCKS5 serving.
 pub struct RealityConn {
     pub(crate) mux: Arc<Mutex<Mux>>,
     /// Lock-free view of the mux's last keepalive round-trip latency.
     rtt: leshiy_core::mux::RttHandle,
     closed: tokio::sync::watch::Receiver<bool>,
+    /// Signals the underlying direct L2 transport tasks to exit immediately on drop.
+    _close_guard: Option<ConnCloseGuard>,
 }
 
 impl RealityConn {
@@ -238,7 +297,24 @@ impl RealityConn {
         let rtt = started.rtt_handle();
         let closed = started.closed_receiver();
         let mux = Arc::new(Mutex::new(started));
-        Self { mux, rtt, closed }
+        Self {
+            mux,
+            rtt,
+            closed,
+            _close_guard: None,
+        }
+    }
+
+    fn from_mux_with_close(started: Mux, close_tx: tokio::sync::watch::Sender<bool>) -> Self {
+        let rtt = started.rtt_handle();
+        let closed = started.closed_receiver();
+        let mux = Arc::new(Mutex::new(started));
+        Self {
+            mux,
+            rtt,
+            closed,
+            _close_guard: Some(ConnCloseGuard(close_tx)),
+        }
     }
 
     pub(crate) fn closed_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -389,6 +465,15 @@ pub async fn connect_reality_with_options(
 
     let (cr, cw) = sock.into_split();
     let (tr, tw) = handshake_reality_halves(cr, cw, &cfg, &opts).await?;
+    let (close_tx, close_rx) = tokio::sync::watch::channel(false);
+    let tr = CloseOnDropFrameRead {
+        inner: tr,
+        closed: close_rx.clone(),
+    };
+    let tw = CloseOnDropFrameWrite {
+        inner: tw,
+        closed: close_rx,
+    };
     let mux_opts = if opts.aegis_mux {
         MuxOptions::aegis_default()
     } else {
@@ -398,7 +483,7 @@ pub async fn connect_reality_with_options(
         .await
         .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
 
-    Ok(RealityConn::from_mux(started))
+    Ok(RealityConn::from_mux_with_close(started, close_tx))
 }
 
 /// Connect to the REALITY server, authenticate, and establish the mux tunnel.
@@ -425,7 +510,9 @@ pub async fn serve_socks5(conn: RealityConn, socks_addr: &str) -> crate::Result<
 /// readiness until the port is actually held, and the combined TUN+SOCKS mode must fail on
 /// `EADDRINUSE` before it starts mutating routes and DNS.
 pub async fn serve_socks5_on(conn: RealityConn, listener: TcpListener) -> crate::Result<()> {
-    let mux = conn.mux;
+    let RealityConn {
+        mux, _close_guard, ..
+    } = conn;
     loop {
         let (cli, _) = listener.accept().await.map_err(crate::RealityError::Io)?;
         cli.set_nodelay(true).ok();
