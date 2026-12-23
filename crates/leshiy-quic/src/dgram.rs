@@ -71,3 +71,40 @@ pub(crate) async fn register(
 pub(crate) async fn deregister(registry: &DatagramRegistry, stream_id: StreamId) {
     registry.lock().await.remove(&stream_id.into_inner());
 }
+
+#[cfg(test)]
+mod datagram_id_regression {
+    use super::encode;
+    use bytes::Bytes;
+    use h3::quic::StreamId;
+    use h3_datagram::datagram::Datagram;
+
+    #[test]
+    fn datagram_id_wire_and_payload() {
+        let cases: &[(u64, &[u8])] = &[
+            (0, &[0x00]),
+            (4, &[0x01]),
+            (8, &[0x02]),
+            (12, &[0x03]),
+            (252, &[0x3f]),
+            (256, &[0x40, 0x40]),
+            (65_532, &[0x7f, 0xff]),
+            (65_536, &[0x80, 0x00, 0x40, 0x00]),
+            (4_294_967_292, &[0xbf, 0xff, 0xff, 0xff]),
+            (4_294_967_296, &[0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]),
+        ];
+        for &(raw, prefix) in cases {
+            let id = StreamId::try_from(raw).unwrap();
+            let data = Bytes::from_static(&[0xa5, 0x00, 0x5a]);
+            let wire = encode(id, data.clone());
+            assert_eq!(
+                wire.as_ref(),
+                [prefix, data.as_ref()].concat().as_slice(),
+                "id={raw}"
+            );
+            let packet = Datagram::decode(wire).unwrap();
+            assert_eq!(packet.stream_id().into_inner(), raw);
+            assert_eq!(packet.into_payload(), data);
+        }
+    }
+}
