@@ -3,8 +3,9 @@
 //! and OS UDP socket buffer readback (`AEGIS-FIX-PLAN-RU.md` §7.2 & §8).
 
 use std::net::UdpSocket;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Point-in-time snapshot of [`quinn::Connection::stats()`] plus `stable_id` so deltas across
 /// reconnections are rejected rather than producing bogus wrap-around numbers (§7.2).
@@ -165,6 +166,260 @@ pub struct QuicTunnelWaitSnapshot {
     pub completed_streams: u64,
 }
 
+/// Direction of a QUIC HTTP/3 datagram diagnostic event (P0.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramDirection {
+    /// Client -> server QUIC DATAGRAM received by `demux_loop`.
+    Inbound,
+    /// Server -> client QUIC DATAGRAM sent by `tunnel_udp`.
+    Outbound,
+}
+
+/// Categorized reason a QUIC HTTP/3 datagram was dropped or failed to transmit (P0.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramDropKind {
+    /// Failed to decode the RFC 9297 quarter-stream-id varint framing.
+    DecodeError,
+    /// Decoded stream ID is not present in the active `DatagramRegistry`.
+    UnknownStream,
+    /// Per-association bounded inbound channel was full (UDP-style drop).
+    QueueFull,
+    /// Per-association inbound channel receiver was already closed.
+    QueueClosed,
+    /// Outbound datagram exceeded peer/path max QUIC DATAGRAM payload size.
+    TooLarge,
+    /// Peer did not negotiate QUIC DATAGRAM support (`SendDatagramError::UnsupportedByPeer`).
+    SendUnsupportedByPeer,
+    /// Local transport has QUIC DATAGRAM disabled (`SendDatagramError::Disabled`).
+    SendDisabled,
+    /// Underlying QUIC connection closed while sending (`SendDatagramError::ConnectionLost`).
+    SendConnectionLost,
+}
+
+/// Privacy-safe diagnostic event emitted on datagram decode/demux/send drops (P0.0).
+///
+/// Intentionally carries ONLY event kind, direction, optional stream ID, monotonic relative
+/// elapsed milliseconds, and updated counter value — NEVER payload bytes, target addresses,
+/// user IDs, or peer IPs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatagramDiagEvent {
+    pub kind: DatagramDropKind,
+    pub direction: DatagramDirection,
+    pub stream_id: Option<u64>,
+    pub elapsed_ms: u64,
+    pub count: u64,
+}
+
+/// Optional callback invoked when a datagram drop/error counter increments.
+pub type DatagramDiagHook = Arc<dyn Fn(DatagramDiagEvent) + Send + Sync>;
+
+/// Snapshot of atomic HTTP/3 datagram diagnostics and live task/registry gauges (P0.0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatagramDiagnosticsSnapshot {
+    pub decode_error: u64,
+    pub unknown_stream: u64,
+    pub queue_full: u64,
+    pub queue_closed: u64,
+    pub too_large: u64,
+    pub send_unsupported_by_peer: u64,
+    pub send_disabled: u64,
+    pub send_connection_lost: u64,
+    pub active_associations: usize,
+    pub active_udp_tasks: usize,
+    pub active_demux_tasks: usize,
+}
+
+/// Lock-free atomic counter bank for HTTP/3 datagram demux/send diagnostics (P0.0).
+pub struct DatagramDiagnostics {
+    created_at: Instant,
+    decode_error: AtomicU64,
+    unknown_stream: AtomicU64,
+    queue_full: AtomicU64,
+    queue_closed: AtomicU64,
+    too_large: AtomicU64,
+    send_unsupported_by_peer: AtomicU64,
+    send_disabled: AtomicU64,
+    send_connection_lost: AtomicU64,
+    active_associations: AtomicUsize,
+    active_udp_tasks: AtomicUsize,
+    active_demux_tasks: AtomicUsize,
+    hook: Mutex<Option<DatagramDiagHook>>,
+}
+
+impl Default for DatagramDiagnostics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DatagramDiagnostics {
+    pub fn new() -> Self {
+        Self {
+            created_at: Instant::now(),
+            decode_error: AtomicU64::new(0),
+            unknown_stream: AtomicU64::new(0),
+            queue_full: AtomicU64::new(0),
+            queue_closed: AtomicU64::new(0),
+            too_large: AtomicU64::new(0),
+            send_unsupported_by_peer: AtomicU64::new(0),
+            send_disabled: AtomicU64::new(0),
+            send_connection_lost: AtomicU64::new(0),
+            active_associations: AtomicUsize::new(0),
+            active_udp_tasks: AtomicUsize::new(0),
+            active_demux_tasks: AtomicUsize::new(0),
+            hook: Mutex::new(None),
+        }
+    }
+
+    /// Install or replace the privacy-safe diagnostic callback.
+    pub fn set_hook(&self, hook: Option<DatagramDiagHook>) {
+        *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn emit(
+        &self,
+        kind: DatagramDropKind,
+        direction: DatagramDirection,
+        stream_id: Option<u64>,
+        count: u64,
+    ) {
+        let hook = self.hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = hook {
+            let elapsed_ms = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            cb(DatagramDiagEvent {
+                kind,
+                direction,
+                stream_id,
+                elapsed_ms,
+                count,
+            });
+        }
+    }
+
+    pub fn record_decode_error(&self) {
+        let count = self.decode_error.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::DecodeError,
+            DatagramDirection::Inbound,
+            None,
+            count,
+        );
+    }
+
+    pub fn record_unknown_stream(&self, stream_id: u64) {
+        let count = self.unknown_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::UnknownStream,
+            DatagramDirection::Inbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_queue_full(&self, stream_id: u64) {
+        let count = self.queue_full.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::QueueFull,
+            DatagramDirection::Inbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_queue_closed(&self, stream_id: u64) {
+        let count = self.queue_closed.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::QueueClosed,
+            DatagramDirection::Inbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_too_large(&self, stream_id: u64) {
+        let count = self.too_large.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::TooLarge,
+            DatagramDirection::Outbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_send_unsupported_by_peer(&self, stream_id: u64) {
+        let count = self
+            .send_unsupported_by_peer
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.emit(
+            DatagramDropKind::SendUnsupportedByPeer,
+            DatagramDirection::Outbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_send_disabled(&self, stream_id: u64) {
+        let count = self.send_disabled.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::SendDisabled,
+            DatagramDirection::Outbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub fn record_send_connection_lost(&self, stream_id: u64) {
+        let count = self.send_connection_lost.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(
+            DatagramDropKind::SendConnectionLost,
+            DatagramDirection::Outbound,
+            Some(stream_id),
+            count,
+        );
+    }
+
+    pub(crate) fn add_active_associations(&self, delta: usize) {
+        self.active_associations.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sub_active_associations(&self, delta: usize) {
+        self.active_associations.fetch_sub(delta, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_udp_tasks(&self) {
+        self.active_udp_tasks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec_udp_tasks(&self) {
+        self.active_udp_tasks.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_demux_tasks(&self) {
+        self.active_demux_tasks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec_demux_tasks(&self) {
+        self.active_demux_tasks.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> DatagramDiagnosticsSnapshot {
+        DatagramDiagnosticsSnapshot {
+            decode_error: self.decode_error.load(Ordering::Relaxed),
+            unknown_stream: self.unknown_stream.load(Ordering::Relaxed),
+            queue_full: self.queue_full.load(Ordering::Relaxed),
+            queue_closed: self.queue_closed.load(Ordering::Relaxed),
+            too_large: self.too_large.load(Ordering::Relaxed),
+            send_unsupported_by_peer: self.send_unsupported_by_peer.load(Ordering::Relaxed),
+            send_disabled: self.send_disabled.load(Ordering::Relaxed),
+            send_connection_lost: self.send_connection_lost.load(Ordering::Relaxed),
+            active_associations: self.active_associations.load(Ordering::Relaxed),
+            active_udp_tasks: self.active_udp_tasks.load(Ordering::Relaxed),
+            active_demux_tasks: self.active_demux_tasks.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Lock-free server-side QUIC tunnel wait + connection-delta telemetry collector.
 #[derive(Default)]
 pub struct QuicServerTelemetry {
@@ -177,11 +432,22 @@ pub struct QuicServerTelemetry {
     completed_streams: AtomicU64,
     last_stream_delta: Mutex<Option<QuicStatsDelta>>,
     last_conn_snapshot: Mutex<Option<QuicStatsSnapshot>>,
+    datagrams: Arc<DatagramDiagnostics>,
 }
 
 impl QuicServerTelemetry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Access the shared atomic datagram diagnostics collector for this server instance.
+    pub fn datagram_diagnostics(&self) -> Arc<DatagramDiagnostics> {
+        self.datagrams.clone()
+    }
+
+    /// Point-in-time snapshot of HTTP/3 datagram diagnostic counters and active gauges.
+    pub fn datagram_snapshot(&self) -> DatagramDiagnosticsSnapshot {
+        self.datagrams.snapshot()
     }
 
     pub fn record_send_data_wait(&self, us: u64) {

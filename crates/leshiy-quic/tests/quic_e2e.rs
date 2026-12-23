@@ -1158,3 +1158,656 @@ async fn connect_quic_multi_happy_eyeballs_bypasses_blackhole_and_exposes_remote
     drop(blackhole);
     drop(blackhole2);
 }
+
+// ---------------------------------------------------------------------------
+// Test 11+: P0.0 Commit C — Multi-association CONNECT-UDP, varint boundary,
+// deterministic first-datagram delivery, diagnostics, and lifecycle cleanup.
+// ---------------------------------------------------------------------------
+
+/// Spawn a UDP responder that records every received datagram and replies with `prefix || payload`.
+async fn spawn_prefixed_udp_responder(
+    prefix: &'static [u8],
+) -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = s.local_addr().unwrap().to_string();
+    let receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let receipts_clone = receipts.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                break;
+            };
+            receipts_clone.lock().unwrap().push(buf[..n].to_vec());
+            let mut reply = Vec::with_capacity(prefix.len() + n);
+            reply.extend_from_slice(prefix);
+            reply.extend_from_slice(&buf[..n]);
+            let _ = s.send_to(&reply, from).await;
+        }
+    });
+    (addr, receipts)
+}
+
+async fn start_server_with_options(
+    store: Arc<dyn UserStore>,
+    options: leshiy_quic::server::QuicServerOptions,
+) -> (
+    std::net::SocketAddr,
+    [u8; 32],
+    quinn::Endpoint,
+    tokio::task::JoinHandle<leshiy_quic::Result<()>>,
+) {
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).expect("bind quic");
+    let bound = ep.local_addr().expect("local_addr");
+    let ep_task = ep.clone();
+    let handle = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep_task,
+        store,
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+        options,
+    ));
+    (bound, pin, ep, handle)
+}
+
+#[tokio::test]
+async fn connect_udp_deterministic_first_datagram_without_retries() {
+    let sid = [91; 8];
+    let (udp_a, receipts_a) = spawn_prefixed_udp_responder(b"A:").await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let options = leshiy_quic::server::QuicServerOptions::new()
+        .with_telemetry(telemetry.clone())
+        .with_udp_post_response_delay(Duration::from_millis(50));
+    let (server, pin, ep, srv_task) =
+        start_server_with_options(Arc::new(InMemoryUserStore::from_short_ids([sid])), options)
+            .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    for idx in 0u8..5 {
+        let flow = conn
+            .open_datagram(&udp_a)
+            .await
+            .expect("open CONNECT-UDP association");
+        let payload = vec![0xA0 + idx, 0x00, idx, 0xFF];
+        // ZERO retries: immediately send after receiving HTTP 200 OK.
+        flow.send(Bytes::from(payload.clone())).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+            .await
+            .expect("first datagram must not be dropped by post-200 registration race")
+            .expect("association must stay open");
+        let mut expected = b"A:".to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(got.as_ref(), expected.as_slice());
+        drop(flow);
+    }
+
+    assert_eq!(receipts_a.lock().unwrap().len(), 5);
+    let snap = telemetry.datagram_snapshot();
+    assert_eq!(
+        snap.unknown_stream, 0,
+        "pre-200 registration must prevent unknown_stream drops, got {snap:?}"
+    );
+    assert_eq!(snap.decode_error, 0);
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_multi_association_routing_and_close_between_bursts() {
+    let sid = [92; 8];
+    let (udp_a, receipts_a) = spawn_prefixed_udp_responder(b"A:").await;
+    let (udp_b, receipts_b) = spawn_prefixed_udp_responder(b"B:").await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // Open three concurrent associations on ONE QuicConn: A -> responder A, B -> responder B,
+    // C -> responder A (proving demux separates sibling streams even to the same UDP target).
+    let assoc_a = conn.open_datagram(&udp_a).await.unwrap();
+    let assoc_b = conn.open_datagram(&udp_b).await.unwrap();
+    let assoc_c = conn.open_datagram(&udp_a).await.unwrap();
+
+    // Burst 1: interleaved A1, B1, C1, B2, A2 with zero retries.
+    assoc_a.send(Bytes::from_static(b"A1")).await.unwrap();
+    assoc_b.send(Bytes::from_static(b"B1")).await.unwrap();
+    assoc_c.send(Bytes::from_static(b"C1")).await.unwrap();
+    assoc_b.send(Bytes::from_static(b"B2")).await.unwrap();
+    assoc_a.send(Bytes::from_static(b"A2")).await.unwrap();
+
+    let mut got_a = Vec::new();
+    for _ in 0..2 {
+        got_a.push(
+            tokio::time::timeout(Duration::from_secs(2), assoc_a.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        );
+    }
+    got_a.sort();
+    assert_eq!(got_a, vec![b"A:A1".to_vec(), b"A:A2".to_vec()]);
+
+    let mut got_b = Vec::new();
+    for _ in 0..2 {
+        got_b.push(
+            tokio::time::timeout(Duration::from_secs(2), assoc_b.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec(),
+        );
+    }
+    got_b.sort();
+    assert_eq!(got_b, vec![b"B:B1".to_vec(), b"B:B2".to_vec()]);
+
+    let got_c = tokio::time::timeout(Duration::from_secs(2), assoc_c.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_c.as_ref(), b"A:C1");
+
+    // Verify zero cross-stream delivery: no stray datagrams queued on any association.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), assoc_a.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), assoc_b.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), assoc_c.recv())
+            .await
+            .is_err()
+    );
+
+    // Assert exact UDP responder receipts for Burst 1.
+    let mut rec_a = receipts_a.lock().unwrap().clone();
+    rec_a.sort();
+    assert_eq!(rec_a, vec![b"A1".to_vec(), b"A2".to_vec(), b"C1".to_vec()]);
+    let mut rec_b = receipts_b.lock().unwrap().clone();
+    rec_b.sort();
+    assert_eq!(rec_b, vec![b"B1".to_vec(), b"B2".to_vec()]);
+
+    // Close first association between bursts and confirm remaining associations keep working.
+    drop(assoc_a);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().active_associations != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing assoc_a must deregister it on the server");
+
+    // Burst 2 on remaining associations B and C.
+    assoc_b.send(Bytes::from_static(b"B3")).await.unwrap();
+    assoc_c.send(Bytes::from_static(b"C2")).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), assoc_b.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        b"B:B3"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), assoc_c.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        b"A:C2"
+    );
+
+    drop(assoc_b);
+    drop(assoc_c);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().active_associations != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all associations must deregister after drop");
+
+    let snap = telemetry.datagram_snapshot();
+    assert_eq!(snap.decode_error, 0);
+    assert_eq!(snap.unknown_stream, 0);
+    assert_eq!(snap.queue_full, 0);
+    assert_eq!(snap.queue_closed, 0);
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_after_tcp_connect_and_reopen_same_target() {
+    let sid = [93; 8];
+    let tcp_echo = spawn_echo().await;
+    let (udp_a, _receipts_a) = spawn_prefixed_udp_responder(b"A:").await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // Open a normal HTTP/3 TCP CONNECT first so StreamId 0 is claimed by TCP, NOT UDP.
+    let (mut tcp_send, mut tcp_recv) = leshiy_quic::client::open_connect(&conn, &tcp_echo)
+        .await
+        .expect("open TCP CONNECT before first UDP");
+    tcp_send
+        .send_data(Bytes::from_static(b"tcp-first"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chunk.copy_to_bytes(chunk.remaining()).as_ref(),
+        b"tcp-first"
+    );
+
+    // First UDP association is guaranteed NOT to be StreamId 0.
+    let udp1 = conn.open_datagram(&udp_a).await.unwrap();
+    udp1.send(Bytes::from_static(b"non-zero-stream-id"))
+        .await
+        .unwrap();
+    let got1 = tokio::time::timeout(Duration::from_secs(2), udp1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got1.as_ref(), b"A:non-zero-stream-id");
+
+    // Close and reopen the SAME target with a fresh stream ID.
+    drop(udp1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().active_associations != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let udp2 = conn.open_datagram(&udp_a).await.unwrap();
+    udp2.send(Bytes::from_static(b"reopened-target"))
+        .await
+        .unwrap();
+    let got2 = tokio::time::timeout(Duration::from_secs(2), udp2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got2.as_ref(), b"A:reopened-target");
+
+    // Confirm the original TCP stream is still unaffected.
+    tcp_send
+        .send_data(Bytes::from_static(b"tcp-still-alive"))
+        .await
+        .unwrap();
+    let mut chunk2 = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chunk2.copy_to_bytes(chunk2.remaining()).as_ref(),
+        b"tcp-still-alive"
+    );
+
+    drop(udp2);
+    drop(tcp_send);
+    drop(tcp_recv);
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_varint_boundary_65_plus_and_zero_bytes() {
+    let sid = [94; 8];
+    let udp_echo = spawn_udp_echo().await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // 70 sequential client-initiated bidi streams: StreamId 0, 4, ..., 252 (1-byte quarter-id),
+    // 256 (2-byte quarter-id), ..., 276. Crosses the 252 -> 256 multi-byte varint boundary.
+    for idx in 0u8..70 {
+        let flow = conn.open_datagram(&udp_echo).await.unwrap();
+        // Non-zero first byte with embedded 0x00 bytes.
+        let payload_nz = vec![0xA5, 0x00, idx, 0x00, 0x5A];
+        flow.send(Bytes::from(payload_nz.clone())).await.unwrap();
+        let got_nz = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got_nz.as_ref(),
+            payload_nz.as_slice(),
+            "varint boundary mismatch at association #{idx}"
+        );
+
+        // Leading 0x00 byte payload (verifies bilateral no-Context-ID framing never strips 0x00).
+        let payload_z = vec![0x00, 0xFE, idx, 0x00];
+        flow.send(Bytes::from(payload_z.clone())).await.unwrap();
+        let got_z = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got_z.as_ref(),
+            payload_z.as_slice(),
+            "leading-zero payload mismatch at association #{idx}"
+        );
+        drop(flow);
+    }
+
+    let snap = telemetry.datagram_snapshot();
+    assert_eq!(snap.decode_error, 0);
+    assert_eq!(snap.unknown_stream, 0);
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_100_sequential_and_8_concurrent_zero_leaks() {
+    let sid = [95; 8];
+    let udp_echo = spawn_udp_echo().await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // 100 sequential open/send/recv/close cycles on ONE QuicConn.
+    for i in 0u16..100 {
+        let flow = conn.open_datagram(&udp_echo).await.unwrap();
+        let msg = format!("seq-{i}");
+        flow.send(Bytes::from(msg.clone())).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), msg.as_bytes());
+        drop(flow);
+    }
+
+    // 8 concurrent associations on the same QuicConn.
+    let mut flows = Vec::with_capacity(8);
+    for i in 0..8 {
+        flows.push((i, conn.open_datagram(&udp_echo).await.unwrap()));
+    }
+    for (i, flow) in &flows {
+        flow.send(Bytes::from(format!("conc-{i}"))).await.unwrap();
+    }
+    for (i, flow) in &flows {
+        let got = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), format!("conc-{i}").as_bytes());
+    }
+    let active_peak = telemetry.datagram_snapshot();
+    assert_eq!(active_peak.active_associations, 8);
+    assert_eq!(active_peak.active_udp_tasks, 8);
+
+    // Drop all 8 associations and verify server DatagramRegistry and UDP tasks drain to 0.
+    drop(flows);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DatagramRegistry and UDP relay tasks must drain to 0 after close");
+
+    // Close the connection and verify the connection's demux_loop task also exits cleanly.
+    drop(conn);
+    ep.close(0u32.into(), b"done");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_demux_tasks == 0 && s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("demux_loop task must exit cleanly on connection close");
+
+    let final_snap = telemetry.datagram_snapshot();
+    assert_eq!(final_snap.active_associations, 0);
+    assert_eq!(final_snap.active_udp_tasks, 0);
+    assert_eq!(final_snap.active_demux_tasks, 0);
+    assert_eq!(final_snap.decode_error, 0);
+    assert_eq!(final_snap.unknown_stream, 0);
+
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_too_large_diagnostic_counter_and_hook() {
+    let sid = [96; 8];
+    // Responder that sends an oversized 4096-byte UDP reply (> QUIC path MTU) for b"BIG",
+    // and echoes normal small payloads.
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let responder_addr = s.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                break;
+            };
+            if &buf[..n] == b"BIG" {
+                let big = vec![0x42u8; 4096];
+                let _ = s.send_to(&big, from).await;
+            } else {
+                let _ = s.send_to(&buf[..n], from).await;
+            }
+        }
+    });
+
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_sink = events.clone();
+    let options = leshiy_quic::server::QuicServerOptions::new()
+        .with_telemetry(telemetry.clone())
+        .with_datagram_hook(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        }));
+    let (server, pin, ep, srv_task) =
+        start_server_with_options(Arc::new(InMemoryUserStore::from_short_ids([sid])), options)
+            .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+    let flow = conn.open_datagram(&responder_addr).await.unwrap();
+
+    // Trigger oversized reply -> server must count TooLarge and NOT kill the association.
+    flow.send(Bytes::from_static(b"BIG")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().too_large == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server must increment too_large counter on oversized outbound UDP datagram");
+
+    // Subsequent normal-sized datagram on the same association must still succeed.
+    flow.send(Bytes::from_static(b"small-ok")).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), flow.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.as_ref(), b"small-ok");
+
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|ev| {
+            ev.kind == leshiy_quic::stats::DatagramDropKind::TooLarge
+                && ev.direction == leshiy_quic::stats::DatagramDirection::Outbound
+                && ev.stream_id.is_some()
+                && ev.count >= 1
+        }),
+        "expected TooLarge outbound diagnostic event, got {recorded:?}"
+    );
+
+    drop(flow);
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn connect_udp_deregisters_on_send_response_error_and_revocation() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite, UdpEgress};
+    use leshiy_reality::user::UserAdmin;
+
+    struct GatedOpenUdpEgress {
+        inner: DirectEgress,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for GatedOpenUdpEgress {
+        async fn open(
+            &self,
+            target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            self.inner.open(target).await
+        }
+
+        async fn open_udp(&self, target: &str) -> leshiy_reality::Result<Box<dyn UdpEgress>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.open_udp(target).await
+        }
+    }
+
+    let sid = [97; 8];
+    let udp_echo = spawn_udp_echo().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let egress = Arc::new(GatedOpenUdpEgress {
+        inner: DirectEgress::allowing_private(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let ep_task = ep.clone();
+    let srv_task = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep_task,
+        store.clone(),
+        Masquerade::default(),
+        egress,
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    ));
+
+    // Part A: close the connection while `open_udp` is in flight so `register_guarded` runs and
+    // `send_response(200)` fails -> RAII guard must immediately deregister without leaking.
+    let conn1 = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let open_fut = tokio::spawn({
+        let target = udp_echo.clone();
+        async move {
+            let _ = conn1.open_datagram(&target).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("server must enter open_udp");
+    open_fut.abort();
+    let _ = open_fut.await;
+    // Give QUIC a moment to observe client stream/connection teardown, then release open_udp.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("send_response error must deregister association and exit task");
+
+    // Part B: live association revoked via UserStore -> must deregister cleanly.
+    let conn2 = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    release.notify_one();
+    let flow = conn2.open_datagram(&udp_echo).await.unwrap();
+    assert_eq!(telemetry.datagram_snapshot().active_associations, 1);
+    store.set_enabled(&sid, false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("revocation must deregister association and exit task");
+    drop(flow);
+    drop(conn2);
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}

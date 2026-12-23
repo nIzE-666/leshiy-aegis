@@ -7,6 +7,59 @@ use leshiy_reality::egress::Egress;
 use leshiy_reality::user::{UserLimits, UserStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Runtime options for [`serve_quic_on_endpoint_with_options`].
+#[derive(Clone, Default)]
+pub struct QuicServerOptions {
+    /// Optional server-side telemetry + datagram diagnostics collector.
+    pub telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
+    /// Optional privacy-safe callback for datagram decode/demux/send drop events.
+    pub datagram_hook: Option<crate::stats::DatagramDiagHook>,
+    /// Test-only hook: optional pause right after sending CONNECT-UDP `200 OK` to verify that
+    /// server-side `DatagramRegistry` registration happens BEFORE `200 OK` (P0.0).
+    #[doc(hidden)]
+    pub udp_post_response_delay: Option<Duration>,
+}
+
+impl QuicServerOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::stats::QuicServerTelemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    pub fn with_datagram_hook(mut self, hook: crate::stats::DatagramDiagHook) -> Self {
+        self.datagram_hook = Some(hook);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_udp_post_response_delay(mut self, delay: Duration) -> Self {
+        self.udp_post_response_delay = Some(delay);
+        self
+    }
+}
+
+struct UdpTaskGuard {
+    diagnostics: Arc<crate::stats::DatagramDiagnostics>,
+}
+
+impl UdpTaskGuard {
+    fn enter(diagnostics: Arc<crate::stats::DatagramDiagnostics>) -> Self {
+        diagnostics.inc_udp_tasks();
+        Self { diagnostics }
+    }
+}
+
+impl Drop for UdpTaskGuard {
+    fn drop(&mut self) {
+        self.diagnostics.dec_udp_tasks();
+    }
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -52,28 +105,51 @@ pub async fn serve_quic_on_endpoint_with_telemetry(
     egress: Arc<dyn Egress>,
     telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
 ) -> Result<()> {
+    let mut opts = QuicServerOptions::new();
+    opts.telemetry = telemetry;
+    serve_quic_on_endpoint_with_options(endpoint, store, masquerade, egress, opts).await
+}
+
+/// Run the accept loop on an already-built [`quinn::Endpoint`] configured via [`QuicServerOptions`].
+pub async fn serve_quic_on_endpoint_with_options(
+    endpoint: quinn::Endpoint,
+    store: Arc<dyn UserStore>,
+    masquerade: Masquerade,
+    egress: Arc<dyn Egress>,
+    options: QuicServerOptions,
+) -> Result<()> {
     // Pre-auth admission control, mirroring the REALITY/TCP server: no client cert is required, so
     // without this an unauthenticated peer could open unbounded concurrent QUIC connections — each
     // spawning an h3 driver + demux task with per-stream flow-control buffers — before any auth
     // runs (H5). A rejected attempt is ignored silently (no response), so it's not a probe oracle.
     let limiter =
         leshiy_reality::connlimit::ConnLimiter::new(MAX_QUIC_CONNS, MAX_QUIC_CONNS_PER_IP);
+    let datagram_diag = options
+        .telemetry
+        .as_ref()
+        .map(|t| t.datagram_diagnostics())
+        .unwrap_or_else(|| Arc::new(crate::stats::DatagramDiagnostics::new()));
+    if let Some(hook) = options.datagram_hook.clone() {
+        datagram_diag.set_hook(Some(hook));
+    }
+    let options = Arc::new(options);
     while let Some(incoming) = endpoint.accept().await {
         let ip = leshiy_reality::netguard::canonical_ip(incoming.remote_address().ip());
         let Some(guard) = limiter.try_acquire(ip) else {
             incoming.ignore();
             continue;
         };
-        let (store, masq, egress, telemetry) = (
+        let (store, masq, egress, options, datagram_diag) = (
             store.clone(),
             masquerade.clone(),
             egress.clone(),
-            telemetry.clone(),
+            options.clone(),
+            datagram_diag.clone(),
         );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection handler returns
             if let Ok(conn) = incoming.await {
-                let _ = serve_h3_conn(conn, store, masq, egress, telemetry).await;
+                let _ = serve_h3_conn(conn, store, masq, egress, options, datagram_diag).await;
             }
         });
     }
@@ -92,7 +168,8 @@ async fn serve_h3_conn(
     store: Arc<dyn UserStore>,
     masq: Masquerade,
     egress: Arc<dyn Egress>,
-    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
+    options: Arc<QuicServerOptions>,
+    datagram_diag: Arc<crate::stats::DatagramDiagnostics>,
 ) -> Result<()> {
     // Keep a clone of the raw QUIC connection for connection-level datagram I/O (CONNECT-UDP);
     // the h3 driver owns the wrapped one. Enable extended CONNECT (so `:protocol=connect-udp` is
@@ -110,7 +187,7 @@ async fn serve_h3_conn(
         .await
         .map_err(|e| QuicError::Conn(e.to_string()))?;
     // One demux task per connection fans inbound datagrams out to their CONNECT-UDP handlers.
-    let registry = crate::dgram::new_registry();
+    let registry = crate::dgram::new_registry_with_diagnostics(datagram_diag);
     tokio::spawn(crate::dgram::demux_loop(
         dgram_conn.clone(),
         registry.clone(),
@@ -120,16 +197,12 @@ async fn serve_h3_conn(
             Ok(x) => x,
             Err(_) => continue,
         };
-        let (store, masq, egress, telemetry) = (
-            store.clone(),
-            masq.clone(),
-            egress.clone(),
-            telemetry.clone(),
-        );
+        let (store, masq, egress, options) =
+            (store.clone(), masq.clone(), egress.clone(), options.clone());
         let (dgram_conn, registry) = (dgram_conn.clone(), registry.clone());
         tokio::spawn(async move {
             let _ = handle_request(
-                req, stream, store, masq, egress, dgram_conn, registry, telemetry,
+                req, stream, store, masq, egress, dgram_conn, registry, options,
             )
             .await;
         });
@@ -146,7 +219,7 @@ async fn handle_request(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
-    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
+    options: Arc<QuicServerOptions>,
 ) -> Result<()> {
     if *req.method() == Method::CONNECT
         && let Some(sid) = auth_short_id(&req)
@@ -159,12 +232,27 @@ async fn handle_request(
             req.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::CONNECT_UDP);
         if is_udp {
             return tunnel_udp(
-                stream, &target, sid, limits, store, egress, dgram_conn, registry,
+                stream,
+                &target,
+                sid,
+                limits,
+                store,
+                egress,
+                dgram_conn,
+                registry,
+                options.udp_post_response_delay,
             )
             .await;
         }
         return tunnel(
-            stream, &target, sid, limits, store, egress, dgram_conn, telemetry,
+            stream,
+            &target,
+            sid,
+            limits,
+            store,
+            egress,
+            dgram_conn,
+            options.telemetry.clone(),
         )
         .await;
     }
@@ -487,8 +575,12 @@ async fn tunnel_udp(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
+    post_response_delay: Option<Duration>,
 ) -> Result<()> {
+    let diag = registry.diagnostics().clone();
+    let _task_guard = UdpTaskGuard::enter(diag.clone());
     let stream_id = stream.id();
+    let raw_stream_id = stream_id.into_inner();
     // Open the UDP egress; on failure reply 502 so the client sees a clean proxy error.
     let udp = match egress.open_udp(target).await {
         Ok(u) => u,
@@ -500,12 +592,18 @@ async fn tunnel_udp(
             return Ok(());
         }
     };
+    // Register the inbound channel in `DatagramRegistry` BEFORE sending HTTP 200 OK so the
+    // client's very first datagram can never race server-side association setup (P0.0).
+    // The synchronous `std::sync::Mutex` is released before `.await`, and `_reg_guard` guarantees
+    // immediate deregistration on `send_response` error, cancellation, EOF, or revocation.
+    let (mut inbound, _reg_guard) = crate::dgram::register_guarded(&registry, stream_id);
     stream
         .send_response(http::Response::builder().status(200).body(()).unwrap())
         .await
         .map_err(|e| QuicError::Conn(e.to_string()))?;
-
-    let mut inbound = crate::dgram::register(&registry, stream_id).await;
+    if let Some(delay) = post_response_delay {
+        tokio::time::sleep(delay).await;
+    }
     let upload = async {
         while let Some(payload) = inbound.recv().await {
             if let Some(tb) = &limits.up {
@@ -525,8 +623,21 @@ async fn tunnel_udp(
             let dg = crate::dgram::encode(stream_id, Bytes::copy_from_slice(&buf[..n]));
             match dgram_conn.send_datagram(dg) {
                 Ok(()) => store.add_usage(&sid, 0, n as u64),
-                Err(quinn::SendDatagramError::TooLarge) => {}
-                Err(_) => break,
+                Err(quinn::SendDatagramError::TooLarge) => {
+                    diag.record_too_large(raw_stream_id);
+                }
+                Err(quinn::SendDatagramError::UnsupportedByPeer) => {
+                    diag.record_send_unsupported_by_peer(raw_stream_id);
+                    break;
+                }
+                Err(quinn::SendDatagramError::Disabled) => {
+                    diag.record_send_disabled(raw_stream_id);
+                    break;
+                }
+                Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                    diag.record_send_connection_lost(raw_stream_id);
+                    break;
+                }
             }
         }
     };
@@ -546,7 +657,6 @@ async fn tunnel_udp(
         () = revoked => {},
         () = closed => {},
     }
-    crate::dgram::deregister(&registry, stream_id).await;
     Ok(())
 }
 
