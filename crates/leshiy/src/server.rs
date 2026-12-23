@@ -606,6 +606,21 @@ pub fn shared_admission_budgets_for_profile(
     }
 }
 
+/// Build [`RealityServerOptions`] bound to `sessions`, `metrics`, and the shared L1+L2
+/// `budgets` semaphores so QUIC (L1) and REALITY (L2) draw from ONE process-wide session and
+/// egress admission cap (High #5).
+fn build_reality_server_options(
+    sessions: Arc<SessionRegistry>,
+    metrics: Arc<ServerMetrics>,
+    budgets: &SharedAdmissionBudgets,
+) -> RealityServerOptions {
+    RealityServerOptions::new()
+        .with_sessions(sessions)
+        .with_metrics(metrics)
+        .with_shared_session_semaphore(Arc::clone(&budgets.session_semaphore))
+        .with_shared_egress_semaphore(Arc::clone(&budgets.egress_semaphore))
+}
+
 /// Build [`leshiy_quic::server::QuicServerOptions`] bound to `profile` and shared L1+L2
 /// `budgets`, with a rate-limited, privacy-safe datagram diagnostic logging hook (P0.0 / H4 / H5).
 fn build_quic_server_options(
@@ -1723,8 +1738,8 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     let effective_profile = overrides.resource_profile.unwrap_or(cfg.resource_profile);
     let sessions = Arc::new(SessionRegistry::from_resource_profile(effective_profile));
     let registry_limits = sessions.limits();
-    // Single shared L1+L2 session and egress admission semaphores sized to ResourceProfile (High #5).
-    // Wired into QuicServerOptions below (and passed into RealityServerOptions once R2-W3 merges).
+    // Single shared L1+L2 session and egress admission semaphores sized to ResourceProfile (High #5),
+    // wired into both QuicServerOptions (L1) and RealityServerOptions (L2) below.
     let shared_budgets = shared_admission_budgets_for_profile(effective_profile);
 
     let metrics = Arc::new(ServerMetrics::new());
@@ -2047,6 +2062,7 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         let cert = cert.clone();
         let sessions = sessions.clone();
         let metrics = metrics.clone();
+        let shared_budgets = shared_budgets.clone();
         tokio::spawn(async move {
             let listener = match bind_reality_listener(&listen_addr).await {
                 Ok(l) => l,
@@ -2060,9 +2076,7 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                 .local_addr()
                 .map_err(|e| anyhow::anyhow!("reality local_addr: {e}"))?;
             let _ = reality_ready_tx.send(Ok(local));
-            let options = RealityServerOptions::new()
-                .with_sessions(sessions)
-                .with_metrics(metrics);
+            let options = build_reality_server_options(sessions, metrics, &shared_budgets);
             run_reality_server_with_options(listener, auth, user_store, egress, cert, options)
                 .await
                 .map_err(|e| anyhow::anyhow!("server: {e}"))
@@ -3791,5 +3805,44 @@ mod tests {
             sibling_dropped.load(std::sync::atomic::Ordering::SeqCst),
             "sibling tasks must be aborted when a required component fails"
         );
+    }
+
+    #[test]
+    fn shared_admission_budgets_wire_same_semaphores_into_both_l1_and_l2_options() {
+        let profile = leshiy_core::ResourceProfile::SmallVps;
+        let budgets = shared_admission_budgets_for_profile(profile);
+        let sessions = Arc::new(SessionRegistry::from_resource_profile(profile));
+        let metrics = Arc::new(ServerMetrics::new());
+
+        let quic_opts = build_quic_server_options(profile, &budgets);
+        let reality_opts = build_reality_server_options(sessions, metrics, &budgets);
+
+        let q_sess = quic_opts
+            .shared_session_semaphore
+            .as_ref()
+            .expect("QUIC must share session semaphore");
+        let r_sess = reality_opts
+            .shared_session_semaphore
+            .as_ref()
+            .expect("REALITY must share session semaphore");
+        assert!(
+            Arc::ptr_eq(q_sess, r_sess),
+            "L1 QUIC and L2 REALITY must share the exact same session semaphore instance"
+        );
+        assert_eq!(q_sess.available_permits(), 128);
+
+        let q_eg = quic_opts
+            .shared_egress_semaphore
+            .as_ref()
+            .expect("QUIC must share egress semaphore");
+        let r_eg = reality_opts
+            .shared_egress_semaphore
+            .as_ref()
+            .expect("REALITY must share egress semaphore");
+        assert!(
+            Arc::ptr_eq(q_eg, r_eg),
+            "L1 QUIC and L2 REALITY must share the exact same egress semaphore instance"
+        );
+        assert_eq!(q_eg.available_permits(), 256);
     }
 }
