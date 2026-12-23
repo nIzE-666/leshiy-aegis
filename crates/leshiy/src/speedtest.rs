@@ -150,9 +150,24 @@ impl DirectionOutcome {
     }
 }
 
+pub const REPORT_KIND_CLI_SPEEDTEST: &str = "cli_speedtest";
+#[allow(dead_code)]
+pub const REPORT_KIND_SERIES_MEASUREMENT: &str = "series_measurement";
+
+fn default_cli_report_kind() -> String {
+    REPORT_KIND_CLI_SPEEDTEST.to_string()
+}
+
+#[allow(dead_code)]
+fn default_series_report_kind() -> String {
+    REPORT_KIND_SERIES_MEASUREMENT.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeedtestReport {
     pub schema_version: u32,
+    #[serde(default = "default_cli_report_kind")]
+    pub report_kind: String,
     pub status: RunStatus,
     pub target_uri_redacted: String,
     pub requested_transport: String,
@@ -245,6 +260,8 @@ pub struct MeasurementGroupV2 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeasurementReportV2 {
     pub schema_version: u32,
+    #[serde(default = "default_series_report_kind")]
+    pub report_kind: String,
     pub status: RunStatus,
     pub build_version: String,
     pub mode: String,
@@ -260,7 +277,7 @@ pub struct MeasurementReportV2 {
 
 #[allow(dead_code)]
 impl MeasurementReportV2 {
-    /// Derive honest [`RunStatus`] from planned vs succeeded group outcomes.
+    /// Derive honest [`RunStatus`] from planned vs started vs succeeded group outcomes.
     pub fn classify_status(
         groups: &[MeasurementGroupV2],
         cancelled: bool,
@@ -269,7 +286,12 @@ impl MeasurementReportV2 {
         if cancelled {
             return RunStatus::Cancelled;
         }
-        if stopped {
+        let rate_limited = groups.iter().any(|g| {
+            g.connections
+                .iter()
+                .any(|c| matches!(c.outcome, DirectionOutcome::HttpStatus { code: 429, .. }))
+        });
+        if stopped || rate_limited {
             return RunStatus::Stopped;
         }
         if groups.is_empty() {
@@ -277,7 +299,9 @@ impl MeasurementReportV2 {
         }
         let all_clean = groups.iter().all(|g| {
             g.planned_connections > 0
+                && g.started_connections == g.planned_connections
                 && g.succeeded_connections == g.planned_connections
+                && g.connections.len() == g.planned_connections
                 && g.connections.iter().all(|c| c.outcome.is_ok())
         });
         if all_clean {
@@ -302,23 +326,93 @@ pub struct MeasurementReportV1Compat {
     pub groups: Vec<serde_json::Value>,
 }
 
-/// Parse either a v2 [`MeasurementReportV2`] or a legacy SpeedLab 1.0 JSON document.
+/// Parse a CLI v2 [`SpeedtestReport`], a series v2 [`MeasurementReportV2`], or a legacy
+/// SpeedLab 1.0 JSON document. Unknown schema versions and report kinds are rejected explicitly.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedMeasurementReport {
-    V2(MeasurementReportV2),
+    CliV2(Box<SpeedtestReport>),
+    V2(Box<MeasurementReportV2>),
     V1(MeasurementReportV1Compat),
 }
 
 #[allow(dead_code)]
 pub fn parse_measurement_report(json_str: &str) -> Result<ParsedMeasurementReport> {
     let raw: serde_json::Value = serde_json::from_str(json_str).context("invalid report JSON")?;
-    if raw.get("schema_version").and_then(|v| v.as_u64()) == Some(2) {
-        let v2: MeasurementReportV2 = serde_json::from_value(raw)?;
-        return Ok(ParsedMeasurementReport::V2(v2));
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| anyhow!("measurement report JSON must be an object"))?;
+
+    if let Some(sv_val) = obj.get("schema_version") {
+        let sv = sv_val
+            .as_u64()
+            .ok_or_else(|| anyhow!("unsupported non-integer schema_version: {sv_val}"))?;
+        return match sv {
+            2 => parse_v2_measurement_report(raw),
+            1 => {
+                let v1: MeasurementReportV1Compat = serde_json::from_value(raw)?;
+                Ok(ParsedMeasurementReport::V1(v1))
+            }
+            other => anyhow::bail!("unsupported measurement report schema_version: {other}"),
+        };
     }
+
+    if let Some(kind) = obj.get("report_kind") {
+        anyhow::bail!("missing schema_version for report_kind {kind}");
+    }
+    if let Some(ver) = obj.get("version") {
+        let Some(ver_str) = ver.as_str() else {
+            anyhow::bail!("unsupported legacy report version: {ver}");
+        };
+        if ver_str != "1.0" && !ver_str.starts_with("1.") {
+            anyhow::bail!("unsupported legacy report version: {ver_str}");
+        }
+    }
+    let has_v1_marker = ["version", "groups", "transport", "status"]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+    anyhow::ensure!(
+        has_v1_marker,
+        "unrecognized measurement report JSON (missing schema_version and v1 fields)"
+    );
     let v1: MeasurementReportV1Compat = serde_json::from_value(raw)?;
     Ok(ParsedMeasurementReport::V1(v1))
+}
+
+#[allow(dead_code)]
+fn parse_v2_measurement_report(raw: serde_json::Value) -> Result<ParsedMeasurementReport> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| anyhow!("measurement report JSON must be an object"))?;
+    if let Some(kind_val) = obj.get("report_kind") {
+        let kind = kind_val
+            .as_str()
+            .ok_or_else(|| anyhow!("invalid non-string report_kind: {kind_val}"))?;
+        return match kind {
+            REPORT_KIND_CLI_SPEEDTEST => {
+                let cli: SpeedtestReport = serde_json::from_value(raw)?;
+                Ok(ParsedMeasurementReport::CliV2(Box::new(cli)))
+            }
+            REPORT_KIND_SERIES_MEASUREMENT => {
+                let series: MeasurementReportV2 = serde_json::from_value(raw)?;
+                Ok(ParsedMeasurementReport::V2(Box::new(series)))
+            }
+            other => anyhow::bail!("unsupported v2 report_kind: {other}"),
+        };
+    }
+
+    // Legacy v2 compatibility (documents written before `report_kind` was added).
+    if obj.contains_key("groups") || obj.contains_key("build_version") {
+        let series: MeasurementReportV2 = serde_json::from_value(raw)?;
+        return Ok(ParsedMeasurementReport::V2(Box::new(series)));
+    }
+    if obj.contains_key("payload_bytes")
+        && (obj.contains_key("upload_outcome") || obj.contains_key("download_outcome"))
+    {
+        let cli: SpeedtestReport = serde_json::from_value(raw)?;
+        return Ok(ParsedMeasurementReport::CliV2(Box::new(cli)));
+    }
+    anyhow::bail!("unrecognized schema_version=2 report document")
 }
 
 // ============================================================================
@@ -1896,6 +1990,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
 
     Ok(SpeedtestReport {
         schema_version: 2,
+        report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
         status,
         target_uri_redacted: uri_redacted.to_string(),
         requested_transport: requested_transport.as_flag().to_string(),
@@ -1997,6 +2092,7 @@ pub(crate) async fn benchmark_over_http_endpoint(
         };
         return Ok(SpeedtestReport {
             schema_version: 2,
+            report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
             status,
             target_uri_redacted: uri_redacted.to_string(),
             requested_transport: requested_transport.as_flag().to_string(),
@@ -2164,6 +2260,7 @@ pub(crate) async fn benchmark_over_http_endpoint(
 
     Ok(SpeedtestReport {
         schema_version: 2,
+        report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
         status,
         target_uri_redacted: uri_redacted.to_string(),
         requested_transport: requested_transport.as_flag().to_string(),
@@ -2316,6 +2413,22 @@ pub fn render_table(report: &SpeedtestReport) -> String {
     out
 }
 
+/// Return an error when the CLI measurement did not complete cleanly so `leshiy speedtest`
+/// exits non-zero rather than silently masking failed runs.
+pub(crate) fn ensure_cli_report_succeeded(report: &SpeedtestReport) -> Result<()> {
+    match report.status {
+        RunStatus::Complete => Ok(()),
+        RunStatus::CompletedWithErrors | RunStatus::Stopped | RunStatus::Cancelled => {
+            anyhow::bail!(
+                "speedtest finished with status {:?} (download={:?}, upload={:?})",
+                report.status,
+                report.download_outcome,
+                report.upload_outcome
+            )
+        }
+    }
+}
+
 /// Execute `leshiy speedtest`.
 pub async fn run(opts: SpeedtestOpts<'_>) -> Result<()> {
     let report = run_benchmark(&opts).await?;
@@ -2324,7 +2437,7 @@ pub async fn run(opts: SpeedtestOpts<'_>) -> Result<()> {
     } else {
         print!("{}", render_table(&report));
     }
-    Ok(())
+    ensure_cli_report_succeeded(&report)
 }
 
 #[cfg(test)]
@@ -3552,6 +3665,202 @@ mod tests {
         assert!(
             report.download_duration_ms.unwrap() >= 70.0,
             "transfer should exceed single idle_timeout (~80ms total) and still succeed"
+        );
+    }
+
+    #[test]
+    fn cli_speedtest_report_v2_roundtrips_and_unknown_versions_rejected() {
+        let cli_report = SpeedtestReport {
+            schema_version: 2,
+            report_kind: REPORT_KIND_CLI_SPEEDTEST.into(),
+            status: RunStatus::Complete,
+            target_uri_redacted: "leshiy://127.0.0.1:443#<redacted>".into(),
+            requested_transport: "auto".into(),
+            transport: "tcp".into(),
+            transport_source: "negotiated".into(),
+            payload_bytes: 1_048_576,
+            handshake_ms: 12.5,
+            rtt_min_ms: 10.0,
+            rtt_avg_ms: 11.0,
+            rtt_max_ms: 12.0,
+            jitter_ms: 1.0,
+            upload_mbps: Some(50.0),
+            upload_transport_mbps: Some(80.0),
+            download_mbps: Some(100.0),
+            upload_duration_ms: Some(167.7),
+            download_duration_ms: Some(83.8),
+            confirmed_upload_bytes: Some(1_048_576),
+            confirmed_download_bytes: 1_048_576,
+            upload_outcome: DirectionOutcome::Ok,
+            download_outcome: DirectionOutcome::Ok,
+            estimated_wire_bytes: 1_054_353,
+            overhead_percent: 0.55,
+        };
+        let json = serde_json::to_string_pretty(&cli_report).unwrap();
+        let parsed = parse_measurement_report(&json).expect("CLI v2 JSON must parse");
+        assert_eq!(
+            parsed,
+            ParsedMeasurementReport::CliV2(Box::new(cli_report.clone()))
+        );
+
+        // Legacy CLI v2 JSON without `report_kind` must also round-trip cleanly.
+        let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("report_kind");
+        let legacy_parsed = parse_measurement_report(&legacy_val.to_string())
+            .expect("legacy CLI v2 JSON without report_kind must parse");
+        assert_eq!(
+            legacy_parsed,
+            ParsedMeasurementReport::CliV2(Box::new(cli_report.clone()))
+        );
+
+        // Series MeasurementReportV2 round-trips cleanly (both with and without `report_kind`).
+        let series = MeasurementReportV2 {
+            schema_version: 2,
+            report_kind: REPORT_KIND_SERIES_MEASUREMENT.into(),
+            status: RunStatus::Complete,
+            build_version: "2.0.0".into(),
+            mode: "lab".into(),
+            node_label: "vps-lab".into(),
+            network_label: "isp-lab".into(),
+            transport_label: "tcp".into(),
+            transport_source: TransportLabelSource::Negotiated,
+            applied_mtu: 1340,
+            reconnect_count: 0,
+            route_changed: false,
+            groups: vec![MeasurementGroupV2 {
+                name: "quick".into(),
+                direction: "down".into(),
+                volume_mode: GroupVolumeMode::SameTotalVolume,
+                planned_connections: 1,
+                started_connections: 1,
+                succeeded_connections: 1,
+                group_duration_ms: 100.0,
+                aggregate_mbps: Some(80.0),
+                confirmed_total_bytes: 1_048_576,
+                probe_started_ms: Some(0.0),
+                probe_finished_ms: Some(100.0),
+                connections: vec![ConnectionMeasurement {
+                    conn_index: 0,
+                    confirmed_bytes: 1_048_576,
+                    duration_ms: 100.0,
+                    mbps: Some(80.0),
+                    outcome: DirectionOutcome::Ok,
+                }],
+            }],
+        };
+        let series_json = serde_json::to_string_pretty(&series).unwrap();
+        assert_eq!(
+            parse_measurement_report(&series_json).unwrap(),
+            ParsedMeasurementReport::V2(Box::new(series.clone()))
+        );
+        let mut legacy_series_val: serde_json::Value = serde_json::from_str(&series_json).unwrap();
+        legacy_series_val
+            .as_object_mut()
+            .unwrap()
+            .remove("report_kind");
+        assert_eq!(
+            parse_measurement_report(&legacy_series_val.to_string()).unwrap(),
+            ParsedMeasurementReport::V2(Box::new(series))
+        );
+
+        for invalid in [
+            r#"{"schema_version": 99}"#,
+            r#"{"schema_version": 0}"#,
+            r#"{"schema_version": "2.0-bogus"}"#,
+            r#"{"schema_version": 2, "report_kind": "unknown_kind"}"#,
+            r#"{"schema_version": 2, "unrelated": true}"#,
+            r#"{"version": "3.0", "status": "complete"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                parse_measurement_report(invalid).is_err(),
+                "invalid/unknown report JSON must be rejected: {invalid}"
+            );
+        }
+
+        // CLI status signaling: Complete succeeds, any failure/stop/cancel returns Err.
+        assert!(ensure_cli_report_succeeded(&cli_report).is_ok());
+        for bad_status in [
+            RunStatus::CompletedWithErrors,
+            RunStatus::Stopped,
+            RunStatus::Cancelled,
+        ] {
+            let mut failed = cli_report.clone();
+            failed.status = bad_status;
+            assert!(
+                ensure_cli_report_succeeded(&failed).is_err(),
+                "CLI must signal error on status {bad_status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_status_validates_planned_started_and_nonempty_connections() {
+        let base_conn = ConnectionMeasurement {
+            conn_index: 0,
+            confirmed_bytes: 1024,
+            duration_ms: 10.0,
+            mbps: Some(10.0),
+            outcome: DirectionOutcome::Ok,
+        };
+        let empty_conns = MeasurementGroupV2 {
+            name: "empty".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 2,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(10.0),
+            confirmed_total_bytes: 2048,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[empty_conns], false, false),
+            RunStatus::CompletedWithErrors,
+            "empty connections vector must NOT pass .all()!"
+        );
+
+        let started_mismatch = MeasurementGroupV2 {
+            name: "started-mismatch".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 1,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(10.0),
+            confirmed_total_bytes: 2048,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![base_conn.clone(), base_conn.clone()],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[started_mismatch], false, false),
+            RunStatus::CompletedWithErrors,
+            "started_connections != planned_connections must NOT be Complete"
+        );
+
+        let len_mismatch = MeasurementGroupV2 {
+            name: "len-mismatch".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 2,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(10.0),
+            confirmed_total_bytes: 2048,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![base_conn],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[len_mismatch], false, false),
+            RunStatus::CompletedWithErrors,
+            "connections.len() != planned_connections must NOT be Complete"
         );
     }
 }
