@@ -213,7 +213,7 @@ pub async fn connect_quic_with_profile(
         short_id,
         verification,
         profile,
-        crate::endpoint::QuicTuningConfig::default(),
+        crate::endpoint::QuicTuningConfig::aegis_default(),
     )
     .await
 }

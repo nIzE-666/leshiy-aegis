@@ -47,9 +47,30 @@ impl QuicTransportProfile {
     }
 }
 
-/// Optional experimental QUIC flow-control and UDP socket buffer tuning (`AEGIS-FIX-PLAN-RU.md`
-/// §7.3 & §8). Every field defaults to `None` (exact Q0 Quinn + OS defaults) so production
-/// behavior is unchanged unless explicitly opted in.
+/// Adopted Phase 08 per-stream QUIC receive window (2 MiB).
+///
+/// Release A-B-B-A at 210 ms RTT (8 MiB, 2 blocks x 5 runs): +16.6% DL / +15.5% UL vs Q0 (1.25 MB),
+/// +6.5% on 4 concurrent streams, lower concurrent probe latency (298.1 ms vs 307.9 ms), lower CPU,
+/// and zero VmRSS growth (whereas 4 MiB regressed 4-stream probe latency to 406.7 ms).
+pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// Adopted Phase 08 bounded connection-level QUIC receive window (16 MiB).
+///
+/// Explicitly bounds total buffered receive bytes per connection (Quinn's upstream default is
+/// `VarInt::MAX` = unbounded) so 100 concurrent streams cannot exhaust RAM on a 2 GiB `small` VPS.
+pub const DEFAULT_QUIC_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+/// Adopted Phase 08 best-effort UDP socket receive buffer (`SO_RCVBUF`, 2 MiB).
+///
+/// Eliminated 100% of loopback burst `RcvbufErrors` (13 -> 0 across 5 runs) and improved 210 ms
+/// 4-stream throughput (+4.0%) without RSS or latency regression; OS clamping/errors are tolerated.
+pub const DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+
+/// Optional QUIC flow-control and UDP socket buffer tuning (`AEGIS-FIX-PLAN-RU.md` §7.3 & §8).
+///
+/// - [`Self::default`] / [`Self::baseline_q0`] leaves every field `None` (exact upstream Quinn
+///   0.11.9 + OS defaults) for A/B experiments and instant rollback.
+/// - [`Self::aegis_default`] applies the Phase 08 experimentally justified defaults (2 MiB stream
+///   window, 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, OS default
+///   `SO_SNDBUF`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QuicTuningConfig {
     /// Optional per-stream QUIC receive window in bytes (`TransportConfig::stream_receive_window`).
@@ -64,6 +85,32 @@ pub struct QuicTuningConfig {
     pub udp_recv_buffer_size: Option<usize>,
     /// Optional `SO_SNDBUF` request (bytes) on the underlying UDP socket.
     pub udp_send_buffer_size: Option<usize>,
+}
+
+impl QuicTuningConfig {
+    /// Unmodified upstream Quinn 0.11.9 + OS defaults (Q0 baseline).
+    pub const fn baseline_q0() -> Self {
+        Self {
+            stream_receive_window: None,
+            receive_window: None,
+            send_window: None,
+            udp_recv_buffer_size: None,
+            udp_send_buffer_size: None,
+        }
+    }
+
+    /// Experimentally justified Phase 08 production defaults: 2 MiB per-stream receive window,
+    /// 16 MiB bounded connection receive window, and 2 MiB best-effort `SO_RCVBUF` (OS default
+    /// `SO_SNDBUF`, Quinn default 10 MB `send_window`).
+    pub const fn aegis_default() -> Self {
+        Self {
+            stream_receive_window: Some(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW),
+            receive_window: Some(DEFAULT_QUIC_RECEIVE_WINDOW),
+            send_window: None,
+            udp_recv_buffer_size: Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE),
+            udp_send_buffer_size: None,
+        }
+    }
 }
 
 fn bbr_transport_for(
@@ -131,8 +178,13 @@ pub fn server_endpoint_with_profile(
     key: PrivateKeyDer<'static>,
     profile: QuicTransportProfile,
 ) -> Result<Endpoint> {
-    let (ep, _audit) =
-        server_endpoint_with_tuning(listen, certs, key, profile, QuicTuningConfig::default())?;
+    let (ep, _audit) = server_endpoint_with_tuning(
+        listen,
+        certs,
+        key,
+        profile,
+        QuicTuningConfig::aegis_default(),
+    )?;
     Ok(ep)
 }
 
@@ -265,7 +317,7 @@ pub fn client_config_with_version(
         verification,
         profile,
         version,
-        QuicTuningConfig::default(),
+        QuicTuningConfig::aegis_default(),
     )
 }
 
@@ -311,8 +363,12 @@ pub fn client_endpoint_with_profile(
     target: SocketAddr,
     profile: QuicTransportProfile,
 ) -> Result<Endpoint> {
-    let (ep, _audit) =
-        client_endpoint_with_tuning(verification, target, profile, QuicTuningConfig::default())?;
+    let (ep, _audit) = client_endpoint_with_tuning(
+        verification,
+        target,
+        profile,
+        QuicTuningConfig::aegis_default(),
+    )?;
     Ok(ep)
 }
 
