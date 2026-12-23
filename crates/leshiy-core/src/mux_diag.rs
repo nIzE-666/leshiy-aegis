@@ -44,6 +44,7 @@ pub enum MuxEventKind {
     WindowUpdateQueued,
     WindowUpdateWritten,
     WindowUpdateReceived,
+    WindowUpdateClamped,
     CreditWaitStart,
     CreditWaitDone,
     CloseQueued,
@@ -87,6 +88,8 @@ pub struct MuxDiagSnapshot {
     pub window_updates_received: u64,
     pub window_update_bytes_sent: u64,
     pub window_update_bytes_received: u64,
+    pub window_update_credit_clamped: u64,
+    pub window_update_bytes_clamped: u64,
     pub close_frames_queued: u64,
     pub close_frames_written: u64,
     pub close_frames_received: u64,
@@ -128,6 +131,8 @@ pub struct MuxDiagnostics {
     window_updates_received: AtomicU64,
     window_update_bytes_sent: AtomicU64,
     window_update_bytes_received: AtomicU64,
+    window_update_credit_clamped: AtomicU64,
+    window_update_bytes_clamped: AtomicU64,
     close_frames_queued: AtomicU64,
     close_frames_written: AtomicU64,
     close_frames_received: AtomicU64,
@@ -179,6 +184,8 @@ impl MuxDiagnostics {
             window_updates_received: AtomicU64::new(0),
             window_update_bytes_sent: AtomicU64::new(0),
             window_update_bytes_received: AtomicU64::new(0),
+            window_update_credit_clamped: AtomicU64::new(0),
+            window_update_bytes_clamped: AtomicU64::new(0),
             close_frames_queued: AtomicU64::new(0),
             close_frames_written: AtomicU64::new(0),
             close_frames_received: AtomicU64::new(0),
@@ -372,6 +379,26 @@ impl MuxDiagnostics {
     }
 
     #[inline]
+    pub fn note_window_update_clamped(
+        &self,
+        stream_id: u32,
+        excess_bytes: usize,
+        available_credit: usize,
+    ) {
+        self.window_update_credit_clamped
+            .fetch_add(1, Ordering::Relaxed);
+        self.window_update_bytes_clamped
+            .fetch_add(excess_bytes as u64, Ordering::Relaxed);
+        self.record_event(
+            stream_id,
+            MuxEventKind::WindowUpdateClamped,
+            excess_bytes,
+            0,
+            available_credit,
+        );
+    }
+
+    #[inline]
     pub fn note_credit_wait_start(&self, stream_id: u32, requested: usize, available: usize) {
         self.record_event(
             stream_id,
@@ -520,6 +547,8 @@ impl MuxDiagnostics {
             window_updates_received: self.window_updates_received.load(Ordering::Relaxed),
             window_update_bytes_sent: self.window_update_bytes_sent.load(Ordering::Relaxed),
             window_update_bytes_received: self.window_update_bytes_received.load(Ordering::Relaxed),
+            window_update_credit_clamped: self.window_update_credit_clamped.load(Ordering::Relaxed),
+            window_update_bytes_clamped: self.window_update_bytes_clamped.load(Ordering::Relaxed),
             close_frames_queued: self.close_frames_queued.load(Ordering::Relaxed),
             close_frames_written: self.close_frames_written.load(Ordering::Relaxed),
             close_frames_received: self.close_frames_received.load(Ordering::Relaxed),
@@ -588,5 +617,23 @@ mod tests {
         }
         let snap = d.snapshot();
         assert_eq!(snap.wu_size_buckets, [1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn capacity_rejection_and_window_clamp_counters_and_events_record_cleanly() {
+        let d = MuxDiagnostics::with_ring_cap(true, 8);
+        d.note_open_rejected_capacity(99);
+        d.note_window_update_clamped(7, 150_000, 262_144);
+        d.note_window_update_clamped(7, 50_000, 262_144);
+        let snap = d.snapshot();
+        assert_eq!(snap.open_rejected_capacity, 1);
+        assert_eq!(snap.window_update_credit_clamped, 2);
+        assert_eq!(snap.window_update_bytes_clamped, 200_000);
+        assert_eq!(snap.events.len(), 3);
+        assert_eq!(snap.events[0].kind, MuxEventKind::OpenRejectedCapacity);
+        assert_eq!(snap.events[0].stream_id, 99);
+        assert_eq!(snap.events[1].kind, MuxEventKind::WindowUpdateClamped);
+        assert_eq!(snap.events[1].bytes, 150_000);
+        assert_eq!(snap.events[1].available_credit, 262_144);
     }
 }

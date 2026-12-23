@@ -493,7 +493,7 @@ impl RxBuffer {
 
     fn push_data(&self, chunk: AccountedChunk) -> PushOutcome {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed {
+        if q.closed || q.remote_fin {
             drop(q);
             drop(chunk);
             return PushOutcome::Closed;
@@ -572,11 +572,15 @@ impl RxBuffer {
 /// `WindowUpdate` for this stream arrives.
 #[derive(Clone)]
 struct StreamSink {
+    kind: StreamKind,
     rx: Arc<RxBuffer>,
     buffered: Arc<AtomicUsize>,
     session_buffered: Arc<AtomicUsize>,
     /// Our credit to *send* on this stream (bytes), or `None` when flow control isn't negotiated.
     send_window: Option<Arc<Semaphore>>,
+    /// Unacknowledged bytes sent on this stream (`sent - acked`), bounding cumulative inbound
+    /// `WindowUpdate` refills so `available_permits + held_permits + send_in_flight == W`.
+    send_in_flight: Arc<AtomicUsize>,
     /// True once our writer emitted `FrameType::Fin` for this stream.
     local_fin_sent: Arc<AtomicBool>,
     /// True once our reader observed `FrameType::Fin` from the peer for this stream.
@@ -654,14 +658,17 @@ fn new_stream(
     let rx = Arc::new(RxBuffer::new(fc.rx_channel_slots));
     let buffered = Arc::new(AtomicUsize::new(0));
     let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(fc.init_window)));
+    let send_in_flight = Arc::new(AtomicUsize::new(0));
     let local_fin_sent = Arc::new(AtomicBool::new(false));
     let remote_fin_received = Arc::new(AtomicBool::new(false));
     let remote_reset = Arc::new(AtomicBool::new(false));
     let sink = StreamSink {
+        kind,
         rx: rx.clone(),
         buffered: buffered.clone(),
         session_buffered: session_buffered.clone(),
         send_window: send_window.clone(),
+        send_in_flight: send_in_flight.clone(),
         local_fin_sent,
         remote_fin_received: remote_fin_received.clone(),
         remote_reset: remote_reset.clone(),
@@ -690,6 +697,7 @@ fn new_stream(
         rx,
         buffered,
         send_window,
+        send_in_flight,
         remote_fin_received,
         remote_reset,
         streams,
@@ -742,6 +750,8 @@ pub struct Stream {
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
     send_window: Option<Arc<Semaphore>>,
+    /// Unacknowledged bytes sent on this stream; caps cumulative inbound `WindowUpdate` refills.
+    send_in_flight: Arc<AtomicUsize>,
     remote_fin_received: Arc<AtomicBool>,
     remote_reset: Arc<AtomicBool>,
     streams: Option<Streams>,
@@ -835,14 +845,17 @@ impl Stream {
                         // Drop `slot` and `credit_permit` (refunding permits).
                         return Err(Error::Closed);
                     }
+                    if let Some(p) = credit_permit {
+                        // Record in-flight bytes before enqueuing DATA so an immediate peer
+                        // WindowUpdate can never observe a stale in-flight counter.
+                        self.send_in_flight.fetch_add(n, Ordering::AcqRel);
+                        p.forget();
+                    }
                     slot.send(Command::Write(Frame {
                         stream_id: self.id,
                         ftype: FrameType::Data as u8,
                         payload: chunk,
                     }));
-                    if let Some(p) = credit_permit {
-                        p.forget();
-                    }
                     let wait_us = wait_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                     if wait_us > 0 {
                         self.diag.note_writer_queue_wait(wait_us);
@@ -864,14 +877,15 @@ impl Stream {
                 if self.write_aborted() {
                     return Err(Error::Closed);
                 }
+                if let Some(p) = credit_permit {
+                    self.send_in_flight.fetch_add(n, Ordering::AcqRel);
+                    p.forget();
+                }
                 slot.send(Command::Write(Frame {
                     stream_id: self.id,
                     ftype: FrameType::Datagram as u8,
                     payload: data,
                 }));
-                if let Some(p) = credit_permit {
-                    p.forget();
-                }
                 self.diag
                     .note_data_queued(self.id, n, self.available_credit().unwrap_or(0));
                 Ok(())
@@ -1155,6 +1169,50 @@ async fn send_bounded_vip_close(vip: &mpsc::Sender<Command>, stream_id: u32) -> 
 /// Shared map of active streams: stream_id → receiver-side handle.
 type Streams = Arc<Mutex<HashMap<u32, StreamSink>>>;
 
+/// Maximum time the writer spends flushing already-queued frames after the public [`Mux`] handle
+/// is dropped before forcibly closing a wedged transport writer.
+const OWNER_DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Signals all background tasks when the public [`Mux`] owner drops so cancelled race candidates
+/// or discarded tunnels never leak tasks or sockets (even if the peer keeps answering pings).
+struct MuxOwnerDrop(watch::Sender<bool>);
+
+impl Drop for MuxOwnerDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// `Send`-safe wait until a `watch::Receiver<bool>` becomes `true` (or its sender drops).
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+struct TaskAliveGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl TaskAliveGuard {
+    fn spawn_new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TaskAliveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// How often [`suspend_watchdog`] compares the wall clock against the last inbound frame. Bounds
 /// how quickly a link that died while the device slept is noticed once the CPU wakes.
 const WATCHDOG_POLL: Duration = Duration::from_secs(2);
@@ -1318,6 +1376,10 @@ pub struct Mux {
     diag: Arc<MuxDiagnostics>,
     /// Shared active-stream map handle (passed to streams for closed-session reset cleanup).
     streams: Streams,
+    /// Signals background tasks to shut down cleanly when this public [`Mux`] handle drops.
+    _owner_drop: MuxOwnerDrop,
+    #[cfg(test)]
+    bg_tasks_alive: Arc<AtomicUsize>,
 }
 
 impl Mux {
@@ -1439,6 +1501,9 @@ impl Mux {
         };
         let (inc_tx, incoming) = mpsc::channel::<Stream>(32);
         let (closed_tx, closed_rx) = watch::channel(false);
+        let (owner_dropped_tx, owner_dropped_rx) = watch::channel(false);
+        #[cfg(test)]
+        let bg_tasks_alive = Arc::new(AtomicUsize::new(0));
 
         // Wall-clock stamps of real outbound/inbound traffic so keepalive suppresses redundant
         // pings while real bidirectional traffic is actively flowing.
@@ -1452,22 +1517,52 @@ impl Mux {
             let w_last_real_tx = last_real_tx.clone();
             let w_diag = diag.clone();
             let mut writer_closed = closed_rx.clone();
+            let mut writer_owner_dropped = owner_dropped_rx.clone();
+            let mut deadline_owner_dropped = owner_dropped_rx.clone();
             let mut padding_state =
                 early_padding_on.then(|| PaddingState::new(options.early_padding));
+            #[cfg(test)]
+            let w_task_guard = TaskAliveGuard::spawn_new(&bg_tasks_alive);
             tokio::spawn(async move {
+                #[cfg(test)]
+                let _guard = w_task_guard;
                 // A cancelled frame write retires the transport; it must never be resumed.
                 let write_loop = async {
                     let mut vip_streak: u8 = 0;
-                    while let Some(cmd) =
-                        recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak).await
-                    {
+                    let mut draining = false;
+                    loop {
+                        let cmd = if draining {
+                            recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak).await
+                        } else {
+                            let selected = tokio::select! {
+                                biased;
+                                cmd = recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak) => Some(cmd),
+                                () = wait_watch_true(&mut writer_owner_dropped) => None,
+                            };
+                            match selected {
+                                Some(cmd) => cmd,
+                                None => {
+                                    draining = true;
+                                    vip_rx.close();
+                                    if let Some(brx) = bulk_rx.as_mut() {
+                                        brx.close();
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
+                        let Some(cmd) = cmd else {
+                            return draining || *writer_owner_dropped.borrow();
+                        };
                         let wrote_real_frame = match cmd {
                             Command::Open(id, target, sink) => {
-                                {
+                                if !draining {
                                     let mut map =
                                         w_streams.lock().unwrap_or_else(|e| e.into_inner());
                                     map.insert(id, sink);
                                     w_diag.note_active_streams(map.len());
+                                } else {
+                                    sink.close();
                                 }
                                 if writer
                                     .write_frame(&Frame {
@@ -1478,13 +1573,21 @@ impl Mux {
                                     .await
                                     .is_err()
                                 {
-                                    break;
+                                    return draining || *writer_owner_dropped.borrow();
                                 }
                                 w_last_real_tx.store(now_millis(), Ordering::Relaxed);
                                 true
                             }
                             Command::Write(f) => {
                                 let bt = base_type(f.ftype);
+                                if draining
+                                    && (bt == FrameType::Ping as u8
+                                        || bt == FrameType::Pong as u8
+                                        || bt == FrameType::Padding as u8
+                                        || bt == FrameType::WindowUpdate as u8)
+                                {
+                                    continue;
+                                }
                                 if bt == FrameType::Close as u8
                                     && let Some(sink) = w_streams
                                         .lock()
@@ -1496,7 +1599,7 @@ impl Mux {
                                 }
                                 let write_t0 = Instant::now();
                                 if writer.write_frame(&f).await.is_err() {
-                                    break;
+                                    return draining || *writer_owner_dropped.borrow();
                                 }
                                 let write_us =
                                     write_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -1543,20 +1646,26 @@ impl Mux {
                             }
                         };
 
-                        if wrote_real_frame
+                        if !draining
+                            && wrote_real_frame
                             && let Some(ps) = padding_state.as_mut()
                             && let Some(pad_frame) = ps.next_padding_frame()
                             && writer.write_frame(&pad_frame).await.is_err()
                         {
-                            break;
+                            return *writer_owner_dropped.borrow();
                         }
                     }
                 };
-                tokio::select! {
+                let owner_drop_deadline = async {
+                    wait_watch_true(&mut deadline_owner_dropped).await;
+                    tokio::time::sleep(OWNER_DROP_DRAIN_TIMEOUT).await;
+                };
+                let owner_dropped_exit = tokio::select! {
                     biased;
-                    _ = writer_closed.wait_for(|closed| *closed) => {}
-                    () = write_loop => {}
-                }
+                    _ = writer_closed.wait_for(|closed| *closed) => false,
+                    draining_exit = write_loop => draining_exit,
+                    () = owner_drop_deadline => true,
+                };
                 // Queued opens have not entered the registry yet, but already expose a
                 // send window to their caller. Close those windows too across both queues.
                 vip_rx.close();
@@ -1578,7 +1687,9 @@ impl Mux {
                 drop(vip_rx);
                 drop(writer);
                 close_all_streams(&w_streams);
-                let _ = w_closed.send(true);
+                if !owner_dropped_exit {
+                    let _ = w_closed.send(true);
+                }
             });
         }
 
@@ -1619,7 +1730,12 @@ impl Mux {
             let r_diag = diag.clone();
             let idle_timeout = local_idle_timeout;
             let mut reader_closed = closed_rx.clone();
+            let mut reader_owner_dropped = owner_dropped_rx.clone();
+            #[cfg(test)]
+            let r_task_guard = TaskAliveGuard::spawn_new(&bg_tasks_alive);
             tokio::spawn(async move {
+                #[cfg(test)]
+                let _guard = r_task_guard;
                 let read_loop = async {
                     loop {
                         // With keepalive negotiated, bound each read by the idle timeout: a
@@ -1743,6 +1859,10 @@ impl Mux {
                                 .cloned();
                             if let Some(sink) = sink {
                                 let n = f.payload.len();
+                                if sink.remote_fin_received.load(Ordering::Acquire) {
+                                    r_diag.note_late_data_dropped(f.stream_id, n);
+                                    continue;
+                                }
                                 let (accounted, buffered, mut sess_buffered) = AccountedChunk::new(
                                     f.payload,
                                     sink.buffered.clone(),
@@ -1839,8 +1959,10 @@ impl Mux {
                             }
                         } else if bt == FrameType::WindowUpdate as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
-                            // The peer drained `credit` bytes we sent: refill our send window for this
-                            // stream so we may send more. Clamp to keep the semaphore from overflowing.
+                            // The peer drained `credit` bytes we sent: refill our send window for
+                            // this stream, enforcing both the single-frame limit and the cumulative
+                            // ceiling (`available + held + in_flight == W`) so a buggy/malicious
+                            // peer cannot inflate send credit beyond the negotiated window.
                             if f.payload.len() >= 4 {
                                 let credit = u32::from_be_bytes([
                                     f.payload[0],
@@ -1848,26 +1970,51 @@ impl Mux {
                                     f.payload[2],
                                     f.payload[3],
                                 ]) as usize;
-                                if let Some(sink) = r_streams
+                                let sink = r_streams
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .get(&f.stream_id)
+                                    .cloned();
+                                if let Some(sink) = sink
                                     && let Some(sem) = &sink.send_window
                                 {
-                                    let granted = credit.min(flow_control.max_window_update);
-                                    sem.add_permits(granted);
+                                    let in_flight = sink.send_in_flight.load(Ordering::Acquire);
+                                    let max_single = credit.min(flow_control.max_window_update);
+                                    let granted = max_single.min(in_flight);
+                                    let excess = credit.saturating_sub(granted);
+                                    if granted > 0 {
+                                        sink.send_in_flight.fetch_sub(granted, Ordering::AcqRel);
+                                        sem.add_permits(granted);
+                                    }
+                                    let avail_after = sem.available_permits();
                                     r_diag.note_window_update_received(
                                         f.stream_id,
                                         granted,
-                                        sem.available_permits(),
+                                        avail_after,
                                     );
+                                    if excess > 0 {
+                                        r_diag.note_window_update_clamped(
+                                            f.stream_id,
+                                            excess,
+                                            avail_after,
+                                        );
+                                    }
                                 }
                             }
                         } else if bt == FrameType::Fin as u8 {
+                            if !half_close_on {
+                                if is_critical(f.ftype) {
+                                    break; // unnegotiated critical frame → abort session
+                                }
+                                // Non-critical FIN when CAP_HALF_CLOSE was not negotiated: ignore.
+                                continue;
+                            }
                             r_last_real_rx.store(now, Ordering::Relaxed);
                             r_diag.note_fin_received(f.stream_id);
                             let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(sink) = map.get(&f.stream_id).cloned() {
+                            if let Some(sink) = map.get(&f.stream_id).cloned()
+                                && sink.kind == StreamKind::Tcp
+                            {
                                 sink.remote_fin_received.store(true, Ordering::Release);
                                 sink.rx.mark_remote_fin();
                                 if sink.local_fin_sent.load(Ordering::Acquire)
@@ -1894,14 +2041,22 @@ impl Mux {
                         // unknown non-critical frame → silently ignore (continue)
                     }
                 };
-                tokio::select! {
+                let owner_dropped_exit = tokio::select! {
                     biased;
-                    _ = reader_closed.wait_for(|closed| *closed) => {}
-                    () = read_loop => {}
-                }
-                // The transport read side died: tear down every stream so no sender hangs.
+                    _ = reader_closed.wait_for(|closed| *closed) => false,
+                    () = wait_watch_true(&mut reader_owner_dropped) => true,
+                    () = read_loop => false,
+                };
+                // Drop the transport read half and channel handles immediately. When exiting due
+                // to public Mux drop, let the writer finish draining already-queued frames before
+                // publishing `closed_tx = true`.
+                drop(reader);
+                drop(r_cmd_tx);
+                drop(inc_tx);
                 close_all_streams(&r_streams);
-                let _ = r_closed.send(true);
+                if !owner_dropped_exit {
+                    let _ = r_closed.send(true);
+                }
             });
         }
 
@@ -1912,12 +2067,17 @@ impl Mux {
         if keepalive_on {
             let ka_vip_tx = cmd_tx.vip.clone();
             let mut ka_closed = closed_rx.clone();
+            let mut ka_owner_dropped = owner_dropped_rx.clone();
             let base_interval = keepalive.interval;
             let jitter_pct = keepalive.jitter_pct;
             let ka_rtt = rtt.clone();
             let ka_last_tx = last_real_tx.clone();
             let ka_last_rx = last_real_rx.clone();
+            #[cfg(test)]
+            let ka_task_guard = TaskAliveGuard::spawn_new(&bg_tasks_alive);
             tokio::spawn(async move {
+                #[cfg(test)]
+                let _guard = ka_task_guard;
                 // Wall clock, not `tokio::time::sleep(interval)`: a monotonic sleep is frozen
                 // mid-count by suspend, so on waking it still wants a full `interval` of *awake*
                 // time before firing. An Android alarm that holds the CPU for a couple of seconds
@@ -1927,8 +2087,8 @@ impl Mux {
                 let mut last_ping_millis = 0u64; // 0 ⇒ due immediately, so RTT is known at connect
                 let mut next_interval = jittered_interval(base_interval, jitter_pct);
                 loop {
-                    if *ka_closed.borrow() {
-                        break; // connection already closed
+                    if *ka_closed.borrow() || *ka_owner_dropped.borrow() {
+                        break; // connection already closed or Mux owner dropped
                     }
                     let now = now_millis();
                     let last_bidir_traffic = ka_last_tx
@@ -1942,21 +2102,24 @@ impl Mux {
                     {
                         // Stamp the send time; the peer echoes a Pong the reader task times.
                         ka_rtt.note_ping_sent();
-                        if ka_vip_tx
-                            .send(Command::Write(Frame {
+                        let send_res = tokio::select! {
+                            biased;
+                            () = wait_watch_true(&mut ka_owner_dropped) => break,
+                            res = ka_vip_tx.send(Command::Write(Frame {
                                 stream_id: 0,
                                 ftype: FrameType::Ping as u8,
                                 payload: Bytes::new(),
-                            }))
-                            .await
-                            .is_err()
-                        {
+                            })) => res,
+                        };
+                        if send_res.is_err() {
                             break; // writer gone
                         }
                         last_ping_millis = now_millis();
                         next_interval = jittered_interval(base_interval, jitter_pct);
                     }
                     tokio::select! {
+                        biased;
+                        () = wait_watch_true(&mut ka_owner_dropped) => break,
                         _ = tokio::time::sleep(WATCHDOG_POLL.min(base_interval)) => {}
                         // The closed flag flipped (or the sender dropped) → re-check at the
                         // top of the loop and exit. `changed()` is Send (unlike `wait_for`).
@@ -1975,16 +2138,29 @@ impl Mux {
         //     while we slept. Gated on the same cap as the reader's timeout, for the same reason:
         //     only with keepalive negotiated does a live link guarantee periodic frames. ---
         if keepalive_on {
-            tokio::spawn(suspend_watchdog(
-                last_seen,
-                streams.clone(),
-                closed_tx.clone(),
-                // The *peer's* patience, not ours. With CAP_IDLE_TOLERANCE the phone asks for
-                // minutes, so a short sleep no longer trips this at all (ADR-0031).
-                peer_idle_tolerance,
-                WATCHDOG_POLL,
-                now_millis,
-            ));
+            let wd_streams = streams.clone();
+            let wd_closed = closed_tx.clone();
+            let mut wd_owner_dropped = owner_dropped_rx;
+            #[cfg(test)]
+            let wd_task_guard = TaskAliveGuard::spawn_new(&bg_tasks_alive);
+            tokio::spawn(async move {
+                #[cfg(test)]
+                let _guard = wd_task_guard;
+                tokio::select! {
+                    biased;
+                    () = wait_watch_true(&mut wd_owner_dropped) => {}
+                    () = suspend_watchdog(
+                        last_seen,
+                        wd_streams,
+                        wd_closed,
+                        // The *peer's* patience, not ours. With CAP_IDLE_TOLERANCE the phone asks for
+                        // minutes, so a short sleep no longer trips this at all (ADR-0031).
+                        peer_idle_tolerance,
+                        WATCHDOG_POLL,
+                        now_millis,
+                    ) => {}
+                }
+            });
         }
 
         let next_id = if role == Role::Client { 1 } else { 2 };
@@ -2001,7 +2177,15 @@ impl Mux {
             rtt: rtt_handle,
             diag,
             streams,
+            _owner_drop: MuxOwnerDrop(owner_dropped_tx),
+            #[cfg(test)]
+            bg_tasks_alive,
         })
+    }
+
+    #[cfg(test)]
+    fn background_tasks_alive(&self) -> Arc<AtomicUsize> {
+        self.bg_tasks_alive.clone()
     }
 
     #[cfg(test)]
@@ -4435,7 +4619,7 @@ mod tests {
             .expect("all server stream map entries must clean up after close");
             assert!(!*s_closed.borrow(), "server mux must never tear down");
             assert_eq!(mux.session_buffered_bytes(), 0);
-            mux.diagnostics().snapshot()
+            (mux.diagnostics().snapshot(), mux)
         });
 
         let client_kp = generate_keypair().unwrap();
@@ -4515,7 +4699,7 @@ mod tests {
         assert!(s2.recv_chunk().await.unwrap().is_none());
         s2.close().await.unwrap();
 
-        let s_snap = tokio::time::timeout(Duration::from_secs(5), srv)
+        let (s_snap, _s_mux) = tokio::time::timeout(Duration::from_secs(5), srv)
             .await
             .expect("server must finish cleanly")
             .unwrap();
@@ -4569,7 +4753,7 @@ mod tests {
                 hnd.await.unwrap();
             }
             assert!(!*s_closed.borrow(), "server mux must remain open");
-            mux.diagnostics().snapshot()
+            (mux.diagnostics().snapshot(), mux)
         });
 
         let client_kp = generate_keypair().unwrap();
@@ -4617,7 +4801,7 @@ mod tests {
             t.await.unwrap();
         }
 
-        let snap = tokio::time::timeout(Duration::from_secs(10), srv)
+        let (snap, _s_mux) = tokio::time::timeout(Duration::from_secs(10), srv)
             .await
             .expect("server must finish all 128 streams")
             .unwrap();
@@ -5081,5 +5265,436 @@ mod tests {
                 "abrupt CLOSE without FIN must fail read half with Err(Closed) (fc_on={fc_on})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fin_requires_half_close_cap_and_drops_data_after_fin() {
+        // Part 1: Without negotiated CAP_HALF_CLOSE, non-critical FIN is safely ignored and does
+        // not prematurely end the stream, whereas critical FIN aborts the session.
+        {
+            let h_no_hc = Hello::new(1, 1, CAP_FLOWCONTROL);
+            let frames = VecDeque::from([
+                hello_frame(h_no_hc),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"no-hc.test:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"before-fin"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8,
+                    payload: Bytes::new(),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"after-ignored-fin"),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h_no_hc,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            let s = mux.accept().await.unwrap();
+            assert_eq!(
+                s.recv_chunk().await.unwrap().unwrap().as_ref(),
+                b"before-fin"
+            );
+            let second = tokio::time::timeout(Duration::from_secs(1), s.recv_chunk())
+                .await
+                .expect("stream must stay open when unnegotiated non-critical FIN arrives")
+                .expect("stream must not error")
+                .expect("unnegotiated non-critical FIN must NOT produce EOF");
+            assert_eq!(second.as_ref(), b"after-ignored-fin");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), s.recv_chunk())
+                    .await
+                    .is_err(),
+                "unnegotiated non-critical FIN must leave stream open (no premature EOF)"
+            );
+            assert_eq!(mux.diagnostics().snapshot().fin_frames_received, 0);
+            assert!(!*mux.closed_receiver().borrow());
+        }
+
+        // Part 1b: Unnegotiated CRITICAL FIN must abort the session as an unknown critical frame.
+        {
+            let h_no_hc = Hello::new(1, 1, CAP_FLOWCONTROL);
+            let frames = VecDeque::from([
+                hello_frame(h_no_hc),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"crit-fin.test:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8 | crate::frame::CRITICAL_BIT,
+                    payload: Bytes::new(),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h_no_hc,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            let _s = mux.accept().await.unwrap();
+            let mut closed = mux.closed_receiver();
+            tokio::time::timeout(Duration::from_secs(1), closed.wait_for(|v| *v))
+                .await
+                .expect("unnegotiated critical FIN must abort session")
+                .unwrap();
+        }
+
+        // Part 2: With CAP_HALF_CLOSE negotiated, any DATA arriving after FIN on the same stream
+        // MUST be dropped (never delivered, zero residual buffered bytes, counter incremented).
+        {
+            let h_hc = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let frames = VecDeque::from([
+                hello_frame(h_hc),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"hc.test:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"valid-before-fin"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8,
+                    payload: Bytes::new(),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"illegal-after-fin-1"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"illegal-after-fin-2"),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h_hc,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            let s = mux.accept().await.unwrap();
+            assert_eq!(
+                s.recv_chunk().await.unwrap().unwrap().as_ref(),
+                b"valid-before-fin"
+            );
+            assert!(
+                s.recv_chunk().await.unwrap().is_none(),
+                "DATA after FIN must be rejected and EOF returned cleanly"
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.diagnostics().snapshot().late_data_after_close_dropped < 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("both DATA frames after FIN must be dropped and counted");
+            assert_eq!(s.buffered_bytes(), 0);
+            assert_eq!(mux.session_buffered_bytes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_rx_queue_with_concurrent_fin_never_misses_eof_wakeup() {
+        let fc = MuxFlowControlConfig {
+            rx_channel_slots: 16,
+            ..MuxFlowControlConfig::default()
+        };
+        for _ in 0..200 {
+            let (tx, _rx) = mpsc::channel(16);
+            let cmd_tx = CommandTx {
+                vip: tx.clone(),
+                bulk: tx,
+            };
+            let sess_buf = Arc::new(AtomicUsize::new(0));
+            let (stream, sink) = new_stream(
+                1,
+                "fin-race.test:443".into(),
+                StreamKind::Tcp,
+                cmd_tx,
+                false,
+                fc,
+                true,
+                sess_buf.clone(),
+                None,
+                Arc::new(MuxDiagnostics::new(false)),
+            );
+            // Fill all 16 RX slots completely.
+            for i in 0..16u8 {
+                let (chunk, _, _) = AccountedChunk::new(
+                    Bytes::from(vec![i; 4]),
+                    sink.buffered.clone(),
+                    sess_buf.clone(),
+                );
+                assert_eq!(sink.rx.push_data(chunk), PushOutcome::Pushed);
+            }
+            // Race concurrent drain against incoming FIN while queue is completely full.
+            let consumer = tokio::spawn(async move {
+                let mut count = 0usize;
+                while let Some(c) = stream.recv_chunk().await.unwrap() {
+                    assert_eq!(c.len(), 4);
+                    count += 1;
+                }
+                count
+            });
+            let producer = tokio::spawn(async move {
+                sink.remote_fin_received.store(true, Ordering::Release);
+                sink.rx.mark_remote_fin();
+            });
+            producer.await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), consumer)
+                .await
+                .expect("consumer must never miss FIN wakeup after draining full RX queue")
+                .unwrap();
+            assert_eq!(got, 16);
+            assert_eq!(sess_buf.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn window_update_cumulative_credit_ceiling_prevents_inflation() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        for (caps, expected_w) in [
+            (CAP_FLOWCONTROL, LEGACY_INIT_WINDOW),
+            (CAP_FLOWCONTROL | CAP_EXTENDED_WINDOW, EXTENDED_INIT_WINDOW),
+        ] {
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(64);
+            in_tx.send(hello_frame(h)).await.unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+
+            let mut mux = Mux::start(
+                ChannelReader { rx: in_rx },
+                RecordingWriter { sent: sent.clone() },
+                h,
+                Role::Client,
+            )
+            .await
+            .unwrap();
+
+            let s = mux.open("wu-cap.test:443").await.unwrap();
+            let sid = s.id();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(sid) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(s.available_credit(), Some(expected_w));
+
+            // Flood 10 unsolicited WindowUpdates while 0 bytes are in flight -> credit MUST stay W.
+            for _ in 0..10 {
+                in_tx
+                    .send(window_update_frame(sid, expected_w as u32))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.diagnostics().snapshot().window_updates_received < 10 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                s.available_credit(),
+                Some(expected_w),
+                "repeated unsolicited WindowUpdates must not inflate credit beyond W={expected_w}"
+            );
+            let snap1 = mux.diagnostics().snapshot();
+            assert_eq!(snap1.window_update_credit_clamped, 10);
+            assert_eq!(snap1.window_update_bytes_clamped, 10 * expected_w as u64);
+
+            // Send 100_000 bytes (now 100_000 bytes in flight), then receive inflated WU(250_000):
+            // only 100_000 bytes may be credited, clamping available credit at W.
+            s.send(Bytes::from(vec![0x55u8; 100_000])).await.unwrap();
+            assert_eq!(s.available_credit(), Some(expected_w - 100_000));
+            in_tx.send(window_update_frame(sid, 250_000)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.diagnostics().snapshot().window_updates_received < 11 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                s.available_credit(),
+                Some(expected_w),
+                "oversized WindowUpdate must clamp at negotiated window W={expected_w}"
+            );
+            let snap2 = mux.diagnostics().snapshot();
+            assert_eq!(snap2.window_update_credit_clamped, 11);
+            assert_eq!(
+                snap2.window_update_bytes_clamped,
+                10 * expected_w as u64 + 150_000
+            );
+
+            // Legitimate send + exact matching WindowUpdate refills cleanly with zero clamping.
+            s.send(Bytes::from(vec![0xAAu8; 32_768])).await.unwrap();
+            assert_eq!(s.available_credit(), Some(expected_w - 32_768));
+            in_tx.send(window_update_frame(sid, 32_768)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.diagnostics().snapshot().window_updates_received < 12 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(s.available_credit(), Some(expected_w));
+            let snap3 = mux.diagnostics().snapshot();
+            assert_eq!(snap3.window_update_credit_clamped, 11);
+            assert_eq!(
+                snap3.window_update_bytes_clamped,
+                10 * expected_w as u64 + 150_000
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_mux_shuts_down_all_background_tasks_even_when_peer_answers_ping() {
+        struct DropChannelReader {
+            rx: mpsc::Receiver<Frame>,
+            dropped: Arc<Notify>,
+        }
+        impl Drop for DropChannelReader {
+            fn drop(&mut self) {
+                self.dropped.notify_waiters();
+            }
+        }
+        impl FrameRead for DropChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        struct PingEchoWriter {
+            peer_in_tx: mpsc::Sender<Frame>,
+            dropped: Arc<Notify>,
+        }
+        impl Drop for PingEchoWriter {
+            fn drop(&mut self) {
+                self.dropped.notify_waiters();
+            }
+        }
+        impl FrameWrite for PingEchoWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if base_type(frame.ftype) == FrameType::Ping as u8 {
+                    let _ = self.peer_in_tx.try_send(Frame {
+                        stream_id: 0,
+                        ftype: FrameType::Pong as u8,
+                        payload: Bytes::new(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let (in_tx, in_rx) = mpsc::channel::<Frame>(32);
+        in_tx.send(hello_frame(hello_ka())).await.unwrap();
+        let reader_dropped = Arc::new(Notify::new());
+        let writer_dropped = Arc::new(Notify::new());
+
+        let mux = Mux::start_with_keepalive(
+            DropChannelReader {
+                rx: in_rx,
+                dropped: reader_dropped.clone(),
+            },
+            PingEchoWriter {
+                peer_in_tx: in_tx.clone(),
+                dropped: writer_dropped.clone(),
+            },
+            hello_ka(),
+            Role::Client,
+            KeepaliveConfig {
+                interval: Duration::from_millis(15),
+                idle_timeout: Duration::from_secs(60),
+                jitter_pct: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Confirm keepalive Ping/Pong loop is actively running (so peer keeps link alive).
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while mux.rtt_micros().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("keepalive ping/pong roundtrip must succeed while Mux is alive");
+
+        let bg_tasks = mux.background_tasks_alive();
+        assert_eq!(
+            bg_tasks.load(Ordering::Acquire),
+            4,
+            "keepalive mux should have 4 live background tasks (writer, reader, keepalive, watchdog)"
+        );
+
+        let mut closed = mux.closed_receiver();
+        let reader_wait = reader_dropped.notified();
+        let writer_wait = writer_dropped.notified();
+        tokio::pin!(reader_wait);
+        tokio::pin!(writer_wait);
+        reader_wait.as_mut().enable();
+        writer_wait.as_mut().enable();
+
+        // Drop the sole public Mux owner (e.g. losing Happy Eyeballs race candidate).
+        drop(mux);
+
+        // Background tasks MUST terminate promptly and drop reader/writer even though `_in_tx`
+        // stays alive and the peer answered every Ping!
+        tokio::time::timeout(Duration::from_secs(1), async {
+            reader_wait.await;
+            writer_wait.await;
+            // All closed_tx senders drop on clean owner shutdown (so wait_for unblocks without
+            // falsely marking an abnormal transport error).
+            assert!(closed.wait_for(|v| *v).await.is_err());
+            while bg_tasks.load(Ordering::Acquire) > 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("dropping Mux must promptly shut down reader, writer, keepalive, and watchdog");
+        assert_eq!(bg_tasks.load(Ordering::Acquire), 0);
+        drop(in_tx);
     }
 }
