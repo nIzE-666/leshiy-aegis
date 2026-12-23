@@ -127,14 +127,21 @@ pub struct AttemptRecord {
     pub candidate_name: String,
     pub outcome: std::result::Result<Duration, ConnectionFailure>,
     pub status: CandidateStatus,
+    /// Wall-clock dwell time this candidate spent in-flight (`None` if [`CandidateStatus::NotStarted`]).
+    pub dwell_elapsed: Option<Duration>,
 }
 
 impl AttemptRecord {
-    fn from_status(candidate_name: String, status: CandidateStatus) -> Self {
+    fn from_status(
+        candidate_name: String,
+        status: CandidateStatus,
+        dwell_elapsed: Option<Duration>,
+    ) -> Self {
         Self {
             candidate_name,
             outcome: status.to_compat_outcome(),
             status,
+            dwell_elapsed,
         }
     }
 }
@@ -150,12 +157,14 @@ pub struct RaceOutcome<T> {
 }
 
 impl<T> RaceOutcome<T> {
+    /// Look up the full [`AttemptRecord`] recorded for `name` in this race.
+    pub fn attempt_of(&self, name: &str) -> Option<&AttemptRecord> {
+        self.attempts.iter().find(|a| a.candidate_name == name)
+    }
+
     /// Look up the final [`CandidateStatus`] recorded for `name` in this race.
     pub fn status_of(&self, name: &str) -> Option<CandidateStatus> {
-        self.attempts
-            .iter()
-            .find(|a| a.candidate_name == name)
-            .map(|a| a.status)
+        self.attempt_of(name).map(|a| a.status)
     }
 }
 
@@ -169,12 +178,14 @@ pub struct RaceError {
 }
 
 impl RaceError {
+    /// Look up the full [`AttemptRecord`] recorded for `name` in this race.
+    pub fn attempt_of(&self, name: &str) -> Option<&AttemptRecord> {
+        self.attempts.iter().find(|a| a.candidate_name == name)
+    }
+
     /// Look up the final [`CandidateStatus`] recorded for `name` in this race.
     pub fn status_of(&self, name: &str) -> Option<CandidateStatus> {
-        self.attempts
-            .iter()
-            .find(|a| a.candidate_name == name)
-            .map(|a| a.status)
+        self.attempt_of(name).map(|a| a.status)
     }
 }
 
@@ -295,23 +306,29 @@ impl ConnectionManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_remaining(
         &self,
         ordered: &[(usize, TransportCandidate)],
         slot_states: &mut [SlotState],
+        slot_started_at: &[Option<Instant>],
         attempts: &mut Vec<AttemptRecord>,
         in_flight_status: CandidateStatus,
         winner_name: Option<&str>,
         not_started_reason: &str,
     ) {
+        let now = Instant::now();
         for (pos, (_orig_idx, cand)) in ordered.iter().enumerate() {
             match slot_states[pos] {
                 SlotState::Finished(_) => {}
                 SlotState::InFlight => {
+                    let dwell =
+                        slot_started_at[pos].map(|started| now.saturating_duration_since(started));
                     slot_states[pos] = SlotState::Finished(in_flight_status);
                     attempts.push(AttemptRecord::from_status(
                         cand.name.clone(),
                         in_flight_status,
+                        dwell,
                     ));
                     match in_flight_status {
                         CandidateStatus::CancelledByWinner => {
@@ -353,6 +370,7 @@ impl ConnectionManager {
                     attempts.push(AttemptRecord::from_status(
                         cand.name.clone(),
                         CandidateStatus::NotStarted,
+                        None,
                     ));
                     self.record_decision(
                         "candidate_not_started",
@@ -399,11 +417,13 @@ impl ConnectionManager {
 
         let mut attempts = Vec::with_capacity(ordered.len());
         let mut slot_states = vec![SlotState::NotStarted; ordered.len()];
+        let mut slot_started_at: Vec<Option<Instant>> = vec![None; ordered.len()];
 
         if cancel.is_cancelled() {
             self.finalize_remaining(
                 &ordered,
                 &mut slot_states,
+                &slot_started_at,
                 &mut attempts,
                 CandidateStatus::CancelledExternally,
                 None,
@@ -451,6 +471,7 @@ impl ConnectionManager {
         let (first_idx, first_cand) = ordered[first_pos].clone();
         next_pos += 1;
         slot_states[first_pos] = SlotState::InFlight;
+        slot_started_at[first_pos] = Some(Instant::now());
         let handle = spawn_candidate(&mut in_flight, first_pos, first_idx, first_cand, &dial_fn);
         in_flight_slots.insert(handle.id(), first_pos);
         if next_pos < ordered.len() {
@@ -464,6 +485,7 @@ impl ConnectionManager {
                 let (idx, cand) = ordered[pos].clone();
                 next_pos += 1;
                 slot_states[pos] = SlotState::InFlight;
+                slot_started_at[pos] = Some(Instant::now());
                 let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
                 in_flight_slots.insert(handle.id(), pos);
                 stagger_deadline = if next_pos < ordered.len() {
@@ -486,6 +508,7 @@ impl ConnectionManager {
                     self.finalize_remaining(
                         &ordered,
                         &mut slot_states,
+                        &slot_started_at,
                         &mut attempts,
                         CandidateStatus::CancelledExternally,
                         None,
@@ -510,6 +533,7 @@ impl ConnectionManager {
                     self.finalize_remaining(
                         &ordered,
                         &mut slot_states,
+                        &slot_started_at,
                         &mut attempts,
                         CandidateStatus::TimedOut,
                         None,
@@ -537,13 +561,18 @@ impl ConnectionManager {
                             let cand_elapsed = started.elapsed();
                             let status = CandidateStatus::Succeeded(cand_elapsed);
                             slot_states[pos] = SlotState::Finished(status);
-                            attempts.push(AttemptRecord::from_status(winner_name.clone(), status));
+                            attempts.push(AttemptRecord::from_status(
+                                winner_name.clone(),
+                                status,
+                                Some(cand_elapsed),
+                            ));
                             // Cancel and cleanly drop all losing in-flight tasks.
                             in_flight.shutdown().await;
                             let not_started_ctx = format!("победил {winner_name}");
                             self.finalize_remaining(
                                 &ordered,
                                 &mut slot_states,
+                                &slot_started_at,
                                 &mut attempts,
                                 CandidateStatus::CancelledByWinner,
                                 Some(&winner_name),
@@ -566,10 +595,14 @@ impl ConnectionManager {
                                 attempts,
                             });
                         }
-                        Ok((pos, _idx, name, _started, Err(failure))) => {
+                        Ok((pos, _idx, name, started, Err(failure))) => {
                             let status = CandidateStatus::ExplicitError(failure);
                             slot_states[pos] = SlotState::Finished(status);
-                            attempts.push(AttemptRecord::from_status(name.clone(), status));
+                            attempts.push(AttemptRecord::from_status(
+                                name.clone(),
+                                status,
+                                Some(started.elapsed()),
+                            ));
 
                             // Security / config / user-cancel errors abort immediately — NEVER
                             // fall back across failed auth or certificate validation.
@@ -579,6 +612,7 @@ impl ConnectionManager {
                                 self.finalize_remaining(
                                     &ordered,
                                     &mut slot_states,
+                                    &slot_started_at,
                                     &mut attempts,
                                     CandidateStatus::CancelledExternally,
                                     None,
@@ -639,6 +673,7 @@ impl ConnectionManager {
                                 let next_name = cand.name.clone();
                                 next_pos += 1;
                                 slot_states[pos] = SlotState::InFlight;
+                                slot_started_at[pos] = Some(Instant::now());
                                 let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
                                 in_flight_slots.insert(handle.id(), pos);
                                 stagger_deadline = if next_pos < ordered.len() {
@@ -663,7 +698,12 @@ impl ConnectionManager {
                                 let name = ordered[pos].1.name.clone();
                                 let status = CandidateStatus::ExplicitError(failure);
                                 slot_states[pos] = SlotState::Finished(status);
-                                attempts.push(AttemptRecord::from_status(name.clone(), status));
+                                let dwell = slot_started_at[pos].map(|s| s.elapsed());
+                                attempts.push(AttemptRecord::from_status(
+                                    name.clone(),
+                                    status,
+                                    dwell,
+                                ));
                                 self.record_decision(
                                     "candidate_error",
                                     format!("Транспорт {name} завершился внутренней ошибкой"),
@@ -685,6 +725,7 @@ impl ConnectionManager {
                     let next_name = cand.name.clone();
                     next_pos += 1;
                     slot_states[pos] = SlotState::InFlight;
+                    slot_started_at[pos] = Some(Instant::now());
                     let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
                     in_flight_slots.insert(handle.id(), pos);
                     stagger_deadline = if next_pos < ordered.len() {
@@ -711,6 +752,7 @@ impl ConnectionManager {
         self.finalize_remaining(
             &ordered,
             &mut slot_states,
+            &slot_started_at,
             &mut attempts,
             CandidateStatus::ExplicitError(primary_failure),
             None,
@@ -1245,6 +1287,21 @@ mod tests {
         assert_eq!(
             err.status_of("l4_dns_emergency"),
             Some(CandidateStatus::NotStarted)
+        );
+        assert!(
+            err.attempt_of("l1_quic_v2")
+                .and_then(|a| a.dwell_elapsed)
+                .is_some_and(|d| d >= Duration::from_millis(120))
+        );
+        assert!(
+            err.attempt_of("l2_reality")
+                .and_then(|a| a.dwell_elapsed)
+                .is_some_and(|d| d >= Duration::from_millis(80))
+        );
+        assert_eq!(
+            err.attempt_of("l4_dns_emergency")
+                .and_then(|a| a.dwell_elapsed),
+            None
         );
         let events_budget = mgr_budget.decision_log().lock().unwrap().recent(10);
         assert_eq!(events_budget[0].reason_code, "dial_budget_exhausted");

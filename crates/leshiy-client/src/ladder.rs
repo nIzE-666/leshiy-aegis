@@ -203,6 +203,82 @@ impl RouteHealthRecord {
     }
 }
 
+/// Typed, secret-free route identity scoping cached impairments and passive history by
+/// `(network_scope, server_addr, quic_addr, quic_hop_range)`.
+///
+/// Including the QUIC endpoint ensures UDP/QUIC marks or history for one QUIC endpoint never
+/// contaminate a different QUIC endpoint that shares the same REALITY TCP fallback address.
+/// Never contains public keys, short IDs, certificate pins, or DNS PSKs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RouteKey {
+    pub network_scope: String,
+    pub server_addr: String,
+    pub quic_addr: Option<String>,
+    pub quic_hop_range: Option<(u16, u16)>,
+}
+
+impl RouteKey {
+    /// Construct a typed secret-free [`RouteKey`].
+    pub fn new(
+        network_scope: impl Into<String>,
+        server_addr: impl Into<String>,
+        quic_addr: Option<String>,
+        quic_hop_range: Option<(u16, u16)>,
+    ) -> Self {
+        let scope = network_scope.into().trim().to_string();
+        let network_scope = if scope.is_empty() {
+            DEFAULT_NETWORK_SCOPE.to_string()
+        } else {
+            scope
+        };
+        let quic_addr = quic_addr
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let quic_hop_range = quic_addr.as_ref().and(quic_hop_range);
+        Self {
+            network_scope,
+            server_addr: server_addr.into().trim().to_string(),
+            quic_addr,
+            quic_hop_range,
+        }
+    }
+
+    /// Derive a typed, secret-free [`RouteKey`] from a parsed [`RealityUri`] and network scope.
+    pub fn from_uri(network_scope: impl Into<String>, uri: &RealityUri) -> Self {
+        let quic_addr = uri
+            .quic
+            .as_ref()
+            .map(|q| q.addr.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::new(
+            network_scope,
+            uri.server_addr.clone(),
+            quic_addr,
+            uri.quic_hop_range,
+        )
+    }
+
+    /// Canonical string representation used as map key inside [`NetworkProfileCache`].
+    pub fn as_key(&self) -> String {
+        match (&self.quic_addr, self.quic_hop_range) {
+            (Some(q), Some((lo, hi))) => {
+                format!(
+                    "{}::{}|q={q}|qh={lo}-{hi}",
+                    self.network_scope, self.server_addr
+                )
+            }
+            (Some(q), None) => format!("{}::{}|q={q}", self.network_scope, self.server_addr),
+            (None, _) => format!("{}::{}", self.network_scope, self.server_addr),
+        }
+    }
+}
+
+impl fmt::Display for RouteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_key())
+    }
+}
+
 /// Direction of a passively observed transfer sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransferDirection {
@@ -768,6 +844,63 @@ impl NetworkProfileCache {
         Self::route_key(Some(&net), server_addr)
     }
 
+    /// Build a typed, secret-free [`RouteKey`] (including QUIC endpoint when configured) for `uri`.
+    pub fn route_key_for_uri(&self, network_sig: Option<&str>, uri: &RealityUri) -> RouteKey {
+        let scope = match network_sig.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sig) => sig.to_string(),
+            None => self.current_network(),
+        };
+        RouteKey::from_uri(scope, uri)
+    }
+
+    /// Build a typed, secret-free [`RouteKey`] for `uri` under the cache's active network scope.
+    pub fn scoped_route_key_for_uri(&self, uri: &RealityUri) -> RouteKey {
+        self.route_key_for_uri(None, uri)
+    }
+
+    /// Derive the QUIC-qualified key string for `(key, uri)` when `key` does not already encode a
+    /// QUIC endpoint and `uri` has a QUIC endpoint configured.
+    fn resolve_uri_key(&self, key: &str, uri: &RealityUri) -> (String, String) {
+        let bare = self.resolve_key(key);
+        if bare.contains("|q=") {
+            return (bare.clone(), bare);
+        }
+        let Some(ref q) = uri.quic else {
+            return (bare.clone(), bare);
+        };
+        let q_addr = q.addr.trim();
+        if q_addr.is_empty() {
+            return (bare.clone(), bare);
+        }
+        let qualified = match uri.quic_hop_range {
+            Some((lo, hi)) => format!("{bare}|q={q_addr}|qh={lo}-{hi}"),
+            None => format!("{bare}|q={q_addr}"),
+        };
+        (qualified, bare)
+    }
+
+    /// Look up route health for `resolved`. When `resolved` is QUIC-qualified (`|q=`), performs a
+    /// strict exact lookup so distinct QUIC endpoints sharing a TCP host never bleed into each
+    /// other. When a legacy caller passes a bare TCP key without `|q=`, falls back to matching
+    /// QUIC-scoped entries under the same network & TCP host prefix if exact lookup does not match.
+    fn match_health_predicate(
+        map: &HashMap<String, RouteHealthRecord>,
+        resolved: &str,
+        pred: impl Fn(&RouteHealth) -> bool,
+    ) -> bool {
+        if let Some(rec) = map.get(resolved)
+            && pred(&rec.health)
+        {
+            return true;
+        }
+        if resolved.contains("|q=") {
+            return false;
+        }
+        let prefix = format!("{resolved}|q=");
+        map.iter()
+            .any(|(k, rec)| k.starts_with(&prefix) && pred(&rec.health))
+    }
+
     /// Switch the active network scope to `network_sig` (or allocate a fresh isolated
     /// generation `"net-<N>"` if `None`/empty). Returns the new active scope identifier.
     pub fn set_network(&self, network_sig: Option<&str>) -> String {
@@ -850,6 +983,15 @@ impl NetworkProfileCache {
             rec.health.udp_dead_until = None;
             rec.health.udp_uncertain_until = None;
         }
+        if !resolved.contains("|q=") {
+            let prefix = format!("{resolved}|q=");
+            for (k, rec) in map.iter_mut() {
+                if k.starts_with(&prefix) {
+                    rec.health.udp_dead_until = None;
+                    rec.health.udp_uncertain_until = None;
+                }
+            }
+        }
     }
 
     /// Return the currently active UDP mark (`"dead"` or `"uncertain"`) and remaining TTL for `key`.
@@ -864,7 +1006,34 @@ impl NetworkProfileCache {
     ) -> Option<(&'static str, Duration)> {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).and_then(|r| r.health.udp_mark(now))
+        if let Some(mark) = map.get(&resolved).and_then(|r| r.health.udp_mark(now)) {
+            return Some(mark);
+        }
+        if resolved.contains("|q=") {
+            return None;
+        }
+        let prefix = format!("{resolved}|q=");
+        let mut best_uncertain: Option<Duration> = None;
+        let mut best_dead: Option<Duration> = None;
+        for (k, rec) in map.iter() {
+            if !k.starts_with(&prefix) {
+                continue;
+            }
+            match rec.health.udp_mark(now) {
+                Some(("dead", rem)) => {
+                    best_dead = Some(best_dead.map_or(rem, |prev| prev.max(rem)));
+                }
+                Some(("uncertain", rem)) => {
+                    best_uncertain = Some(best_uncertain.map_or(rem, |prev| prev.max(rem)));
+                }
+                _ => {}
+            }
+        }
+        if let Some(rem) = best_dead {
+            Some(("dead", rem))
+        } else {
+            best_uncertain.map(|rem| ("uncertain", rem))
+        }
     }
 
     /// Record that long TCP connections freeze near 16 KiB on `key` (TTL: 2 hours).
@@ -935,8 +1104,7 @@ impl NetworkProfileCache {
     pub fn should_preserve_fingerprint_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved)
-            .is_some_and(|r| r.health.is_freeze_cooldown(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_freeze_cooldown(now))
     }
 
     pub fn is_udp_dead(&self, key: &str) -> bool {
@@ -946,8 +1114,7 @@ impl NetworkProfileCache {
     pub fn is_udp_dead_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved)
-            .is_some_and(|r| r.health.is_udp_dead(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_udp_dead(now))
     }
 
     pub fn is_udp_uncertain(&self, key: &str) -> bool {
@@ -957,8 +1124,7 @@ impl NetworkProfileCache {
     pub fn is_udp_uncertain_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved)
-            .is_some_and(|r| r.health.is_udp_uncertain(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_udp_uncertain(now))
     }
 
     pub fn is_16kb_cut(&self, key: &str) -> bool {
@@ -968,8 +1134,7 @@ impl NetworkProfileCache {
     pub fn is_16kb_cut_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved)
-            .is_some_and(|r| r.health.is_16kb_cut(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_16kb_cut(now))
     }
 
     pub fn is_pq_dropped(&self, key: &str) -> bool {
@@ -979,8 +1144,7 @@ impl NetworkProfileCache {
     pub fn is_pq_dropped_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved)
-            .is_some_and(|r| r.health.is_pq_dropped(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_pq_dropped(now))
     }
 
     pub fn is_sni_rst(&self, key: &str) -> bool {
@@ -990,7 +1154,7 @@ impl NetworkProfileCache {
     pub fn is_sni_rst_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|r| r.health.is_sni_rst(now))
+        Self::match_health_predicate(&map, &resolved, |h| h.is_sni_rst(now))
     }
 
     /// Clear cached health state and passive transport history for a specific route key or for
@@ -1004,25 +1168,30 @@ impl NetworkProfileCache {
         }
         let scoped = self.resolve_key(key_or_network_sig);
         let prefix = format!("{key_or_network_sig}::");
+        let quic_prefix = format!("{scoped}|q=");
+        let matches = |k: &str| {
+            k == key_or_network_sig
+                || k == scoped
+                || k.starts_with(&prefix)
+                || k.starts_with(&quic_prefix)
+        };
         {
             let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|k, _| k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix));
+            map.retain(|k, _| !matches(k));
         }
         {
             let mut hist = self
                 .transport_history
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            hist.retain(|(k, _), _| {
-                k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix)
-            });
+            hist.retain(|(k, _), _| !matches(k));
         }
         {
             let mut gens = self
                 .active_route_generations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            gens.retain(|k, _| k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix));
+            gens.retain(|k, _| !matches(k));
         }
     }
 
@@ -1384,9 +1553,9 @@ impl NetworkProfileCache {
             .and_then(Profile::by_name)
             .unwrap_or_else(Profile::yandex);
 
-        let resolved = self.resolve_key(key);
+        let (qualified, bare) = self.resolve_uri_key(key, uri);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = map.get(&resolved) else {
+        let Some(rec) = map.get(&qualified).or_else(|| map.get(&bare)) else {
             return base;
         };
         let health = &rec.health;
@@ -1418,9 +1587,13 @@ impl NetworkProfileCache {
             .and_then(|s| s.parse::<DesyncMode>().ok())
             .unwrap_or(DesyncMode::Off);
 
-        let resolved = self.resolve_key(key);
+        let (qualified, bare) = self.resolve_uri_key(key, uri);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&resolved).is_some_and(|r| r.health.is_sni_rst(now)) {
+        if map
+            .get(&qualified)
+            .or_else(|| map.get(&bare))
+            .is_some_and(|r| r.health.is_sni_rst(now))
+        {
             return DesyncMode::Combined;
         }
         base
@@ -1438,14 +1611,14 @@ impl NetworkProfileCache {
     }
 
     pub fn recommended_plan_at(&self, key: &str, uri: &RealityUri, now: Instant) -> Vec<AegisTier> {
-        let resolved = self.resolve_key(key);
-        let health = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&resolved)
-            .map(|r| r.health.clone())
-            .unwrap_or_default();
+        let (qualified, bare) = self.resolve_uri_key(key, uri);
+        let health = {
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&qualified)
+                .or_else(|| map.get(&bare))
+                .map(|r| r.health.clone())
+                .unwrap_or_default()
+        };
 
         let has_pinned_quic = uri.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some());
         let udp_dead = health.is_udp_dead(now);
@@ -2553,5 +2726,96 @@ mod tests {
         let (ul_bytes, ul_dur) = ul.finish().expect("256 KiB upload must qualify");
         assert_eq!(ul_bytes, 256 * 1024);
         assert_eq!(ul_dur, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn m10_typed_route_key_includes_quic_endpoint_without_secrets_and_isolates_udp_marks() {
+        let cache = NetworkProfileCache::new();
+        let pk = [0xAAu8; 32];
+        let sid = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4];
+        let q1 = QuicEndpoint {
+            addr: "quic-a.example.com:8443".into(),
+            sni: "sni.example.com".into(),
+            cert_sha256: Some([0x77u8; 32]),
+        };
+        let q2 = QuicEndpoint {
+            addr: "quic-b.example.com:9443".into(),
+            sni: "sni.example.com".into(),
+            cert_sha256: Some([0x88u8; 32]),
+        };
+        let raw1 = format_reality_uri_aegis(
+            &pk,
+            "shared-tcp.example.com:443",
+            "sni.example.com",
+            &sid,
+            &AegisUriOptions {
+                quic: Some(&q1),
+                quic_hop_range: Some((20_000, 21_000)),
+                ..Default::default()
+            },
+        );
+        let raw2 = format_reality_uri_aegis(
+            &pk,
+            "shared-tcp.example.com:443",
+            "sni.example.com",
+            &sid,
+            &AegisUriOptions {
+                quic: Some(&q2),
+                ..Default::default()
+            },
+        );
+        let uri1 = RealityUri::parse(&raw1).unwrap();
+        let uri2 = RealityUri::parse(&raw2).unwrap();
+
+        let rk1 = cache.scoped_route_key_for_uri(&uri1);
+        let rk2 = cache.scoped_route_key_for_uri(&uri2);
+        let k1 = rk1.as_key();
+        let k2 = rk2.as_key();
+
+        assert_ne!(
+            k1, k2,
+            "distinct QUIC endpoints must produce distinct route keys"
+        );
+        assert!(k1.contains("shared-tcp.example.com:443"));
+        assert!(k1.contains("quic-a.example.com:8443"));
+        assert!(k1.contains("20000-21000"));
+        assert!(k2.contains("quic-b.example.com:9443"));
+        // Verify ZERO secrets leak into RouteKey!
+        for secret_needle in ["deadbeef", "77777777", "88888888", "aaaaaaaa"] {
+            assert!(!k1.to_ascii_lowercase().contains(secret_needle));
+            assert!(!k2.to_ascii_lowercase().contains(secret_needle));
+        }
+
+        // Marking UDP dead on URI 1 MUST NOT poison URI 2 even though they share the same TCP host!
+        let t0 = Instant::now();
+        cache.mark_udp_dead_at(&k1, t0);
+        assert!(cache.is_udp_dead_at(&k1, t0 + Duration::from_secs(1)));
+        assert!(!cache.is_udp_dead_at(&k2, t0 + Duration::from_secs(1)));
+        assert_eq!(
+            cache.recommended_plan_at(&k1, &uri1, t0 + Duration::from_secs(1)),
+            vec![AegisTier::L2Reality, AegisTier::L3MicroPool]
+        );
+        assert_eq!(
+            cache.recommended_plan_at(&k2, &uri2, t0 + Duration::from_secs(1)),
+            vec![
+                AegisTier::L1QuicV2,
+                AegisTier::L2Reality,
+                AegisTier::L3MicroPool
+            ],
+            "different QUIC endpoint on same TCP host must stay eligible for L1"
+        );
+        // Even calling recommended_plan with bare TCP addr + uri2 MUST isolate against uri1's mark!
+        assert_eq!(
+            cache.recommended_plan_at(
+                "shared-tcp.example.com:443",
+                &uri2,
+                t0 + Duration::from_secs(1)
+            ),
+            vec![
+                AegisTier::L1QuicV2,
+                AegisTier::L2Reality,
+                AegisTier::L3MicroPool
+            ]
+        );
     }
 }

@@ -18,7 +18,7 @@ use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKin
 use crate::ladder::{
     AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES, DEFAULT_FREEZE_STALL_TIMEOUT,
     DirectionalGoodputWindow, FreezeCooldownGuard, HandshakePacer, NetworkProfileCache,
-    PassiveGoodputTracker, SilentFreezeDetector, TransferDirection, UDP_UNCERTAIN_TTL,
+    PassiveGoodputTracker, RouteKey, SilentFreezeDetector, TransferDirection, UDP_UNCERTAIN_TTL,
 };
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
@@ -26,7 +26,7 @@ use crate::transport::{Transport, Tunnel};
 use async_trait::async_trait;
 use bytes::Bytes;
 use leshiy_quic::QuicError;
-use leshiy_quic::client::{QuicConn, connect_quic_multi};
+use leshiy_quic::client::connect_quic_multi;
 use leshiy_quic::endpoint::CertVerification;
 use leshiy_quic::hopping::{PortHopConfig, PortHopper};
 use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
@@ -45,6 +45,10 @@ use tokio::sync::Notify;
 
 const QUIC_AUTO_TIMEOUT: Duration = Duration::from_secs(3);
 const QUIC_EXPLICIT_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIC_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Minimum UDP handshake dwell time required before an overall race budget expiry may mark
+/// confirmed 10-minute `udp_dead` instead of short 45-second `udp_uncertain`.
+const QUIC_MIN_UDP_DEAD_DWELL: Duration = Duration::from_millis(2500);
 const REALITY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REALITY_ADAPTIVE_FIRST_TIMEOUT: Duration = Duration::from_secs(3);
 const REALITY_ADAPTIVE_RETRY_TIMEOUT: Duration = Duration::from_secs(4);
@@ -999,6 +1003,16 @@ impl RealTransport {
         NetworkProfileCache::route_key(Some(&net_id), server_addr)
     }
 
+    /// Compute the typed, secret-free [`RouteKey`] (including QUIC endpoint when configured) for `parsed`.
+    pub fn route_key_for_uri(&self, parsed: &RealityUri) -> RouteKey {
+        let cache = self.cache();
+        let net_id = self
+            .network_id
+            .clone()
+            .unwrap_or_else(|| cache.current_network());
+        RouteKey::from_uri(net_id, parsed)
+    }
+
     /// Dial `uri` with explicit cancellation support, returning a typed [`ConnectionFailure`]
     /// on error.
     pub async fn dial_classified(
@@ -1015,11 +1029,7 @@ impl RealTransport {
         let pacer = self.pacer();
         let decision_log = self.decision_log();
         let budget = self.dial_budget();
-        let net_id = self
-            .network_id
-            .clone()
-            .unwrap_or_else(|| cache.current_network());
-        let route_key = NetworkProfileCache::route_key(Some(&net_id), &parsed.server_addr);
+        let route_key = self.route_key_for_uri(&parsed).as_key();
 
         match pref {
             TransportPref::Auto => {
@@ -1480,26 +1490,121 @@ async fn dial_dns_classified(
     }
 }
 
+/// Tracks whether an L1 QUIC attempt actually finished DNS resolution and entered UDP
+/// handshake, along with the exact monotonic timestamp when UDP packets began.
+#[derive(Clone, Debug, Default)]
+struct QuicAttemptTracker {
+    udp_started_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl QuicAttemptTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark_udp_started(&self) {
+        let mut slot = self
+            .udp_started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    fn udp_started(&self) -> bool {
+        self.udp_started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn udp_dwell_elapsed(&self) -> Option<Duration> {
+        self.udp_started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|started| started.elapsed())
+    }
+}
+
+/// Core QUIC dial orchestration separating DNS resolution (bounded by `dns_timeout`, returning
+/// [`ConnectionFailure::DnsResolutionFailed`] on timeout) from the UDP QUIC handshake timeout
+/// (`udp_timeout`) so slow DNS can never poison 10-minute `udp_dead`.
+#[allow(clippy::too_many_arguments)]
+async fn dial_quic_with_hooks<R, RFut, C, CFut, T>(
+    q: &QuicEndpoint,
+    hop_range: Option<(u16, u16)>,
+    server_public: [u8; 32],
+    dns_timeout: Duration,
+    udp_timeout: Duration,
+    tracker: Option<&QuicAttemptTracker>,
+    resolve_fn: R,
+    connect_fn: C,
+) -> std::result::Result<T, ConnectionFailure>
+where
+    R: FnOnce(String) -> RFut,
+    RFut: Future<Output = std::result::Result<Vec<SocketAddr>, ConnectionFailure>>,
+    C: FnOnce(Vec<SocketAddr>, CertVerification) -> CFut,
+    CFut: Future<Output = std::result::Result<T, ConnectionFailure>>,
+{
+    // M2: never silently fall back to public-CA validation. The QUIC transport's
+    // only strong server binding is the cert pin (qcert=); without it, anyone who
+    // can present a publicly-trusted cert for the SNI could terminate the tunnel.
+    let Some(pin) = q.cert_sha256 else {
+        return Err(ConnectionFailure::InvalidConfiguration);
+    };
+    let verification = CertVerification::Pinned(pin);
+
+    // M10: DNS resolution runs under its own bounded timeout OUTSIDE `udp_timeout`, and a DNS
+    // timeout classifies as `DnsResolutionFailed` rather than UDP `Timeout`.
+    let base_addrs = tokio::time::timeout(dns_timeout, resolve_fn(q.addr.clone()))
+        .await
+        .map_err(|_| ConnectionFailure::DnsResolutionFailed)??;
+    if base_addrs.is_empty() {
+        return Err(ConnectionFailure::DnsResolutionFailed);
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let addrs = build_quic_candidate_addrs(&base_addrs, hop_range, server_public, now_secs);
+
+    // Mark UDP start ONLY AFTER DNS has resolved so dwell timing reflects genuine UDP activity.
+    if let Some(t) = tracker {
+        t.mark_udp_started();
+    }
+
+    tokio::time::timeout(udp_timeout, connect_fn(addrs, verification))
+        .await
+        .map_err(|_| ConnectionFailure::Timeout)?
+}
+
 async fn dial_quic_classified_tracked(
     parsed: &RealityUri,
-    timeout: Duration,
-    udp_started: Option<Arc<AtomicBool>>,
+    udp_timeout: Duration,
+    tracker: Option<QuicAttemptTracker>,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let Some(q) = parsed.quic.as_ref() else {
         return Err(ConnectionFailure::InvalidConfiguration);
     };
-    let conn = tokio::time::timeout(
-        timeout,
-        connect_quic_classified_tracked(
-            q,
-            parsed.client.short_id,
-            parsed.quic_hop_range,
-            parsed.client.server_public,
-            udp_started,
-        ),
+    let sni = q.sni.clone();
+    let short_id = parsed.client.short_id;
+    let conn = dial_quic_with_hooks(
+        q,
+        parsed.quic_hop_range,
+        parsed.client.server_public,
+        QUIC_DNS_RESOLVE_TIMEOUT,
+        udp_timeout,
+        tracker.as_ref(),
+        |addr| async move { resolve_server_addrs(&addr).await },
+        move |addrs, verification| async move {
+            connect_quic_multi(&addrs, &sni, short_id, verification)
+                .await
+                .map_err(|e| classify_quic_error(&e))
+        },
     )
-    .await
-    .map_err(|_| ConnectionFailure::Timeout)??;
+    .await?;
     Ok(Box::new(QuicTunnel { conn }))
 }
 
@@ -1583,6 +1688,87 @@ fn push_decision(
         });
 }
 
+/// Record the UDP health mark for a race-budget `TimedOut` L1 QUIC attempt:
+/// - If UDP never started (e.g. still resolving DNS when race budget expired): leave UDP cache
+///   unchanged.
+/// - If UDP dwelled for `< min_udp_dead_dwell`: mark short 45s `udp_uncertain` instead of 10m
+///   `udp_dead` so a short race budget cannot poison QUIC for 10 minutes.
+/// - Otherwise (`dwell >= min_udp_dead_dwell`): mark confirmed 10m `udp_dead`.
+fn handle_l1_budget_timeout(
+    route_key: &str,
+    cache: &NetworkProfileCache,
+    decision_log: &Arc<Mutex<DecisionLog>>,
+    udp_started: bool,
+    udp_dwell: Option<Duration>,
+    min_udp_dead_dwell: Duration,
+    winner_name: Option<&str>,
+) {
+    if !udp_started {
+        tracing::debug!(
+            route = route_key,
+            "overall race budget expired before L1 QUIC started UDP (e.g. DNS); leaving UDP cache unchanged"
+        );
+        push_decision(
+            decision_log,
+            "udp_failure_non_blackhole",
+            "Бюджет подключения истёк до отправки UDP-пакетов L1 QUICv2; кэш UDP не изменён".into(),
+            Some(AegisTier::L1QuicV2.as_str().to_string()),
+            None,
+        );
+        return;
+    }
+
+    let dwell = udp_dwell.unwrap_or(Duration::ZERO);
+    if dwell < min_udp_dead_dwell {
+        tracing::debug!(
+            route = route_key,
+            dwell_ms = dwell.as_millis(),
+            min_dead_dwell_ms = min_udp_dead_dwell.as_millis(),
+            "overall race budget expired before L1 QUIC reached full UDP dwell; marking udp_uncertain instead of udp_dead"
+        );
+        cache.mark_udp_uncertain(route_key);
+        push_decision(
+            decision_log,
+            "udp_marked_uncertain",
+            format!(
+                "Бюджет подключения истёк до полного таймаута L1 QUICv2 ({} мс); UDP помечен неопределённым на {} с",
+                dwell.as_millis(),
+                UDP_UNCERTAIN_TTL.as_secs()
+            ),
+            winner_name
+                .map(ToOwned::to_owned)
+                .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
+            winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
+        );
+        return;
+    }
+
+    tracing::debug!(
+        route = route_key,
+        dwell_ms = dwell.as_millis(),
+        ?winner_name,
+        "L1 QUICv2 timed out after sufficient UDP dwell; caching udp_dead for 10m"
+    );
+    cache.mark_udp_dead(route_key);
+    let summary = match winner_name {
+        Some(w) => format!(
+            "L1 QUICv2 не ответил по UDP к дедлайну (выбран {w}); UDP помечен недоступным на 10 мин"
+        ),
+        None => {
+            "L1 QUICv2 не ответил по UDP к дедлайну; UDP помечен недоступным на 10 мин".to_string()
+        }
+    };
+    push_decision(
+        decision_log,
+        "udp_marked_dead",
+        summary,
+        winner_name
+            .map(ToOwned::to_owned)
+            .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
+        winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
+    );
+}
+
 /// Core staggered transport racing driver invoked by [`dial_auto`].
 ///
 /// Runs [`ConnectionManager::race_transports`] with `budget` (default: 8s total, 600ms stagger,
@@ -1591,17 +1777,22 @@ fn push_decision(
 /// - `L1QuicV2` winner -> clears any UDP mark (`clear_udp_marks`).
 /// - `L1QuicV2` [`CandidateStatus::CancelledByWinner`] -> marks only short 45s `udp_uncertain`
 ///   (if UDP packets started) and NEVER 10-minute `udp_dead`.
-/// - `L1QuicV2` [`CandidateStatus::TimedOut`] or [`CandidateStatus::ExplicitError`] with
-///   `failure.should_mark_udp_dead()` -> marks 10-minute `udp_dead`.
+/// - `L1QuicV2` [`CandidateStatus::TimedOut`] -> marks `udp_uncertain` when race budget expired
+///   before QUIC had sufficient UDP dwell (`< min_udp_dead_dwell`), leaves cache unchanged if UDP
+///   never started (e.g. still resolving DNS), and marks 10-minute `udp_dead` only after full dwell.
+/// - `L1QuicV2` [`CandidateStatus::ExplicitError`] with `failure.should_mark_udp_dead()` and
+///   confirmed UDP start -> marks 10-minute `udp_dead`.
 #[allow(clippy::too_many_arguments)]
-async fn race_auto_candidates<F, Fut>(
+async fn race_auto_candidates_tracked<F, Fut>(
     candidates: Vec<TransportCandidate>,
     route_key: &str,
     cache: &Arc<NetworkProfileCache>,
     decision_log: &Arc<Mutex<DecisionLog>>,
     budget: DialBudget,
     cancel: CancelToken,
-    quic_udp_started: Arc<AtomicBool>,
+    quic_tracker: QuicAttemptTracker,
+    legacy_udp_started: Option<Arc<AtomicBool>>,
+    min_udp_dead_dwell: Duration,
     dial_tier: F,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure>
 where
@@ -1612,6 +1803,19 @@ where
         .iter()
         .any(|c| c.tier == Some(AegisTier::L1QuicV2));
     let manager = ConnectionManager::with_decision_log(budget, Arc::clone(decision_log));
+
+    let resolve_udp_state = |attempt_dwell: Option<Duration>| -> (bool, Option<Duration>) {
+        if quic_tracker.udp_started() {
+            (true, quic_tracker.udp_dwell_elapsed().or(attempt_dwell))
+        } else if legacy_udp_started
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            (true, attempt_dwell)
+        } else {
+            (false, None)
+        }
+    };
 
     match manager.race_transports(candidates, cancel, dial_tier).await {
         Ok(outcome) => {
@@ -1635,11 +1839,14 @@ where
             if winner_tier == Some(AegisTier::L1QuicV2) {
                 cache.clear_udp_marks(route_key);
             } else if had_quic {
-                match outcome.status_of(AegisTier::L1QuicV2.as_str()) {
+                let l1_attempt = outcome.attempt_of(AegisTier::L1QuicV2.as_str());
+                let (udp_started, udp_dwell) =
+                    resolve_udp_state(l1_attempt.and_then(|a| a.dwell_elapsed));
+                match l1_attempt.map(|a| a.status) {
                     Some(CandidateStatus::CancelledByWinner) => {
                         // Losing a staggered race to a faster fallback is NOT confirmed UDP
                         // blackout: record a short 45s uncertainty mark and keep L1 eligible.
-                        if quic_udp_started.load(Ordering::Acquire) {
+                        if udp_started {
                             tracing::debug!(
                                 route = route_key,
                                 winner = %outcome.winner_name,
@@ -1663,25 +1870,18 @@ where
                         }
                     }
                     Some(CandidateStatus::TimedOut) => {
-                        tracing::debug!(
-                            route = route_key,
-                            winner = %outcome.winner_name,
-                            "L1 QUICv2 timed out; caching udp_dead for 10m"
-                        );
-                        cache.mark_udp_dead(route_key);
-                        push_decision(
+                        handle_l1_budget_timeout(
+                            route_key,
+                            cache,
                             decision_log,
-                            "udp_marked_dead",
-                            format!(
-                                "L1 QUICv2 не ответил по UDP к дедлайну (выбран {}); UDP помечен недоступным на 10 мин",
-                                outcome.winner_name
-                            ),
-                            Some(outcome.winner_name.clone()),
-                            Some(AegisTier::L1QuicV2.as_str().to_string()),
+                            udp_started,
+                            udp_dwell,
+                            min_udp_dead_dwell,
+                            Some(&outcome.winner_name),
                         );
                     }
                     Some(CandidateStatus::ExplicitError(failure)) => {
-                        if failure.should_mark_udp_dead() {
+                        if failure.should_mark_udp_dead() && udp_started {
                             tracing::debug!(
                                 route = route_key,
                                 ?failure,
@@ -1703,7 +1903,8 @@ where
                             tracing::debug!(
                                 route = route_key,
                                 ?failure,
-                                "L1 QUICv2 failed without UDP blackout signature; leaving UDP cache unchanged"
+                                udp_started,
+                                "L1 QUICv2 failed without confirmed UDP blackout; leaving UDP cache unchanged"
                             );
                             push_decision(
                                 decision_log,
@@ -1737,8 +1938,8 @@ where
         }
         Err(race_err) => {
             // Only mark udp_dead on an all-failed race if L1 hit a confirmed UDP blackout
-            // (TimedOut or ExplicitError with should_mark_udp_dead) AND no candidate observed
-            // a local offline or DNS outage.
+            // (after sufficient UDP dwell or explicit UDP blackout error) AND no candidate
+            // observed a local offline or DNS outage.
             let local_outage = race_err.attempts.iter().any(|a| {
                 matches!(
                     a.status,
@@ -1763,19 +1964,23 @@ where
                     }
                 }
                 if had_quic {
-                    match race_err.status_of(AegisTier::L1QuicV2.as_str()) {
+                    let l1_attempt = race_err.attempt_of(AegisTier::L1QuicV2.as_str());
+                    let (udp_started, udp_dwell) =
+                        resolve_udp_state(l1_attempt.and_then(|a| a.dwell_elapsed));
+                    match l1_attempt.map(|a| a.status) {
                         Some(CandidateStatus::TimedOut) => {
-                            cache.mark_udp_dead(route_key);
-                            push_decision(
+                            handle_l1_budget_timeout(
+                                route_key,
+                                cache,
                                 decision_log,
-                                "udp_marked_dead",
-                                "L1 QUICv2 не ответил по UDP к дедлайну; UDP помечен недоступным на 10 мин".into(),
-                                Some(AegisTier::L1QuicV2.as_str().to_string()),
+                                udp_started,
+                                udp_dwell,
+                                min_udp_dead_dwell,
                                 None,
                             );
                         }
                         Some(CandidateStatus::ExplicitError(failure)) => {
-                            if failure.should_mark_udp_dead() {
+                            if failure.should_mark_udp_dead() && udp_started {
                                 cache.mark_udp_dead(route_key);
                                 push_decision(
                                     decision_log,
@@ -1815,6 +2020,37 @@ where
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn race_auto_candidates<F, Fut>(
+    candidates: Vec<TransportCandidate>,
+    route_key: &str,
+    cache: &Arc<NetworkProfileCache>,
+    decision_log: &Arc<Mutex<DecisionLog>>,
+    budget: DialBudget,
+    cancel: CancelToken,
+    quic_udp_started: Arc<AtomicBool>,
+    dial_tier: F,
+) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure>
+where
+    F: Fn(TransportCandidate) -> Fut,
+    Fut: Future<Output = std::result::Result<Box<dyn Tunnel>, ConnectionFailure>> + Send + 'static,
+{
+    race_auto_candidates_tracked(
+        candidates,
+        route_key,
+        cache,
+        decision_log,
+        budget,
+        cancel,
+        QuicAttemptTracker::new(),
+        Some(quic_udp_started),
+        QUIC_MIN_UDP_DEAD_DWELL,
+        dial_tier,
+    )
+    .await
+}
+
 async fn dial_auto(
     parsed: RealityUri,
     route_key: String,
@@ -1827,34 +2063,35 @@ async fn dial_auto(
     let candidates = build_auto_candidates(&cache, &route_key, &parsed);
     let parsed = Arc::new(parsed);
     let route_key_arc = Arc::new(route_key);
-    let quic_udp_started = Arc::new(AtomicBool::new(false));
+    let quic_tracker = QuicAttemptTracker::new();
 
     let cache_for_dial = Arc::clone(&cache);
     let pacer_for_dial = Arc::clone(&pacer);
     let route_for_dial = Arc::clone(&route_key_arc);
     let parsed_for_dial = Arc::clone(&parsed);
-    let quic_flag_for_dial = Arc::clone(&quic_udp_started);
+    let quic_tracker_for_dial = quic_tracker.clone();
 
-    race_auto_candidates(
+    race_auto_candidates_tracked(
         candidates,
         &route_key_arc,
         &cache,
         &decision_log,
         budget,
         cancel,
-        quic_udp_started,
+        quic_tracker,
+        None,
+        QUIC_MIN_UDP_DEAD_DWELL,
         move |cand| {
             let parsed = Arc::clone(&parsed_for_dial);
             let route_key = Arc::clone(&route_for_dial);
             let cache = Arc::clone(&cache_for_dial);
             let pacer = Arc::clone(&pacer_for_dial);
-            let quic_flag = Arc::clone(&quic_flag_for_dial);
+            let quic_t = quic_tracker_for_dial.clone();
 
             async move {
                 match cand.tier {
                     Some(AegisTier::L1QuicV2) => {
-                        dial_quic_classified_tracked(&parsed, QUIC_AUTO_TIMEOUT, Some(quic_flag))
-                            .await
+                        dial_quic_classified_tracked(&parsed, QUIC_AUTO_TIMEOUT, Some(quic_t)).await
                     }
                     Some(AegisTier::L2Reality) => {
                         dial_reality_adaptive_classified(&parsed, &route_key, &cache, &pacer).await
@@ -1909,44 +2146,29 @@ pub(crate) fn build_quic_candidate_addrs(
     out
 }
 
-async fn connect_quic_classified_tracked(
-    q: &QuicEndpoint,
-    short_id: [u8; 8],
-    hop_range: Option<(u16, u16)>,
-    server_public: [u8; 32],
-    udp_started: Option<Arc<AtomicBool>>,
-) -> std::result::Result<QuicConn, ConnectionFailure> {
-    // M2: never silently fall back to public-CA validation. The QUIC transport's
-    // only strong server binding is the cert pin (qcert=); without it, anyone who
-    // can present a publicly-trusted cert for the SNI could terminate the tunnel.
-    // Refuse the unpinned QUIC path so dial() falls back to the pinned REALITY
-    // transport instead of downgrading.
-    let Some(pin) = q.cert_sha256 else {
-        return Err(ConnectionFailure::InvalidConfiguration);
-    };
-    let verification = CertVerification::Pinned(pin);
-    let base_addrs = resolve_server_addrs(&q.addr).await?;
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let addrs = build_quic_candidate_addrs(&base_addrs, hop_range, server_public, now_secs);
-    if let Some(flag) = udp_started {
-        flag.store(true, Ordering::Release);
-    }
-    connect_quic_multi(&addrs, &q.sni, short_id, verification)
-        .await
-        .map_err(|e| classify_quic_error(&e))
-}
-
 #[cfg(test)]
 async fn connect_quic_classified(
     q: &QuicEndpoint,
     short_id: [u8; 8],
     hop_range: Option<(u16, u16)>,
     server_public: [u8; 32],
-) -> std::result::Result<QuicConn, ConnectionFailure> {
-    connect_quic_classified_tracked(q, short_id, hop_range, server_public, None).await
+) -> std::result::Result<leshiy_quic::client::QuicConn, ConnectionFailure> {
+    let sni = q.sni.clone();
+    dial_quic_with_hooks(
+        q,
+        hop_range,
+        server_public,
+        QUIC_DNS_RESOLVE_TIMEOUT,
+        QUIC_EXPLICIT_TIMEOUT,
+        None,
+        |addr| async move { resolve_server_addrs(&addr).await },
+        move |addrs, verification| async move {
+            connect_quic_multi(&addrs, &sni, short_id, verification)
+                .await
+                .map_err(|e| classify_quic_error(&e))
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1955,7 +2177,7 @@ async fn connect_quic_from(
     short_id: [u8; 8],
     hop_range: Option<(u16, u16)>,
     server_public: [u8; 32],
-) -> Result<QuicConn> {
+) -> Result<leshiy_quic::client::QuicConn> {
     connect_quic_classified(q, short_id, hop_range, server_public)
         .await
         .map_err(|_| ClientError::ConnectFailed)
@@ -3706,6 +3928,218 @@ mod tests {
                 .transport_history_summary(&key, AegisTier::L1QuicV2)
                 .is_none(),
             "in-progress sample from superseded connection generation must be discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn m10_short_race_budget_expiry_before_quic_dwell_marks_uncertain_not_dead() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.70:443", "198.51.100.70:8443");
+        let route_key = cache.scoped_route_key(&parsed.server_addr);
+
+        // Short overall race budget (120ms) expires BEFORE QUIC had sufficient UDP dwell time
+        // (QUIC_MIN_UDP_DEAD_DWELL = 2.5s / 3s). Must mark `udp_uncertain`, NOT 10-min `udp_dead`!
+        let quic_started = Arc::new(AtomicBool::new(false));
+        let qf = Arc::clone(&quic_started);
+        let err = race_auto_candidates(
+            build_auto_candidates(&cache, &route_key, &parsed),
+            &route_key,
+            &cache,
+            &decision_log,
+            DialBudget {
+                total: Duration::from_millis(120),
+                stagger_delay: Duration::from_millis(40),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            quic_started,
+            move |cand| {
+                let qf = Arc::clone(&qf);
+                async move {
+                    if cand.tier == Some(AegisTier::L1QuicV2) {
+                        qf.store(true, Ordering::Release);
+                    }
+                    std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>(
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .err()
+        .expect("overall race budget must expire");
+
+        assert_eq!(err, ConnectionFailure::Timeout);
+        assert!(
+            !cache.is_udp_dead(&route_key),
+            "budget expiry before sufficient QUIC dwell must NEVER poison 10-min udp_dead"
+        );
+        assert!(
+            cache.is_udp_uncertain(&route_key),
+            "budget expiry with insufficient QUIC dwell must mark short udp_uncertain"
+        );
+    }
+
+    #[tokio::test]
+    async fn m10_slow_dns_does_not_eat_udp_timeout_or_poison_udp_dead() {
+        let qep = QuicEndpoint {
+            addr: "slow-dns.example.com:8443".into(),
+            sni: "slow-dns.example.com".into(),
+            cert_sha256: Some([0x55u8; 32]),
+        };
+        let resolved_addr: SocketAddr = "198.51.100.71:8443".parse().unwrap();
+
+        // Case 1: Slow DNS exceeds dns_timeout -> classifies as DnsResolutionFailed (NOT Timeout),
+        // udp_started remains false, and MUST NEVER poison udp_dead or udp_uncertain!
+        let tracker_dns_fail = QuicAttemptTracker::new();
+        let dns_err = dial_quic_with_hooks(
+            &qep,
+            None,
+            [0x11u8; 32],
+            Duration::from_millis(40), // dns_timeout
+            Duration::from_millis(30), // udp_timeout
+            Some(&tracker_dns_fail),
+            |_addr| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(vec![resolved_addr])
+            },
+            |_addrs, _ver| async move { Ok::<_, ConnectionFailure>("never") },
+        )
+        .await
+        .expect_err("slow DNS must fail with DnsResolutionFailed");
+        assert_eq!(dns_err, ConnectionFailure::DnsResolutionFailed);
+        assert!(!dns_err.should_mark_udp_dead());
+        assert!(
+            !tracker_dns_fail.udp_started(),
+            "DNS timeout must never mark udp_started"
+        );
+
+        // Case 2: Slow DNS (60ms, within 150ms dns_timeout) + fast UDP (15ms, within 40ms
+        // udp_timeout): total elapsed 75ms > udp_timeout (40ms), YET SUCCEEDS because DNS
+        // resolution is separated from the UDP dial timeout!
+        let tracker_ok = QuicAttemptTracker::new();
+        let ok = dial_quic_with_hooks(
+            &qep,
+            None,
+            [0x11u8; 32],
+            Duration::from_millis(150),
+            Duration::from_millis(40),
+            Some(&tracker_ok),
+            |_addr| async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(vec![resolved_addr])
+            },
+            |_addrs, _ver| async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok::<_, ConnectionFailure>("quic-ok")
+            },
+        )
+        .await
+        .expect("slow DNS within dns_timeout must not starve UDP dial timeout");
+        assert_eq!(ok, "quic-ok");
+        assert!(tracker_ok.udp_started());
+
+        // Case 3: Race where L1 spends the entire short race budget stuck in DNS (udp_started == false)
+        // must mark NEITHER udp_dead NOR udp_uncertain!
+        let cache = Arc::new(NetworkProfileCache::new());
+        let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.72:443", "198.51.100.72:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let dns_stuck_tracker = QuicAttemptTracker::new();
+        let err = race_auto_candidates_tracked(
+            build_auto_candidates(&cache, &route_key, &parsed),
+            &route_key,
+            &cache,
+            &decision_log,
+            DialBudget {
+                total: Duration::from_millis(100),
+                stagger_delay: Duration::from_millis(40),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            dns_stuck_tracker,
+            None,
+            Duration::from_millis(80),
+            |_cand| async move {
+                std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>()
+                    .await
+            },
+        )
+        .await
+        .err()
+        .expect("budget must expire");
+        assert_eq!(err, ConnectionFailure::Timeout);
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(!cache.is_udp_uncertain(&route_key));
+
+        // Case 4: Race where L1 starts UDP and dwells >= min_udp_dead_dwell before budget expiry
+        // DOES mark confirmed 10-min udp_dead.
+        let full_dwell_tracker = QuicAttemptTracker::new();
+        let full_dwell_ref = full_dwell_tracker.clone();
+        let err2 = race_auto_candidates_tracked(
+            build_auto_candidates(&cache, &route_key, &parsed),
+            &route_key,
+            &cache,
+            &decision_log,
+            DialBudget {
+                total: Duration::from_millis(140),
+                stagger_delay: Duration::from_millis(50),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            full_dwell_tracker,
+            None,
+            Duration::from_millis(80),
+            move |cand| {
+                let tr = full_dwell_ref.clone();
+                async move {
+                    if cand.tier == Some(AegisTier::L1QuicV2) {
+                        tr.mark_udp_started();
+                    }
+                    std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>(
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .err()
+        .expect("budget must expire");
+        assert_eq!(err2, ConnectionFailure::Timeout);
+        assert!(
+            cache.is_udp_dead(&route_key),
+            "full UDP dwell >= min_udp_dead_dwell before expiry must mark confirmed udp_dead"
+        );
+    }
+
+    #[test]
+    fn m10_real_transport_route_key_for_uri_isolates_distinct_quic_endpoints() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pacer = Arc::new(HandshakePacer::new());
+        let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
+
+        let uri_a = sample_pinned_aegis_uri("198.51.100.80:443", "198.51.100.80:8443");
+        let uri_b = sample_pinned_aegis_uri("198.51.100.80:443", "198.51.100.81:9443");
+        let key_a = transport.route_key_for_uri(&uri_a).as_key();
+        let key_b = transport.route_key_for_uri(&uri_b).as_key();
+
+        assert_ne!(key_a, key_b);
+        cache.mark_udp_dead(&key_a);
+        assert_eq!(
+            build_auto_candidates(&cache, &key_a, &uri_a)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L2Reality]
+        );
+        assert_eq!(
+            build_auto_candidates(&cache, &key_b, &uri_b)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
+            "distinct QUIC endpoint sharing same REALITY TCP host must remain L1-eligible"
         );
     }
 }
