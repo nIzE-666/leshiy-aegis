@@ -209,13 +209,14 @@ pub enum DatagramDropKind {
 
 /// Privacy-safe diagnostic event emitted on datagram decode/demux/send drops (P0.0).
 ///
-/// Intentionally carries ONLY event kind, direction, optional stream ID, monotonic relative
-/// elapsed milliseconds, and updated counter value — NEVER payload bytes, target addresses,
-/// user IDs, or peer IPs.
+/// Intentionally carries ONLY event kind, direction, ephemeral connection ID, optional stream ID,
+/// monotonic relative elapsed milliseconds, and updated counter value — NEVER payload bytes,
+/// target addresses, user IDs, credentials, or peer IPs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatagramDiagEvent {
     pub kind: DatagramDropKind,
     pub direction: DatagramDirection,
+    pub conn_id: u64,
     pub stream_id: Option<u64>,
     pub elapsed_ms: u64,
     pub count: u64,
@@ -291,6 +292,7 @@ impl DatagramDiagnostics {
         &self,
         kind: DatagramDropKind,
         direction: DatagramDirection,
+        conn_id: u64,
         stream_id: Option<u64>,
         count: u64,
     ) {
@@ -300,6 +302,7 @@ impl DatagramDiagnostics {
             cb(DatagramDiagEvent {
                 kind,
                 direction,
+                conn_id,
                 stream_id,
                 elapsed_ms,
                 count,
@@ -307,57 +310,62 @@ impl DatagramDiagnostics {
         }
     }
 
-    pub fn record_decode_error(&self) {
+    pub fn record_decode_error(&self, conn_id: u64) {
         let count = self.decode_error.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::DecodeError,
             DatagramDirection::Inbound,
+            conn_id,
             None,
             count,
         );
     }
 
-    pub fn record_unknown_stream(&self, stream_id: u64) {
+    pub fn record_unknown_stream(&self, conn_id: u64, stream_id: u64) {
         let count = self.unknown_stream.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::UnknownStream,
             DatagramDirection::Inbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_queue_full(&self, stream_id: u64) {
+    pub fn record_queue_full(&self, conn_id: u64, stream_id: u64) {
         let count = self.queue_full.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::QueueFull,
             DatagramDirection::Inbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_queue_closed(&self, stream_id: u64) {
+    pub fn record_queue_closed(&self, conn_id: u64, stream_id: u64) {
         let count = self.queue_closed.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::QueueClosed,
             DatagramDirection::Inbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_too_large(&self, stream_id: u64) {
+    pub fn record_too_large(&self, conn_id: u64, stream_id: u64) {
         let count = self.too_large.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::TooLarge,
             DatagramDirection::Outbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_send_unsupported_by_peer(&self, stream_id: u64) {
+    pub fn record_send_unsupported_by_peer(&self, conn_id: u64, stream_id: u64) {
         let count = self
             .send_unsupported_by_peer
             .fetch_add(1, Ordering::Relaxed)
@@ -365,37 +373,40 @@ impl DatagramDiagnostics {
         self.emit(
             DatagramDropKind::SendUnsupportedByPeer,
             DatagramDirection::Outbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_send_disabled(&self, stream_id: u64) {
+    pub fn record_send_disabled(&self, conn_id: u64, stream_id: u64) {
         let count = self.send_disabled.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::SendDisabled,
             DatagramDirection::Outbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
-    pub fn record_send_connection_lost(&self, stream_id: u64) {
+    pub fn record_send_connection_lost(&self, conn_id: u64, stream_id: u64) {
         let count = self.send_connection_lost.fetch_add(1, Ordering::Relaxed) + 1;
         self.emit(
             DatagramDropKind::SendConnectionLost,
             DatagramDirection::Outbound,
+            conn_id,
             Some(stream_id),
             count,
         );
     }
 
     pub(crate) fn add_active_associations(&self, delta: usize) {
-        self.active_associations.fetch_add(delta, Ordering::Relaxed);
+        self.active_associations.fetch_add(delta, Ordering::AcqRel);
     }
 
     pub(crate) fn sub_active_associations(&self, delta: usize) {
-        self.active_associations.fetch_sub(delta, Ordering::Relaxed);
+        self.active_associations.fetch_sub(delta, Ordering::AcqRel);
     }
 
     pub(crate) fn inc_udp_tasks(&self) {
@@ -424,7 +435,7 @@ impl DatagramDiagnostics {
             send_unsupported_by_peer: self.send_unsupported_by_peer.load(Ordering::Relaxed),
             send_disabled: self.send_disabled.load(Ordering::Relaxed),
             send_connection_lost: self.send_connection_lost.load(Ordering::Relaxed),
-            active_associations: self.active_associations.load(Ordering::Relaxed),
+            active_associations: self.active_associations.load(Ordering::Acquire),
             active_udp_tasks: self.active_udp_tasks.load(Ordering::Relaxed),
             active_demux_tasks: self.active_demux_tasks.load(Ordering::Relaxed),
         }

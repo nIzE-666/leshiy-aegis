@@ -579,12 +579,13 @@ fn build_quic_server_options(
     let limits = quic_connection_limits_for_profile(profile);
     let hook: leshiy_quic::stats::DatagramDiagHook = Arc::new(|ev| {
         // Rate-limit to first 4 events, powers of two, and every 1000th event so floods never
-        // spam logs. Privacy invariant: log ONLY kind, direction, stream_id, elapsed_ms, count —
-        // never payload bytes or target addresses.
+        // spam logs. Privacy invariant: log ONLY kind, direction, ephemeral conn_id, stream_id,
+        // elapsed_ms, count — never payload bytes, target addresses, or credentials.
         if ev.count <= 4 || ev.count.is_power_of_two() || ev.count.is_multiple_of(1000) {
             tracing::debug!(
                 kind = ?ev.kind,
                 direction = ?ev.direction,
+                conn_id = ev.conn_id,
                 stream_id = ev.stream_id,
                 elapsed_ms = ev.elapsed_ms,
                 count = ev.count,

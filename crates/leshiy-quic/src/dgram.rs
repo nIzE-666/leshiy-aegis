@@ -34,6 +34,7 @@ pub(crate) const INBOUND_QUEUE_CAPACITY: usize = 256;
 pub(crate) struct DatagramRegistry {
     entries: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>,
     diagnostics: Arc<DatagramDiagnostics>,
+    conn_id: u64,
 }
 
 impl DatagramRegistry {
@@ -44,11 +45,11 @@ impl DatagramRegistry {
     pub(crate) fn register_sync(&self, stream_id: StreamId) -> mpsc::Receiver<Bytes> {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
         let key = stream_id.into_inner();
-        let inserted_new = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(key, tx).is_none()
-        };
-        if inserted_new {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.insert(key, tx).is_none() {
+            // Update the shared active_associations gauge while still holding `entries` so a
+            // concurrent `clear_all` or `deregister_sync` can never observe the inserted entry and
+            // decrement before this increment completes (Low #16).
             self.diagnostics.add_active_associations(1);
         }
         rx
@@ -56,22 +57,16 @@ impl DatagramRegistry {
 
     pub(crate) fn deregister_sync(&self, stream_id: StreamId) {
         let key = stream_id.into_inner();
-        let removed = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&key).is_some()
-        };
-        if removed {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.remove(&key).is_some() {
             self.diagnostics.sub_active_associations(1);
         }
     }
 
     pub(crate) fn clear_all(&self) {
-        let cleared = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let n = map.len();
-            map.clear();
-            n
-        };
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let cleared = map.len();
+        map.clear();
         if cleared > 0 {
             self.diagnostics.sub_active_associations(cleared);
         }
@@ -115,16 +110,28 @@ impl Drop for DemuxTaskGuard {
 
 /// A fresh, empty demux table for one QUIC connection with standalone diagnostics.
 pub(crate) fn new_registry() -> DatagramRegistry {
-    new_registry_with_diagnostics(Arc::new(DatagramDiagnostics::new()))
+    new_registry_with_diagnostics_and_conn(Arc::new(DatagramDiagnostics::new()), 0)
 }
 
-/// A fresh, empty demux table sharing a caller-owned [`DatagramDiagnostics`] collector.
+/// A fresh, empty demux table sharing a caller-owned [`DatagramDiagnostics`] collector
+/// (`conn_id = 0` for standalone tests).
+#[cfg(test)]
 pub(crate) fn new_registry_with_diagnostics(
     diagnostics: Arc<DatagramDiagnostics>,
+) -> DatagramRegistry {
+    new_registry_with_diagnostics_and_conn(diagnostics, 0)
+}
+
+/// A fresh, empty demux table sharing a caller-owned [`DatagramDiagnostics`] collector and
+/// tagged with an ephemeral Quinn connection identifier (`conn.stable_id() as u64`, Low #16).
+pub(crate) fn new_registry_with_diagnostics_and_conn(
+    diagnostics: Arc<DatagramDiagnostics>,
+    conn_id: u64,
 ) -> DatagramRegistry {
     DatagramRegistry {
         entries: Arc::new(Mutex::new(HashMap::new())),
         diagnostics,
+        conn_id,
     }
 }
 
@@ -137,9 +144,19 @@ pub(crate) fn encode(stream_id: StreamId, payload: Bytes) -> Bytes {
 
 /// Decode one raw QUIC datagram and dispatch its payload through `registry`, incrementing
 /// explicit diagnostic counters on decode error, unknown stream, full queue, or closed queue.
+#[cfg(test)]
 pub(crate) fn dispatch_raw_datagram(raw: Bytes, registry: &DatagramRegistry) {
+    dispatch_raw_datagram_for_conn(raw, registry, registry.conn_id);
+}
+
+/// Decode one raw QUIC datagram for `conn_id` and dispatch its payload through `registry`.
+pub(crate) fn dispatch_raw_datagram_for_conn(
+    raw: Bytes,
+    registry: &DatagramRegistry,
+    conn_id: u64,
+) {
     let Ok(dg) = Datagram::decode(raw) else {
-        registry.diagnostics.record_decode_error();
+        registry.diagnostics.record_decode_error(conn_id);
         return;
     };
     let key = dg.stream_id().into_inner();
@@ -154,14 +171,14 @@ pub(crate) fn dispatch_raw_datagram(raw: Bytes, registry: &DatagramRegistry) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Bounded channel full means consumer is slow — UDP-style drop, explicitly counted.
-                registry.diagnostics.record_queue_full(key);
+                registry.diagnostics.record_queue_full(conn_id, key);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                registry.diagnostics.record_queue_closed(key);
+                registry.diagnostics.record_queue_closed(conn_id, key);
             }
         },
         None => {
-            registry.diagnostics.record_unknown_stream(key);
+            registry.diagnostics.record_unknown_stream(conn_id, key);
         }
     }
 }
@@ -171,12 +188,13 @@ pub(crate) fn dispatch_raw_datagram(raw: Bytes, registry: &DatagramRegistry) {
 /// [`DatagramDiagnostics`]. Exits when the connection closes.
 pub(crate) async fn demux_loop(conn: quinn::Connection, registry: DatagramRegistry) {
     let _task_guard = DemuxTaskGuard::enter(registry.diagnostics.clone());
+    let conn_id = conn.stable_id() as u64;
     loop {
         let raw = match conn.read_datagram().await {
             Ok(b) => b,
             Err(_) => break, // connection closed
         };
-        dispatch_raw_datagram(raw, &registry);
+        dispatch_raw_datagram_for_conn(raw, &registry, conn_id);
     }
     registry.clear_all();
 }
@@ -301,16 +319,32 @@ mod datagram_id_regression {
         assert_eq!(recorded.len(), 5);
         assert_eq!(recorded[0].kind, DatagramDropKind::DecodeError);
         assert_eq!(recorded[0].direction, DatagramDirection::Inbound);
+        assert_eq!(recorded[0].conn_id, 0);
         assert_eq!(recorded[0].stream_id, None);
         assert_eq!(recorded[0].count, 1);
         assert_eq!(recorded[1].kind, DatagramDropKind::DecodeError);
+        assert_eq!(recorded[1].conn_id, 0);
         assert_eq!(recorded[1].count, 2);
         assert_eq!(recorded[2].kind, DatagramDropKind::UnknownStream);
+        assert_eq!(recorded[2].conn_id, 0);
         assert_eq!(recorded[2].stream_id, Some(256));
         assert_eq!(recorded[3].kind, DatagramDropKind::QueueFull);
+        assert_eq!(recorded[3].conn_id, 0);
         assert_eq!(recorded[3].stream_id, Some(4));
         assert_eq!(recorded[4].kind, DatagramDropKind::QueueClosed);
+        assert_eq!(recorded[4].conn_id, 0);
         assert_eq!(recorded[4].stream_id, Some(8));
+
+        // Registry tagged with an explicit ephemeral conn_id forwards it on emitted events.
+        let reg_tagged = new_registry_with_diagnostics_and_conn(diag.clone(), 42);
+        dispatch_raw_datagram(
+            encode(id_unknown, Bytes::from_static(b"tagged")),
+            &reg_tagged,
+        );
+        let latest = *events.lock().unwrap().last().unwrap();
+        assert_eq!(latest.kind, DatagramDropKind::UnknownStream);
+        assert_eq!(latest.conn_id, 42);
+        assert_eq!(latest.stream_id, Some(256));
     }
 
     #[test]
@@ -329,6 +363,124 @@ mod datagram_id_regression {
         // Dropping guards afterward must be a clean no-op without underflow.
         drop(g1);
         drop(g2);
+        assert_eq!(diag.snapshot().active_associations, 0);
+    }
+
+    #[test]
+    fn concurrent_register_deregister_and_clear_all_never_underflows() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const NUM_KEYS: usize = 16;
+        const ITERS: usize = 15_000;
+
+        let diag = Arc::new(DatagramDiagnostics::new());
+        let reg = new_registry_with_diagnostics(diag.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+
+        let obs_diag = diag.clone();
+        let obs_done = done.clone();
+        let obs_max = max_observed.clone();
+        let observer = std::thread::spawn(move || {
+            while !obs_done.load(Ordering::Relaxed) {
+                let v = obs_diag.snapshot().active_associations;
+                obs_max.fetch_max(v, Ordering::Relaxed);
+                assert!(
+                    v <= NUM_KEYS,
+                    "active_associations underflowed or exceeded key bound: observed {v} (max keys={NUM_KEYS})"
+                );
+            }
+        });
+
+        let mut workers = Vec::new();
+        for t in 0..2 {
+            let r = reg.clone();
+            workers.push(std::thread::spawn(move || {
+                for i in 0..ITERS {
+                    let raw = (((i + t * 7) % NUM_KEYS) * 4) as u64;
+                    let id = StreamId::try_from(raw).unwrap();
+                    let _rx = r.register_sync(id);
+                    if i % 3 == 0 {
+                        r.deregister_sync(id);
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let r = reg.clone();
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..ITERS {
+                    r.clear_all();
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+
+        reg.clear_all();
+        assert_eq!(reg.len(), 0);
+        assert_eq!(diag.snapshot().active_associations, 0);
+        assert!(max_observed.load(Ordering::Relaxed) <= NUM_KEYS);
+    }
+
+    #[test]
+    fn multi_registry_shared_diagnostics_never_underflows_or_clobbers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const NUM_KEYS: usize = 8;
+        const ITERS: usize = 8_000;
+
+        let diag = Arc::new(DatagramDiagnostics::new());
+        let reg_a = new_registry_with_diagnostics_and_conn(diag.clone(), 1);
+        let reg_b = new_registry_with_diagnostics_and_conn(diag.clone(), 2);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let obs_diag = diag.clone();
+        let obs_done = done.clone();
+        let observer = std::thread::spawn(move || {
+            while !obs_done.load(Ordering::Relaxed) {
+                let v = obs_diag.snapshot().active_associations;
+                assert!(
+                    v <= NUM_KEYS * 2,
+                    "shared active_associations out of range: {v}"
+                );
+            }
+        });
+
+        let mut workers = Vec::new();
+        for reg in [reg_a.clone(), reg_b.clone()] {
+            let r1 = reg.clone();
+            workers.push(std::thread::spawn(move || {
+                for i in 0..ITERS {
+                    let id = StreamId::try_from(((i % NUM_KEYS) * 4) as u64).unwrap();
+                    let _rx = r1.register_sync(id);
+                    if i % 2 == 0 {
+                        r1.deregister_sync(id);
+                    }
+                }
+            }));
+            let r2 = reg;
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..ITERS {
+                    r2.clear_all();
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+
+        reg_a.clear_all();
+        reg_b.clear_all();
+        assert_eq!(reg_a.len(), 0);
+        assert_eq!(reg_b.len(), 0);
         assert_eq!(diag.snapshot().active_associations, 0);
     }
 }

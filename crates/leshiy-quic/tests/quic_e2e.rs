@@ -1676,6 +1676,16 @@ async fn connect_udp_too_large_diagnostic_counter_and_hook() {
     .await
     .expect("server must increment too_large counter on oversized outbound UDP datagram");
 
+    // Second oversized reply on the same connection must carry the same ephemeral conn_id.
+    flow.send(Bytes::from_static(b"BIG")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().too_large < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second oversized datagram must increment too_large");
+
     // Subsequent normal-sized datagram on the same association must still succeed.
     flow.send(Bytes::from_static(b"small-ok")).await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(2), flow.recv())
@@ -1684,17 +1694,47 @@ async fn connect_udp_too_large_diagnostic_counter_and_hook() {
         .unwrap();
     assert_eq!(got.as_ref(), b"small-ok");
 
-    let recorded = events.lock().unwrap().clone();
+    // A second QUIC connection triggering TooLarge must carry a distinct ephemeral conn_id.
+    let conn2 = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect second quic");
+    let flow2 = conn2.open_datagram(&responder_addr).await.unwrap();
+    flow2.send(Bytes::from_static(b"BIG")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.datagram_snapshot().too_large < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second connection oversized datagram must increment too_large");
+
+    let recorded: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|ev| ev.kind == leshiy_quic::stats::DatagramDropKind::TooLarge)
+        .collect();
     assert!(
-        recorded.iter().any(|ev| {
-            ev.kind == leshiy_quic::stats::DatagramDropKind::TooLarge
-                && ev.direction == leshiy_quic::stats::DatagramDirection::Outbound
-                && ev.stream_id.is_some()
-                && ev.count >= 1
-        }),
-        "expected TooLarge outbound diagnostic event, got {recorded:?}"
+        recorded.len() >= 3,
+        "expected >=3 TooLarge outbound diagnostic events, got {recorded:?}"
+    );
+    assert_eq!(
+        recorded[0].direction,
+        leshiy_quic::stats::DatagramDirection::Outbound
+    );
+    assert!(recorded[0].stream_id.is_some());
+    assert_eq!(
+        recorded[0].conn_id, recorded[1].conn_id,
+        "same QUIC connection must emit consistent ephemeral conn_id: {recorded:?}"
+    );
+    assert_ne!(
+        recorded[0].conn_id, recorded[2].conn_id,
+        "distinct QUIC connections must emit distinct ephemeral conn_ids: {recorded:?}"
     );
 
+    drop(flow2);
+    drop(conn2);
     drop(flow);
     ep.close(0u32.into(), b"done");
     srv_task.abort();

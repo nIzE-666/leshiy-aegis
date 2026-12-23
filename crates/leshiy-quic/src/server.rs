@@ -311,7 +311,10 @@ async fn serve_h3_conn(
         .await
         .map_err(|e| QuicError::Conn(e.to_string()))?;
     // One demux task per connection fans inbound datagrams out to their CONNECT-UDP handlers.
-    let registry = crate::dgram::new_registry_with_diagnostics(datagram_diag);
+    let registry = crate::dgram::new_registry_with_diagnostics_and_conn(
+        datagram_diag,
+        dgram_conn.stable_id() as u64,
+    );
     tokio::spawn(crate::dgram::demux_loop(
         dgram_conn.clone(),
         registry.clone(),
@@ -834,6 +837,7 @@ async fn tunnel_udp(
 ) -> Result<()> {
     let diag = registry.diagnostics().clone();
     let _task_guard = UdpTaskGuard::enter(diag.clone());
+    let conn_id = dgram_conn.stable_id() as u64;
     let stream_id = stream.id();
     let raw_stream_id = stream_id.into_inner();
     // Open the UDP egress; on failure reply 502 so the client sees a clean proxy error.
@@ -879,18 +883,18 @@ async fn tunnel_udp(
             match dgram_conn.send_datagram(dg) {
                 Ok(()) => store.add_usage(&sid, 0, n as u64),
                 Err(quinn::SendDatagramError::TooLarge) => {
-                    diag.record_too_large(raw_stream_id);
+                    diag.record_too_large(conn_id, raw_stream_id);
                 }
                 Err(quinn::SendDatagramError::UnsupportedByPeer) => {
-                    diag.record_send_unsupported_by_peer(raw_stream_id);
+                    diag.record_send_unsupported_by_peer(conn_id, raw_stream_id);
                     break;
                 }
                 Err(quinn::SendDatagramError::Disabled) => {
-                    diag.record_send_disabled(raw_stream_id);
+                    diag.record_send_disabled(conn_id, raw_stream_id);
                     break;
                 }
                 Err(quinn::SendDatagramError::ConnectionLost(_)) => {
-                    diag.record_send_connection_lost(raw_stream_id);
+                    diag.record_send_connection_lost(conn_id, raw_stream_id);
                     break;
                 }
             }
