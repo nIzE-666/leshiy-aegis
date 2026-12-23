@@ -559,11 +559,11 @@ impl RxBuffer {
     /// Evict all buffered chunks immediately to reclaim session RX buffer budget under global
     /// `max_session_buffered` pressure, and mark the stream reset.
     fn evict_and_abort(&self) {
-        let drained: Vec<AccountedChunk> = {
+        let drained = {
             let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
             q.closed = true;
             q.clean_eof = false;
-            q.items.drain(..).collect()
+            std::mem::take(&mut q.items)
         };
         drop(drained);
         self.notify.notify_waiters();
@@ -1584,6 +1584,35 @@ fn close_all_streams(streams: &Streams) {
     }
 }
 
+/// Select and remove the heaviest sibling stream exceeding `incoming_buffered` ONLY IF aggregate
+/// `session_buffered` still exceeds `max_session_buffered` right before committing removal.
+///
+/// Re-checking `session_buffered.load(Ordering::Acquire)` immediately before eviction ensures a
+/// sibling whose consumer just drained below the cap is never evicted unnecessarily.
+fn select_session_cap_eviction_victim(
+    streams: &Streams,
+    session_buffered: &AtomicUsize,
+    max_session_buffered: usize,
+    incoming_stream_id: u32,
+    incoming_buffered: usize,
+) -> Option<(u32, usize, StreamSink, usize)> {
+    let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
+    if session_buffered.load(Ordering::Acquire) <= max_session_buffered {
+        return None;
+    }
+    let chosen = map
+        .iter()
+        .filter(|(id, _)| **id != incoming_stream_id)
+        .map(|(id, s)| (*id, s.buffered.load(Ordering::Acquire)))
+        .filter(|(_, b)| *b > incoming_buffered && *b > 0)
+        .max_by(|(id_a, b_a), (id_b, b_b)| b_a.cmp(b_b).then_with(|| id_b.cmp(id_a)));
+    let sess_now = session_buffered.load(Ordering::Acquire);
+    if sess_now <= max_session_buffered {
+        return None;
+    }
+    chosen.and_then(|(vid, vbuf)| map.remove(&vid).map(|vsink| (vid, vbuf, vsink, sess_now)))
+}
+
 /// Pick the next command for the writer task with strict pending-`CLOSE` + VIP priority and
 /// anti-starvation.
 ///
@@ -1998,7 +2027,7 @@ impl Mux {
                                     let bulk_pending = bulk_rx.as_ref().map_or(0, |b| b.len());
                                     w_diag.note_close_written(f.stream_id, bulk_pending);
                                 } else if bt == FrameType::WindowUpdate as u8
-                                    && f.payload.len() >= 4
+                                    && f.payload.len() == 4
                                 {
                                     let credit = u32::from_be_bytes([
                                         f.payload[0],
@@ -2265,31 +2294,24 @@ impl Mux {
                                 {
                                     let mut writer_dead = false;
                                     while sess_buffered > flow_control.max_session_buffered {
-                                        let victim = {
-                                            let mut map =
-                                                r_streams.lock().unwrap_or_else(|e| e.into_inner());
-                                            let chosen = map
-                                                .iter()
-                                                .filter(|(id, _)| **id != f.stream_id)
-                                                .map(|(id, s)| {
-                                                    (*id, s.buffered.load(Ordering::Acquire))
-                                                })
-                                                .filter(|(_, b)| *b > buffered && *b > 0)
-                                                .max_by(|(id_a, b_a), (id_b, b_b)| {
-                                                    b_a.cmp(b_b).then_with(|| id_b.cmp(id_a))
-                                                });
-                                            chosen.and_then(|(vid, vbuf)| {
-                                                map.remove(&vid).map(|vsink| (vid, vbuf, vsink))
-                                            })
-                                        };
-                                        let Some((vid, vbuf, vsink)) = victim else {
+                                        let current_buffered =
+                                            sink.buffered.load(Ordering::Acquire);
+                                        let Some((vid, vbuf, vsink, sess_at_evict)) =
+                                            select_session_cap_eviction_victim(
+                                                &r_streams,
+                                                &sink.session_buffered,
+                                                flow_control.max_session_buffered,
+                                                f.stream_id,
+                                                current_buffered,
+                                            )
+                                        else {
                                             break;
                                         };
                                         vsink.evict_for_session_cap();
                                         r_diag.note_rx_buffer_overflow_reset(
                                             vid,
                                             vbuf,
-                                            sess_buffered,
+                                            sess_at_evict,
                                         );
                                         r_diag.note_stream_removed(vid);
                                         if !enqueue_bounded_close(
@@ -2302,12 +2324,13 @@ impl Mux {
                                             break;
                                         }
                                         sess_buffered =
-                                            sink.session_buffered.load(Ordering::SeqCst);
+                                            sink.session_buffered.load(Ordering::Acquire);
                                     }
                                     if writer_dead {
                                         drop(accounted);
                                         break;
                                     }
+                                    sess_buffered = sink.session_buffered.load(Ordering::Acquire);
                                 }
                                 let overflow = buffered > flow_control.max_buffered
                                     || sess_buffered > flow_control.max_session_buffered;
@@ -2355,47 +2378,53 @@ impl Mux {
                                 r_diag.note_late_data_dropped(f.stream_id, f.payload.len());
                             }
                         } else if bt == FrameType::WindowUpdate as u8 {
-                            r_last_real_rx.store(now, Ordering::Relaxed);
                             // The peer drained `credit` bytes we sent: refill our send window for
-                            // this stream, enforcing both the single-frame limit and the cumulative
-                            // ceiling (`available + held + in_flight == W`) so a buggy/malicious
-                            // peer cannot inflate send credit beyond the negotiated window.
-                            if f.payload.len() >= 4 {
-                                let credit = u32::from_be_bytes([
-                                    f.payload[0],
-                                    f.payload[1],
-                                    f.payload[2],
-                                    f.payload[3],
-                                ]) as usize;
-                                let sink = r_streams
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(&f.stream_id)
-                                    .cloned();
-                                if let Some(sink) = sink
-                                    && let Some(sem) = &sink.send_window
-                                {
-                                    let in_flight = sink.send_in_flight.load(Ordering::Acquire);
-                                    let max_single = credit.min(flow_control.max_window_update);
-                                    let granted = max_single.min(in_flight);
-                                    let excess = credit.saturating_sub(granted);
-                                    if granted > 0 {
-                                        sink.send_in_flight.fetch_sub(granted, Ordering::AcqRel);
-                                        sem.add_permits(granted);
-                                    }
-                                    let avail_after = sem.available_permits();
-                                    r_diag.note_window_update_received(
+                            // this stream, enforcing exact 4-byte payload length, the single-frame
+                            // limit, and the cumulative ceiling (`available + held + in_flight == W`)
+                            // so a buggy/malicious peer cannot inject trailing bytes or inflate send
+                            // credit beyond the negotiated window.
+                            if f.payload.len() != 4 {
+                                r_diag.note_malformed_control_frame_dropped(
+                                    f.stream_id,
+                                    f.payload.len(),
+                                );
+                                continue;
+                            }
+                            r_last_real_rx.store(now, Ordering::Relaxed);
+                            let credit = u32::from_be_bytes([
+                                f.payload[0],
+                                f.payload[1],
+                                f.payload[2],
+                                f.payload[3],
+                            ]) as usize;
+                            let sink = r_streams
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&f.stream_id)
+                                .cloned();
+                            if let Some(sink) = sink
+                                && let Some(sem) = &sink.send_window
+                            {
+                                let in_flight = sink.send_in_flight.load(Ordering::Acquire);
+                                let max_single = credit.min(flow_control.max_window_update);
+                                let granted = max_single.min(in_flight);
+                                let excess = credit.saturating_sub(granted);
+                                if granted > 0 {
+                                    sink.send_in_flight.fetch_sub(granted, Ordering::AcqRel);
+                                    sem.add_permits(granted);
+                                }
+                                let avail_after = sem.available_permits();
+                                r_diag.note_window_update_received(
+                                    f.stream_id,
+                                    granted,
+                                    avail_after,
+                                );
+                                if excess > 0 {
+                                    r_diag.note_window_update_clamped(
                                         f.stream_id,
-                                        granted,
+                                        excess,
                                         avail_after,
                                     );
-                                    if excess > 0 {
-                                        r_diag.note_window_update_clamped(
-                                            f.stream_id,
-                                            excess,
-                                            avail_after,
-                                        );
-                                    }
                                 }
                             }
                         } else if bt == FrameType::Fin as u8 {
@@ -2404,6 +2433,13 @@ impl Mux {
                                     break; // unnegotiated critical frame → abort session
                                 }
                                 // Non-critical FIN when CAP_HALF_CLOSE was not negotiated: ignore.
+                                continue;
+                            }
+                            if !f.payload.is_empty() {
+                                r_diag.note_malformed_control_frame_dropped(
+                                    f.stream_id,
+                                    f.payload.len(),
+                                );
                                 continue;
                             }
                             r_last_real_rx.store(now, Ordering::Relaxed);
@@ -6920,5 +6956,257 @@ mod tests {
         })
         .await
         .expect("both stream maps must drain cleanly to 0");
+    }
+
+    #[tokio::test]
+    async fn malformed_non_empty_fin_and_non_4_byte_window_update_are_ignored_and_counted() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        // Part 1 (M2): Non-empty FIN payload MUST be ignored/dropped (never ending the stream),
+        // while subsequent DATA and a valid empty FIN continue working normally.
+        {
+            let h = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let frames = VecDeque::from([
+                hello_frame(h),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"m2-fin.test:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"before-bad-fin"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8,
+                    payload: Bytes::from_static(b"unexpected-fin-payload"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"after-bad-fin"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8,
+                    payload: Bytes::new(),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            let s = mux.accept().await.unwrap();
+            assert_eq!(
+                s.recv_chunk().await.unwrap().unwrap().as_ref(),
+                b"before-bad-fin"
+            );
+            let after = s
+                .recv_chunk()
+                .await
+                .expect("malformed non-empty FIN must not reset stream")
+                .expect("malformed non-empty FIN must be ignored and NOT produce premature EOF");
+            assert_eq!(after.as_ref(), b"after-bad-fin");
+            assert!(
+                s.recv_chunk().await.unwrap().is_none(),
+                "subsequent valid empty FIN must still produce clean EOF"
+            );
+            let snap = mux.diagnostics().snapshot();
+            assert_eq!(
+                snap.fin_frames_received, 1,
+                "only the valid empty FIN should count toward fin_frames_received"
+            );
+            assert_eq!(
+                snap.malformed_control_frames_dropped, 1,
+                "non-empty FIN must increment malformed_control_frames_dropped"
+            );
+            assert!(!*mux.closed_receiver().borrow());
+        }
+
+        // Part 2 (M5): WindowUpdate payload length MUST be strictly == 4 (reject 0, 3, 5, 8 B).
+        {
+            let h = Hello::new(1, 1, CAP_FLOWCONTROL);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(32);
+            in_tx.send(hello_frame(h)).await.unwrap();
+            let mut mux = Mux::start(
+                ChannelReader { rx: in_rx },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h,
+                Role::Client,
+            )
+            .await
+            .unwrap();
+            let s = mux.open("m5-wu.test:443").await.unwrap();
+            let sid = s.id();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(sid) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            s.send(Bytes::from(vec![0x5Au8; 32_768])).await.unwrap();
+            let expected_after_send = LEGACY_INIT_WINDOW - 32_768;
+            assert_eq!(s.available_credit(), Some(expected_after_send));
+
+            // Send 0-byte, 3-byte, 5-byte, and 8-byte malformed WindowUpdates.
+            for bad_payload in [
+                Bytes::new(),
+                Bytes::from_static(&[0x00, 0x00, 0x40]),
+                Bytes::from_static(&[0x00, 0x00, 0x40, 0x00, 0xFF]),
+                Bytes::from_static(&[0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            ] {
+                in_tx
+                    .send(Frame {
+                        stream_id: sid,
+                        ftype: FrameType::WindowUpdate as u8,
+                        payload: bad_payload,
+                    })
+                    .await
+                    .unwrap();
+            }
+            // Send a DATA barrier frame so we know the reader processed all 4 malformed WUs.
+            in_tx
+                .send(Frame {
+                    stream_id: sid,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"wu-barrier"),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                s.recv_chunk().await.unwrap().unwrap().as_ref(),
+                b"wu-barrier"
+            );
+            assert_eq!(
+                s.available_credit(),
+                Some(expected_after_send),
+                "malformed WindowUpdate frames (len != 4) must NOT grant any credit"
+            );
+            let snap_bad = mux.diagnostics().snapshot();
+            assert_eq!(snap_bad.window_updates_received, 0);
+            assert_eq!(
+                snap_bad.malformed_control_frames_dropped, 4,
+                "all 4 malformed WindowUpdate frames (0/3/5/8 B) must be counted"
+            );
+
+            // A valid exact 4-byte WindowUpdate MUST still refill credit cleanly.
+            in_tx.send(window_update_frame(sid, 32_768)).await.unwrap();
+            in_tx
+                .send(Frame {
+                    stream_id: sid,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"wu-ok"),
+                })
+                .await
+                .unwrap();
+            assert_eq!(s.recv_chunk().await.unwrap().unwrap().as_ref(), b"wu-ok");
+            assert_eq!(s.available_credit(), Some(LEGACY_INIT_WINDOW));
+            assert_eq!(mux.diagnostics().snapshot().window_updates_received, 1);
+            assert_eq!(
+                mux.diagnostics()
+                    .snapshot()
+                    .malformed_control_frames_dropped,
+                4
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rx_evict_and_abort_reclaims_all_bytes_and_sibling_drain_recheck_avoids_unnecessary_eviction()
+     {
+        // Part 1 (M4): RxBuffer::evict_and_abort drains via std::mem::take without temp Vec and
+        // synchronously reclaims 100% of per-stream and session buffered bytes.
+        let (tx, _rx) = mpsc::channel(16);
+        let cmd_tx = CommandTx {
+            vip: tx.clone(),
+            bulk: tx,
+        };
+        let session_buf = Arc::new(AtomicUsize::new(0));
+        let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+        let diag = Arc::new(MuxDiagnostics::new(false));
+        let (s1, sink1) = new_stream(
+            1,
+            "heavy.test:443".into(),
+            StreamKind::Tcp,
+            cmd_tx.clone(),
+            true,
+            MuxFlowControlConfig::default(),
+            true,
+            session_buf.clone(),
+            Some(streams.clone()),
+            PendingCloses::new(),
+            diag.clone(),
+        );
+        let (s3, sink3) = new_stream(
+            3,
+            "short.test:443".into(),
+            StreamKind::Tcp,
+            cmd_tx,
+            true,
+            MuxFlowControlConfig::default(),
+            true,
+            session_buf.clone(),
+            Some(streams.clone()),
+            PendingCloses::new(),
+            diag,
+        );
+        streams.lock().unwrap().insert(1, sink1.clone());
+        streams.lock().unwrap().insert(3, sink3.clone());
+
+        for _ in 0..8 {
+            let (chunk, _, _) = AccountedChunk::new(
+                Bytes::from(vec![0x11u8; 4096]),
+                sink1.buffered.clone(),
+                session_buf.clone(),
+            );
+            assert_eq!(sink1.rx.push_data(chunk), PushOutcome::Pushed);
+        }
+        assert_eq!(sink1.buffered.load(Ordering::Acquire), 32_768);
+        assert_eq!(session_buf.load(Ordering::Acquire), 32_768);
+
+        // Part 2 (M4): When session_buffered <= max_session_buffered (e.g. sibling just drained
+        // down to the cap right before eviction), select_session_cap_eviction_victim MUST NOT
+        // evict the sibling stream!
+        assert!(
+            select_session_cap_eviction_victim(&streams, &session_buf, 32_768, 3, 1024).is_none(),
+            "must NOT evict sibling once session_buffered <= max_session_buffered"
+        );
+        assert!(
+            streams.lock().unwrap().contains_key(&1),
+            "sibling stream 1 must remain intact in streams map when session_buffered <= cap"
+        );
+
+        // When session_buffered > max_session_buffered, eviction selects and removes stream 1.
+        let (vid, vbuf, vsink, sess_at_evict) =
+            select_session_cap_eviction_victim(&streams, &session_buf, 32_767, 3, 1024)
+                .expect("must select heavy sibling when session_buffered > cap");
+        assert_eq!(vid, 1);
+        assert_eq!(vbuf, 32_768);
+        assert_eq!(sess_at_evict, 32_768);
+        vsink.evict_for_session_cap();
+        assert_eq!(sink1.buffered.load(Ordering::Acquire), 0);
+        assert_eq!(session_buf.load(Ordering::Acquire), 0);
+        assert!(matches!(s1.recv_chunk().await, Err(Error::Closed)));
+        drop(s1);
+        drop(s3);
     }
 }

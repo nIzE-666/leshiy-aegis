@@ -38,6 +38,7 @@ pub enum MuxEventKind {
     OpenQueued,
     OpenRejectedCapacity,
     RejectCloseOverflowDropped,
+    MalformedControlFrameDropped,
     DataQueued,
     DataWritten,
     DataReceived,
@@ -109,6 +110,7 @@ pub struct MuxDiagSnapshot {
     pub active_streams_peak: usize,
     pub open_rejected_capacity: u64,
     pub reject_close_overflow_dropped: u64,
+    pub malformed_control_frames_dropped: u64,
     pub data_size_buckets: [u64; 6],
     pub wu_size_buckets: [u64; 5],
     pub events: Vec<MuxDiagEvent>,
@@ -153,6 +155,7 @@ pub struct MuxDiagnostics {
     active_streams_peak: AtomicUsize,
     open_rejected_capacity: AtomicU64,
     reject_close_overflow_dropped: AtomicU64,
+    malformed_control_frames_dropped: AtomicU64,
     data_size_buckets: [AtomicU64; 6],
     wu_size_buckets: [AtomicU64; 5],
 }
@@ -207,6 +210,7 @@ impl MuxDiagnostics {
             active_streams_peak: AtomicUsize::new(0),
             open_rejected_capacity: AtomicU64::new(0),
             reject_close_overflow_dropped: AtomicU64::new(0),
+            malformed_control_frames_dropped: AtomicU64::new(0),
             data_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             wu_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -294,6 +298,19 @@ impl MuxDiagnostics {
         self.reject_close_overflow_dropped
             .fetch_add(1, Ordering::Relaxed);
         self.record_event(stream_id, MuxEventKind::RejectCloseOverflowDropped, 0, 0, 0);
+    }
+
+    #[inline]
+    pub fn note_malformed_control_frame_dropped(&self, stream_id: u32, payload_len: usize) {
+        self.malformed_control_frames_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_event(
+            stream_id,
+            MuxEventKind::MalformedControlFrameDropped,
+            payload_len,
+            0,
+            0,
+        );
     }
 
     #[inline]
@@ -582,6 +599,9 @@ impl MuxDiagnostics {
             reject_close_overflow_dropped: self
                 .reject_close_overflow_dropped
                 .load(Ordering::Relaxed),
+            malformed_control_frames_dropped: self
+                .malformed_control_frames_dropped
+                .load(Ordering::Relaxed),
             data_size_buckets: std::array::from_fn(|i| {
                 self.data_size_buckets[i].load(Ordering::Relaxed)
             }),
@@ -638,14 +658,16 @@ mod tests {
         let d = MuxDiagnostics::with_ring_cap(true, 8);
         d.note_open_rejected_capacity(99);
         d.note_reject_close_overflow_dropped(101);
+        d.note_malformed_control_frame_dropped(103, 5);
         d.note_window_update_clamped(7, 150_000, 262_144);
         d.note_window_update_clamped(7, 50_000, 262_144);
         let snap = d.snapshot();
         assert_eq!(snap.open_rejected_capacity, 1);
         assert_eq!(snap.reject_close_overflow_dropped, 1);
+        assert_eq!(snap.malformed_control_frames_dropped, 1);
         assert_eq!(snap.window_update_credit_clamped, 2);
         assert_eq!(snap.window_update_bytes_clamped, 200_000);
-        assert_eq!(snap.events.len(), 4);
+        assert_eq!(snap.events.len(), 5);
         assert_eq!(snap.events[0].kind, MuxEventKind::OpenRejectedCapacity);
         assert_eq!(snap.events[0].stream_id, 99);
         assert_eq!(
@@ -653,8 +675,14 @@ mod tests {
             MuxEventKind::RejectCloseOverflowDropped
         );
         assert_eq!(snap.events[1].stream_id, 101);
-        assert_eq!(snap.events[2].kind, MuxEventKind::WindowUpdateClamped);
-        assert_eq!(snap.events[2].bytes, 150_000);
-        assert_eq!(snap.events[2].available_credit, 262_144);
+        assert_eq!(
+            snap.events[2].kind,
+            MuxEventKind::MalformedControlFrameDropped
+        );
+        assert_eq!(snap.events[2].stream_id, 103);
+        assert_eq!(snap.events[2].bytes, 5);
+        assert_eq!(snap.events[3].kind, MuxEventKind::WindowUpdateClamped);
+        assert_eq!(snap.events[3].bytes, 150_000);
+        assert_eq!(snap.events[3].available_credit, 262_144);
     }
 }
