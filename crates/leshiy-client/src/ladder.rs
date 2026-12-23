@@ -538,6 +538,16 @@ impl PassiveGoodputTracker {
         self.cache
             .discard_stream_goodput_bound(&self.binding, stream_obs_id);
     }
+
+    /// Record the first verified stream/datagram open on this live tunnel connection, promoting
+    /// the tier to verified live status and (for L1 QUICv2) clearing deferred UDP marks.
+    pub fn record_verified_stream(&self, now: Instant) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache
+            .record_transport_verified_stream_bound(&self.binding, now)
+    }
 }
 
 /// A single passively observed goodput sample for one independent transfer/stream and direction.
@@ -561,9 +571,11 @@ pub struct TransportHistoryEntry {
     pub download_goodput_samples: VecDeque<GoodputSample>,
     pub upload_goodput_samples: VecDeque<GoodputSample>,
     pub last_updated: Instant,
+    pub last_positive_at: Option<Instant>,
     connect_success_events: VecDeque<Instant>,
     connect_failure_events: VecDeque<Instant>,
     stall_events: VecDeque<Instant>,
+    verified_stream_events: VecDeque<Instant>,
     connect_rtt_updated_at: Option<Instant>,
 }
 
@@ -586,9 +598,11 @@ impl TransportHistoryEntry {
             download_goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
             upload_goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
             last_updated: now,
+            last_positive_at: None,
             connect_success_events: VecDeque::with_capacity(8),
             connect_failure_events: VecDeque::with_capacity(8),
             stall_events: VecDeque::with_capacity(4),
+            verified_stream_events: VecDeque::with_capacity(8),
             connect_rtt_updated_at: None,
         }
     }
@@ -666,6 +680,13 @@ impl TransportHistoryEntry {
         Self::prune_ts_queue(&mut self.connect_success_events, now);
         Self::prune_ts_queue(&mut self.connect_failure_events, now);
         Self::prune_ts_queue(&mut self.stall_events, now);
+        Self::prune_ts_queue(&mut self.verified_stream_events, now);
+        if self
+            .last_positive_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL)
+        {
+            self.last_positive_at = None;
+        }
         if self
             .connect_rtt_updated_at
             .is_some_and(|ts| now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL)
@@ -720,6 +741,7 @@ impl TransportHistoryEntry {
         let active_successes = Self::active_event_count(&self.connect_success_events, now);
         let active_failures = Self::active_event_count(&self.connect_failure_events, now);
         let active_stalls = Self::active_event_count(&self.stall_events, now);
+        let active_verified_streams = Self::active_event_count(&self.verified_stream_events, now);
         let active_rtt = self
             .connect_rtt_updated_at
             .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
@@ -747,7 +769,7 @@ impl TransportHistoryEntry {
             .saturating_add(active_failures)
             .saturating_add(active_stalls)
             .saturating_add(goodput_sample_count as u32);
-        if observations == 0 {
+        if observations == 0 && active_verified_streams == 0 {
             return None;
         }
 
@@ -806,6 +828,7 @@ impl TransportHistoryEntry {
             connect_successes: active_successes,
             connect_failures: active_failures,
             stalls: active_stalls,
+            verified_streams: active_verified_streams,
             connect_rtt_ewma_ms: active_rtt,
             median_goodput_mbps,
             goodput_sample_count,
@@ -837,6 +860,7 @@ pub struct TransportHistorySummary {
     pub connect_successes: u32,
     pub connect_failures: u32,
     pub stalls: u32,
+    pub verified_streams: u32,
     pub connect_rtt_ewma_ms: Option<f64>,
     pub median_goodput_mbps: Option<f64>,
     pub goodput_sample_count: usize,
@@ -1193,7 +1217,38 @@ impl NetworkProfileCache {
         health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
     }
 
-    /// Clear both `udp_dead` and `udp_uncertain` marks for `key` (e.g. after L1 QUICv2 succeeds).
+    /// Downgrade any active `udp_dead` mark on `key` to short `udp_uncertain` (preserving an
+    /// existing `udp_uncertain` mark untouched, and leaving a clean route untouched). Used on L1
+    /// handshake win so full clearing is deferred until the first user stream/datagram succeeds.
+    pub fn downgrade_udp_dead_to_uncertain(&self, key: &str) {
+        self.downgrade_udp_dead_to_uncertain_at(key, Instant::now());
+    }
+
+    pub fn downgrade_udp_dead_to_uncertain_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let downgrade_rec = |rec: &mut RouteHealthRecord| {
+            if rec.health.is_udp_dead(now) {
+                rec.health.udp_dead_until = None;
+                rec.health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+                rec.last_touched = now;
+            }
+        };
+        if let Some(rec) = map.get_mut(&resolved) {
+            downgrade_rec(rec);
+        }
+        if !resolved.contains("|q=") {
+            let prefix = format!("{resolved}|q=");
+            for (k, rec) in map.iter_mut() {
+                if k.starts_with(&prefix) {
+                    downgrade_rec(rec);
+                }
+            }
+        }
+    }
+
+    /// Clear both `udp_dead` and `udp_uncertain` marks for `key` (e.g. after L1 QUICv2 succeeds
+    /// on its first verified user stream/datagram).
     pub fn clear_udp_marks(&self, key: &str) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -1549,12 +1604,9 @@ impl NetworkProfileCache {
         resolved: String,
         tier: AegisTier,
         direction: TransferDirection,
-        stream_obs_id: Option<u64>,
-        transferred_bytes: u64,
-        duration: Duration,
-        mbps: f64,
-        now: Instant,
+        sample: GoodputSample,
     ) {
+        let now = sample.timestamp;
         let key = (resolved, tier);
         if !hist.contains_key(&key) {
             Self::evict_history_if_needed(hist, now);
@@ -1572,13 +1624,85 @@ impl NetworkProfileCache {
         };
         TransportHistoryEntry::upsert_directional_sample(
             bucket,
-            stream_obs_id,
-            transferred_bytes,
-            duration,
-            mbps,
+            sample.stream_obs_id,
+            sample.bytes,
+            sample.duration,
+            sample.mbps,
             now,
         );
+        TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
+        entry.last_positive_at = Some(now);
         entry.last_updated = now;
+    }
+
+    /// Record a verified stream/datagram open on `(route_key, tier)` proving the tier carried a
+    /// real user `CONNECT` / datagram flow beyond the initial transport handshake.
+    pub fn record_transport_verified_stream(&self, route_key: &str, tier: AegisTier) {
+        self.record_transport_verified_stream_at(route_key, tier, Instant::now());
+    }
+
+    pub fn record_transport_verified_stream_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) {
+        let resolved = self.resolve_key(route_key);
+        let key = (resolved, tier);
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(&mut hist, now);
+        }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
+        entry.last_positive_at = Some(now);
+        entry.last_updated = now;
+    }
+
+    /// Record a verified stream/datagram open strictly bound to a live [`GoodputBinding`],
+    /// validating epoch/scope/generation atomically inside `transport_history` and clearing
+    /// deferred UDP marks once `L1QuicV2` carries its first verified stream.
+    pub fn record_transport_verified_stream_bound(
+        &self,
+        binding: &GoodputBinding,
+        now: Instant,
+    ) -> bool {
+        {
+            let mut hist = self
+                .transport_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.is_goodput_binding_valid_locked(binding) {
+                return false;
+            }
+            let key = (binding.route_key.clone(), binding.tier);
+            if !hist.contains_key(&key) {
+                Self::evict_history_if_needed(&mut hist, now);
+            }
+            let entry = hist
+                .entry(key)
+                .or_insert_with(|| TransportHistoryEntry::new(now));
+            if entry.is_expired(now) {
+                *entry = TransportHistoryEntry::new(now);
+            }
+            entry.prune_samples(now);
+            TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
+            entry.last_positive_at = Some(now);
+            entry.last_updated = now;
+        }
+        if binding.tier == AegisTier::L1QuicV2 {
+            self.clear_udp_marks(&binding.route_key);
+        }
+        true
     }
 
     fn compute_qualified_goodput_mbps(transferred_bytes: u64, duration: Duration) -> Option<f64> {
@@ -1625,11 +1749,13 @@ impl NetworkProfileCache {
             resolved,
             tier,
             direction,
-            stream_obs_id,
-            transferred_bytes,
-            duration,
-            mbps,
-            now,
+            GoodputSample {
+                timestamp: now,
+                mbps,
+                stream_obs_id,
+                bytes: transferred_bytes,
+                duration,
+            },
         );
         true
     }
@@ -1661,11 +1787,13 @@ impl NetworkProfileCache {
             binding.route_key.clone(),
             binding.tier,
             direction,
-            stream_obs_id,
-            transferred_bytes,
-            duration,
-            mbps,
-            now,
+            GoodputSample {
+                timestamp: now,
+                mbps,
+                stream_obs_id,
+                bytes: transferred_bytes,
+                duration,
+            },
         );
         true
     }
@@ -1731,11 +1859,13 @@ impl NetworkProfileCache {
             resolved,
             tier,
             direction,
-            stream_obs_id,
-            transferred_bytes,
-            duration,
-            mbps,
-            now,
+            GoodputSample {
+                timestamp: now,
+                mbps,
+                stream_obs_id,
+                bytes: transferred_bytes,
+                duration,
+            },
         );
         true
     }
@@ -1803,8 +1933,9 @@ impl NetworkProfileCache {
             .and_then(|entry| entry.summarize(tier, now))
     }
 
-    /// Return elapsed age since the most recent passive history update for `(route_key, tier)`,
-    /// or `None` if absent or expired.
+    /// Return elapsed age since the most recent positive passive observation (verified stream open
+    /// or qualified goodput sample) for `(route_key, tier)`, or `None` if absent or expired.
+    /// Failure/stall updates never reset this positive sample age.
     pub fn transport_history_age(&self, route_key: &str, tier: AegisTier) -> Option<Duration> {
         self.transport_history_age_at(route_key, tier, Instant::now())
     }
@@ -1821,15 +1952,14 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entry = hist.get(&(resolved, tier))?;
-        if entry.is_expired(now) {
-            return None;
-        }
-        Some(now.saturating_duration_since(entry.last_updated))
+        let positive_at = entry.last_positive_at?;
+        let age = now.saturating_duration_since(positive_at);
+        (age < TRANSPORT_HISTORY_TTL).then_some(age)
     }
 
-    /// Returns `true` iff `tier` has at least one live non-expired successful connection on
-    /// `route_key` within the current network scope (proving the tier was verified live, not
-    /// merely configured in a profile URI).
+    /// Returns `true` iff `tier` has at least one recent verified stream/data exchange within TTL
+    /// on `route_key` in the current network scope (handshake alone leaves the tier unverified so
+    /// backup state stays `"configured"` rather than `"verified"`).
     pub fn has_verified_live_tier(&self, route_key: &str, tier: AegisTier) -> bool {
         self.has_verified_live_tier_at(route_key, tier, Instant::now())
     }
@@ -1841,7 +1971,7 @@ impl NetworkProfileCache {
         now: Instant,
     ) -> bool {
         self.transport_history_summary_at(route_key, tier, now)
-            .is_some_and(|s| s.connect_successes > 0)
+            .is_some_and(|s| s.verified_streams > 0)
     }
 
     /// Rank `base_tiers` for the next `Auto` connection using bounded per-`(network, server, tier)`
@@ -3463,6 +3593,56 @@ mod tests {
                 t0 + Duration::from_secs(17),
             ),
             "stale network_epoch must be rejected atomically inside transport_history lock"
+        );
+    }
+
+    #[test]
+    fn r2_m13_handshake_alone_not_verified_and_failure_does_not_reset_positive_age() {
+        let cache = NetworkProfileCache::new();
+        let addr = "198.51.100.83:443";
+        let t0 = Instant::now();
+
+        // Handshake alone MUST NOT mark the tier verified!
+        cache.record_transport_connect_at(
+            addr,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(25)),
+            t0,
+        );
+        assert!(
+            !cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t0),
+            "handshake success alone without a verified stream/data exchange must NOT mark tier verified"
+        );
+        assert_eq!(
+            cache.transport_history_age_at(addr, AegisTier::L2Reality, t0),
+            None,
+            "handshake alone without positive stream/goodput observation must not report positive sample age"
+        );
+
+        // Qualified data exchange promotes tier to verified and sets positive timestamp at t0 + 10s.
+        let t_pos = t0 + Duration::from_secs(10);
+        assert!(cache.record_transport_goodput_at(
+            addr,
+            AegisTier::L2Reality,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(1),
+            t_pos,
+        ));
+        assert!(cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_pos));
+        assert_eq!(
+            cache.transport_history_age_at(addr, AegisTier::L2Reality, t_pos),
+            Some(Duration::ZERO)
+        );
+
+        // Later failure and stall at t_pos + 60s MUST NOT reset positive history age to 0!
+        let t_fail = t_pos + Duration::from_secs(60);
+        cache.record_transport_connect_at(addr, AegisTier::L2Reality, false, None, t_fail);
+        cache.record_transport_stall_at(addr, AegisTier::L2Reality, t_fail);
+        assert_eq!(
+            cache.transport_history_age_at(addr, AegisTier::L2Reality, t_fail),
+            Some(Duration::from_secs(60)),
+            "failure/stall updates must NOT reset positive transport_history_age"
         );
     }
 }

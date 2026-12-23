@@ -829,14 +829,35 @@ fn collect_transport_telemetry_for_generation(
     let current_net = cache.current_network();
 
     // Match the recorded ActiveDialInfo ONLY if it belongs to the active network scope,
-    // compatible transport kind, and active endpoint so stale metadata never leaks.
+    // current or newer dial generation, compatible transport kind/pref, and active endpoint so
+    // stale metadata from earlier generations never leaks.
     let matched_dial = cache.active_dial_info().filter(|info| {
         if info.network_scope != current_net {
+            return false;
+        }
+        if let Some(min_gen) = fallback_dial_generation
+            && info.dial_generation < min_gen
+        {
+            return false;
+        }
+        if let Some(active_gen) = cache.active_connection_generation(&info.route_key)
+            && active_gen > info.dial_generation
+        {
             return false;
         }
         if let Some(kind) = actual_kind
             && info.transport_kind != kind
         {
+            return false;
+        }
+        let pref_matches = match pref {
+            TransportPref::Auto => true,
+            TransportPref::Quic => info.tier == AegisTier::L1QuicV2,
+            TransportPref::Tcp => info.tier == AegisTier::L2Reality,
+            TransportPref::MicroPool => info.tier == AegisTier::L3MicroPool,
+            TransportPref::Dns => info.tier == AegisTier::L4DnsEmergency,
+        };
+        if !pref_matches {
             return false;
         }
         if let Some(ref rk) = route_key
@@ -1014,6 +1035,7 @@ async fn sample_live_telemetry(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_reconnecting = false;
     let mut fallback_dial_generation: u64 = 1;
+    let mut last_observed_dial_generation: Option<u64> = None;
     let mut last_server_id: Option<String> = None;
     let mut generation_started_unix: Option<u64> = None;
 
@@ -1071,7 +1093,10 @@ async fn sample_live_telemetry(
             last_server_id = active_server_id.clone();
         }
         if generation_bumped {
-            fallback_dial_generation = fallback_dial_generation.saturating_add(1);
+            let prev = last_observed_dial_generation
+                .unwrap_or(fallback_dial_generation)
+                .max(fallback_dial_generation);
+            fallback_dial_generation = prev.saturating_add(1);
             generation_started_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
@@ -1090,6 +1115,10 @@ async fn sample_live_telemetry(
             Some(fallback_dial_generation),
             generation_started_unix,
         );
+        if let Some(gen_id) = transport_snap.dial_generation {
+            last_observed_dial_generation =
+                Some(last_observed_dial_generation.map_or(gen_id, |prev| prev.max(gen_id)));
+        }
 
         if cancelled.load(Ordering::SeqCst) {
             break;
@@ -3006,7 +3035,7 @@ mod tests {
         }
 
         // Auto on pinned QUIC URI: UDP primary with UNVERIFIED backup -> "configured";
-        // once backup L2 connects live on this route -> "verified"!
+        // handshake alone leaves it "configured", and first verified stream promotes it -> "verified"!
         assert_eq!(
             compute_backup_state(
                 TransportPref::Auto,
@@ -3025,6 +3054,19 @@ mod tests {
             true,
             Some(Duration::from_millis(35)),
         );
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&aegis_rk),
+            ),
+            "configured"
+        );
+        cache.record_transport_verified_stream(&aegis_rk, AegisTier::L2Reality);
         assert_eq!(
             compute_backup_state(
                 TransportPref::Auto,
@@ -3264,13 +3306,24 @@ mod tests {
         );
         assert_eq!(snap_before.active_transport_tier.as_deref(), Some("quic"));
 
-        // Once backup L2 actually succeeds live on this route/network -> "verified"!
+        // Handshake alone on backup L2 keeps it "configured"; once first verified stream opens ->
+        // promotes to "verified"!
         cache.record_transport_connect(
             &rk,
             AegisTier::L2Reality,
             true,
             Some(Duration::from_millis(25)),
         );
+        let snap_after_hs = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.60:443"),
+            Some(TransportKind::Udp),
+        );
+        assert_eq!(snap_after_hs.backup_state.as_deref(), Some("configured"));
+        cache.record_transport_verified_stream(&rk, AegisTier::L2Reality);
         let snap_verified = collect_transport_telemetry(
             Some(&pool),
             &cache,
@@ -3374,5 +3427,105 @@ mod tests {
         assert!(!redacted.contains("deadbeef01020304"));
         assert!(!redacted.contains("private.dest.example"));
         assert!(redacted.contains("198.51.100.60:443"));
+    }
+
+    #[test]
+    fn r2_m13_handshake_keeps_backup_configured_and_stale_dial_generation_rejected() {
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.65:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x66u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.65:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed = RealityUri::parse(&aegis_uri).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+        let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let mut p = params();
+        p.uri = aegis_uri.clone();
+        p.transport = TransportPref::Auto;
+        let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
+
+        // 1. Handshake alone on backup L2 MUST leave backup_state as "configured", NOT "verified"!
+        cache.record_transport_connect(
+            &rk,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(20)),
+        );
+        let snap_handshake = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.65:443"),
+            Some(TransportKind::Udp),
+        );
+        assert_eq!(
+            snap_handshake.backup_state.as_deref(),
+            Some("configured"),
+            "handshake alone on L2 backup must keep backup_state='configured'"
+        );
+
+        // First verified stream open on L2 promotes backup_state to "verified"!
+        cache.record_transport_verified_stream(&rk, AegisTier::L2Reality);
+        let snap_verified = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.65:443"),
+            Some(TransportKind::Udp),
+        );
+        assert_eq!(
+            snap_verified.backup_state.as_deref(),
+            Some("verified"),
+            "first verified stream on L2 backup must promote backup_state='verified'"
+        );
+
+        // 2. Stale ActiveDialInfo from an earlier dial_generation (gen 2) MUST be rejected when
+        //    runner queries telemetry for a newer generation (gen 3)!
+        cache.set_active_dial(leshiy_client::ladder::ActiveDialInfo {
+            dial_generation: 2,
+            tier: AegisTier::L3MicroPool,
+            transport_kind: TransportKind::Tcp,
+            route_key: rk,
+            server_addr: "198.51.100.65:443".into(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("Транспорт l3_micro_pool подключён за 40 мс".into()),
+            established_at: Instant::now(),
+        });
+        let snap_gen3 = collect_transport_telemetry_for_generation(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.65:443"),
+            Some(TransportKind::Tcp),
+            Some(3),
+            None,
+        );
+        assert_eq!(
+            snap_gen3.dial_generation,
+            Some(3),
+            "stale gen-2 ActiveDialInfo must not override newer gen-3 generation"
+        );
+        assert!(
+            !snap_gen3
+                .transport_decision_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("l3_micro_pool"),
+            "stale gen-2 decision_reason must not leak into gen-3 telemetry: {:?}",
+            snap_gen3.transport_decision_reason
+        );
     }
 }

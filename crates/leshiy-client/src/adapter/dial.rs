@@ -1134,11 +1134,22 @@ impl DatagramFlow for GoodputObservingDatagram {
 pub(crate) struct GoodputObservingTunnel {
     inner: Box<dyn Tunnel>,
     tracker: Arc<PassiveGoodputTracker>,
+    stream_verified: AtomicBool,
 }
 
 impl GoodputObservingTunnel {
     pub(crate) fn new(inner: Box<dyn Tunnel>, tracker: Arc<PassiveGoodputTracker>) -> Self {
-        Self { inner, tracker }
+        Self {
+            inner,
+            tracker,
+            stream_verified: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_verified_stream_once(&self) {
+        if !self.stream_verified.swap(true, Ordering::AcqRel) {
+            let _ = self.tracker.record_verified_stream(Instant::now());
+        }
     }
 }
 
@@ -1152,6 +1163,7 @@ impl Drop for GoodputObservingTunnel {
 impl Tunnel for GoodputObservingTunnel {
     async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
         let stream = self.inner.open(target).await?;
+        self.mark_verified_stream_once();
         Ok(Box::new(GoodputObservingStream::new(
             stream,
             Arc::clone(&self.tracker),
@@ -1160,6 +1172,7 @@ impl Tunnel for GoodputObservingTunnel {
 
     async fn open_datagram(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
         let flow = self.inner.open_datagram(target).await?;
+        self.mark_verified_stream_once();
         Ok(Box::new(GoodputObservingDatagram::new(
             flow,
             Arc::clone(&self.tracker),
@@ -1168,6 +1181,7 @@ impl Tunnel for GoodputObservingTunnel {
 
     async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
         let flow = self.inner.open_icmp(target).await?;
+        self.mark_verified_stream_once();
         Ok(Box::new(GoodputObservingDatagram::new(
             flow,
             Arc::clone(&self.tracker),
@@ -2214,7 +2228,11 @@ where
             let mut dial_decision_reason: Option<String> = None;
 
             if winner_tier == Some(AegisTier::L1QuicV2) {
-                cache.clear_udp_marks(route_key);
+                // Defer full UDP mark clearing until the first user stream/datagram open succeeds
+                // on `GoodputObservingTunnel` (downgrading `udp_dead` -> `udp_uncertain` on
+                // handshake win so a handshake whose first `CONNECT` fails cannot falsely claim
+                // UDP is verified/healthy).
+                cache.downgrade_udp_dead_to_uncertain(route_key);
             } else if had_quic {
                 let l1_attempt = outcome.attempt_of(AegisTier::L1QuicV2.as_str());
                 let (udp_started, udp_dwell) =
@@ -3467,12 +3485,20 @@ mod tests {
         .expect("L1 win must succeed");
         assert_eq!(l1_win.transport_kind(), Some(TransportKind::Udp));
         assert!(!cache.is_udp_dead(&route_key));
+        // Full clearing of udp_uncertain is deferred until the first verified user stream open!
+        assert!(cache.is_udp_uncertain(&route_key));
+        let _verified_stream = l1_win
+            .open("verify-l1.example:443")
+            .await
+            .expect("first L1 stream open must succeed");
+        assert!(!cache.is_udp_dead(&route_key));
         assert!(!cache.is_udp_uncertain(&route_key));
         assert_eq!(cache.udp_mark_remaining(&route_key), None);
+        assert!(cache.has_verified_live_tier(&route_key, AegisTier::L1QuicV2));
         assert!(
             cache
                 .transport_history_summary(&route_key, AegisTier::L1QuicV2)
-                .is_some_and(|s| s.connect_successes == 1)
+                .is_some_and(|s| s.connect_successes == 1 && s.verified_streams >= 1)
         );
     }
 
@@ -4337,13 +4363,14 @@ mod tests {
         let _tracker2 =
             PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen2);
 
-        // Finishing/dropping stream1 from superseded gen1 MUST discard its sample!
+        // Finishing/closing/dropping stream1 from superseded gen1 MUST discard its goodput sample!
+        let _ = stream1.close().await;
         drop(stream1);
         drop(tunnel1);
         assert!(
             cache
                 .transport_history_summary(&key, AegisTier::L1QuicV2)
-                .is_none(),
+                .is_none_or(|s| s.goodput_sample_count == 0),
             "in-progress sample from superseded connection generation must be discarded"
         );
     }
@@ -5410,5 +5437,108 @@ mod tests {
         assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
         assert!(genuine_tunnel.is_frozen());
         assert!(cache.is_16kb_cut(&genuine_key));
+    }
+
+    #[tokio::test]
+    async fn r2_m13_l1_handshake_win_defers_udp_clear_and_verified_until_first_stream_open() {
+        struct FailFirstOpenTunnel {
+            addr: SocketAddr,
+            kind: TransportKind,
+            remaining_failures: Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl Tunnel for FailFirstOpenTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                let mut rem = self.remaining_failures.lock().unwrap();
+                if *rem > 0 {
+                    *rem -= 1;
+                    return Err(ClientError::ConnectFailed);
+                }
+                Ok(Box::new(StallingStream))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                Some(self.addr)
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(self.kind)
+            }
+        }
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.130:443", "198.51.100.130:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let quic_addr: SocketAddr = "198.51.100.130:8443".parse().unwrap();
+
+        // Pre-mark udp_dead on route_key, then let L1 win a race handshake.
+        cache.mark_udp_dead(&route_key);
+        let l1_tunnel = race_auto_candidates(
+            vec![
+                TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+                TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            ],
+            &route_key,
+            &cache,
+            &log,
+            DialBudget {
+                total: Duration::from_secs(2),
+                stagger_delay: Duration::from_millis(200),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            Arc::new(AtomicBool::new(true)),
+            move |cand| async move {
+                if cand.tier == Some(AegisTier::L1QuicV2) {
+                    Ok(Box::new(FailFirstOpenTunnel {
+                        addr: quic_addr,
+                        kind: TransportKind::Udp,
+                        remaining_failures: Mutex::new(1),
+                    }) as Box<dyn Tunnel>)
+                } else {
+                    std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>(
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .expect("L1 handshake win must succeed");
+
+        // Handshake alone MUST downgrade udp_dead -> udp_uncertain (NOT clear completely!)
+        // and MUST NOT mark L1 verified before first successful stream open!
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(
+            cache.is_udp_uncertain(&route_key),
+            "L1 handshake win must downgrade udp_dead -> udp_uncertain until first stream open succeeds"
+        );
+        assert!(
+            !cache.has_verified_live_tier(&route_key, AegisTier::L1QuicV2),
+            "handshake alone must NOT make has_verified_live_tier() true"
+        );
+
+        // Failed first CONNECT / open() MUST leave udp_uncertain intact and tier unverified!
+        assert!(l1_tunnel.open("first-fail.example:443").await.is_err());
+        assert!(cache.is_udp_uncertain(&route_key));
+        assert!(!cache.has_verified_live_tier(&route_key, AegisTier::L1QuicV2));
+
+        // First successful open() clears udp_uncertain and promotes L1 to verified!
+        let _stream = l1_tunnel
+            .open("first-ok.example:443")
+            .await
+            .expect("second open must succeed");
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(
+            !cache.is_udp_uncertain(&route_key),
+            "first successful stream open on L1 must clear udp_uncertain"
+        );
+        assert_eq!(cache.udp_mark_remaining(&route_key), None);
+        assert!(
+            cache.has_verified_live_tier(&route_key, AegisTier::L1QuicV2),
+            "first successful stream open must mark L1 as verified"
+        );
     }
 }
