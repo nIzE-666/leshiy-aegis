@@ -4,7 +4,7 @@
 //! stream; the metered pump and tests depend only on this trait.
 use crate::error::Result;
 use async_trait::async_trait;
-use bytes::Bytes;
+pub use bytes::Bytes;
 
 /// A bidirectional byte stream to one target ("host:port") inside a tunnel.
 /// One sender and one receiver may run concurrently; implementations must not hold
