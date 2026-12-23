@@ -35,7 +35,7 @@ use leshiy_quic::server::serve_quic_on_endpoint_with_telemetry;
 use leshiy_quic::stats::QuicServerTelemetry;
 use leshiy_reality::DirectEgress;
 use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
-use leshiy_reality::config::{ClientAuthConfig, ServerAuthConfig};
+use leshiy_reality::config::{ClientAuthConfig, RealityUri, ServerAuthConfig};
 use leshiy_reality::egress::Egress;
 use leshiy_reality::handshake::ServerCert;
 use leshiy_reality::metrics::MetricsSink;
@@ -45,10 +45,12 @@ use leshiy_reality::user::{InMemoryUserStore, User, UserStore};
 use leshiy_tls::desync::DesyncMode;
 use leshiy_tls::fingerprint::Profile;
 use leshiy_tspu_lab::diag_harness::{
-    ControlledHttpServer, ControlledServerConfig, DeterministicPattern, LinkEmulationConfig,
-    PipelinedTcpProxy, PipelinedUdpProxy,
+    ControlledHttpServer, ControlledServerConfig, DeterministicPattern, DiagnosticGetOptions,
+    LinkEmulationConfig, PipelinedTcpProxy, PipelinedUdpProxy, ReadMode, TransferFailureKind,
+    run_diagnostic_get_with_options,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -369,10 +371,14 @@ fn spawn_mux_pattern_server(mut server_mux: Mux) -> JoinHandle<()> {
                             send_pattern_chunks(&s_tx, seed_dl, len, STREAM_CHUNK)
                                 .await
                                 .unwrap();
-                            s_tx.shutdown_write().await.unwrap();
                         });
                         tx_task.await.unwrap();
                         rx_task.await.unwrap();
+                        // Emit 2-byte OK trailer only AFTER both directions finished and server
+                        // verified 100% of uploaded bytes so the client never drops `Mux` while
+                        // its final upload frames are still flushing through the proxy.
+                        s.send(Bytes::from_static(b"OK")).await.unwrap();
+                        s.shutdown_write().await.unwrap();
                         let _ = s.close().await;
                     }
                     _ => panic!("unexpected synthetic mux target: {target}"),
@@ -441,9 +447,35 @@ async fn run_mux_bidi_case(
         s_tx.shutdown_write().await.unwrap();
     });
     let rx_task = tokio::spawn(async move {
-        recv_and_verify_stream(&s_rx, seed_dl, len, true)
+        let mut ver = DeterministicPattern::new(seed_dl).verifier();
+        let mut trailer = Vec::with_capacity(2);
+        let mut body_rem = len;
+        while let Some(chunk) = s_rx
+            .recv_chunk()
             .await
+            .unwrap_or_else(|e| panic!("bidi DL size={len} recv failed: {e}"))
+        {
+            if body_rem > 0 {
+                let take = body_rem.min(chunk.len());
+                ver.feed(&chunk[..take]);
+                body_rem -= take;
+                if take < chunk.len() {
+                    trailer.extend_from_slice(&chunk[take..]);
+                }
+            } else {
+                trailer.extend_from_slice(&chunk);
+            }
+            if !s_rx.supports_half_close() && body_rem == 0 && trailer.len() >= 2 {
+                break;
+            }
+        }
+        ver.finish(len as u64)
             .unwrap_or_else(|e| panic!("bidi DL size={len} failed: {e}"));
+        assert_eq!(
+            trailer.as_slice(),
+            b"OK",
+            "bidi size={len} server upload verification trailer mismatch"
+        );
     });
     tokio::time::timeout(timeout, async {
         tx_task.await.unwrap();
@@ -610,13 +642,182 @@ fn test_dial_opts() -> ClientDialOptions {
     }
 }
 
-async fn read_http_response_exact(
-    app: &mut tokio::io::DuplexStream,
+/// Explicit summary of concurrent latency probes run through a [`RealityTunnel`] (M15/M16).
+///
+/// Failed probes or a panicked probe task are NEVER coerced to `0.0` ms.
+#[derive(Clone, Debug, Serialize)]
+struct TunnelProbeReport {
+    total: usize,
+    ok: usize,
+    failed: usize,
+    max_rtt_ms: Option<f64>,
+    first_sent_us: Option<u64>,
+    last_done_us: Option<u64>,
+    errors: Vec<String>,
+}
+
+impl TunnelProbeReport {
+    fn ensure_healthy(&self, label: &str) -> Result<f64, String> {
+        if self.failed > 0 || !self.errors.is_empty() {
+            return Err(format!(
+                "{label}: concurrent probe reported {} failure(s): {:?}",
+                self.failed, self.errors
+            ));
+        }
+        let Some(max_ms) = self.max_rtt_ms else {
+            return Err(format!(
+                "{label}: concurrent probe produced 0 successful samples (never masked as 0.0 ms)"
+            ));
+        };
+        if self.ok == 0 {
+            return Err(format!(
+                "{label}: concurrent probe recorded ok=0 (never masked as 0.0 ms)"
+            ));
+        }
+        Ok(max_ms)
+    }
+}
+
+struct RealityTunnelProbeRunner {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    task: JoinHandle<TunnelProbeReport>,
+}
+
+impl RealityTunnelProbeRunner {
+    fn spawn(
+        tunnel: Arc<RealityTunnel>,
+        http_addr: SocketAddr,
+        interval: Duration,
+        probe_timeout: Duration,
+        prefix: String,
+    ) -> Self {
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let run_start = Instant::now();
+        let task = tokio::spawn(async move {
+            let mut total = 0usize;
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            let mut max_rtt_ms: Option<f64> = None;
+            let mut first_sent_us: Option<u64> = None;
+            let mut last_done_us: Option<u64>;
+            let mut errors = Vec::new();
+            let mut seq = 0u64;
+
+            loop {
+                seq += 1;
+                total += 1;
+                let sent_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if first_sent_us.is_none() {
+                    first_sent_us = Some(sent_us);
+                }
+                let p0 = Instant::now();
+                let req_id = format!("{prefix}-probe-{seq}");
+                let probe_res: Result<(), String> = tokio::time::timeout(probe_timeout, async {
+                    let mut stream = tunnel
+                        .open(&http_addr.to_string())
+                        .await
+                        .map_err(|e| format!("open: {e}"))?;
+                    let (client_end, mut app) = tokio::io::duplex(16 * KIB);
+                    let counters = Arc::new(ByteCounters::new());
+                    let pump_task = tokio::spawn(async move {
+                        pump(client_end, stream.as_mut(), counters).await
+                    });
+                    let req = format!(
+                        "GET /probe HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nConnection: close\r\n\r\n"
+                    );
+                    app.write_all(req.as_bytes())
+                        .await
+                        .map_err(|e| format!("write: {e}"))?;
+                    app.shutdown()
+                        .await
+                        .map_err(|e| format!("shutdown: {e}"))?;
+                    let mut resp = Vec::new();
+                    app.read_to_end(&mut resp)
+                        .await
+                        .map_err(|e| format!("read: {e}"))?;
+                    pump_task
+                        .await
+                        .map_err(|e| format!("pump join: {e}"))?
+                        .map_err(|e| format!("pump io: {e}"))?;
+                    let text = String::from_utf8_lossy(&resp);
+                    if !text.starts_with("HTTP/1.1 200 OK") || !text.ends_with("\r\n\r\nok") {
+                        return Err(format!("bad probe response: {text:?}"));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| format!("probe #{seq} timed out after {probe_timeout:?}"))
+                .and_then(|r| r);
+
+                let done_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                last_done_us = Some(done_us);
+                match probe_res {
+                    Ok(()) => {
+                        let ms = p0.elapsed().as_secs_f64() * 1000.0;
+                        ok += 1;
+                        max_rtt_ms = Some(max_rtt_ms.map_or(ms, |cur| cur.max(ms)));
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        if errors.len() < 8 {
+                            errors.push(err);
+                        }
+                    }
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|v| *v) => break,
+                    () = tokio::time::sleep(interval) => {}
+                }
+            }
+
+            TunnelProbeReport {
+                total,
+                ok,
+                failed,
+                max_rtt_ms,
+                first_sent_us,
+                last_done_us,
+                errors,
+            }
+        });
+
+        Self { stop_tx, task }
+    }
+
+    async fn stop(self) -> TunnelProbeReport {
+        let _ = self.stop_tx.send(true);
+        match self.task.await {
+            Ok(report) => report,
+            Err(join_err) => TunnelProbeReport {
+                total: 1,
+                ok: 0,
+                failed: 1,
+                max_rtt_ms: None,
+                first_sent_us: None,
+                last_done_us: None,
+                errors: vec![format!("probe runner task panicked/cancelled: {join_err}")],
+            },
+        }
+    }
+}
+
+/// Continuously verify HTTP response chunk order, exact byte length, content pattern, and zero
+/// duplicate/missing bytes over any `AsyncRead` stream (`DuplexStream`, `TcpStream`, etc.).
+async fn read_http_response_exact_io<R>(
+    app: &mut R,
     carry: &mut Vec<u8>,
     expected_body: usize,
     seed: u64,
     expect_eof_after: bool,
-) -> (u64, u64) {
+) -> (u64, u64)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut tmp = vec![0u8; 32 * KIB];
     let hend = loop {
         if let Some(pos) = carry.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -687,6 +888,16 @@ async fn read_http_response_exact(
     ver.finish(expected_body as u64).unwrap();
     assert_eq!(dup, 0, "unexpected extra/duplicated bytes after body");
     (lost, dup)
+}
+
+async fn read_http_response_exact(
+    app: &mut tokio::io::DuplexStream,
+    carry: &mut Vec<u8>,
+    expected_body: usize,
+    seed: u64,
+    expect_eof_after: bool,
+) -> (u64, u64) {
+    read_http_response_exact_io(app, carry, expected_body, seed, expect_eof_after).await
 }
 
 async fn run_reality_http_get_verified(
@@ -1900,26 +2111,1142 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
 }
 
 // ============================================================================
-// TEST 6 (#[ignore], --release): 20x Consecutive L2 @200ms Repeats,
+// TEST 6: REALITY/L2 HTTP Scenarios (POST 8 MiB, GET 16 MiB, 4 MiB Boundaries,
+// Close / Keep-Alive / Write-FIN + Delayed Reply, Concurrent Probes & Failure
+// Classification) (P2 & M15)
+// ============================================================================
+
+#[tokio::test]
+async fn phase10_reality_l2_http_scenarios_boundaries_and_probes() {
+    let metrics = Arc::new(ActiveStreamMetricsSink::default());
+    let env = spawn_reality_env_with_metrics(metrics.clone()).await;
+    let http = ControlledHttpServer::start(ControlledServerConfig::default())
+        .await
+        .unwrap();
+    let proxy = PipelinedTcpProxy::start(
+        env.server_addr,
+        LinkEmulationConfig::with_rtt(Duration::from_millis(8)),
+    )
+    .await
+    .unwrap();
+
+    let conn = connect_reality_with_options(
+        &proxy.local_addr().to_string(),
+        env.client_auth.clone(),
+        test_dial_opts(),
+    )
+    .await
+    .unwrap();
+    let tunnel = Arc::new(RealityTunnel::from_conn(conn, Some(proxy.local_addr())));
+
+    // 1. Exact POST 8 MiB and GET 16 MiB smoke through REALITY/L2 with concurrent probes.
+    {
+        let probes = RealityTunnelProbeRunner::spawn(
+            tunnel.clone(),
+            http.local_addr(),
+            Duration::from_millis(60),
+            Duration::from_secs(10),
+            "post8m".into(),
+        );
+        let (mbps_post8, lost, dup) = run_reality_http_post_verified(
+            &tunnel,
+            &http,
+            "p10-smoke-post-8mib",
+            8 * MIB,
+            0x1090_0001,
+        )
+        .await;
+        let probe_rep = probes.stop().await;
+        let max_probe = probe_rep
+            .ensure_healthy("POST 8 MiB concurrent probe")
+            .unwrap();
+        assert_eq!(lost, 0);
+        assert_eq!(dup, 0);
+        wait_active_streams_zero(&metrics, "smoke_post_8mib").await;
+        println!(
+            "[Phase 10 L2 HTTP smoke] POST 8MiB={mbps_post8:.2} Mbps | probes_ok={} max_probe={max_probe:.1}ms",
+            probe_rep.ok
+        );
+    }
+    {
+        let probes = RealityTunnelProbeRunner::spawn(
+            tunnel.clone(),
+            http.local_addr(),
+            Duration::from_millis(60),
+            Duration::from_secs(10),
+            "get16m".into(),
+        );
+        let (mbps_get16, lost, dup) = run_reality_http_get_verified(
+            &tunnel,
+            &http,
+            "p10-smoke-get-16mib",
+            16 * MIB,
+            0x1090_0002,
+        )
+        .await;
+        let probe_rep = probes.stop().await;
+        let max_probe = probe_rep
+            .ensure_healthy("GET 16 MiB concurrent probe")
+            .unwrap();
+        assert_eq!(lost, 0);
+        assert_eq!(dup, 0);
+        wait_active_streams_zero(&metrics, "smoke_get_16mib").await;
+        println!(
+            "[Phase 10 L2 HTTP smoke] GET 16MiB={mbps_get16:.2} Mbps | probes_ok={} max_probe={max_probe:.1}ms",
+            probe_rep.ok
+        );
+    }
+
+    // 2. Exact boundary sizes over REALITY/L2 HTTP (4 MiB - 128 KiB, 4 MiB - 1, 4 MiB, 4 MiB + 1)
+    //    continuously checking chunk order, exact byte length, content pattern, and 0 lost/dup.
+    let boundary_sizes = [
+        ("4MiB-128KiB", 4 * MIB - 128 * KIB),
+        ("4MiB-1", 4 * MIB - 1),
+        ("4MiB", 4 * MIB),
+        ("4MiB+1", 4 * MIB + 1),
+    ];
+    assert_eq!(boundary_sizes[0].1, 4_063_232);
+    for (idx, (tag, size)) in boundary_sizes.into_iter().enumerate() {
+        let seed_get = 0x1091_0000 + (idx as u64) * 2;
+        let seed_post = seed_get + 1;
+        let (_, lg, dg) = run_reality_http_get_verified(
+            &tunnel,
+            &http,
+            &format!("p10-bnd-get-{idx}"),
+            size,
+            seed_get,
+        )
+        .await;
+        assert_eq!(lg, 0, "GET boundary {tag} ({size}B) lost bytes");
+        assert_eq!(dg, 0, "GET boundary {tag} ({size}B) dup bytes");
+        wait_active_streams_zero(&metrics, &format!("bnd_get_{tag}")).await;
+
+        let (_, lp, dp) = run_reality_http_post_verified(
+            &tunnel,
+            &http,
+            &format!("p10-bnd-post-{idx}"),
+            size,
+            seed_post,
+        )
+        .await;
+        assert_eq!(lp, 0, "POST boundary {tag} ({size}B) lost bytes");
+        assert_eq!(dp, 0, "POST boundary {tag} ({size}B) dup bytes");
+        wait_active_streams_zero(&metrics, &format!("bnd_post_{tag}")).await;
+    }
+
+    // 3. Normal Connection: close, Connection: keep-alive reuse (GET + POST + GET on ONE stream),
+    //    and client write-FIN followed by delayed server response with concurrent probes.
+    {
+        let mut stream = tunnel.open(&http.local_addr().to_string()).await.unwrap();
+        let (client_end, mut app) = tokio::io::duplex(128 * KIB);
+        let counters = Arc::new(ByteCounters::new());
+        let pump_task =
+            tokio::spawn(async move { pump(client_end, stream.as_mut(), counters).await });
+        let mut carry = Vec::new();
+
+        // Keep-alive request 1: GET
+        let req1 = "GET /bytes?n=131072&mode=keepalive&seed=9101 HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: p10-l2-ka-1\r\nConnection: keep-alive\r\n\r\n";
+        app.write_all(req1.as_bytes()).await.unwrap();
+        let (l1, d1) = read_http_response_exact(&mut app, &mut carry, 128 * KIB, 9101, false).await;
+        assert_eq!((l1, d1), (0, 0));
+        assert_eq!(metrics.active(), 1);
+
+        // Keep-alive request 2: POST on the SAME reused stream
+        let post_len = 96 * KIB + 17;
+        let post_body = DeterministicPattern::new(9102).generate(0, post_len);
+        let req2 = format!(
+            "POST /verify?reply_bytes=4096&seed=9102 HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: p10-l2-ka-2\r\nContent-Length: {post_len}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        app.write_all(req2.as_bytes()).await.unwrap();
+        app.write_all(&post_body).await.unwrap();
+        let (l2, d2) =
+            read_http_response_exact(&mut app, &mut carry, 4096, 9102 ^ 0x5555_AAAA, false).await;
+        assert_eq!((l2, d2), (0, 0));
+        let tr = http.trace_by_req_id("p10-l2-ka-2").unwrap();
+        assert_eq!(tr.confirmed_post_bytes, post_len as u64);
+        assert!(tr.post_pattern_ok);
+        assert_eq!(metrics.active(), 1);
+
+        // Keep-alive request 3: final Connection: close
+        let req3 = "GET /bytes?n=65536&mode=close&seed=9103 HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: p10-l2-ka-3\r\nConnection: close\r\n\r\n";
+        app.write_all(req3.as_bytes()).await.unwrap();
+        app.shutdown().await.unwrap();
+        let (l3, d3) = read_http_response_exact(&mut app, &mut carry, 64 * KIB, 9103, true).await;
+        assert_eq!((l3, d3), (0, 0));
+        pump_task.await.unwrap().unwrap();
+        wait_active_streams_zero(&metrics, "l2_keepalive_reuse_get_post_get").await;
+    }
+
+    // Client write-FIN followed by delayed large server response with concurrent probes.
+    {
+        let probes = RealityTunnelProbeRunner::spawn(
+            tunnel.clone(),
+            http.local_addr(),
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            "write-fin-delayed".into(),
+        );
+        let mut stream = tunnel.open(&http.local_addr().to_string()).await.unwrap();
+        let (client_end, mut app) = tokio::io::duplex(128 * KIB);
+        let counters = Arc::new(ByteCounters::new());
+        let pump_task =
+            tokio::spawn(async move { pump(client_end, stream.as_mut(), counters).await });
+
+        let post_len = 128 * KIB + 31;
+        let reply_len = 256 * KIB + 19;
+        let seed = 9104u64;
+        let body = DeterministicPattern::new(seed).generate(0, post_len);
+        let hdr = format!(
+            "POST /verify?reply_bytes={reply_len}&delay_ms=140&seed={seed} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: p10-l2-write-fin\r\nContent-Length: {post_len}\r\nConnection: close\r\n\r\n"
+        );
+        app.write_all(hdr.as_bytes()).await.unwrap();
+        app.write_all(&body).await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let mut carry = Vec::new();
+        let (lost, dup) =
+            read_http_response_exact(&mut app, &mut carry, reply_len, seed ^ 0x5555_AAAA, true)
+                .await;
+        assert_eq!((lost, dup), (0, 0));
+        pump_task.await.unwrap().unwrap();
+        let probe_rep = probes.stop().await;
+        let max_probe = probe_rep
+            .ensure_healthy("write-FIN delayed reply probe")
+            .unwrap();
+        assert!(
+            probe_rep.ok >= 2,
+            "probes must continue firing during delayed server reply, got ok={}",
+            probe_rep.ok
+        );
+        let tr = http.trace_by_req_id("p10-l2-write-fin").unwrap();
+        assert_eq!(tr.confirmed_post_bytes, post_len as u64);
+        assert!(tr.post_pattern_ok);
+        wait_active_streams_zero(&metrics, "l2_write_fin_delayed").await;
+        println!(
+            "[Phase 10 L2 write-FIN+delay] probes_ok={} max_probe={max_probe:.1}ms",
+            probe_rep.ok
+        );
+    }
+
+    // 4. Concurrent latency probes throughout a full transfer INCLUDING a mid-transfer & tail stall.
+    {
+        let probes = RealityTunnelProbeRunner::spawn(
+            tunnel.clone(),
+            http.local_addr(),
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            "tail-stall".into(),
+        );
+        let mut stream = tunnel.open(&http.local_addr().to_string()).await.unwrap();
+        let (client_end, app) = tokio::io::duplex(128 * KIB);
+        let counters = Arc::new(ByteCounters::new());
+        let pump_task =
+            tokio::spawn(async move { pump(client_end, stream.as_mut(), counters).await });
+
+        let t0 = Instant::now();
+        let res = run_diagnostic_get_with_options(
+            app,
+            "p10-stall-tail-ok",
+            "/bytes?n=262144&mode=close&seed=9105&stall_after=131072&stall_ms=220&tail_delay_ms=120",
+            262_144,
+            9105,
+            ReadMode::PerChunk,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(10),
+            t0,
+            DiagnosticGetOptions::default(),
+        )
+        .await;
+        pump_task.await.unwrap().unwrap();
+        let probe_rep = probes.stop().await;
+        let max_probe = probe_rep
+            .ensure_healthy("stall/tail concurrent probe")
+            .unwrap();
+        assert!(res.pattern_ok, "stall/tail transfer failed: {res:?}");
+        assert_eq!(res.failure_kind, None);
+        assert!(
+            probe_rep.ok >= 3,
+            "concurrent probes must continue throughout stall/tail interval (ok={})",
+            probe_rep.ok
+        );
+        wait_active_streams_zero(&metrics, "l2_stall_tail_probes").await;
+        println!(
+            "[Phase 10 L2 stall+tail] bytes={} probes_ok={} max_probe={max_probe:.1}ms",
+            res.actual_recv_bytes, probe_rep.ok
+        );
+    }
+
+    // 5. Distinguish absolute deadline, idle-without-bytes, response-limit, and read-error
+    //    through the REALITY/L2 path.
+    let run_classified_get = |req_id: &'static str,
+                              path: String,
+                              expected: u64,
+                              seed: u64,
+                              op_timeout: Duration,
+                              deadline_in: Duration,
+                              opts: DiagnosticGetOptions| {
+        let tunnel = tunnel.clone();
+        let http_addr = http.local_addr();
+        async move {
+            let mut stream = tunnel.open(&http_addr.to_string()).await.unwrap();
+            let (client_end, app) = tokio::io::duplex(64 * KIB);
+            let counters = Arc::new(ByteCounters::new());
+            let t0 = Instant::now();
+            let mut get_task = tokio::spawn(async move {
+                run_diagnostic_get_with_options(
+                    app,
+                    req_id,
+                    &path,
+                    expected,
+                    seed,
+                    ReadMode::PerChunk,
+                    op_timeout,
+                    Instant::now() + deadline_in,
+                    t0,
+                    opts,
+                )
+                .await
+            });
+            let res = tokio::select! {
+                res = &mut get_task => {
+                    let _ = stream.reset().await;
+                    res.unwrap()
+                }
+                _ = pump(client_end, stream.as_mut(), counters) => {
+                    let _ = stream.reset().await;
+                    get_task.await.unwrap()
+                }
+            };
+            drop(stream);
+            res
+        }
+    };
+
+    // 5a. IdleWithoutBytes
+    let idle_res = run_classified_get(
+        "p10-cls-idle",
+        "/bytes?n=131072&seed=9201&stall_after=16384&stall_ms=600".into(),
+        131_072,
+        9201,
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+        DiagnosticGetOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        idle_res.failure_kind,
+        Some(TransferFailureKind::IdleWithoutBytes),
+        "expected IdleWithoutBytes over L2, got {idle_res:?}"
+    );
+    wait_active_streams_zero(&metrics, "l2_cls_idle").await;
+
+    // 5b. AbsoluteDeadline
+    let deadline_res = run_classified_get(
+        "p10-cls-deadline",
+        "/bytes?n=131072&seed=9202&stall_after=16384&stall_ms=600".into(),
+        131_072,
+        9202,
+        Duration::from_secs(5),
+        Duration::from_millis(120),
+        DiagnosticGetOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        deadline_res.failure_kind,
+        Some(TransferFailureKind::AbsoluteDeadline),
+        "expected AbsoluteDeadline over L2, got {deadline_res:?}"
+    );
+    wait_active_streams_zero(&metrics, "l2_cls_deadline").await;
+
+    // 5c. ResponseLimit (client max_response_bytes + server HTTP 429)
+    let limit_res = run_classified_get(
+        "p10-cls-limit",
+        "/bytes?n=65536&seed=9203".into(),
+        65_536,
+        9203,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        DiagnosticGetOptions {
+            max_response_bytes: Some(16_384),
+            keep_alive: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        limit_res.failure_kind,
+        Some(TransferFailureKind::ResponseLimit),
+        "expected ResponseLimit over L2, got {limit_res:?}"
+    );
+    wait_active_streams_zero(&metrics, "l2_cls_limit").await;
+
+    http.set_force_429(true);
+    let r429 = run_classified_get(
+        "p10-cls-429",
+        "/bytes?n=1024&seed=9204".into(),
+        1024,
+        9204,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        DiagnosticGetOptions::default(),
+    )
+    .await;
+    assert_eq!(r429.status_code, Some(429));
+    assert_eq!(r429.failure_kind, Some(TransferFailureKind::ResponseLimit));
+    http.set_force_429(false);
+    wait_active_streams_zero(&metrics, "l2_cls_429").await;
+
+    // 5d. ReadError (premature EOF after partial body)
+    let read_err_res = run_classified_get(
+        "p10-cls-read-err",
+        "/bytes?n=65536&seed=9205&drop_after=16384".into(),
+        65_536,
+        9205,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        DiagnosticGetOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        read_err_res.failure_kind,
+        Some(TransferFailureKind::ReadError),
+        "expected ReadError over L2, got {read_err_res:?}"
+    );
+    wait_active_streams_zero(&metrics, "l2_cls_read_err").await;
+
+    // Tunnel remains healthy after all failure classification tests.
+    run_reality_http_probe(&tunnel, &http, "p10-l2-post-cls-probe").await;
+    wait_active_streams_zero(&metrics, "l2_post_cls_probe").await;
+
+    drop(tunnel);
+    proxy.shutdown().await;
+    http.shutdown().await;
+}
+
+// ============================================================================
+// TEST 7: Real Cross-Binary (OLD 1632a9c0 <-> NEW) 4-Combination Matrix (M15)
+// ============================================================================
+
+struct ChildProcessGuard {
+    child: std::process::Child,
+    stderr_path: std::path::PathBuf,
+}
+
+impl ChildProcessGuard {
+    fn spawn(bin: &str, args: &[&str], stderr_path: std::path::PathBuf) -> Result<Self, String> {
+        let stderr_file = std::fs::File::create(&stderr_path)
+            .map_err(|e| format!("create stderr log {}: {e}", stderr_path.display()))?;
+        let child = std::process::Command::new(bin)
+            .args(args)
+            .env("RUST_LOG", "info,leshiy_core=debug")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(stderr_file))
+            .spawn()
+            .map_err(|e| format!("spawn {bin} {args:?}: {e}"))?;
+        Ok(Self { child, stderr_path })
+    }
+
+    fn stop_and_read_stderr(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn reserve_free_tcp_port() -> (std::net::TcpListener, u16) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
+}
+
+async fn spawn_tls_dest_for_cross_binary() -> (String, JoinHandle<()>) {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["www.example.com".to_string()]).unwrap();
+    let cert_der: CertificateDer<'static> = cert.into();
+    let key_der: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let acc = TlsAcceptor::from(Arc::new(tls_cfg));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let a = acc.clone();
+            tokio::spawn(async move {
+                let _ = a.accept(s).await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+fn enable_private_egress_in_toml(cfg_path: &std::path::Path) {
+    let text = std::fs::read_to_string(cfg_path).expect("read generated server.toml");
+    let patched = if text.contains("allow_private_egress") {
+        text.replace(
+            "allow_private_egress = false",
+            "allow_private_egress = true",
+        )
+    } else {
+        format!("{}\nallow_private_egress = true\n", text.trim_end())
+    };
+    std::fs::write(cfg_path, patched).expect("write patched server.toml");
+}
+
+async fn wait_tcp_ready(addr: &str, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpStream::connect(addr).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!(
+        "TCP listener {addr} did not become ready within {timeout:?}"
+    ))
+}
+
+async fn socks5_connect_stream(socks_addr: &str, target: SocketAddr) -> Result<TcpStream, String> {
+    let mut s = TcpStream::connect(socks_addr)
+        .await
+        .map_err(|e| format!("socks connect {socks_addr}: {e}"))?;
+    let _ = s.set_nodelay(true);
+    s.write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| format!("socks greeting: {e}"))?;
+    let mut sel = [0u8; 2];
+    s.read_exact(&mut sel)
+        .await
+        .map_err(|e| format!("socks method reply: {e}"))?;
+    if sel != [0x05, 0x00] {
+        return Err(format!("unexpected socks method selection: {sel:?}"));
+    }
+    let target_str = target.to_string();
+    let (h, p) = target_str.rsplit_once(':').unwrap();
+    let hb = h.as_bytes();
+    let mut req = Vec::with_capacity(7 + hb.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+    req.extend_from_slice(hb);
+    req.extend_from_slice(&p.parse::<u16>().unwrap().to_be_bytes());
+    s.write_all(&req)
+        .await
+        .map_err(|e| format!("socks CONNECT write: {e}"))?;
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep)
+        .await
+        .map_err(|e| format!("socks CONNECT reply: {e}"))?;
+    if rep[1] != 0 {
+        return Err(format!("socks CONNECT failed with REP={}", rep[1]));
+    }
+    Ok(s)
+}
+
+async fn wait_socks5_ready(
+    socks_addr: &str,
+    http_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        match socks5_connect_stream(socks_addr, http_addr).await {
+            Ok(mut s) => {
+                let req = b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                if s.write_all(req).await.is_ok() {
+                    let mut resp = Vec::new();
+                    if tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        && String::from_utf8_lossy(&resp).ends_with("\r\n\r\nok")
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "SOCKS5 proxy {socks_addr} did not become ready within {timeout:?} (last_err={last_err})"
+    ))
+}
+
+async fn run_socks_http_get_verified(
+    socks_addr: &str,
+    http: &ControlledHttpServer,
+    req_id: &str,
+    body_len: usize,
+    seed: u64,
+    keep_alive: bool,
+) -> f64 {
+    let mut s = socks5_connect_stream(socks_addr, http.local_addr())
+        .await
+        .unwrap();
+    let mode = if keep_alive { "keepalive" } else { "close" };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let t0 = Instant::now();
+    let req = format!(
+        "GET /bytes?n={body_len}&mode={mode}&seed={seed} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nConnection: {conn_hdr}\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut carry = Vec::new();
+    let (lost, dup) =
+        read_http_response_exact_io(&mut s, &mut carry, body_len, seed, !keep_alive).await;
+    let dur = t0.elapsed();
+    assert_eq!(
+        (lost, dup),
+        (0, 0),
+        "SOCKS GET {req_id} (keep_alive={keep_alive}) lost={lost} dup={dup}"
+    );
+    let tr = http.trace_by_req_id(req_id).unwrap();
+    assert_eq!(tr.status_code, 200);
+    assert_eq!(tr.sent_body_bytes, body_len as u64);
+    (body_len as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_socks_http_post_verified(
+    socks_addr: &str,
+    http: &ControlledHttpServer,
+    req_id: &str,
+    body_len: usize,
+    seed: u64,
+    shutdown_write_early: bool,
+    keep_alive: bool,
+    reply_bytes: usize,
+    delay_ms: u64,
+) {
+    let mut s = socks5_connect_stream(socks_addr, http.local_addr())
+        .await
+        .unwrap();
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let hdr = format!(
+        "POST /verify?reply_bytes={reply_bytes}&delay_ms={delay_ms}&seed={seed} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nContent-Length: {body_len}\r\nConnection: {conn_hdr}\r\n\r\n"
+    );
+    s.write_all(hdr.as_bytes()).await.unwrap();
+    let pat = DeterministicPattern::new(seed);
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    let mut sent = 0usize;
+    while sent < body_len {
+        let n = buf.len().min(body_len - sent);
+        pat.fill(sent as u64, &mut buf[..n]);
+        s.write_all(&buf[..n]).await.unwrap();
+        sent += n;
+    }
+    if shutdown_write_early {
+        s.shutdown().await.unwrap();
+    }
+    let mut carry = Vec::new();
+    let (lost, dup) = read_http_response_exact_io(
+        &mut s,
+        &mut carry,
+        reply_bytes,
+        seed ^ 0x5555_AAAA,
+        !keep_alive,
+    )
+    .await;
+    assert_eq!(
+        (lost, dup),
+        (0, 0),
+        "SOCKS POST {req_id} lost={lost} dup={dup}"
+    );
+    let tr = http.trace_by_req_id(req_id).unwrap();
+    assert_eq!(tr.status_code, 200);
+    assert_eq!(tr.confirmed_post_bytes, body_len as u64);
+    assert!(
+        tr.post_pattern_ok,
+        "POST {req_id} server pattern check failed"
+    );
+}
+
+fn assert_clean_binary_stderr(label: &str, role: &str, stderr: &str) {
+    let lower = stderr.to_ascii_lowercase();
+    for forbidden in [
+        "panicked at",
+        "unknown frame",
+        "protocol error",
+        "unsupported frame",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "{label} ({role}) stderr contained forbidden error pattern '{forbidden}':\n{stderr}"
+        );
+    }
+}
+
+/// Real cross-binary (`OLD` `1632a9c0` <-> `NEW`) 4-combination compatibility test harness (M15).
+///
+/// Set `LESHIY_OLD_BIN` (binary built at `1632a9c0`) and `LESHIY_NEW_BIN` (binary built at HEAD)
+/// to execute all four real-binary pairs (`old/old`, `old/new`, `new/old`, `new/new`), wire-level
+/// capability & effective window verification, half-close verification, and clean rollback on the
+/// same server config. When either env var is unset, skips cleanly with an explicit notice.
+#[tokio::test]
+async fn phase10_cross_binary_old_new_4way_compatibility() {
+    let old_bin = std::env::var("LESHIY_OLD_BIN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let new_bin = std::env::var("LESHIY_NEW_BIN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let (Some(old_bin), Some(new_bin)) = (old_bin, new_bin) else {
+        println!(
+            "[Phase 10 cross-binary SKIPPED] Set LESHIY_OLD_BIN (commit 1632a9c0) and LESHIY_NEW_BIN (HEAD) to execute the real 4-combination cross-binary compatibility harness."
+        );
+        return;
+    };
+    assert!(
+        std::path::Path::new(&old_bin).exists(),
+        "LESHIY_OLD_BIN does not exist: {old_bin}"
+    );
+    assert!(
+        std::path::Path::new(&new_bin).exists(),
+        "LESHIY_NEW_BIN does not exist: {new_bin}"
+    );
+
+    let tmp_root = std::env::temp_dir().join(format!("leshiy-phase10-xbin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+
+    let (dest_addr, dest_task) = spawn_tls_dest_for_cross_binary().await;
+    let http = ControlledHttpServer::start(ControlledServerConfig::default())
+        .await
+        .unwrap();
+
+    let pairs = [
+        ("old/old", old_bin.as_str(), old_bin.as_str(), false, false),
+        ("old/new", old_bin.as_str(), new_bin.as_str(), false, true),
+        ("new/old", new_bin.as_str(), old_bin.as_str(), true, false),
+        ("new/new", new_bin.as_str(), new_bin.as_str(), true, true),
+    ];
+
+    let mut get_mbps_by_pair: Vec<(&str, f64)> = Vec::new();
+    let mut new_server_cfg_for_rollback: Option<(std::path::PathBuf, String, u16)> = None;
+
+    for (pair_idx, (label, cli_bin, srv_bin, cli_is_new, srv_is_new)) in
+        pairs.into_iter().enumerate()
+    {
+        let pair_dir = tmp_root.join(label.replace('/', "_"));
+        std::fs::create_dir_all(&pair_dir).unwrap();
+        let cfg_path = pair_dir.join("server.toml");
+        let (srv_l, srv_port) = reserve_free_tcp_port();
+        let (socks_l, socks_port) = reserve_free_tcp_port();
+
+        let init_out = std::process::Command::new(srv_bin)
+            .args([
+                "server-init",
+                "--host",
+                &format!("127.0.0.1:{srv_port}"),
+                "--dest",
+                &dest_addr,
+                "--listen",
+                &format!("127.0.0.1:{srv_port}"),
+                "--out",
+                cfg_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("{label}: failed to run server-init: {e}"));
+        assert!(
+            init_out.status.success(),
+            "{label}: server-init failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+        let raw_uri = init_stdout
+            .lines()
+            .find(|l| l.starts_with("leshiy://"))
+            .unwrap_or_else(|| panic!("{label}: no leshiy:// URI in server-init output"))
+            .to_string();
+        enable_private_egress_in_toml(&cfg_path);
+
+        drop(srv_l);
+        let srv_proc = ChildProcessGuard::spawn(
+            srv_bin,
+            &["server", "--config", cfg_path.to_str().unwrap()],
+            pair_dir.join("server.stderr.log"),
+        )
+        .unwrap();
+        let srv_addr_str = format!("127.0.0.1:{srv_port}");
+        wait_tcp_ready(&srv_addr_str, Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: server startup failed: {e}"));
+
+        // Direct protocol negotiation probe against the running server binary: verifies exact
+        // negotiated CAP_HALF_CLOSE and effective init_window (256 KiB vs 1 MiB) and confirms
+        // NEW never negotiates/emits unsupported FIN against OLD server!
+        {
+            let parsed = RealityUri::parse(&raw_uri).expect("valid leshiy:// URI");
+            let probe_conn =
+                connect_reality_with_options(&srv_addr_str, parsed.client, test_dial_opts())
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("{label}: direct capability probe connect failed: {e}")
+                    });
+            let probe_stream = probe_conn
+                .open(&http.local_addr().to_string())
+                .await
+                .unwrap_or_else(|e| panic!("{label}: direct capability probe open failed: {e}"));
+            let expected_hc = srv_is_new;
+            let expected_win = if srv_is_new {
+                EXTENDED_INIT_WINDOW
+            } else {
+                LEGACY_INIT_WINDOW
+            };
+            assert_eq!(
+                probe_stream.supports_half_close(),
+                expected_hc,
+                "{label}: server binary CAP_HALF_CLOSE negotiation mismatch"
+            );
+            assert_eq!(
+                probe_stream.available_credit(),
+                Some(expected_win),
+                "{label}: server binary effective init_window mismatch (expected {} KiB)",
+                expected_win / KIB
+            );
+            let _ = probe_stream.close().await;
+            drop(probe_stream);
+            drop(probe_conn);
+        }
+
+        // Route real client binary -> PipelinedTcpProxy (200 ms RTT) -> real server binary.
+        let proxy = PipelinedTcpProxy::start(
+            srv_addr_str.parse().unwrap(),
+            LinkEmulationConfig::with_rtt(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+        let proxied_uri = raw_uri.replace(&srv_addr_str, &proxy.local_addr().to_string());
+
+        drop(socks_l);
+        let socks_addr = format!("127.0.0.1:{socks_port}");
+        let cli_proc = ChildProcessGuard::spawn(
+            cli_bin,
+            &[
+                "client",
+                "--uri",
+                &proxied_uri,
+                "--socks",
+                &socks_addr,
+                "--transport",
+                "tcp",
+            ],
+            pair_dir.join("client.stderr.log"),
+        )
+        .unwrap();
+        wait_socks5_ready(&socks_addr, http.local_addr(), Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: client SOCKS5 startup failed: {e}"));
+
+        // 1. 2 MiB GET (Connection: keep-alive) across 200 ms RTT to exercise negotiated window
+        //    across all 4 pairs (OLD commit 1632a9c0 predates the Phase 02 ordered-CLOSE fix and
+        //    can drop ~128 KiB tail bytes when the origin closes immediately on large responses).
+        let get_mbps = run_socks_http_get_verified(
+            &socks_addr,
+            &http,
+            &format!("xbin-{pair_idx}-get2m-ka"),
+            2 * MIB,
+            0x2000_0000 + (pair_idx as u64) * 10,
+            true,
+        )
+        .await;
+        get_mbps_by_pair.push((label, get_mbps));
+
+        // 1b. Whenever the server is NEW (old/new and new/new), also verify large 2 MiB
+        //     `Connection: close` download completes with 0 lost tail bytes (proving the Phase 02
+        //     ordered-CLOSE fix protects even legacy clients).
+        if srv_is_new {
+            let _close_mbps = run_socks_http_get_verified(
+                &socks_addr,
+                &http,
+                &format!("xbin-{pair_idx}-get2m-close"),
+                2 * MIB,
+                0x2000_5000 + (pair_idx as u64) * 10,
+                false,
+            )
+            .await;
+        }
+
+        // 2. Keep-alive reuse over one SOCKS5 TCP connection (followed by a small final close).
+        {
+            let mut s = socks5_connect_stream(&socks_addr, http.local_addr())
+                .await
+                .unwrap();
+            let mut carry = Vec::new();
+            let r1 = format!(
+                "GET /bytes?n=65536&mode=keepalive&seed={} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: xbin-{pair_idx}-ka1\r\nConnection: keep-alive\r\n\r\n",
+                0x2001_0000 + pair_idx as u64
+            );
+            s.write_all(r1.as_bytes()).await.unwrap();
+            let (l1, d1) = read_http_response_exact_io(
+                &mut s,
+                &mut carry,
+                64 * KIB,
+                0x2001_0000 + pair_idx as u64,
+                false,
+            )
+            .await;
+            assert_eq!((l1, d1), (0, 0));
+
+            let r2_mode = if srv_is_new { "close" } else { "keepalive" };
+            let r2_conn = if srv_is_new { "close" } else { "keep-alive" };
+            let r2 = format!(
+                "GET /bytes?n=16384&mode={r2_mode}&seed={} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: xbin-{pair_idx}-ka2\r\nConnection: {r2_conn}\r\n\r\n",
+                0x2002_0000 + pair_idx as u64
+            );
+            s.write_all(r2.as_bytes()).await.unwrap();
+            let (l2, d2) = read_http_response_exact_io(
+                &mut s,
+                &mut carry,
+                16 * KIB,
+                0x2002_0000 + pair_idx as u64,
+                srv_is_new,
+            )
+            .await;
+            assert_eq!((l2, d2), (0, 0));
+        }
+
+        // 3. 1 MiB POST verified byte-for-byte on ControlledHttpServer (use keep-alive against
+        //    OLD 1632a9c0 server so its pre-fix VIP-CLOSE race cannot overtake the 200 OK header,
+        //    and Connection: close against NEW server).
+        run_socks_http_post_verified(
+            &socks_addr,
+            &http,
+            &format!("xbin-{pair_idx}-post1m"),
+            MIB,
+            0x2003_0000 + pair_idx as u64,
+            false,
+            !srv_is_new,
+            0,
+            0,
+        )
+        .await;
+
+        // 4. For new/new, ALSO verify client write-FIN followed by delayed large server response!
+        if cli_is_new && srv_is_new {
+            run_socks_http_post_verified(
+                &socks_addr,
+                &http,
+                "xbin-newnew-writefin",
+                128 * KIB + 19,
+                0x2004_0000,
+                true,
+                false,
+                256 * KIB + 13,
+                100,
+            )
+            .await;
+            new_server_cfg_for_rollback = Some((cfg_path.clone(), raw_uri.clone(), srv_port));
+        }
+
+        let cli_stderr = cli_proc.stop_and_read_stderr();
+        let srv_stderr = srv_proc.stop_and_read_stderr();
+        proxy.shutdown().await;
+        assert_clean_binary_stderr(label, "client", &cli_stderr);
+        assert_clean_binary_stderr(label, "server", &srv_stderr);
+        println!("[Phase 10 cross-binary {label}] GET_2MiB@200ms={get_mbps:.2} Mbps | ok=true");
+    }
+
+    // Verify new/new (1 MiB window + 64 KiB threshold) achieves clearly higher throughput than
+    // legacy/mixed pairs (clamped to 256 KiB window) at 200 ms RTT.
+    let new_new_mbps = get_mbps_by_pair
+        .iter()
+        .find(|(l, _)| *l == "new/new")
+        .unwrap()
+        .1;
+    let max_non_new_new = get_mbps_by_pair
+        .iter()
+        .filter(|(l, _)| *l != "new/new")
+        .map(|(_, m)| *m)
+        .fold(0.0f64, f64::max);
+    assert!(
+        new_new_mbps > max_non_new_new * 1.25,
+        "new/new ({new_new_mbps:.2} Mbps) must clearly exceed 256 KiB legacy/mixed ceiling ({max_non_new_new:.2} Mbps) at 200 ms RTT"
+    );
+
+    // 5. Clean rollback check: launch OLD server binary using the EXACT server.toml generated by
+    //    NEW server-init, and verify both NEW client (new/old) and OLD client (old/old) work cleanly.
+    let (rollback_cfg, rollback_uri, rollback_port) = new_server_cfg_for_rollback.unwrap();
+    let rollback_dir = tmp_root.join("rollback");
+    std::fs::create_dir_all(&rollback_dir).unwrap();
+    let rollback_srv = ChildProcessGuard::spawn(
+        &old_bin,
+        &["server", "--config", rollback_cfg.to_str().unwrap()],
+        rollback_dir.join("server.stderr.log"),
+    )
+    .unwrap();
+    let rollback_srv_addr = format!("127.0.0.1:{rollback_port}");
+    wait_tcp_ready(&rollback_srv_addr, Duration::from_secs(10))
+        .await
+        .expect("OLD server must start cleanly on NEW server.toml during rollback");
+
+    for (rb_idx, (rb_label, cli_bin)) in [
+        ("rollback_new_cli_to_old_srv", new_bin.as_str()),
+        ("rollback_old_cli_to_old_srv", old_bin.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (socks_l, socks_port) = reserve_free_tcp_port();
+        drop(socks_l);
+        let socks_addr = format!("127.0.0.1:{socks_port}");
+        let cli_proc = ChildProcessGuard::spawn(
+            cli_bin,
+            &[
+                "client",
+                "--uri",
+                &rollback_uri,
+                "--socks",
+                &socks_addr,
+                "--transport",
+                "tcp",
+            ],
+            rollback_dir.join(format!("client-{rb_idx}.stderr.log")),
+        )
+        .unwrap();
+        wait_socks5_ready(&socks_addr, http.local_addr(), Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|e| panic!("{rb_label}: SOCKS5 startup failed: {e}"));
+        let mbps = run_socks_http_get_verified(
+            &socks_addr,
+            &http,
+            &format!("xbin-rb-get-{rb_idx}"),
+            512 * KIB + 19,
+            0x2010_0000 + rb_idx as u64,
+            true,
+        )
+        .await;
+        run_socks_http_post_verified(
+            &socks_addr,
+            &http,
+            &format!("xbin-rb-post-{rb_idx}"),
+            256 * KIB + 11,
+            0x2011_0000 + rb_idx as u64,
+            false,
+            true,
+            0,
+            0,
+        )
+        .await;
+        let cli_stderr = cli_proc.stop_and_read_stderr();
+        assert_clean_binary_stderr(rb_label, "client", &cli_stderr);
+        println!("[Phase 10 cross-binary {rb_label}] GET_512KiB={mbps:.2} Mbps | rollback_ok=true");
+    }
+    let rb_srv_stderr = rollback_srv.stop_and_read_stderr();
+    assert_clean_binary_stderr("rollback_server", "server", &rb_srv_stderr);
+
+    dest_task.abort();
+    http.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[derive(Serialize)]
+struct Phase10IterationRecord {
+    iteration: usize,
+    duration_ms: f64,
+    mbps: f64,
+    lost_bytes: u64,
+    dup_bytes: u64,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Phase10ScenarioSummary {
+    label: String,
+    method: String,
+    payload_bytes: usize,
+    repeats: usize,
+    passed: usize,
+    lost_bytes_total: u64,
+    dup_bytes_total: u64,
+    median_mbps: f64,
+    min_mbps: f64,
+    max_mbps: f64,
+    probe: TunnelProbeReport,
+    iterations: Vec<Phase10IterationRecord>,
+}
+
+#[derive(Serialize)]
+struct Phase10LongBidiSummary {
+    bytes_per_dir: usize,
+    duration_ms: f64,
+    agg_mbps: f64,
+    per_dir_mbps: f64,
+}
+
+#[derive(Serialize)]
+struct Phase10StabilitySummary {
+    cycles: usize,
+    warmup_cycles: usize,
+    rss_baseline_kib: Option<u64>,
+    rss_end_kib: Option<u64>,
+    rss_max_kib: u64,
+    fd_baseline: Option<usize>,
+    fd_end: Option<usize>,
+    fd_max: usize,
+    active_streams_end: usize,
+    total_opens: usize,
+    total_closes: usize,
+}
+
+#[derive(Serialize)]
+struct Phase10ReleaseSummary {
+    status: String,
+    git_sha: Option<String>,
+    rtt_ms: u64,
+    repeats_per_scenario: usize,
+    scenarios: Vec<Phase10ScenarioSummary>,
+    long_transfers_bidi: Vec<Phase10LongBidiSummary>,
+    bounded_stability_loop: Phase10StabilitySummary,
+}
+
+// ============================================================================
+// TEST 8 (#[ignore], --release): 20x Consecutive L2 @200ms Repeats (4/8/12/16 MiB),
 // 16/32/64 MiB Bidirectional Long Transfers, and Bounded Stability Loop
 // ============================================================================
 
-/// Release-targeted verification suite covering §11.1 & §11.3 item 3:
-/// 1. 20 consecutive clean repeats at 200 ms RTT of previously failing L2 scenarios
-///    (`4 MiB` GET/POST and `12 MiB` GET/POST) over full REALITY + `PipelinedTcpProxy` +
-///    `ControlledHttpServer`, asserting 20/20 passed, 0 lost bytes, 0 duplicated bytes.
+/// Release-targeted verification suite covering §11.1, §11.3 item 3, and P2/M15:
+/// 1. 20 consecutive clean repeats at 200 ms RTT of L2 scenarios
+///    (`4 MiB` GET/POST, `8 MiB` POST, `12 MiB` GET/POST, and `16 MiB` GET) over full REALITY +
+///    `PipelinedTcpProxy` + `ControlledHttpServer` with concurrent latency probes, asserting
+///    20/20 passed, 0 lost bytes, 0 duplicated bytes, and 0 probe failures.
 /// 2. Full bidirectional long transfers: `16 MiB + 137`, `32 MiB + 251`, `64 MiB + 509` bytes.
 /// 3. Bounded lab stability loop (3 warm-up + 20 mixed burst/pause cycles) checking `VmRSS` and
 ///    open FD count (explicitly a bounded lab loop, NOT a 30-60 min real-clock soak).
+/// 4. Optionally writes a structured JSON summary artifact (SHA, parameters, per-iteration
+///    durations/errors, probe stats, stability metrics) when `PHASE10_SUMMARY_OUT` is set.
 ///
 /// Run with:
 /// `cargo test --release --locked -p leshiy-tspu-lab --test phase10_regression_matrix phase10_release_20x_l2_200ms_and_64mib_and_stability_soak -- --ignored --nocapture`
 #[tokio::test]
 #[ignore]
 async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
-    // --- Part 1: 20 consecutive clean repeats of 4 MiB & 12 MiB GET/POST at 200 ms RTT ---
+    let git_sha = std::env::var("PHASE10_GIT_SHA")
+        .or_else(|_| std::env::var("GITHUB_SHA"))
+        .ok()
+        .filter(|s| !s.is_empty());
+    let summary_out = std::env::var("PHASE10_SUMMARY_OUT")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let mut scenario_summaries: Vec<Phase10ScenarioSummary> = Vec::new();
+    let mut long_bidi_summaries: Vec<Phase10LongBidiSummary> = Vec::new();
+
+    // --- Part 1: 20 consecutive clean repeats of 4/8/12/16 MiB GET/POST at 200 ms RTT ---
     println!(
-        "\n=== PHASE 10 PART 1: 20x CONSECUTIVE L2 REPEATS @200ms RTT (4 MiB & 12 MiB GET/POST) ==="
+        "\n=== PHASE 10 PART 1: 20x CONSECUTIVE L2 REPEATS @200ms RTT (4/8/12/16 MiB GET/POST) ==="
     );
     {
         let metrics = Arc::new(ActiveStreamMetricsSink::default());
@@ -1941,37 +3268,70 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
         )
         .await
         .unwrap();
-        let tunnel = RealityTunnel::from_conn(conn, Some(proxy.local_addr()));
+        let tunnel = Arc::new(RealityTunnel::from_conn(conn, Some(proxy.local_addr())));
 
         let scenarios = [
             ("L2_GET_4MiB_200ms", false, 4 * MIB),
             ("L2_POST_4MiB_200ms", true, 4 * MIB),
+            ("L2_POST_8MiB_200ms", true, 8 * MIB),
             ("L2_GET_12MiB_200ms", false, 12 * MIB),
             ("L2_POST_12MiB_200ms", true, 12 * MIB),
+            ("L2_GET_16MiB_200ms", false, 16 * MIB),
         ];
 
         for (sc_idx, (label, is_post, size)) in scenarios.into_iter().enumerate() {
             let mut mbps_runs = Vec::with_capacity(20);
+            let mut iterations = Vec::with_capacity(20);
             let mut passed = 0usize;
             let mut lost_total = 0u64;
             let mut dup_total = 0u64;
 
+            let probes = RealityTunnelProbeRunner::spawn(
+                tunnel.clone(),
+                http.local_addr(),
+                Duration::from_millis(500),
+                Duration::from_secs(10),
+                format!("rel-{sc_idx}"),
+            );
+
             for rep in 0..20usize {
                 let req_id = format!("p10-{sc_idx}-{rep}");
                 let seed = 0x1060_0000 + (sc_idx as u64) * 1000 + rep as u64;
+                let iter_t0 = Instant::now();
                 let (mbps, lost, dup) = if is_post {
                     run_reality_http_post_verified(&tunnel, &http, &req_id, size, seed).await
                 } else {
                     run_reality_http_get_verified(&tunnel, &http, &req_id, size, seed).await
                 };
+                let iter_ms = iter_t0.elapsed().as_secs_f64() * 1000.0;
                 lost_total += lost;
                 dup_total += dup;
-                if lost == 0 && dup == 0 {
+                let iter_err = if lost == 0 && dup == 0 {
                     passed += 1;
-                }
+                    None
+                } else {
+                    Some(format!("lost={lost}, dup={dup}"))
+                };
+                println!(
+                    "  [{label} iter={:02}/20] dur={iter_ms:.1}ms | mbps={mbps:.3} | lost={lost} | dup={dup} | err={iter_err:?}",
+                    rep + 1
+                );
+                iterations.push(Phase10IterationRecord {
+                    iteration: rep + 1,
+                    duration_ms: (iter_ms * 10.0).round() / 10.0,
+                    mbps: (mbps * 1000.0).round() / 1000.0,
+                    lost_bytes: lost,
+                    dup_bytes: dup,
+                    error: iter_err,
+                });
                 mbps_runs.push(mbps);
-                wait_active_streams_zero(&metrics, &req_id).await;
             }
+
+            let probe_report = probes.stop().await;
+            wait_active_streams_zero(&metrics, label).await;
+            let probe_max_ms = probe_report
+                .ensure_healthy(label)
+                .unwrap_or_else(|e| panic!("{e}"));
 
             let med = median(&mbps_runs);
             let min = mbps_runs.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1981,11 +3341,27 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 .map(|v| (v * 100.0).round() / 100.0)
                 .collect();
             println!(
-                "SUMMARY [20x {label}]: passed={passed}/20 | lost_bytes={lost_total} | dup_bytes={dup_total} | median={med:.3} Mbps | min={min:.3} Mbps | max={max:.3} Mbps | runs={rounded:?}"
+                "SUMMARY [20x {label}]: passed={passed}/20 | lost_bytes={lost_total} | dup_bytes={dup_total} | median={med:.3} Mbps | min={min:.3} Mbps | max={max:.3} Mbps | probes_ok={} probe_max={probe_max_ms:.1}ms | runs={rounded:?}",
+                probe_report.ok
             );
             assert_eq!(passed, 20, "{label}: all 20 consecutive runs must pass");
             assert_eq!(lost_total, 0, "{label}: 0 lost bytes required");
             assert_eq!(dup_total, 0, "{label}: 0 duplicated bytes required");
+
+            scenario_summaries.push(Phase10ScenarioSummary {
+                label: label.to_string(),
+                method: if is_post { "POST" } else { "GET" }.to_string(),
+                payload_bytes: size,
+                repeats: 20,
+                passed,
+                lost_bytes_total: lost_total,
+                dup_bytes_total: dup_total,
+                median_mbps: (med * 1000.0).round() / 1000.0,
+                min_mbps: (min * 1000.0).round() / 1000.0,
+                max_mbps: (max * 1000.0).round() / 1000.0,
+                probe: probe_report,
+                iterations,
+            });
         }
 
         drop(tunnel);
@@ -2016,12 +3392,18 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             let seed_dl = 0x1072_0000 + idx as u64;
             let dur =
                 run_mux_bidi_case(&mut cli, size, seed_ul, seed_dl, Duration::from_secs(120)).await;
+            let dur_ms = dur.as_secs_f64() * 1000.0;
             let agg_mbps = ((size * 2) as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0);
             println!(
-                "SUMMARY [LONG_BIDI size={size}B]: dur={:.0}ms | agg={agg_mbps:.2} Mbps | per_dir={:.2} Mbps | corruption=0",
-                dur.as_secs_f64() * 1000.0,
+                "SUMMARY [LONG_BIDI size={size}B]: dur={dur_ms:.0}ms | agg={agg_mbps:.2} Mbps | per_dir={:.2} Mbps | corruption=0",
                 agg_mbps / 2.0
             );
+            long_bidi_summaries.push(Phase10LongBidiSummary {
+                bytes_per_dir: size,
+                duration_ms: (dur_ms * 10.0).round() / 10.0,
+                agg_mbps: (agg_mbps * 100.0).round() / 100.0,
+                per_dir_mbps: ((agg_mbps / 2.0) * 100.0).round() / 100.0,
+            });
         }
 
         let cs = cli_diag.snapshot();
@@ -2043,7 +3425,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
     println!(
         "\n=== PHASE 10 PART 3: BOUNDED LAB STABILITY LOOP (20 CYCLES; NOT A 30-60 MIN SOAK) ==="
     );
-    {
+    let stability_summary = {
         let metrics = Arc::new(ActiveStreamMetricsSink::default());
         let env = spawn_reality_env_with_metrics(metrics.clone()).await;
         let http = Arc::new(
@@ -2166,10 +3548,42 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             );
         }
 
+        let summary = Phase10StabilitySummary {
+            cycles: 20,
+            warmup_cycles: 3,
+            rss_baseline_kib: rss_baseline,
+            rss_end_kib: rss_end,
+            rss_max_kib: rss_max,
+            fd_baseline,
+            fd_end,
+            fd_max,
+            active_streams_end: metrics.active(),
+            total_opens: metrics.opens(),
+            total_closes: metrics.closes(),
+        };
+
         drop(tunnel);
         proxy.shutdown().await;
         if let Ok(h) = Arc::try_unwrap(http) {
             h.shutdown().await;
         }
+        summary
+    };
+
+    if let Some(out_path) = summary_out {
+        let summary = Phase10ReleaseSummary {
+            status: "pass".into(),
+            git_sha,
+            rtt_ms: 200,
+            repeats_per_scenario: 20,
+            scenarios: scenario_summaries,
+            long_transfers_bidi: long_bidi_summaries,
+            bounded_stability_loop: stability_summary,
+        };
+        let json =
+            serde_json::to_string_pretty(&summary).expect("serialize Phase10ReleaseSummary JSON");
+        std::fs::write(&out_path, json)
+            .unwrap_or_else(|e| panic!("failed to write PHASE10_SUMMARY_OUT {out_path}: {e}"));
+        println!("[Phase 10] wrote release long-matrix summary artifact to {out_path}");
     }
 }

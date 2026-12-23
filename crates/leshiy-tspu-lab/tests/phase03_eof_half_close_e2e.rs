@@ -331,6 +331,7 @@ async fn scenarios_2_and_3_slow_reader_tail_eof_and_keepalive_and_chunked() {
         )
         .await;
         assert!(res.pattern_ok, "err={:?}", res.error);
+        assert_eq!(res.failure_kind, None);
         assert_eq!(res.termination, BodyTermination::ContentLength);
         pump_task.abort();
     }
@@ -357,6 +358,7 @@ async fn scenarios_2_and_3_slow_reader_tail_eof_and_keepalive_and_chunked() {
         )
         .await;
         assert!(res.pattern_ok, "err={:?}", res.error);
+        assert_eq!(res.failure_kind, None);
         assert_eq!(res.termination, BodyTermination::Chunked);
         pump_task.abort();
     }

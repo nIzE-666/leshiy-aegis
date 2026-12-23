@@ -815,12 +815,26 @@ async fn handle_http_conn(
                     .unwrap_or(16_384)
                     .clamp(1, 256 * 1024);
                 let mode = params.get("mode").map(String::as_str).unwrap_or("close");
+                let stall_after = params
+                    .get("stall_after")
+                    .and_then(|s| s.parse::<u64>().ok());
+                let stall_ms = params
+                    .get("stall_ms")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let tail_delay_ms = params
+                    .get("tail_delay_ms")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let drop_after = params.get("drop_after").and_then(|s| s.parse::<u64>().ok());
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
                 let pat = DeterministicPattern::new(seed);
                 let mut sent = 0u64;
                 let mut buf = vec![0u8; chunk_sz];
+                let mut stalled = false;
+                let mut tail_delayed = false;
 
                 if mode == "chunked" {
                     let conn_val = if keep_alive { "keep-alive" } else { "close" };
@@ -829,7 +843,31 @@ async fn handle_http_conn(
                     );
                     stream.write_all(hdr.as_bytes()).await?;
                     while sent < total {
-                        let step = ((total - sent) as usize).min(chunk_sz);
+                        let mut step = ((total - sent) as usize).min(chunk_sz);
+                        if let Some(limit) = drop_after {
+                            if sent >= limit {
+                                let _ = stream.flush().await;
+                                return Ok(());
+                            }
+                            step = step.min((limit - sent) as usize);
+                        }
+                        if let Some(sa) = stall_after
+                            && !stalled
+                            && stall_ms > 0
+                        {
+                            if sent >= sa {
+                                let _ = stream.flush().await;
+                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                                stalled = true;
+                            } else {
+                                step = step.min((sa - sent) as usize);
+                            }
+                        }
+                        if tail_delay_ms > 0 && !tail_delayed && sent + step as u64 >= total {
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_millis(tail_delay_ms)).await;
+                            tail_delayed = true;
+                        }
                         pat.fill(sent, &mut buf[..step]);
                         let prefix = format!("{step:x}\r\n");
                         stream.write_all(prefix.as_bytes()).await?;
@@ -849,7 +887,31 @@ async fn handle_http_conn(
                     );
                     stream.write_all(hdr.as_bytes()).await?;
                     while sent < total {
-                        let step = ((total - sent) as usize).min(chunk_sz);
+                        let mut step = ((total - sent) as usize).min(chunk_sz);
+                        if let Some(limit) = drop_after {
+                            if sent >= limit {
+                                let _ = stream.flush().await;
+                                return Ok(());
+                            }
+                            step = step.min((limit - sent) as usize);
+                        }
+                        if let Some(sa) = stall_after
+                            && !stalled
+                            && stall_ms > 0
+                        {
+                            if sent >= sa {
+                                let _ = stream.flush().await;
+                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                                stalled = true;
+                            } else {
+                                step = step.min((sa - sent) as usize);
+                            }
+                        }
+                        if tail_delay_ms > 0 && !tail_delayed && sent + step as u64 >= total {
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_millis(tail_delay_ms)).await;
+                            tail_delayed = true;
+                        }
                         pat.fill(sent, &mut buf[..step]);
                         stream.write_all(&buf[..step]).await?;
                         sent += step as u64;
@@ -1021,6 +1083,32 @@ pub enum BodyTermination {
     Incomplete,
 }
 
+/// Explicit failure classification for diagnostic HTTP transfers (P2/M15).
+///
+/// Separates overall group deadline expiry, per-op idle-without-bytes stalls,
+/// response/payload size or rate limits, transport read/write errors, protocol errors,
+/// and payload integrity mismatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferFailureKind {
+    AbsoluteDeadline,
+    IdleWithoutBytes,
+    ResponseLimit,
+    ReadError,
+    WriteError,
+    ProtocolError,
+    IntegrityMismatch,
+}
+
+/// Optional controls for [`run_diagnostic_get_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticGetOptions {
+    /// Enforce a hard client-side response body limit in bytes (classified as `ResponseLimit`).
+    pub max_response_bytes: Option<u64>,
+    /// Send `Connection: keep-alive` and leave the stream open on clean completion.
+    pub keep_alive: bool,
+}
+
 /// Detailed diagnostic outcome of a single HTTP request over any `AsyncRead + AsyncWrite` stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticTransferResult {
@@ -1039,12 +1127,78 @@ pub struct DiagnosticTransferResult {
     pub pattern_ok: bool,
     pub elapsed_us: u64,
     pub last_progress_us: u64,
+    pub failure_kind: Option<TransferFailureKind>,
     pub error: Option<String>,
+}
+
+fn step_budget(
+    op_timeout: Duration,
+    group_deadline: Instant,
+) -> Result<(Duration, bool), TransferFailureKind> {
+    let rem = group_deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(TransferFailureKind::AbsoluteDeadline);
+    }
+    if rem <= op_timeout {
+        Ok((rem, true))
+    } else {
+        Ok((op_timeout, false))
+    }
+}
+
+fn classify_timeout(
+    is_deadline: bool,
+    group_deadline: Instant,
+    phase: &str,
+    op_timeout: Duration,
+) -> (TransferFailureKind, String) {
+    if is_deadline || Instant::now() >= group_deadline {
+        (
+            TransferFailureKind::AbsoluteDeadline,
+            format!("{phase}: absolute deadline exceeded"),
+        )
+    } else {
+        (
+            TransferFailureKind::IdleWithoutBytes,
+            format!("{phase}: idle without bytes for {op_timeout:?}"),
+        )
+    }
 }
 
 /// Execute a diagnostic GET request over `io` with bounded per-op timeout and overall deadline.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_diagnostic_get<S>(
+    io: S,
+    req_id: &str,
+    path: &str,
+    expected_bytes: u64,
+    seed: u64,
+    read_mode: ReadMode,
+    op_timeout: Duration,
+    group_deadline: Instant,
+    run_start: Instant,
+) -> DiagnosticTransferResult
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    run_diagnostic_get_with_options(
+        io,
+        req_id,
+        path,
+        expected_bytes,
+        seed,
+        read_mode,
+        op_timeout,
+        group_deadline,
+        run_start,
+        DiagnosticGetOptions::default(),
+    )
+    .await
+}
+
+/// Execute a diagnostic GET request with explicit failure classification and response-limit controls.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_diagnostic_get_with_options<S>(
     mut io: S,
     req_id: &str,
     path: &str,
@@ -1054,6 +1208,7 @@ pub async fn run_diagnostic_get<S>(
     op_timeout: Duration,
     group_deadline: Instant,
     run_start: Instant,
+    opts: DiagnosticGetOptions,
 ) -> DiagnosticTransferResult
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1070,25 +1225,48 @@ where
         pattern_ok: false,
         elapsed_us: 0,
         last_progress_us: run_start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        failure_kind: None,
         error: None,
     };
 
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nConnection: close\r\n\r\n"
-    );
-    let step_timeout = |deadline: Instant| {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        op_timeout.min(rem)
+    let conn_hdr = if opts.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
     };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nConnection: {conn_hdr}\r\n\r\n"
+    );
 
-    if let Err(e) = tokio::time::timeout(step_timeout(group_deadline), io.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| "request_headers timeout".to_string())
-        .and_then(|r| r.map_err(|e| format!("request_headers io: {e}")))
-    {
-        res.error = Some(e);
-        res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        return res;
+    let (write_budget, write_is_deadline) = match step_budget(op_timeout, group_deadline) {
+        Ok(b) => b,
+        Err(kind) => {
+            res.failure_kind = Some(kind);
+            res.error = Some("request_headers: absolute deadline exceeded".into());
+            res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            return res;
+        }
+    };
+    match tokio::time::timeout(write_budget, io.write_all(req.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            res.failure_kind = Some(TransferFailureKind::WriteError);
+            res.error = Some(format!("request_headers io: {e}"));
+            res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            return res;
+        }
+        Err(_) => {
+            let (kind, msg) = classify_timeout(
+                write_is_deadline,
+                group_deadline,
+                "request_headers",
+                op_timeout,
+            );
+            res.failure_kind = Some(kind);
+            res.error = Some(msg);
+            res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            return res;
+        }
     }
     res.last_progress_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
     res.last_phase = ClientPhase::WaitResponse;
@@ -1100,12 +1278,23 @@ where
             break pos + 4;
         }
         if raw.len() > 64 * 1024 {
+            res.failure_kind = Some(TransferFailureKind::ResponseLimit);
             res.error = Some("response header exceeds 64 KiB".into());
             res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             return res;
         }
-        match tokio::time::timeout(step_timeout(group_deadline), io.read(&mut tmp)).await {
+        let (budget, is_deadline) = match step_budget(op_timeout, group_deadline) {
+            Ok(b) => b,
+            Err(kind) => {
+                res.failure_kind = Some(kind);
+                res.error = Some("wait_response: absolute deadline exceeded".into());
+                res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                return res;
+            }
+        };
+        match tokio::time::timeout(budget, io.read(&mut tmp)).await {
             Ok(Ok(0)) => {
+                res.failure_kind = Some(TransferFailureKind::ReadError);
                 res.error = Some("eof before response headers".into());
                 res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 return res;
@@ -1115,12 +1304,16 @@ where
                 res.last_progress_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             }
             Ok(Err(e)) => {
+                res.failure_kind = Some(TransferFailureKind::ReadError);
                 res.error = Some(format!("wait_response io: {e}"));
                 res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 return res;
             }
             Err(_) => {
-                res.error = Some("wait_response timeout".into());
+                let (kind, msg) =
+                    classify_timeout(is_deadline, group_deadline, "wait_response", op_timeout);
+                res.failure_kind = Some(kind);
+                res.error = Some(msg);
                 res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 return res;
             }
@@ -1151,7 +1344,22 @@ where
     }
 
     if status != Some(200) {
+        res.failure_kind = Some(match status {
+            Some(413) | Some(429) => TransferFailureKind::ResponseLimit,
+            _ => TransferFailureKind::ProtocolError,
+        });
         res.error = Some(format!("unexpected HTTP status: {status:?}"));
+        res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        return res;
+    }
+
+    if let (Some(limit), Some(cl)) = (opts.max_response_bytes, content_length)
+        && cl > limit
+    {
+        res.failure_kind = Some(TransferFailureKind::ResponseLimit);
+        res.error = Some(format!(
+            "response Content-Length {cl} exceeds configured limit {limit}"
+        ));
         res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         return res;
     }
@@ -1160,7 +1368,17 @@ where
     let mut verifier = DeterministicPattern::new(seed).verifier();
     let mut block_acc = 0usize;
 
-    let mut account_slice = |slice: &[u8], res: &mut DiagnosticTransferResult| {
+    let mut account_slice = |slice: &[u8], res: &mut DiagnosticTransferResult| -> bool {
+        if let Some(limit) = opts.max_response_bytes
+            && res.actual_recv_bytes.saturating_add(slice.len() as u64) > limit
+        {
+            res.failure_kind = Some(TransferFailureKind::ResponseLimit);
+            res.error = Some(format!(
+                "response body {} exceeds configured limit {limit}",
+                res.actual_recv_bytes.saturating_add(slice.len() as u64)
+            ));
+            return false;
+        }
         verifier.feed(slice);
         res.actual_recv_bytes += slice.len() as u64;
         match read_mode {
@@ -1175,6 +1393,7 @@ where
                 }
             }
         }
+        true
     };
 
     if chunked {
@@ -1184,6 +1403,7 @@ where
             while let Some(crlf) = wire.windows(2).position(|w| w == b"\r\n") {
                 let size_str = String::from_utf8_lossy(&wire[..crlf]);
                 let Ok(sz) = usize::from_str_radix(size_str.trim(), 16) else {
+                    res.failure_kind = Some(TransferFailureKind::ProtocolError);
                     res.error = Some("invalid chunk size".into());
                     break 'chunk_loop;
                 };
@@ -1198,11 +1418,22 @@ where
                 if wire.len() < needed {
                     break;
                 }
-                account_slice(&wire[crlf + 2..crlf + 2 + sz], &mut res);
+                if !account_slice(&wire[crlf + 2..crlf + 2 + sz], &mut res) {
+                    break 'chunk_loop;
+                }
                 wire.drain(..needed);
             }
-            match tokio::time::timeout(step_timeout(group_deadline), io.read(&mut tmp)).await {
+            let (budget, is_deadline) = match step_budget(op_timeout, group_deadline) {
+                Ok(b) => b,
+                Err(kind) => {
+                    res.failure_kind = Some(kind);
+                    res.error = Some("recv_body: absolute deadline exceeded".into());
+                    break;
+                }
+            };
+            match tokio::time::timeout(budget, io.read(&mut tmp)).await {
                 Ok(Ok(0)) => {
+                    res.failure_kind = Some(TransferFailureKind::ReadError);
                     res.error = Some("eof mid-chunked body".into());
                     break;
                 }
@@ -1212,11 +1443,15 @@ where
                         run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 }
                 Ok(Err(e)) => {
+                    res.failure_kind = Some(TransferFailureKind::ReadError);
                     res.error = Some(format!("recv_body io: {e}"));
                     break;
                 }
                 Err(_) => {
-                    res.error = Some("recv_body timeout".into());
+                    let (kind, msg) =
+                        classify_timeout(is_deadline, group_deadline, "recv_body", op_timeout);
+                    res.failure_kind = Some(kind);
+                    res.error = Some(msg);
                     break;
                 }
             }
@@ -1228,58 +1463,82 @@ where
             res.termination = BodyTermination::Chunked;
         }
     } else {
-        if !initial_body.is_empty() {
-            account_slice(initial_body, &mut res);
+        let mut limit_exceeded = false;
+        if !initial_body.is_empty() && !account_slice(initial_body, &mut res) {
+            limit_exceeded = true;
         }
-        loop {
-            if let Some(cl) = content_length
-                && res.actual_recv_bytes >= cl
-            {
-                if let ReadMode::FullBlock(_) = read_mode {
-                    res.accounted_recv_bytes += block_acc as u64;
-                }
-                res.termination = BodyTermination::ContentLength;
-                break;
-            }
-            match tokio::time::timeout(step_timeout(group_deadline), io.read(&mut tmp)).await {
-                Ok(Ok(0)) => {
+        if !limit_exceeded {
+            loop {
+                if let Some(cl) = content_length
+                    && res.actual_recv_bytes >= cl
+                {
                     if let ReadMode::FullBlock(_) = read_mode {
                         res.accounted_recv_bytes += block_acc as u64;
                     }
-                    if content_length.is_none() || content_length == Some(res.actual_recv_bytes) {
-                        res.termination = BodyTermination::Eof;
-                    } else {
-                        res.error = Some(format!(
-                            "premature EOF: got {}/{} bytes",
-                            res.actual_recv_bytes,
-                            content_length.unwrap_or(0)
-                        ));
+                    res.termination = BodyTermination::ContentLength;
+                    break;
+                }
+                let (budget, is_deadline) = match step_budget(op_timeout, group_deadline) {
+                    Ok(b) => b,
+                    Err(kind) => {
+                        res.failure_kind = Some(kind);
+                        res.error = Some("recv_body: absolute deadline exceeded".into());
+                        break;
                     }
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    account_slice(&tmp[..n], &mut res);
-                    res.last_progress_us =
-                        run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                }
-                Ok(Err(e)) => {
-                    res.error = Some(format!("recv_body io: {e}"));
-                    break;
-                }
-                Err(_) => {
-                    res.error = Some("recv_body timeout".into());
-                    break;
+                };
+                match tokio::time::timeout(budget, io.read(&mut tmp)).await {
+                    Ok(Ok(0)) => {
+                        if let ReadMode::FullBlock(_) = read_mode {
+                            res.accounted_recv_bytes += block_acc as u64;
+                        }
+                        if content_length.is_none() || content_length == Some(res.actual_recv_bytes)
+                        {
+                            res.termination = BodyTermination::Eof;
+                        } else {
+                            res.failure_kind = Some(TransferFailureKind::ReadError);
+                            res.error = Some(format!(
+                                "premature EOF: got {}/{} bytes",
+                                res.actual_recv_bytes,
+                                content_length.unwrap_or(0)
+                            ));
+                        }
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        if !account_slice(&tmp[..n], &mut res) {
+                            break;
+                        }
+                        res.last_progress_us =
+                            run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    }
+                    Ok(Err(e)) => {
+                        res.failure_kind = Some(TransferFailureKind::ReadError);
+                        res.error = Some(format!("recv_body io: {e}"));
+                        break;
+                    }
+                    Err(_) => {
+                        let (kind, msg) =
+                            classify_timeout(is_deadline, group_deadline, "recv_body", op_timeout);
+                        res.failure_kind = Some(kind);
+                        res.error = Some(msg);
+                        break;
+                    }
                 }
             }
         }
     }
 
     res.last_phase = ClientPhase::Close;
-    let _ = io.shutdown().await;
+    if !opts.keep_alive || res.error.is_some() {
+        let _ = io.shutdown().await;
+    }
     if res.error.is_none() {
         match verifier.finish(expected_bytes) {
             Ok(()) => res.pattern_ok = true,
-            Err(msg) => res.error = Some(msg),
+            Err(msg) => {
+                res.failure_kind = Some(TransferFailureKind::IntegrityMismatch);
+                res.error = Some(msg);
+            }
         }
     }
     res.elapsed_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -1425,9 +1684,67 @@ impl ContinuousProbeRunner {
     }
 
     /// Stop the probe runner cleanly and return all collected samples.
+    ///
+    /// Propagates any background task panic explicitly instead of masking it as an empty sample list.
     pub async fn stop(self) -> Vec<ProbeSample> {
+        self.stop_checked()
+            .await
+            .expect("continuous probe runner task panicked")
+    }
+
+    /// Stop the probe runner and surface any task join failure explicitly as `Err`.
+    pub async fn stop_checked(self) -> Result<Vec<ProbeSample>, String> {
         let _ = self.stop_tx.send(true);
-        self.task.await.unwrap_or_default()
+        self.task
+            .await
+            .map_err(|e| format!("continuous probe task join failed: {e}"))
+    }
+}
+
+/// Summary of continuous probe samples without coercing failed/empty runs to `0.0` ms (M16).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbeSummary {
+    pub total: usize,
+    pub ok: usize,
+    pub failed: usize,
+    pub timed_out: usize,
+    pub max_rtt_ms: Option<f64>,
+    pub first_sent_us: Option<u64>,
+    pub last_done_us: Option<u64>,
+}
+
+impl ProbeSummary {
+    /// Summarize collected [`ProbeSample`]s while keeping failed/empty runs distinct from `0.0` ms.
+    pub fn from_samples(samples: &[ProbeSample]) -> Self {
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut timed_out = 0usize;
+        let mut max_rtt_us: Option<u64> = None;
+        for s in samples {
+            if let Some(rtt) = s.rtt_us {
+                ok += 1;
+                max_rtt_us = Some(max_rtt_us.map_or(rtt, |cur| cur.max(rtt)));
+            } else {
+                failed += 1;
+                if s.timed_out {
+                    timed_out += 1;
+                }
+            }
+        }
+        Self {
+            total: samples.len(),
+            ok,
+            failed,
+            timed_out,
+            max_rtt_ms: max_rtt_us.map(|u| u as f64 / 1000.0),
+            first_sent_us: samples.first().map(|s| s.sent_offset_us),
+            last_done_us: samples.last().map(|s| s.done_offset_us),
+        }
+    }
+
+    /// True iff at least one probe succeeded and zero probes failed or timed out.
+    pub fn is_healthy(&self) -> bool {
+        self.ok > 0 && self.failed == 0 && self.timed_out == 0 && self.max_rtt_ms.is_some()
     }
 }
 
@@ -1606,6 +1923,142 @@ mod tests {
             "expected pipelined RTT ~60-150ms, got {elapsed:?}"
         );
         proxy.shutdown().await;
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn diagnostic_get_distinguishes_deadline_idle_limit_and_read_error() {
+        let srv = ControlledHttpServer::start(ControlledServerConfig::default())
+            .await
+            .unwrap();
+        let seed = ControlledServerConfig::default().seed;
+
+        // 1. Idle-without-bytes: stall_ms (500 ms) > op_timeout (80 ms), while absolute deadline is +5 s.
+        let t0 = Instant::now();
+        let io = TcpStream::connect(srv.local_addr()).await.unwrap();
+        let idle_res = run_diagnostic_get_with_options(
+            io,
+            "cls-idle",
+            &format!("/bytes?n=131072&stall_after=16384&stall_ms=500&seed={seed}"),
+            131_072,
+            seed,
+            ReadMode::PerChunk,
+            Duration::from_millis(80),
+            Instant::now() + Duration::from_secs(5),
+            t0,
+            DiagnosticGetOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            idle_res.failure_kind,
+            Some(TransferFailureKind::IdleWithoutBytes),
+            "expected IdleWithoutBytes, got {idle_res:?}"
+        );
+        assert!(idle_res.actual_recv_bytes >= 16_384);
+
+        // 2. Absolute deadline: group_deadline (+100 ms) expires before op_timeout (5 s).
+        let io = TcpStream::connect(srv.local_addr()).await.unwrap();
+        let deadline_res = run_diagnostic_get_with_options(
+            io,
+            "cls-deadline",
+            &format!("/bytes?n=131072&stall_after=16384&stall_ms=500&seed={seed}"),
+            131_072,
+            seed,
+            ReadMode::PerChunk,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_millis(100),
+            t0,
+            DiagnosticGetOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            deadline_res.failure_kind,
+            Some(TransferFailureKind::AbsoluteDeadline),
+            "expected AbsoluteDeadline, got {deadline_res:?}"
+        );
+
+        // 3. Response-limit (client max_response_bytes AND server HTTP 429).
+        let io = TcpStream::connect(srv.local_addr()).await.unwrap();
+        let limit_res = run_diagnostic_get_with_options(
+            io,
+            "cls-limit",
+            &format!("/bytes?n=65536&seed={seed}"),
+            65_536,
+            seed,
+            ReadMode::PerChunk,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            t0,
+            DiagnosticGetOptions {
+                max_response_bytes: Some(16_384),
+                keep_alive: false,
+            },
+        )
+        .await;
+        assert_eq!(
+            limit_res.failure_kind,
+            Some(TransferFailureKind::ResponseLimit),
+            "expected ResponseLimit, got {limit_res:?}"
+        );
+
+        srv.set_force_429(true);
+        let io = TcpStream::connect(srv.local_addr()).await.unwrap();
+        let res_429 = run_diagnostic_get(
+            io,
+            "cls-429",
+            &format!("/bytes?n=64&seed={seed}"),
+            64,
+            seed,
+            ReadMode::PerChunk,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            t0,
+        )
+        .await;
+        assert_eq!(res_429.status_code, Some(429));
+        assert_eq!(
+            res_429.failure_kind,
+            Some(TransferFailureKind::ResponseLimit)
+        );
+        srv.set_force_429(false);
+
+        // 4. Read-error (premature EOF after partial body).
+        let io = TcpStream::connect(srv.local_addr()).await.unwrap();
+        let read_err_res = run_diagnostic_get(
+            io,
+            "cls-read-err",
+            &format!("/bytes?n=65536&drop_after=16384&seed={seed}"),
+            65_536,
+            seed,
+            ReadMode::PerChunk,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            t0,
+        )
+        .await;
+        assert_eq!(
+            read_err_res.failure_kind,
+            Some(TransferFailureKind::ReadError),
+            "expected ReadError on mid-body drop, got {read_err_res:?}"
+        );
+
+        // 5. ProbeSummary never coerces failed/empty runs to 0.0 ms.
+        let empty = ProbeSummary::from_samples(&[]);
+        assert!(!empty.is_healthy());
+        assert_eq!(empty.max_rtt_ms, None);
+        let all_failed = ProbeSummary::from_samples(&[ProbeSample {
+            seq: 1,
+            sent_offset_us: 100,
+            done_offset_us: 600,
+            rtt_us: None,
+            timed_out: true,
+            reconnected: false,
+        }]);
+        assert!(!all_failed.is_healthy());
+        assert_eq!(all_failed.max_rtt_ms, None);
+        assert_eq!(all_failed.failed, 1);
+        assert_eq!(all_failed.timed_out, 1);
+
         srv.shutdown().await;
     }
 }
