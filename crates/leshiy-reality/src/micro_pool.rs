@@ -40,16 +40,20 @@ use leshiy_core::frame::{Frame, FrameType, base_type};
 use leshiy_core::mux::{Mux, MuxOptions, Role};
 use leshiy_core::transport::{FrameRead, FrameWrite};
 use sha2::Sha256;
-use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
+
+pub use crate::session_registry::{
+    DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_BUFFER_BYTES, RegisterError, RegistryLimits,
+    SessionRegistry,
+};
 
 const RESUME_KEY_INFO: &[u8] = b"leshiy-aegis-session-resume-v1";
 /// Per-frame TLS 1.3 wire overhead: 5B TLS record header + 5B Leshiy frame header +
@@ -58,8 +62,6 @@ const TLS_APP_RECORD_OVERHEAD: usize = 27;
 /// Handshake timeout for the initial `epoch == 0` continuity registration exchange.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default upper bound on concurrent live continuity sessions tracked by [`SessionRegistry`].
-pub const DEFAULT_MAX_SESSIONS: usize = 4096;
 /// Maximum TCP `Data` frame payload size used on micro-pool carriers so no single frame can
 /// exceed a `<14 KiB` connection budget (TSPU 16 KiB freeze threshold).
 pub const MICRO_POOL_MAX_DATA_CHUNK: usize = 2048;
@@ -87,122 +89,6 @@ pub fn derive_resume_key(
     hk.expand(RESUME_KEY_INFO, &mut out)
         .expect("32 is a valid HKDF-SHA256 output length");
     out
-}
-
-struct SessionEntry {
-    short_id: [u8; 8],
-    controller: ContinuityController,
-}
-
-/// Thread-safe server registry mapping live [`SessionId`]s to their [`ContinuityController`]s,
-/// bounded by `max_sessions` with automatic pruning of closed sessions.
-#[derive(Clone)]
-pub struct SessionRegistry {
-    inner: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
-    max_sessions: usize,
-}
-
-impl Default for SessionRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SessionRegistry {
-    /// Create a registry with [`DEFAULT_MAX_SESSIONS`] capacity.
-    pub fn new() -> Self {
-        Self::with_max_sessions(DEFAULT_MAX_SESSIONS)
-    }
-
-    /// Create a registry bounded to at most `max_sessions` concurrent live sessions.
-    pub fn with_max_sessions(max_sessions: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-            max_sessions,
-        }
-    }
-
-    /// Register a newly established continuity session owned by `short_id`.
-    ///
-    /// Prunes closed sessions first. Returns `false` if `session_id` already exists or the
-    /// registry is still at `max_sessions` after pruning.
-    pub fn register(
-        &self,
-        session_id: SessionId,
-        short_id: [u8; 8],
-        controller: ContinuityController,
-    ) -> bool {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        if map.contains_key(&session_id) || map.len() >= self.max_sessions {
-            return false;
-        }
-        map.insert(
-            session_id,
-            SessionEntry {
-                short_id,
-                controller,
-            },
-        );
-        true
-    }
-
-    /// Look up a live session's [`ContinuityController`], verifying that it belongs to
-    /// `short_id` (prevents cross-user session hijacking). Closed entries are pruned on hit.
-    pub fn get_for_user(
-        &self,
-        session_id: &SessionId,
-        short_id: &[u8; 8],
-    ) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(session_id)?;
-        if entry.controller.state() == ContinuityState::Closed {
-            map.remove(session_id);
-            return None;
-        }
-        if &entry.short_id != short_id {
-            return None;
-        }
-        Some(entry.controller.clone())
-    }
-
-    /// Look up a live session's [`ContinuityController`] by `session_id`.
-    pub fn get(&self, session_id: &SessionId) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(session_id)?;
-        if entry.controller.state() == ContinuityState::Closed {
-            map.remove(session_id);
-            return None;
-        }
-        Some(entry.controller.clone())
-    }
-
-    /// Remove a session from the registry.
-    pub fn remove(&self, session_id: &SessionId) -> Option<ContinuityController> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(session_id).map(|e| e.controller)
-    }
-
-    /// Drop all entries whose [`ContinuityController`] has reached [`ContinuityState::Closed`].
-    /// Returns the number of pruned entries.
-    pub fn prune_closed(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let before = map.len();
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        before - map.len()
-    }
-
-    /// Current number of entries in the registry (pruning closed sessions first).
-    pub fn len(&self) -> usize {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.controller.state() != ContinuityState::Closed);
-        map.len()
-    }
-
-    /// Returns `true` when no live sessions are registered.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// Configuration for the `<14 KiB` client-side Micro-Session Pool ([`connect_reality_micro_pool`]).

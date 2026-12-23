@@ -1,9 +1,11 @@
 mod cli;
 mod client;
 mod client_wizard;
+mod doctor;
 mod elevate;
 mod host;
 mod lifecycle;
+mod metrics;
 mod mtproxy_cli;
 mod quickstart;
 mod reality_config;
@@ -14,6 +16,7 @@ mod server;
 mod server_wizard;
 mod service;
 mod signals;
+mod speedtest;
 mod tun;
 mod ui;
 mod user_cli;
@@ -151,6 +154,8 @@ async fn run_client_plan(
                 &plan.dns,
                 &plan.socket,
                 plan.ipv6,
+                plan.kill_switch,
+                plan.ipv6_policy,
                 plan.suppress_aaaa,
             )
             .await?
@@ -236,8 +241,11 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             quic_key,
             connector,
             mtproxy,
+            role,
             strict_entry,
+            resource_profile,
         } => {
+            let effective_role = role.or_else(|| connector.as_ref().map(|_| cli::Role::Entry));
             let plan = server_plan(
                 server_wizard::ServerFlags {
                     host,
@@ -252,9 +260,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     quic_sni: quic_domain,
                     quic_cert,
                     quic_key,
-                    // `server-init` has no --role; carrying a downstream credential is
-                    // what makes it an entry.
-                    role: connector.as_ref().map(|_| cli::Role::Entry),
+                    role: effective_role,
                     exit_uri: connector,
                     no_probe: true,
                 },
@@ -273,7 +279,11 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 quic_key: plan.quic_key.as_deref(),
                 connector: plan.exit_uri.as_deref(),
                 mtproxy,
-                strict_entry,
+                role: plan.role,
+                strict_entry: strict_entry || plan.role == cli::ServerRole::Entry,
+                resource_profile: resource_profile
+                    .map(|p| p.to_core())
+                    .unwrap_or(leshiy_core::ResourceProfile::SmallVps),
             })?;
         }
         cli::Cmd::Quickstart {
@@ -289,6 +299,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             role,
             exit_uri,
             mtproxy,
+            resource_profile,
         } => {
             let plan = server_plan(
                 server_wizard::ServerFlags {
@@ -322,25 +333,34 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 role: plan.role,
                 exit_uri: plan.exit_uri.as_deref(),
                 mtproxy,
+                resource_profile: resource_profile
+                    .map(|p| p.to_core())
+                    .unwrap_or(leshiy_core::ResourceProfile::SmallVps),
             })
             .await?
         }
         cli::Cmd::Server {
             config,
+            role,
             strict_entry,
+            resource_profile,
             dns_domain,
             dns_listen_udp,
             dns_listen_tcp,
             dns_psk,
+            metrics_listen,
         } => {
             server::run_with_overrides(
                 &config,
                 server::ServerRunOverrides {
+                    role,
                     strict_entry,
+                    resource_profile: resource_profile.map(|p| p.to_core()),
                     dns_domain,
                     dns_listen_udp,
                     dns_listen_tcp,
                     dns_psk,
+                    metrics_listen,
                 },
             )
             .await?
@@ -454,6 +474,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             }
         }
         cli::Cmd::Vpn {
+            cmd,
             uri,
             transport,
             mtu,
@@ -461,35 +482,56 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             dns,
             socket,
             ipv6,
+            kill_switch,
+            ipv6_policy,
             suppress_aaaa,
             interactive,
-        } => {
-            let plan = client_plan(
-                client_wizard::ClientFlags {
-                    uri,
-                    transport,
-                    mtu,
-                    tun_name,
-                    dns,
-                    socket,
-                    ipv6,
-                    suppress_aaaa,
-                    ..Default::default()
-                },
-                client_wizard::Mode::Vpn,
-                interactive,
-            )?;
-            if let Some(code) = run_client_plan(
-                plan,
-                client_wizard::Mode::Vpn,
-                interactive,
-                already_elevated,
-            )
-            .await?
-            {
-                return Ok(code);
+        } => match cmd {
+            Some(cli::VpnCmd::Status {
+                socket: sub_socket,
+                json,
+            }) => {
+                let effective_socket = sub_socket
+                    .or(socket)
+                    .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string());
+                vpn::status(&effective_socket, json).await?;
             }
-        }
+            Some(cli::VpnCmd::Stop { socket: sub_socket }) => {
+                let effective_socket = sub_socket
+                    .or(socket)
+                    .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string());
+                vpn::stop(&effective_socket).await?;
+            }
+            None => {
+                let plan = client_plan(
+                    client_wizard::ClientFlags {
+                        uri,
+                        transport,
+                        mtu,
+                        tun_name,
+                        dns,
+                        socket,
+                        ipv6,
+                        kill_switch,
+                        ipv6_policy,
+                        suppress_aaaa,
+                        ..Default::default()
+                    },
+                    client_wizard::Mode::Vpn,
+                    interactive,
+                )?;
+                if let Some(code) = run_client_plan(
+                    plan,
+                    client_wizard::Mode::Vpn,
+                    interactive,
+                    already_elevated,
+                )
+                .await?
+                {
+                    return Ok(code);
+                }
+            }
+        },
         cli::Cmd::User { cmd } => user_cli::run(cmd).await?,
         cli::Cmd::Status { config } => {
             lifecycle::status(&config, &host::RealHostOps)?;
@@ -497,7 +539,12 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         cli::Cmd::Uninstall { config, purge } => {
             lifecycle::uninstall(&config, purge, &host::RealHostOps)?
         }
-        cli::Cmd::Upgrade { repo, version } => {
+        cli::Cmd::Upgrade {
+            repo,
+            upstream_leshiy,
+            version,
+        } => {
+            let repo = lifecycle::resolve_release_repo(&repo, upstream_leshiy);
             let v = match version {
                 Some(v) => v,
                 None => lifecycle::latest_version(&repo)?,
@@ -506,9 +553,11 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         }
         cli::Cmd::Update {
             repo,
+            upstream_leshiy,
             version,
             force,
         } => {
+            let repo = lifecycle::resolve_release_repo(&repo, upstream_leshiy);
             let v = match version {
                 Some(v) => v,
                 None => lifecycle::latest_version(&repo)?,
@@ -590,6 +639,52 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             }
         }
         cli::Cmd::Boot => server::boot().await?,
+        cli::Cmd::Doctor {
+            scope,
+            uri,
+            uri_file,
+            config,
+            socket,
+            json,
+        } => {
+            let resolved_uri = match (uri, uri_file) {
+                (Some(u), None) => Some(u),
+                (None, Some(f)) => Some(service::read_credential(std::path::Path::new(&f))?),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("--uri and --uri-file are mutually exclusive")
+                }
+            };
+            let effective_socket = socket.unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string());
+            doctor::run(doctor::DoctorOpts {
+                scope: scope.unwrap_or_default(),
+                uri: resolved_uri.as_deref(),
+                config: config.as_deref(),
+                socket: &effective_socket,
+                json,
+            })
+            .await?;
+        }
+        cli::Cmd::Speedtest {
+            uri,
+            uri_file,
+            bytes,
+            transport,
+            target,
+            rtt_probes,
+            json,
+        } => {
+            let resolved_uri = service::resolve_uri(uri.as_deref(), uri_file.as_deref())?;
+            speedtest::run(speedtest::SpeedtestOpts {
+                uri: &resolved_uri,
+                bytes,
+                transport,
+                target: target.as_deref(),
+                rtt_probes,
+                json,
+            })
+            .await?;
+        }
     }
     Ok(std::process::ExitCode::SUCCESS)
 }

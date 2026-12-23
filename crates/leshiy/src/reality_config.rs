@@ -4,8 +4,46 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use leshiy_reality::config::ServerAuthConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Duration;
 use zeroize::Zeroizing;
+
+/// Operational role of a Leshiy-AEGIS server node (Stage 7.1).
+///
+/// Persisted in server TOML config (`role = "single" | "entry" | "exit" | "standby"`).
+/// When `role == ServerRole::Entry`, `strict_entry` is ALWAYS enforced automatically so
+/// an Entry node can never implicitly fall back to `DirectEgress`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServerRole {
+    /// Standalone server (default): clients connect, server egresses directly.
+    #[default]
+    Single,
+    /// Censor-facing entry that forwards to an exit via `--connector` / `--exit-uri`.
+    /// Always enforces `strict_entry = true` (refuses implicit `DirectEgress`).
+    Entry,
+    /// Clean-egress exit (requires QUIC); its share URI is the connector credential.
+    Exit,
+    /// Warm standby node ready for failover promotion.
+    Standby,
+}
+
+impl ServerRole {
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Entry => "entry",
+            Self::Exit => "exit",
+            Self::Standby => "standby",
+        }
+    }
+}
+
+impl fmt::Display for ServerRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_flag())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct RealityServerConfig {
@@ -47,7 +85,7 @@ pub struct RealityServerConfig {
     pub quic_cert_sha256: Option<String>,
     /// Exit-node `leshiy://` URI.  When set, the server forwards traffic to that exit
     /// via `ConnectorEgress` (QUIC).  When absent, traffic is forwarded directly
-    /// (`DirectEgress`).
+    /// (`DirectEgress`) unless `strict_entry` or `role == ServerRole::Entry` is active.
     #[serde(default)]
     pub connector: Option<String>,
     /// Allow direct egress to loopback / RFC 1918 / IPv6 unique-local targets.
@@ -65,11 +103,18 @@ pub struct RealityServerConfig {
     /// `tg://proxy` link are served on the REALITY listener (ADR-0035).
     #[serde(default)]
     pub mtproxy_secret: Option<String>,
-    /// Enforce the AEGIS `Ingress != Egress` invariant on Entry nodes: when `true` and
-    /// `connector` is absent, refuse `DirectEgress` and install `BlackholeEgress` so no
-    /// client traffic can ever leave this node directly to the internet.
+    /// Server role (`single`, `entry`, `exit`, `standby`). Omitted in legacy configs → `single`.
+    #[serde(default)]
+    pub role: ServerRole,
+    /// Enforce the AEGIS `Ingress != Egress` invariant on Entry nodes: when `true` (or when
+    /// `role == ServerRole::Entry`) and `connector` is absent, refuse `DirectEgress` and install
+    /// `BlackholeEgress` so no client traffic can ever leave this node directly to the internet.
     #[serde(default)]
     pub strict_entry: bool,
+    /// VPS resource sizing profile (`small`, `standard`, `performance`). Defaults to `small`
+    /// (`ResourceProfile::SmallVps`: 128 sessions / 128 MiB buffer cap for 2 GB VPS safety).
+    #[serde(default)]
+    pub resource_profile: leshiy_core::ResourceProfile,
     /// Optional authoritative base domain for the Tier-4 DNS tunnel (e.g. `t.example.com`).
     #[serde(default)]
     pub dns_domain: Option<String>,
@@ -82,9 +127,47 @@ pub struct RealityServerConfig {
     /// Optional 32-byte pre-shared key (64 hex chars) for the Tier-4 DNS tunnel.
     #[serde(default)]
     pub dns_psk: Option<String>,
+    /// Optional recursive DNS resolvers advertised in issued AEGIS URIs (`&dnsr=...`).
+    #[serde(default)]
+    pub dns_resolvers: Vec<String>,
+    /// Optional TLS fingerprint profile advertised in issued AEGIS URIs (`&fp=...`).
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    /// Optional ClientHello DPI desync mode advertised in issued AEGIS URIs (`&desync=...`).
+    #[serde(default)]
+    pub desync: Option<String>,
+    /// Optional QUIC UDP port-hopping range advertised in issued AEGIS URIs (`&qhop=start-end`).
+    #[serde(default)]
+    pub quic_hop_ports: Option<(u16, u16)>,
+    /// Optional default profile label advertised in issued AEGIS URIs (`#<label>`).
+    #[serde(default)]
+    pub profile_label: Option<String>,
+    /// Optional experimental feature flags advertised in issued AEGIS URIs (`&exp=...`).
+    #[serde(default)]
+    pub experimental_features: Vec<String>,
+    /// Optional loopback-only Prometheus metrics endpoint (e.g. `127.0.0.1:9100`). Off by default.
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
 }
 
 impl RealityServerConfig {
+    /// Resolve the effective operational role, letting an explicit CLI `--role` override TOML.
+    pub fn effective_role(&self, cli_role: Option<ServerRole>) -> ServerRole {
+        cli_role.unwrap_or(self.role)
+    }
+
+    /// Resolve effective `strict_entry` enforcement.
+    ///
+    /// `ServerRole::Entry` ALWAYS forces `strict_entry = true` so an Entry node can never
+    /// silently fall back to `DirectEgress`.
+    pub fn effective_strict_entry(
+        &self,
+        cli_role: Option<ServerRole>,
+        cli_strict_entry: bool,
+    ) -> bool {
+        self.effective_role(cli_role) == ServerRole::Entry || self.strict_entry || cli_strict_entry
+    }
+
     pub fn to_auth_config(&self) -> Result<ServerAuthConfig> {
         let key_vec = URL_SAFE_NO_PAD
             .decode(&self.static_private_key_b64)
@@ -146,11 +229,20 @@ mod tests {
             allow_private_egress: false,
             masquerade_origin: None,
             mtproxy_secret: None,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
             dns_domain: None,
             dns_listen_udp: None,
             dns_listen_tcp: None,
             dns_psk: None,
+            dns_resolvers: Vec::new(),
+            fingerprint: None,
+            desync: None,
+            quic_hop_ports: None,
+            profile_label: None,
+            experimental_features: Vec::new(),
+            metrics_listen: None,
         };
         let ac = c.to_auth_config().unwrap();
         assert!(ac.mtproxy.is_none());
@@ -172,11 +264,18 @@ max_time_diff_secs = 120
 "#;
         let legacy: RealityServerConfig = toml::from_str(base).unwrap();
         assert!(legacy.to_auth_config().unwrap().mtproxy.is_none());
+        assert_eq!(legacy.role, ServerRole::Single);
+        assert_eq!(
+            legacy.resource_profile,
+            leshiy_core::ResourceProfile::SmallVps
+        );
         assert!(!legacy.strict_entry);
+        assert!(!legacy.effective_strict_entry(None, false));
         assert!(legacy.dns_domain.is_none());
         assert!(legacy.dns_listen_udp.is_none());
         assert!(legacy.dns_listen_tcp.is_none());
         assert!(legacy.dns_psk.is_none());
+        assert!(legacy.metrics_listen.is_none());
 
         let with = format!("{base}mtproxy_secret = \"00112233445566778899aabbccddeeff\"\n");
         let c: RealityServerConfig = toml::from_str(&with).unwrap();
@@ -188,22 +287,37 @@ max_time_diff_secs = 120
     }
 
     #[test]
-    fn aegis_strict_entry_and_dns_fields_parse_from_toml() {
+    fn aegis_strict_entry_roles_profile_and_dns_fields_parse_from_toml() {
         let toml_str = r#"
 listen = "0.0.0.0:443"
 dest = "www.microsoft.com:443"
-server_names = ["www.microsoft.com"]
+server_names = ["www.microsoft.com", "www.apple.com"]
 static_private_key_b64 = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
 short_ids = []
 max_time_diff_secs = 120
-strict_entry = true
+role = "entry"
+strict_entry = false
+resource_profile = "standard"
 dns_domain = "t.example.com"
 dns_listen_udp = "0.0.0.0:5353"
 dns_listen_tcp = "0.0.0.0:5353"
 dns_psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+dns_resolvers = ["1.1.1.1:53", "8.8.8.8:53"]
+fingerprint = "chrome120"
+desync = "split2"
+quic_hop_ports = [40000, 41000]
+profile_label = "frankfurt-entry"
+experimental_features = ["pq"]
+metrics_listen = "127.0.0.1:9100"
 "#;
         let cfg: RealityServerConfig = toml::from_str(toml_str).unwrap();
-        assert!(cfg.strict_entry);
+        assert_eq!(cfg.role, ServerRole::Entry);
+        // Even when TOML explicitly sets strict_entry = false, Entry role MUST force true.
+        assert!(cfg.effective_strict_entry(None, false));
+        assert_eq!(
+            cfg.resource_profile,
+            leshiy_core::ResourceProfile::StandardVps
+        );
         assert_eq!(cfg.dns_domain.as_deref(), Some("t.example.com"));
         assert_eq!(cfg.dns_listen_udp.as_deref(), Some("0.0.0.0:5353"));
         assert_eq!(cfg.dns_listen_tcp.as_deref(), Some("0.0.0.0:5353"));
@@ -211,5 +325,30 @@ dns_psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
             cfg.dns_psk.as_deref(),
             Some("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
         );
+        assert_eq!(cfg.dns_resolvers, vec!["1.1.1.1:53", "8.8.8.8:53"]);
+        assert_eq!(cfg.fingerprint.as_deref(), Some("chrome120"));
+        assert_eq!(cfg.desync.as_deref(), Some("split2"));
+        assert_eq!(cfg.quic_hop_ports, Some((40000, 41000)));
+        assert_eq!(cfg.profile_label.as_deref(), Some("frankfurt-entry"));
+        assert_eq!(cfg.experimental_features, vec!["pq"]);
+        assert_eq!(cfg.metrics_listen.as_deref(), Some("127.0.0.1:9100"));
+    }
+
+    #[test]
+    fn server_role_standby_and_cli_entry_override_enforce_strict_entry() {
+        let base = r#"
+listen = "0.0.0.0:443"
+dest = "www.microsoft.com:443"
+server_names = ["www.microsoft.com"]
+static_private_key_b64 = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+short_ids = []
+max_time_diff_secs = 120
+role = "standby"
+"#;
+        let cfg: RealityServerConfig = toml::from_str(base).unwrap();
+        assert_eq!(cfg.role, ServerRole::Standby);
+        assert!(!cfg.effective_strict_entry(None, false));
+        // Passing --role entry on CLI MUST force strict_entry even if config says standby/single.
+        assert!(cfg.effective_strict_entry(Some(ServerRole::Entry), false));
     }
 }

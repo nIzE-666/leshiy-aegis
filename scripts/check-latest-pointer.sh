@@ -12,7 +12,7 @@
 # instead of silently 404ing users. POSIX sh.
 set -eu
 
-REPO="${LESHIY_REPO:-bigunmd/leshiy}"
+REPO="${LESHIY_REPO:-nIzE-666/leshiy-aegis}"
 API="${LESHIY_API_URL:-https://api.github.com/repos/$REPO/releases/latest}"
 DL_BASE="${LESHIY_DL_BASE:-https://github.com/$REPO/releases/latest/download}"
 # Assets the README's releases/latest install URLs depend on; only the v* train publishes them.

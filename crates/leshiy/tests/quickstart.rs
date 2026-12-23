@@ -107,8 +107,32 @@ fn quickstart_entry_role_wires_connector_from_exit_uri() {
         cfg.contains("connector ="),
         "entry config must set connector:\n{cfg}"
     );
+    assert!(
+        cfg.contains("role = \"entry\""),
+        "entry config must persist role = \"entry\":\n{cfg}"
+    );
+    assert!(
+        cfg.contains("strict_entry = true"),
+        "entry config must always enforce strict_entry = true:\n{cfg}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn version_displays_aegis_build_identity() {
+    let bin = env!("CARGO_BIN_EXE_leshiy");
+    let out = Command::new(bin).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Leshiy-AEGIS (nIzE-666/leshiy-aegis)"),
+        "--version must report AEGIS build identity, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("bigunmd/leshiy"),
+        "--version must not reference upstream repo, got: {stdout}"
+    );
 }
 
 #[test]

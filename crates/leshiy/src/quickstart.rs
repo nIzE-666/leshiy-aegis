@@ -73,6 +73,7 @@ pub struct QuickstartOpts<'a> {
     pub role: crate::cli::Role,
     pub exit_uri: Option<&'a str>,
     pub mtproxy: bool,
+    pub resource_profile: leshiy_core::ResourceProfile,
 }
 
 pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
@@ -91,7 +92,7 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
             }
             None
         }
-        Role::Single => None,
+        Role::Single | Role::Standby => None,
     };
     // 1. Validate the dest negotiates TLS1.3 (unless explicitly skipped).
     if !opts.no_probe {
@@ -108,6 +109,8 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
         }
     }
     // 2. Reuse the existing server-init logic (keygen + config + sqlite + URI).
+    // Stage 7.1: Entry role ALWAYS enforces strict_entry = true (Ingress != Egress).
+    let strict_entry = opts.role == Role::Entry;
     let out = crate::server::init(crate::server::InitOptions {
         host: opts.host,
         dest: opts.dest,
@@ -119,7 +122,9 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
         quic_key: None,
         connector,
         mtproxy: opts.mtproxy,
-        strict_entry: false,
+        role: opts.role,
+        strict_entry,
+        resource_profile: opts.resource_profile,
     })?;
     // 3. Show the QR for phones (or the connector credential for exit role) — humans only.
     if !opts.summary_json {
@@ -130,7 +135,7 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
                 ));
                 println!("{}", out.uri); // stdout: the connector credential
             }
-            Role::Single | Role::Entry => {
+            Role::Single | Role::Entry | Role::Standby => {
                 crate::ui::eline(&crate::ui::heading(
                     "Share with clients — scan to import on a device:",
                 ));
@@ -146,6 +151,8 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
             "listen": out.listen,
             "quic_listen": out.quic_listen,
             "mtproxy_link": out.mtproxy_link,
+            "role": opts.role.as_flag(),
+            "strict_entry": strict_entry,
         });
         println!("{summary}");
     }

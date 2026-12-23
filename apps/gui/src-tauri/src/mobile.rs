@@ -10,16 +10,22 @@
 //!
 //! Loop avoidance: the service calls `addDisallowedApplication(ourPackage)`, so our own outbound
 //! socket (the tunnel dial) bypasses the VPN — no per-socket `protect()` needed.
-use crate::{build_split_plan, AppState};
+use crate::settings::{
+    build_split_plan, effective_vpn_mtu, format_transport, sanitize_error_with_uri, GuiSettings,
+};
+use crate::telemetry::{
+    derive_routing_mode, zero_rates, GuiPhase, GuiStatusSnapshot, GuiTelemetry,
+};
+use crate::{publish_snapshot, AppState};
 use leshiy_client::{
-    ByteCounters, PerAppMode, RealTransport, Settings, SplitMode, SplitPlan, State, Throughput,
+    ByteCounters, Mode, PerAppMode, RealTransport, SplitMode, SplitPlan, State, Throughput,
     Transport, TransportPref, Tunnel,
 };
-use leshiy_tun::{TunConfig, TunEngine};
+use leshiy_tun::{Ipv6Policy, TunConfig, TunEngine};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tauri::{Emitter, Wry};
+use tauri::{Manager, Wry};
 use tokio::sync::Notify;
 
 /// Handle to the Kotlin `VpnPlugin`, set once during plugin setup.
@@ -32,11 +38,6 @@ static ENGINE_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn engine_runtime() -> &'static tokio::runtime::Runtime {
     ENGINE_RT.get_or_init(|| {
-        // Phase 1b: cap the engine runtime to a single worker thread on the phone.
-        // The data plane is I/O-bound and bursty, not CPU-parallel, so the default
-        // (one worker per core) only adds idle wakeups and context switches that
-        // cost battery. `worker_threads(1)` keeps the spawn-and-forget model (a
-        // current_thread runtime would only drive tasks during block_on).
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -131,33 +132,39 @@ pub fn read_clipboard() -> Result<String, String> {
     Ok(resp.text)
 }
 
-/// Map the merged split plan to VpnService routes. Exclude base = full tunnel for both families
-/// (`0.0.0.0/0` + `::/0`) plus per-CIDR `excludeRoute` (API 33+, applied best-effort by the
-/// service); Include base = only the listed CIDRs. Dual-stack: a v6 TUN address is added on the
-/// builder alongside these routes (see `EstablishArgs::address6`). Domain rules aren't represented
-/// here (resolved at runtime; a no-op on Android's `NullController`) — a documented limitation.
-fn routes_for_builder(split: &SplitPlan) -> (Vec<RouteArg>, Vec<RouteArg>) {
+/// Map the merged split plan to VpnService routes.
+fn routes_for_builder(split: &SplitPlan, carry_v6: bool) -> (Vec<RouteArg>, Vec<RouteArg>) {
     let (inc, exc) = split.effective();
     let to_arg = |c: &leshiy_client::SplitCidr| RouteArg {
         address: c.addr.to_string(),
         prefix: c.prefix,
     };
     match split.base_mode {
-        SplitMode::Exclude => (
-            vec![
-                RouteArg {
-                    address: "0.0.0.0".into(),
-                    prefix: 0,
-                },
-                RouteArg {
+        SplitMode::Exclude => {
+            let mut routes = vec![RouteArg {
+                address: "0.0.0.0".into(),
+                prefix: 0,
+            }];
+            if carry_v6 {
+                routes.push(RouteArg {
                     address: "::".into(),
                     prefix: 0,
-                },
-            ],
-            exc.cidrs.iter().map(to_arg).collect(),
-        ),
+                });
+            }
+            (routes, exc.cidrs.iter().map(to_arg).collect())
+        }
         SplitMode::Include => (inc.cidrs.iter().map(to_arg).collect(), Vec::new()),
     }
+}
+
+fn update_android_snapshot(app: &tauri::AppHandle, f: impl FnOnce(&mut GuiStatusSnapshot)) {
+    let snap = {
+        let st = app.state::<AppState>();
+        let mut guard = st.live_status.lock().unwrap();
+        f(&mut guard);
+        guard.clone()
+    };
+    publish_snapshot(app, &snap);
 }
 
 /// Publish per-second throughput to the webview (~1 Hz) until aborted, mirroring the desktop
@@ -166,12 +173,8 @@ async fn sample_throughput(app: tauri::AppHandle, counters: Arc<ByteCounters>) {
     let mut tput = Throughput::new();
     let mut last = std::time::Instant::now();
     let mut fg = crate::foreground_rx();
-    // Park (no 1 Hz wakeups) whenever the app is backgrounded — the webview reports
-    // visibility via `set_foreground`. This is the main idle-battery win on Android.
     while leshiy_client::await_next_sample(&mut fg, Duration::from_secs(1)).await {
         if !*fg.borrow() {
-            // Resumed-to-background race or an early foreground change: don't emit;
-            // reset the baseline so the next real sample isn't a giant delta.
             last = std::time::Instant::now();
             continue;
         }
@@ -179,12 +182,14 @@ async fn sample_throughput(app: tauri::AppHandle, counters: Arc<ByteCounters>) {
         let now = std::time::Instant::now();
         let rates = tput.sample(up, down, now.duration_since(last));
         last = now;
-        let _ = app.emit("tunnel:stats", rates);
+        update_android_snapshot(&app, |snap| {
+            snap.apply_rates(rates);
+        });
     }
 }
 
 /// Start the Android VPN: consent → establish the tunnel interface → dial → run the engine.
-pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Result<(), String> {
+pub async fn connect(state: &AppState, uri: String, settings: GuiSettings) -> Result<(), String> {
     let app = state
         .app_handle
         .get()
@@ -194,7 +199,10 @@ pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Resul
         .get()
         .ok_or_else(|| "VPN plugin not registered".to_string())?;
 
-    let _ = app.emit("tunnel:state", "Connecting");
+    let cache = state.sub_cache.lock().unwrap().clone();
+    update_android_snapshot(&app, |snap| {
+        snap.begin_vpn_connect(&settings, &cache);
+    });
     tracing::info!("android connect: requesting consent + establishing tunnel");
 
     // 1. VPN consent (one-time system dialog).
@@ -202,13 +210,13 @@ pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Resul
         .run_mobile_plugin("prepare", ())
         .map_err(|e| e.to_string())?;
     if !prep.granted {
-        let _ = app.emit("tunnel:state", "Error");
+        update_android_snapshot(&app, |snap| {
+            snap.set_error("VPN permission was denied".into());
+        });
         return Err("VPN permission was denied".into());
     }
 
-    // 2. Make sure enabled subscriptions (routing presets) are fetched — otherwise their CIDRs
-    //    aren't in the cache yet and the preset wouldn't route. Fetch any enabled-but-uncached
-    //    ones now (conditional GET; cached ones are skipped). Failures are logged, not fatal.
+    // 2. Make sure enabled subscriptions (routing presets) are fetched.
     let missing: Vec<String> = {
         let s = state.settings.lock().unwrap();
         let c = state.sub_cache.lock().unwrap();
@@ -233,15 +241,9 @@ pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Resul
     // 3. Build the tunnel interface (foreground service does establish()).
     let cache = state.sub_cache.lock().unwrap().clone();
     let split = build_split_plan(&settings, &cache);
-    let (routes, exclude_routes) = routes_for_builder(&split);
-    tracing::info!(
-        base = ?split.base_mode,
-        routes = routes.len(),
-        exclude_routes = exclude_routes.len(),
-        subs_enabled = settings.rule_subscriptions.iter().filter(|s| s.enabled).count(),
-        cached_subs = cache.entries.len(),
-        "android split routes for VpnService.Builder"
-    );
+    let carry_v6 = matches!(settings.ipv6_policy, Ipv6Policy::DualStackVpn);
+    let (routes, exclude_routes) = routes_for_builder(&split, carry_v6);
+    let mtu = effective_vpn_mtu(settings.vpn_mtu);
     let (per_app_mode, per_app_packages) = match settings.per_app.mode {
         PerAppMode::Off => ("off", Vec::new()),
         PerAppMode::Include => ("include", settings.per_app.packages.clone()),
@@ -250,46 +252,60 @@ pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Resul
     let establish_args = EstablishArgs {
         address: "10.71.0.2".into(),
         prefix: 32,
-        // Dual-stack: a ULA on the TUN so `::/0` (added above) has a same-family address.
-        address6: Some("fd00:71::2".into()),
+        address6: carry_v6.then(|| "fd00:71::2".into()),
         prefix6: 64,
-        mtu: settings.vpn_mtu,
+        mtu,
         dns: vec![settings.vpn_dns.clone()],
         routes,
         exclude_routes,
         per_app_mode: per_app_mode.into(),
         per_app_packages,
     };
+
+    update_android_snapshot(&app, |snap| {
+        snap.routing_mode = derive_routing_mode(Mode::Vpn, &split, settings.kill_switch_mode);
+        snap.telemetry.phase = GuiPhase::ConfiguringInterface;
+        snap.telemetry.applied_mtu = Some(mtu);
+        snap.telemetry.dns_servers = vec![settings.vpn_dns.clone()];
+    });
+
     let est: EstablishResp = plugin
         .run_mobile_plugin("establish", &establish_args)
         .map_err(|e| {
-            let _ = app.emit("tunnel:state", "Error");
-            e.to_string()
+            let msg = sanitize_error_with_uri(&e.to_string(), Some(&uri));
+            update_android_snapshot(&app, |snap| snap.set_error(msg.clone()));
+            msg
         })?;
 
-    // 4. Build config + run the dial AND engine on the dedicated ENGINE runtime, NOT Tauri's.
-    //    Tauri's runtime/app is torn down when the Activity is destroyed (app closed/swiped), which
-    //    would kill the tunnel's mux tasks + the engine even though the foreground service keeps
-    //    the process alive — so the VPN would stop on close. The static engine runtime outlives the
-    //    Activity, so the tunnel keeps pumping in the background as long as the process lives.
-    //    (server_ip/orig_gateway are unused on Android — AndroidOps ignores the plan.)
     let cfg = TunConfig {
         tun_name: "leshiy0".into(),
-        mtu: settings.vpn_mtu,
+        mtu,
         dns: vec![settings
             .vpn_dns
             .parse()
             .unwrap_or_else(|_| "1.1.1.1".parse().unwrap())],
         split,
+        tun_addr6: carry_v6.then(TunConfig::default_tun_addr6),
+        suppress_aaaa_when_v4_only: settings.suppress_aaaa,
+        kill_switch: settings.kill_switch_mode,
+        ipv6_policy: settings.ipv6_policy,
         ..TunConfig::default()
     };
-    // Stop signal: `disconnect` flips it to `true`. The reconnect loop uses it to tell a
-    // user-requested stop apart from a transient tunnel drop (network change).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let app_task = app.clone();
     let first_fd = leshiy_tun::sys::PendingTunFd::new(est.fd);
+    let transport_pref = settings.transport;
     let task = engine_runtime().spawn(async move {
-        run_session_with_reconnect(app_task, uri, cfg, establish_args, first_fd, stop_rx).await;
+        run_session_with_reconnect(
+            app_task,
+            uri,
+            transport_pref,
+            cfg,
+            establish_args,
+            first_fd,
+            stop_rx,
+        )
+        .await;
     });
 
     *state.android_vpn.lock().unwrap() = Some(VpnSession {
@@ -299,15 +315,10 @@ pub async fn connect(state: &AppState, uri: String, settings: Settings) -> Resul
     Ok(())
 }
 
-/// Run the in-process VPN with automatic reconnection across tunnel drops (the common
-/// case being an Android network change, Wi-Fi ⇄ LTE, which kills the server socket but
-/// leaves the TUN interface valid). On a drop we re-establish the TUN interface (the
-/// engine closed the old fd on teardown) and re-dial, gated on connectivity + backoff,
-/// so the user never has to manually disconnect/reconnect. Exits only on an explicit
-/// user stop (`stop_rx == true`).
 async fn run_session_with_reconnect(
     app: tauri::AppHandle,
     uri: String,
+    transport_pref: TransportPref,
     cfg: TunConfig,
     establish_args: EstablishArgs,
     first_fd: leshiy_tun::sys::PendingTunFd,
@@ -319,23 +330,26 @@ async fn run_session_with_reconnect(
     let mut online = crate::online_rx();
     let counters = Arc::new(ByteCounters::new());
     let sampler = tokio::spawn(sample_throughput(app.clone(), counters.clone()));
-    let mut fd = Some(first_fd); // owns the detached interface until injection
-    let mut need_establish = false; // re-establish only after a drop
+    let mut fd = Some(first_fd);
+    let mut need_establish = false;
     let mut backoff = BACKOFF_BASE;
+    let mut reconnect_count: u32 = 0;
 
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        // Don't burn cycles dialing while the device is offline; park until connectivity returns.
         if !*online.borrow_and_update() {
-            let _ = app.emit("tunnel:state", "Reconnecting");
+            update_android_snapshot(&app, |snap| {
+                snap.state = "Reconnecting".into();
+                snap.telemetry.phase = GuiPhase::WaitingForNetwork;
+                snap.telemetry.reconnect_count = reconnect_count;
+            });
             tokio::select! {
                 _ = online.wait_for(|v| *v) => {}
                 _ = stop_rx.wait_for(|v| *v) => break,
             }
         }
-        // After a drop the engine closed the old TUN fd, so re-establish to get a fresh interface.
         if need_establish {
             match establish_tun(&establish_args) {
                 Ok(new_fd) => {
@@ -343,8 +357,14 @@ async fn run_session_with_reconnect(
                     need_establish = false;
                 }
                 Err(e) => {
-                    tracing::warn!("android re-establish failed: {e}");
-                    let _ = app.emit("tunnel:state", "Reconnecting");
+                    let msg = sanitize_error_with_uri(&e, Some(&uri));
+                    tracing::warn!("android re-establish failed: {msg}");
+                    update_android_snapshot(&app, |snap| {
+                        snap.state = "Reconnecting".into();
+                        snap.telemetry.phase = GuiPhase::Reconnecting;
+                        snap.telemetry.reconnect_count = reconnect_count;
+                        snap.telemetry.last_reason = Some(msg);
+                    });
                     if backoff_or_stop(backoff, &mut stop_rx).await {
                         break;
                     }
@@ -354,13 +374,18 @@ async fn run_session_with_reconnect(
             }
         }
 
-        let tunnel: Arc<dyn Tunnel> = match RealTransport.dial(&uri, TransportPref::Tcp).await {
+        let dial_start = std::time::Instant::now();
+        let tunnel: Arc<dyn Tunnel> = match RealTransport.dial(&uri, transport_pref).await {
             Ok(t) => Arc::from(t),
             Err(e) => {
-                tracing::warn!("android dial failed: {e}");
-                let _ = app.emit("tunnel:state", "Reconnecting");
-                // The fd from the (re-)establish above is still valid (engine never ran), so just
-                // back off and retry the dial without re-establishing.
+                let msg = sanitize_error_with_uri(&e.to_string(), Some(&uri));
+                tracing::warn!("android dial failed: {msg}");
+                update_android_snapshot(&app, |snap| {
+                    snap.state = "Reconnecting".into();
+                    snap.telemetry.phase = GuiPhase::Reconnecting;
+                    snap.telemetry.reconnect_count = reconnect_count;
+                    snap.telemetry.last_reason = Some(msg);
+                });
                 if backoff_or_stop(backoff, &mut stop_rx).await {
                     break;
                 }
@@ -368,15 +393,30 @@ async fn run_session_with_reconnect(
                 continue;
             }
         };
+        let dial_rtt = dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         backoff = BACKOFF_BASE;
         let Some(pending) = fd.take() else {
             break;
         };
         leshiy_tun::sys::set_tun_fd(pending.into_raw());
-        let _ = app.emit("tunnel:state", State::Connected);
+        update_android_snapshot(&app, |snap| {
+            snap.state = "Connected".into();
+            snap.telemetry = GuiTelemetry {
+                phase: GuiPhase::Connected,
+                tun_ip: Some(establish_args.address.clone()),
+                applied_mtu: Some(cfg.mtu),
+                dns_servers: establish_args.dns.clone(),
+                ipv6_policy: cfg.ipv6_policy,
+                kill_switch: cfg.kill_switch,
+                suppress_aaaa: cfg.suppress_aaaa_when_v4_only,
+                active_server_ip: None,
+                active_transport: Some(format_transport(transport_pref).into()),
+                rtt_ms: Some(dial_rtt),
+                reconnect_count,
+                last_reason: None,
+            };
+        });
 
-        // Run the engine until the tunnel dies OR the user stops. The bridge task fans either
-        // signal into the engine's cooperative-cancel `Notify`.
         let eng_stop = Arc::new(Notify::new());
         let bridge = {
             let es = eng_stop.clone();
@@ -394,23 +434,33 @@ async fn run_session_with_reconnect(
             tracing::warn!("android tun engine exited: {e}");
         }
         bridge.abort();
-        // Engine setup may fail before consuming the injected descriptor.
         leshiy_tun::sys::clear_tun_fd();
 
         if *stop_rx.borrow() {
-            break; // user-requested disconnect
+            break;
         }
-        // Tunnel dropped (or engine errored) without a user stop → reconnect.
+        reconnect_count = reconnect_count.saturating_add(1);
         tracing::info!("android tunnel dropped; reconnecting");
-        let _ = app.emit("tunnel:state", "Reconnecting");
+        update_android_snapshot(&app, |snap| {
+            snap.state = "Reconnecting".into();
+            snap.telemetry.phase = GuiPhase::Reconnecting;
+            snap.telemetry.reconnect_count = reconnect_count;
+            snap.telemetry.last_reason = Some("tunnel dropped; reconnecting".into());
+        });
         need_establish = true;
     }
 
     sampler.abort();
-    let _ = app.emit("tunnel:state", State::Disconnected);
+    update_android_snapshot(&app, |snap| {
+        snap.state = "Disconnected".into();
+        snap.rates = zero_rates();
+        snap.telemetry.phase = GuiPhase::Disconnected;
+        snap.telemetry.tun_ip = None;
+        snap.telemetry.applied_mtu = None;
+        snap.telemetry.rtt_ms = None;
+    });
 }
 
-/// Sleep for `d`, but return `true` early if a user stop is requested meanwhile.
 async fn backoff_or_stop(d: Duration, stop_rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(d) => false,
@@ -418,9 +468,6 @@ async fn backoff_or_stop(d: Duration, stop_rx: &mut tokio::sync::watch::Receiver
     }
 }
 
-/// (Re-)establish the VpnService TUN interface via the Kotlin plugin, returning the new fd.
-/// Safe to call repeatedly on the running service — `establish()` atomically replaces the
-/// interface and no consent re-prompt is needed.
 fn establish_tun(args: &EstablishArgs) -> Result<i32, String> {
     let plugin = VPN_PLUGIN
         .get()
@@ -435,7 +482,7 @@ fn establish_tun(args: &EstablishArgs) -> Result<i32, String> {
 pub async fn disconnect(state: &AppState) -> Result<(), String> {
     let app = state.app_handle.get().cloned();
     if let Some(app) = &app {
-        let _ = app.emit("tunnel:state", "Disconnecting");
+        update_android_snapshot(app, |snap| snap.set_disconnecting());
     }
     let session = state.android_vpn.lock().unwrap().take();
     if let Some(session) = session {
@@ -446,7 +493,11 @@ pub async fn disconnect(state: &AppState) -> Result<(), String> {
         let _: Result<serde_json::Value, _> = plugin.run_mobile_plugin("stop", ());
     }
     if let Some(app) = &app {
-        let _ = app.emit("tunnel:state", State::Disconnected);
+        let settings = state.settings.lock().unwrap().clone();
+        let cache = state.sub_cache.lock().unwrap().clone();
+        update_android_snapshot(app, |snap| {
+            *snap = GuiStatusSnapshot::disconnected(&settings, &cache);
+        });
     }
     Ok(())
 }

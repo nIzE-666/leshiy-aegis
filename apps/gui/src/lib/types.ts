@@ -5,9 +5,23 @@ export type TunnelState =
   | "Reconnecting"
   | "Disconnecting"
   | "Error";
-export interface Rates { up_bps: number; down_bps: number; total_up: number; total_down: number; }
-export interface Profile { id: string; name: string; uri: string; created_at: number; last_latency_ms: number | null; }
-export type TransportPref = "auto" | "quic" | "tcp";
+
+export interface Rates {
+  up_bps: number;
+  down_bps: number;
+  total_up: number;
+  total_down: number;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  uri: string;
+  created_at: number;
+  last_latency_ms: number | null;
+}
+
+export type TransportPref = "auto" | "quic" | "tcp" | "micropool" | "dns";
 export type Mode = "proxy" | "vpn";
 export type CloseBehavior = "ask" | "quit" | "minimize";
 export type SplitMode = "exclude" | "include";
@@ -21,14 +35,80 @@ export interface SubscriptionCache { entries: Record<string, SubscriptionCacheEn
 export type PerAppMode = "off" | "include" | "exclude";
 export interface PerAppRules { mode: PerAppMode; packages: string[]; }
 export interface AppInfo { package: string; label: string; }
+
+export type KillSwitchMode = "off" | "session" | "always-on" | "strict";
+export type Ipv6Policy = "ipv4-only" | "auto" | "dual-stack-vpn" | "block-ipv6";
+
+export type HelperPhase =
+  | "disconnected"
+  | "validating-config"
+  | "resolving-server"
+  | "connecting"
+  | "configuring-interface"
+  | "configuring-dns"
+  | "verifying-connection"
+  | "connected"
+  | "degraded"
+  | "reconnecting"
+  | "waiting-for-network"
+  | "error"
+  | "restoring-network";
+
+export type RoutingModeSummary = "proxy" | "full" | "split-exclude" | "split-include";
+
+export interface StatusTelemetry {
+  phase: HelperPhase;
+  tun_ip: string | null;
+  applied_mtu: number | null;
+  dns_servers: string[];
+  ipv6_policy: Ipv6Policy;
+  kill_switch: KillSwitchMode;
+  suppress_aaaa: boolean;
+  active_server_ip: string | null;
+  active_transport: string | null;
+  rtt_ms: number | null;
+  reconnect_count: number;
+  last_reason: string | null;
+}
+
+export interface GuiStatusSnapshot {
+  state: TunnelState;
+  mode: Mode;
+  routing_mode: RoutingModeSummary;
+  rates: Rates;
+  telemetry: StatusTelemetry;
+}
+
+export type SettingApplyPolicy =
+  | "immediate"
+  | "reconnect-required"
+  | "service-restart-required"
+  | "app-restart-required";
+
+export interface PendingSettingChange {
+  key: string;
+  policy: SettingApplyPolicy;
+  applied_value: string;
+  pending_value: string;
+}
+
+export interface SettingsApplyStatus {
+  required_action: SettingApplyPolicy;
+  can_apply_via_reconnect: boolean;
+  pending: PendingSettingChange[];
+}
+
 export interface Settings {
   language: string;
   kill_switch: boolean;
+  kill_switch_mode: KillSwitchMode;
   transport: TransportPref;
   mode: Mode;
   vpn_mtu: number;
   vpn_dns: string;
   vpn_ipv6: boolean;
+  ipv6_policy: Ipv6Policy;
+  suppress_aaaa: boolean;
   socks_port: number;
   start_minimized: boolean;
   close_behavior: CloseBehavior;

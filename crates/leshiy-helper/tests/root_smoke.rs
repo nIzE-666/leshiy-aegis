@@ -45,11 +45,14 @@ async fn helper_brings_up_real_tun() {
         .start_vpn(StartParams {
             uri,
             transport: TransportPref::Tcp,
-            mtu: 1400,
+            mtu: leshiy_tun::AEGIS_SAFE_MTU,
             tun_name: "leshiy-smoke0".into(),
             dns: "1.1.1.1".into(),
             split_tunnel: Default::default(),
             ipv6: false,
+            kill_switch: leshiy_tun::KillSwitchMode::default(),
+            ipv6_policy: leshiy_tun::Ipv6Policy::default(),
+            suppress_aaaa: true,
         })
         .await
         .expect("start_vpn");

@@ -57,6 +57,211 @@ import uniffi.leshiy_mobile.Status
 import uniffi.leshiy_mobile.StatusListener
 
 /**
+ * Structured diagnostic report produced when applying split-tunnel routes and per-app rules to
+ * [VpnService.Builder].
+ *
+ * Captures every failed `addRoute` / `excludeRoute` / `addAllowedApplication` /
+ * `addDisallowedApplication` call rather than silently swallowing exceptions in `runCatching`,
+ * and flags Android < API 33 `excludeRoute` limits as well as Always-on lockdown conflicts.
+ */
+data class RouteApplyReport(
+    val appliedCount: Int,
+    val failedRoutes: List<String> = emptyList(),
+    val failedApps: List<String> = emptyList(),
+    val api33ExcludeSupported: Boolean = true,
+    val alwaysOnBlockWarning: Boolean = false,
+) {
+    /** True when any route/app failed to apply or Always-on lockdown conflicts with exclusions. */
+    val hasActionableIssues: Boolean
+        get() = failedRoutes.isNotEmpty() || failedApps.isNotEmpty() || alwaysOnBlockWarning
+
+    /** True when any route/app failed, API 33 exclude is unavailable, or Always-on lockdown conflicts. */
+    val hasWarnings: Boolean
+        get() = hasActionableIssues || !api33ExcludeSupported
+
+    /** Compact diagnostic summary for logs and UI warnings; empty when clean. */
+    fun diagnosticSummary(): String {
+        val parts = mutableListOf<String>()
+        if (failedRoutes.isNotEmpty()) {
+            parts += "failed routes (${failedRoutes.size}): ${failedRoutes.joinToString(", ")}"
+        }
+        if (failedApps.isNotEmpty()) {
+            parts += "failed apps (${failedApps.size}): ${failedApps.joinToString(", ")}"
+        }
+        if (!api33ExcludeSupported && failedRoutes.any { it.contains("API 33") }) {
+            parts += "excludeRoute requires Android 13+ (API 33)"
+        }
+        if (alwaysOnBlockWarning) {
+            parts += "Always-on 'Block connections without VPN' may block excluded apps"
+        }
+        return parts.joinToString("; ")
+    }
+}
+
+/** Minimal sink abstracting [VpnService.Builder] route/app calls for pure JVM unit testing. */
+interface VpnRouteSink {
+    fun addAddress(address: String, prefixLength: Int)
+    fun addRoute(address: String, prefixLength: Int)
+    fun excludeRoute(address: String, prefixLength: Int)
+    fun addAllowedApplication(packageName: String)
+    fun addDisallowedApplication(packageName: String)
+}
+
+private const val TUN_ULA_V6 = "fd00:71::2"
+
+private fun failureReason(e: Throwable): String =
+    e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+
+/**
+ * Apply network-mode split-tunnel routes to [sink] and return a [RouteApplyReport] recording
+ * every applied and failed entry instead of silently swallowing failures. Pure — unit-tested.
+ */
+fun applyNetworkSplitRoutes(
+    sink: VpnRouteSink,
+    mode: PerAppMode,
+    cidrs: List<Pair<String, Int>>,
+    blockV6: Boolean,
+    api33ExcludeSupported: Boolean,
+    selfPkg: String,
+    dnsServers: List<String> = VPN_DNS_SERVERS,
+    alwaysOnLockdown: Boolean = false,
+): RouteApplyReport {
+    val plan = netRoutePlan(
+        mode = mode,
+        cidrs = cidrs,
+        blockV6 = blockV6,
+        canExclude = api33ExcludeSupported,
+        dnsServers = dnsServers,
+    )
+    var applied = 0
+    val failedRoutes = mutableListOf<String>()
+    val failedApps = mutableListOf<String>()
+
+    if (plan.v6Address) {
+        try {
+            sink.addAddress(TUN_ULA_V6, 128)
+        } catch (e: Exception) {
+            failedRoutes += "addr:$TUN_ULA_V6/128 (${failureReason(e)})"
+        }
+    }
+
+    for ((addr, prefix) in plan.routes) {
+        try {
+            sink.addRoute(addr, prefix)
+            applied++
+        } catch (e: Exception) {
+            failedRoutes += "add:$addr/$prefix (${failureReason(e)})"
+        }
+    }
+
+    if (api33ExcludeSupported) {
+        for ((addr, prefix) in plan.excludes) {
+            try {
+                sink.excludeRoute(addr, prefix)
+                applied++
+            } catch (e: Exception) {
+                failedRoutes += "exclude:$addr/$prefix (${failureReason(e)})"
+            }
+        }
+    } else if (mode == PerAppMode.EXCLUDE) {
+        val unapplied = cidrs.filter { blockV6 || ':' !in it.first }
+        for ((addr, prefix) in unapplied) {
+            failedRoutes += "exclude:$addr/$prefix (requires API 33+)"
+        }
+    }
+
+    // Loop avoidance: our own dial must bypass the tunnel.
+    try {
+        sink.addDisallowedApplication(selfPkg)
+        applied++
+    } catch (e: Exception) {
+        failedApps += "disallow:$selfPkg (${failureReason(e)})"
+    }
+
+    val hasBypassedTraffic =
+        (mode == PerAppMode.EXCLUDE && plan.excludes.isNotEmpty()) ||
+            (mode == PerAppMode.INCLUDE && cidrs.isNotEmpty())
+
+    return RouteApplyReport(
+        appliedCount = applied,
+        failedRoutes = failedRoutes,
+        failedApps = failedApps,
+        api33ExcludeSupported = api33ExcludeSupported,
+        alwaysOnBlockWarning = alwaysOnLockdown && hasBypassedTraffic,
+    )
+}
+
+/**
+ * Apply app-mode split-tunnel routes and allow/disallow package lists to [sink], recording
+ * every applied and failed entry in a [RouteApplyReport]. Pure — unit-tested.
+ */
+fun applyAppSplitRoutes(
+    sink: VpnRouteSink,
+    mode: PerAppMode,
+    packages: Set<String>,
+    selfPkg: String,
+    blockV6: Boolean,
+    isInstalled: (String) -> Boolean = { true },
+    api33ExcludeSupported: Boolean = true,
+    alwaysOnLockdown: Boolean = false,
+): RouteApplyReport {
+    var applied = 0
+    val failedRoutes = mutableListOf<String>()
+    val failedApps = mutableListOf<String>()
+
+    try {
+        sink.addRoute("0.0.0.0", 0)
+        applied++
+    } catch (e: Exception) {
+        failedRoutes += "add:0.0.0.0/0 (${failureReason(e)})"
+    }
+
+    if (blockV6) {
+        try {
+            sink.addAddress(TUN_ULA_V6, 128)
+        } catch (e: Exception) {
+            failedRoutes += "addr:$TUN_ULA_V6/128 (${failureReason(e)})"
+        }
+        try {
+            sink.addRoute("::", 0)
+            applied++
+        } catch (e: Exception) {
+            failedRoutes += "add:::/0 (${failureReason(e)})"
+        }
+    }
+
+    val plan = perAppPlan(mode, packages, selfPkg, isInstalled)
+    for (pkg in plan.allowed) {
+        try {
+            sink.addAllowedApplication(pkg)
+            applied++
+        } catch (e: Exception) {
+            failedApps += "allow:$pkg (${failureReason(e)})"
+        }
+    }
+    for (pkg in plan.disallowed) {
+        try {
+            sink.addDisallowedApplication(pkg)
+            applied++
+        } catch (e: Exception) {
+            failedApps += "disallow:$pkg (${failureReason(e)})"
+        }
+    }
+
+    val hasBypassedUserApps =
+        (mode == PerAppMode.EXCLUDE && plan.disallowed.any { it != selfPkg }) ||
+            (mode == PerAppMode.INCLUDE && plan.allowed.isNotEmpty())
+
+    return RouteApplyReport(
+        appliedCount = applied,
+        failedRoutes = failedRoutes,
+        failedApps = failedApps,
+        api33ExcludeSupported = api33ExcludeSupported,
+        alwaysOnBlockWarning = alwaysOnLockdown && hasBypassedUserApps,
+    )
+}
+
+/**
  * Establishes the Android TUN interface and hands its fd to the Rust bridge, which runs the
  * REALITY tunnel. Routing/DNS are owned by [VpnService.Builder]; the Rust side only pumps
  * packets between the fd and the tunnel.
@@ -163,10 +368,11 @@ class LeshiyVpnService : VpnService() {
             // Domain rules resolve through the tunnel, so there is nothing to resolve them with
             // yet: start without them and let [startDomainRefresh] bake them in once connected.
             domainRoutes = emptySet()
+            val mtu = AppPrefs.tunnelMtu(applicationContext)
             // Null means consent was revoked in the meantime; the Builder can also throw
             // (IllegalState / Security) when another app holds always-on VPN.
-            val tun = establish(domainRoutes) ?: error("VPN permission not granted")
-            startBridge(tun, uri)
+            val tun = establish(domainRoutes, mtu) ?: error("VPN permission not granted")
+            startBridge(tun, uri, mtu)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -191,10 +397,11 @@ class LeshiyVpnService : VpnService() {
      * winding down. Ownership of the fd passes to native code, which closes it on stop; if the
      * hand-off never happens, the fd is closed here; native code also owns rejected descriptors.
      */
-    private suspend fun startBridge(tun: ParcelFileDescriptor, uri: String) {
+    private suspend fun startBridge(tun: ParcelFileDescriptor, uri: String, mtu: Int) {
         var handedOff = false
         try {
             withContext(bridgeDispatcher) {
+                bridge.setTunMtu(mtu.toUShort())
                 val fd = tun.detachFd()
                 handedOff = true
                 // Native PendingTunFd closes on rejection too; never close the detached fd twice.
@@ -238,13 +445,18 @@ class LeshiyVpnService : VpnService() {
     }
 
     /** Build + establish the interface with `routes` as the resolved domain-rule routes. */
-    private fun establish(routes: Set<Pair<String, Int>>): ParcelFileDescriptor? {
+    private fun establish(
+        routes: Set<Pair<String, Int>>,
+        mtu: Int = AppPrefs.tunnelMtu(applicationContext),
+    ): ParcelFileDescriptor? {
+        bridge.setTunMtu(mtu.toUShort())
         val builder = Builder()
             .setSession("leshiy")
             .addAddress("10.71.0.2", 32)
-            .setMtu(AppPrefs.tunnelMtu(applicationContext))
+            .setMtu(mtu)
         VPN_DNS_SERVERS.forEach { builder.addDnsServer(it) }
-        configureSplit(builder, applicationContext, routes)
+        val report = configureSplit(builder, applicationContext, routes)
+        publishRouteApplyReport(report)
         return builder.establish()
     }
 
@@ -505,60 +717,107 @@ class LeshiyVpnService : VpnService() {
     }
 
     /**
-     * Apply the active split-tunnel scheme to the Builder. App-based uses allow/disallow apps;
-     * network-based uses routes (include = route only these CIDRs; exclude = full tunnel minus
-     * these, Android 13+). Our own app is always kept off the tunnel to avoid a routing loop.
+     * Apply the active split-tunnel scheme to the Builder and return a structured
+     * [RouteApplyReport] capturing every failed route/app call and OS split-tunnel limitation.
+     *
+     * App-based uses allow/disallow apps; network-based uses routes (include = route only these
+     * CIDRs; exclude = full tunnel minus these, Android 13+). Our own app is always kept off the
+     * tunnel to avoid a routing loop.
      *
      * IPv6: OFF by default IPv6 is left to the physical interface (goes direct). Android can't
      * carry v6 through the tunnel yet, so capturing it would black-hole every v6 site (e.g.
      * YouTube). Users who want strict no-leak can enable [AppPrefs.blockIpv6], which routes ::/0
      * into the tunnel in full-tunnel modes. Explicit v6 ranges in network-include are always routed.
      */
-    private fun configureSplit(b: Builder, ctx: Context, domainRoutes: Set<Pair<String, Int>>) {
+    private fun configureSplit(
+        b: Builder,
+        ctx: Context,
+        domainRoutes: Set<Pair<String, Int>>,
+    ): RouteApplyReport {
         val blockV6 = AppPrefs.blockIpv6(ctx)
-        when (SplitStore(ctx).kind()) {
+        val api33ExcludeSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val alwaysOnLockdown = isAlwaysOnLockdownActive()
+        val sink = object : VpnRouteSink {
+            override fun addAddress(address: String, prefixLength: Int) {
+                b.addAddress(address, prefixLength)
+            }
+
+            override fun addRoute(address: String, prefixLength: Int) {
+                b.addRoute(address, prefixLength)
+            }
+
+            override fun excludeRoute(address: String, prefixLength: Int) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    b.excludeRoute(IpPrefix(InetAddresses.parseNumericAddress(address), prefixLength))
+                } else {
+                    throw UnsupportedOperationException("excludeRoute requires Android 13+ (API 33)")
+                }
+            }
+
+            override fun addAllowedApplication(packageName: String) {
+                b.addAllowedApplication(packageName)
+            }
+
+            override fun addDisallowedApplication(packageName: String) {
+                b.addDisallowedApplication(packageName)
+            }
+        }
+        return when (SplitStore(ctx).kind()) {
             SplitKind.NETWORK -> {
                 val split = SplitStore(ctx)
-                val plan = netRoutePlan(
+                applyNetworkSplitRoutes(
+                    sink = sink,
                     mode = split.netMode(),
                     cidrs = split.cidrs().mapNotNull { cidrParts(it) } + domainRoutes,
                     blockV6 = blockV6,
-                    canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                    api33ExcludeSupported = api33ExcludeSupported,
+                    selfPkg = ctx.packageName,
                     dnsServers = VPN_DNS_SERVERS,
+                    alwaysOnLockdown = alwaysOnLockdown,
                 )
-                if (plan.v6Address) enableV6Routing(b)
-                plan.routes.forEach { (a, p) -> runCatching { b.addRoute(a, p) } }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    plan.excludes.forEach { (a, p) ->
-                        runCatching { b.excludeRoute(IpPrefix(InetAddresses.parseNumericAddress(a), p)) }
-                    }
-                }
-                // Loop avoidance: our own dial must bypass the tunnel.
-                runCatching { b.addDisallowedApplication(ctx.packageName) }
             }
             SplitKind.APP -> {
-                b.addRoute("0.0.0.0", 0)
-                if (blockV6) killV6(b)
                 val store = PerAppStore(ctx)
-                val plan = perAppPlan(store.mode(), store.packages(), ctx.packageName) { pkg ->
-                    runCatching { ctx.packageManager.getApplicationInfo(pkg, 0) }.isSuccess
-                }
-                // runCatching guards NameNotFoundException for a since-uninstalled package.
-                plan.allowed.forEach { runCatching { b.addAllowedApplication(it) } }
-                plan.disallowed.forEach { runCatching { b.addDisallowedApplication(it) } }
+                applyAppSplitRoutes(
+                    sink = sink,
+                    mode = store.mode(),
+                    packages = store.packages(),
+                    selfPkg = ctx.packageName,
+                    blockV6 = blockV6,
+                    isInstalled = { pkg ->
+                        runCatching { ctx.packageManager.getApplicationInfo(pkg, 0) }.isSuccess
+                    },
+                    api33ExcludeSupported = api33ExcludeSupported,
+                    alwaysOnLockdown = alwaysOnLockdown,
+                )
             }
         }
     }
 
-    /** Add a ULA v6 address so IPv6 routes on the TUN are accepted. */
-    private fun enableV6Routing(b: Builder) {
-        runCatching { b.addAddress("fd00:71::2", 128) }
-    }
+    /** True when Android Always-on "Block connections without VPN" (lockdown) is active (API 29+). */
+    private fun isAlwaysOnLockdownActive(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            runCatching { isLockdownEnabled }.getOrDefault(false)
 
-    /** Route all IPv6 into the tunnel (no-leak mode) so it can't escape the physical interface. */
-    private fun killV6(b: Builder) {
-        enableV6Routing(b)
-        runCatching { b.addRoute("::", 0) }
+    /** Publish [report] to [TunnelRepository], optional diagnostic callback, logs, and UI warnings. */
+    private fun publishRouteApplyReport(report: RouteApplyReport) {
+        TunnelRepository.onRouteApplyReport(report)
+        onRouteApplyReport?.invoke(report)
+        if (report.hasActionableIssues) {
+            val summary = report.diagnosticSummary()
+            Log.w(TAG, "split-tunnel apply warning (applied=${report.appliedCount}): $summary")
+            val s = stringsFor(LangState.lang.value)
+            val msg = if (
+                report.failedRoutes.isEmpty() &&
+                report.failedApps.isEmpty() &&
+                report.alwaysOnBlockWarning
+            ) {
+                s.alwaysOnLockdownWarning
+            } else {
+                s.routeApplyWarningFmt.format(summary)
+            }
+            UiEvents.emit(UiMessage(msg))
+        }
     }
 
     override fun onRevoke() {
@@ -654,6 +913,10 @@ class LeshiyVpnService : VpnService() {
         const val ACTION_STOP = "dev.leshiy.STOP"
         private const val ACTION_RECONFIGURE = "dev.leshiy.RECONFIGURE"
         private const val RECONFIGURE_DEBOUNCE_MS = 1500L
+
+        /** Optional diagnostic hook invoked whenever split-tunnel routes/apps are applied. */
+        @Volatile
+        var onRouteApplyReport: ((RouteApplyReport) -> Unit)? = null
 
         /**
          * Push edited split-tunnel rules / IPv6 blocking into the running tunnel. No-op when the

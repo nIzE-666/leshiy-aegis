@@ -97,7 +97,9 @@ enum Command {
         stats_interval_secs: u64,
     },
 
-    /// Execute the built-in end-to-end selftest across all 7 TSPU modes + Aparecium probe.
+    /// Execute the built-in end-to-end selftest across all 7 TSPU modes, Aparecium probe,
+    /// organic 16 KiB freeze auto-promotion (empty cache), idle-stream negative control,
+    /// and per-network isolation check.
     Selftest {
         /// Output machine-readable JSON instead of a terminal table.
         #[arg(long, default_value_t = false)]
@@ -146,10 +148,18 @@ enum CliMode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-
     let cli = Cli::parse();
+    let default_level = match cli.command {
+        Command::Selftest { .. } => "error",
+        _ => "info",
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
+
     match cli.command {
         Command::Selftest { json } => {
             let results = run_all_scenarios().await;

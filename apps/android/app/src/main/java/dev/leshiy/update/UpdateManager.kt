@@ -34,6 +34,13 @@ sealed interface UpdateUi {
     data object Failed : UpdateUi
 }
 
+/** Build distribution metadata exposed for diagnostics, UI, and unit tests. */
+data class BuildSourceMetadata(
+    val brandName: String,
+    val repository: String,
+    val releasesUrl: String,
+)
+
 /**
  * Checks GitHub Releases for a newer `android-v*` build, downloads it, and hands it to the
  * platform installer — but only once `SHA256SUMS` verifies against the project's minisign release
@@ -42,16 +49,40 @@ sealed interface UpdateUi {
  *
  * These requests never ride the tunnel: the app is excluded from its own VPN (routing-loop
  * avoidance), so they go straight to GitHub. Best-effort by design: when GitHub is unreachable,
- * launch checks fail silently.
+ * launch checks fail silently and never fall back to any third-party or upstream repository.
  */
 object UpdateManager {
-    private const val RELEASES_URL =
-        "https://api.github.com/repos/bigunmd/leshiy/releases?per_page=30"
+    const val BRAND_NAME = "Leshiy-AEGIS"
+    const val REPOSITORY = "nIzE-666/leshiy-aegis"
+    const val RELEASES_URL =
+        "https://api.github.com/repos/$REPOSITORY/releases?per_page=30"
+
+    /** Authoritative distribution metadata for this Leshiy-AEGIS build. */
+    val buildSource: BuildSourceMetadata = BuildSourceMetadata(
+        brandName = BRAND_NAME,
+        repository = REPOSITORY,
+        releasesUrl = RELEASES_URL,
+    )
+
     private const val TIMEOUT_MS = 8_000
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<UpdateUi>(UpdateUi.Idle)
     val state: StateFlow<UpdateUi> = _state
+
+    /**
+     * Fetch and parse the latest Android release from [RELEASES_URL] using [fetch].
+     *
+     * Pure helper for unit tests: invokes [fetch] exactly once with [RELEASES_URL] and propagates
+     * any error directly — never silently falling back to an upstream repository.
+     */
+    internal fun fetchLatestRelease(
+        abis: List<String>,
+        fetch: (String) -> String,
+    ): ReleaseCandidate? {
+        val body = fetch(RELEASES_URL)
+        return pickLatestAndroidRelease(body, abis)
+    }
 
     /** Silent launch check: release builds only, at most once per 24h, never surfaces errors. */
     fun autoCheck(context: Context) {
@@ -128,9 +159,8 @@ object UpdateManager {
         }
         if (manual) _state.value = UpdateUi.Checking
         try {
-            val body = fetchText(RELEASES_URL)
+            val candidate = fetchLatestRelease(Build.SUPPORTED_ABIS.toList(), ::fetchText)
             AppPrefs.setLastUpdateCheck(app, System.currentTimeMillis())
-            val candidate = pickLatestAndroidRelease(body, Build.SUPPORTED_ABIS.toList())
             val current = BuildConfig.VERSION_NAME
             _state.value = when {
                 candidate == null || compareVersions(candidate.version, current) <= 0 ->
@@ -141,6 +171,7 @@ object UpdateManager {
                 else -> UpdateUi.Idle
             }
         } catch (_: Exception) {
+            // Never silently fall back to upstream bigunmd/leshiy on failure.
             _state.value = if (manual) UpdateUi.Failed else UpdateUi.Idle
             // Only manual checks surface a message; silent background checks stay quiet.
             if (manual) UiEvents.emit(UiMessage(stringsFor(LangState.lang.value).updateFailedSnack))

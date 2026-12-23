@@ -121,7 +121,16 @@ interface Strings {
     val apps: String
     val ruPresetBtn: String
     val ruPresetAppliedFmt: String
+    val ruPresetSwitchedAppliedFmt: String
     val ruPresetNoneFound: String
+    val ruPresetSwitchTitle: String
+    val ruPresetSwitchBodyFmt: String
+    val ruPresetSwitchConfirm: String
+    val ruPresetSwitchCancel: String
+    val ruPresetUndo: String
+    val ruPresetUndone: String
+    val routeApplyWarningFmt: String
+    val alwaysOnLockdownWarning: String
     val rules: String
     val ipCidrDomain: String
     val addRule: String
@@ -420,7 +429,16 @@ val EnStrings: Strings = object : Strings {
     override val apps = "Apps"
     override val ruPresetBtn = "Exclude RU banks & apps (Anti-ban)"
     override val ruPresetAppliedFmt = "Excluded RU apps (Anti-ban): %d"
+    override val ruPresetSwitchedAppliedFmt = "Switched from Include to Exclude — excluded RU apps: %d"
     override val ruPresetNoneFound = "Switched to Exclude — no RU preset apps installed on this device"
+    override val ruPresetSwitchTitle = "Switch from Include to Exclude?"
+    override val ruPresetSwitchBodyFmt = "You are currently in Include mode (%1\$d selected). Applying the RU Anti-ban preset will switch to Exclude mode and exclude %2\$d RU apps so everything else uses the VPN. You can undo this in one tap."
+    override val ruPresetSwitchConfirm = "Switch & apply"
+    override val ruPresetSwitchCancel = "Cancel"
+    override val ruPresetUndo = "Undo"
+    override val ruPresetUndone = "Previous split-tunnel rules restored"
+    override val routeApplyWarningFmt = "Split-tunnel warning: %s"
+    override val alwaysOnLockdownWarning = "Android's Always-on 'Block connections without VPN' may block excluded apps."
     override val rules = "Rules"
     override val ipCidrDomain = "IP, CIDR or domain"
     override val addRule = "Add rule"
@@ -701,7 +719,16 @@ val RuStrings: Strings = object : Strings {
     override val apps = "Приложения"
     override val ruPresetBtn = "Исключить банки и сервисы РФ (Анти-бан)"
     override val ruPresetAppliedFmt = "Исключено РФ-приложений (Анти-бан): %d"
+    override val ruPresetSwitchedAppliedFmt = "Режим переключён с «Включить» на «Исключить» — исключено РФ-приложений: %d"
     override val ruPresetNoneFound = "Режим «Исключить» включён — приложений из РФ-пресета не найдено"
+    override val ruPresetSwitchTitle = "Переключить с «Включить» на «Исключить»?"
+    override val ruPresetSwitchBodyFmt = "Сейчас выбран режим «Включить» (выбрано приложений: %1\$d). Применение РФ-пресета «Анти-бан» переключит режим на «Исключить» и выведет %2\$d РФ-приложений из VPN, а остальной трафик пойдёт через туннель. Это действие можно отменить в одно нажатие."
+    override val ruPresetSwitchConfirm = "Переключить и применить"
+    override val ruPresetSwitchCancel = "Отмена"
+    override val ruPresetUndo = "Отменить"
+    override val ruPresetUndone = "Прежние правила раздельного туннеля восстановлены"
+    override val routeApplyWarningFmt = "Предупреждение раздельного туннеля: %s"
+    override val alwaysOnLockdownWarning = "Системная опция Android «Блокировать подключения без VPN» может блокировать исключённые приложения."
     override val rules = "Правила"
     override val ipCidrDomain = "IP, CIDR или домен"
     override val addRule = "Добавить правило"

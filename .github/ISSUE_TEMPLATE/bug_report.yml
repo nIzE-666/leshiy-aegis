@@ -8,7 +8,7 @@ body:
         Thanks for taking the time to file a bug! Please search existing issues first.
 
         ⚠️ **Do not report security vulnerabilities here.** Use the
-        [Security tab](https://github.com/bigunmd/leshiy/security) → "Report a vulnerability".
+        [Security tab](https://github.com/nIzE-666/leshiy-aegis/security) → "Report a vulnerability".
   - type: textarea
     id: what-happened
     attributes:

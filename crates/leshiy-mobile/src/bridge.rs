@@ -2,6 +2,7 @@
 use crate::error::BridgeError;
 use crate::status::{ConnState, Status};
 use leshiy_client::{ByteCounters, Tunnel};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -40,6 +41,8 @@ pub(crate) type TunnelSlot = Arc<Mutex<Option<Weak<dyn Tunnel>>>>;
 #[derive(uniffi::Object)]
 pub struct LeshiyBridge {
     inner: Mutex<Option<Running>>,
+    /// Configured TUN MTU (always clamped to `[MIN_TUN_MTU..=MAX_TUN_MTU]`, default `AEGIS_SAFE_MTU` = 1340).
+    tun_mtu: AtomicU16,
 }
 
 #[uniffi::export]
@@ -48,7 +51,23 @@ impl LeshiyBridge {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(None),
+            tun_mtu: AtomicU16::new(leshiy_tun::AEGIS_SAFE_MTU),
         })
+    }
+
+    /// Configure the TUN MTU used by the Rust netstack, clamped to
+    /// `[leshiy_tun::MIN_TUN_MTU..=leshiy_tun::MAX_TUN_MTU]` (`1280..=1420`).
+    /// Defaults to [`leshiy_tun::AEGIS_SAFE_MTU`] (`1340`). Call before [`start`](Self::start)
+    /// so the engine MTU matches Android's `VpnService.Builder.setMtu(...)`.
+    pub fn set_tun_mtu(&self, mtu: u16) -> u16 {
+        let clamped = leshiy_tun::clamp_tun_mtu(mtu);
+        self.tun_mtu.store(clamped, Ordering::Relaxed);
+        clamped
+    }
+
+    /// Return the currently configured (clamped) TUN MTU.
+    pub fn tun_mtu(&self) -> u16 {
+        self.tun_mtu.load(Ordering::Relaxed)
     }
 
     /// Start the tunnel over `tun_fd` (from `VpnService.establish().detachFd()`), dialing `uri`.
@@ -92,6 +111,7 @@ impl LeshiyBridge {
         // Engine driver task.
         let engine_tunnel = tunnel.clone();
         let engine_uri = uri.clone();
+        let engine_mtu = leshiy_tun::clamp_tun_mtu(self.tun_mtu.load(Ordering::Relaxed));
         let engine_counters = counters.clone();
         let engine_cancel = cancel.clone();
         let engine_reattach = reattach.clone();
@@ -100,6 +120,7 @@ impl LeshiyBridge {
         rt.spawn(async move {
             if let Err(e) = crate::runtime::run_engine(
                 engine_uri,
+                engine_mtu,
                 engine_counters,
                 engine_cancel,
                 engine_reattach,
@@ -296,6 +317,7 @@ mod tests {
                 _state_rx: state_rx,
                 tunnel: Arc::new(Mutex::new(None)),
             })),
+            tun_mtu: super::AtomicU16::new(leshiy_tun::AEGIS_SAFE_MTU),
         };
 
         let started = Instant::now();
@@ -306,5 +328,27 @@ mod tests {
             started.elapsed()
         );
         assert!(bridge.inner.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn tun_mtu_defaults_to_aegis_safe_mtu_and_clamps_bounds() {
+        use super::LeshiyBridge;
+        let bridge = LeshiyBridge::new();
+        assert_eq!(bridge.tun_mtu(), leshiy_tun::AEGIS_SAFE_MTU);
+        assert_eq!(bridge.tun_mtu(), 1340);
+
+        assert_eq!(bridge.set_tun_mtu(0), leshiy_tun::MIN_TUN_MTU);
+        assert_eq!(bridge.tun_mtu(), leshiy_tun::MIN_TUN_MTU);
+
+        assert_eq!(bridge.set_tun_mtu(1279), leshiy_tun::MIN_TUN_MTU);
+        assert_eq!(bridge.set_tun_mtu(1280), 1280);
+        assert_eq!(bridge.set_tun_mtu(1340), 1340);
+        assert_eq!(bridge.set_tun_mtu(1380), 1380);
+        assert_eq!(bridge.tun_mtu(), 1380);
+
+        assert_eq!(bridge.set_tun_mtu(1420), 1420);
+        assert_eq!(bridge.set_tun_mtu(1500), leshiy_tun::MAX_TUN_MTU);
+        assert_eq!(bridge.set_tun_mtu(9000), leshiy_tun::MAX_TUN_MTU);
+        assert_eq!(bridge.tun_mtu(), leshiy_tun::MAX_TUN_MTU);
     }
 }

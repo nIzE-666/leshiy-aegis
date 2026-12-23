@@ -7,9 +7,46 @@
 //! When no v6 TUN address is present, IPv6 is fail-closed: the backend disables it (sysctl /
 //! per-service kill-switch) while the session is up and restores it on teardown — never leaking
 //! around the tunnel.
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Errors from building a route plan.
+/// Kill-switch policy governing how non-tunnel traffic is handled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KillSwitchMode {
+    /// No kill-switch enforcement beyond normal tunnel routing.
+    Off,
+    /// Session-scoped kill-switch (default): fail-closed while the VPN session is active;
+    /// split-tunnel excludes and LAN bypasses work as configured.
+    #[default]
+    Session,
+    /// Always-on kill-switch: force full-tunnel routing and block non-tunnel traffic except
+    /// the explicit VPN server bypass and allowed LAN bypass routes.
+    AlwaysOn,
+    /// Strict kill-switch: force full-tunnel routing and block ALL non-tunnel traffic except
+    /// the explicit VPN server bypass (no split excludes, no LAN bypasses).
+    Strict,
+}
+
+/// IPv6 handling policy for a TUN session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ipv6Policy {
+    /// IPv4-only tunnel (default): fail-close IPv6 via blackhole/kill-switch routes when
+    /// tunneling the default route so IPv6 never leaks around an IPv4-only tunnel.
+    #[default]
+    Ipv4Only,
+    /// Automatically carry IPv6 through the tunnel when a host IPv6 gateway is present;
+    /// otherwise fail-close IPv6 via blackhole/kill-switch routes.
+    Auto,
+    /// Dual-stack VPN: carry IPv6 through the tunnel (`::/1` + `8000::/1` via TUN).
+    DualStackVpn,
+    /// Explicitly block all IPv6 traffic via blackhole/kill-switch routes regardless of
+    /// split-tunnel mode or `tun_addr6`.
+    BlockIpv6,
+}
+
+/// Errors from building or updating a route plan.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RoutePlanError {
     #[error("server IP {server} and gateway {gateway} are different address families")]
@@ -49,6 +86,28 @@ impl Cidr {
             }
         }
     }
+
+    /// True if this CIDR lies strictly within a local/private LAN range (RFC 1918, IPv4/IPv6
+    /// link-local, loopback, or IPv6 ULA `fc00::/7`). Enforces minimum prefix lengths so broad
+    /// prefixes like `10.0.0.0/1` cannot spoof LAN membership.
+    pub fn is_lan(&self) -> bool {
+        match self.addr {
+            IpAddr::V4(a) => {
+                let [o0, o1, ..] = a.octets();
+                (o0 == 10 && self.prefix >= 8)
+                    || (o0 == 172 && (16..=31).contains(&o1) && self.prefix >= 12)
+                    || (o0 == 192 && o1 == 168 && self.prefix >= 16)
+                    || (o0 == 169 && o1 == 254 && self.prefix >= 16)
+                    || (o0 == 127 && self.prefix >= 8)
+            }
+            IpAddr::V6(a) => {
+                let seg0 = a.segments()[0];
+                ((seg0 & 0xfe00) == 0xfc00 && self.prefix >= 7)
+                    || ((seg0 & 0xffc0) == 0xfe80 && self.prefix >= 10)
+                    || (a.is_loopback() && self.prefix == 128)
+            }
+        }
+    }
 }
 
 /// A host route that escapes the tunnel (the VPN server itself) via the original gateway,
@@ -59,6 +118,19 @@ pub struct ServerException {
     pub dest: Cidr,
     pub gateway: IpAddr,
 }
+
+/// Diff returned by [`RoutePlan::update_server_ip`] so callers can synchronize live OS bypass
+/// routes (install `active` before deleting `removed` to avoid a transient routing loop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerIpUpdate {
+    /// Previous server host bypass to remove (`None` if the server IP did not change).
+    pub removed: Option<ServerException>,
+    /// Currently active server host bypass.
+    pub active: ServerException,
+}
+
+/// Default IPv6 ULA assigned to the TUN interface when dual-stack is active.
+const DEFAULT_TUN_ADDR6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0071, 0, 0, 0, 0, 0, 2);
 
 /// The full set of routing changes for a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,13 +145,31 @@ pub struct RoutePlan {
     pub server_exception: ServerException,
     /// Split-tunnel **Exclude**-mode routes: each listed CIDR escapes the tunnel via the
     /// original gateway of its own address family (structurally a `ServerException`). Empty
-    /// for plain full-tunnel and for Include mode (where only `via_tun` carries them instead).
+    /// for plain full-tunnel, Include mode, and `KillSwitchMode::Strict`.
     pub bypass: Vec<ServerException>,
+    /// The original IPv4 default gateway, when known (used to synchronize IPv4 server bypasses
+    /// if the dialer switches to a new resolved IP).
+    pub orig_gateway4: Option<IpAddr>,
     /// The original IPv6 default gateway, when known. The static `bypass` entries already carry
     /// their own per-family gateway, but the live resolver installs v6 domain-rule bypass routes
     /// at runtime and needs this to route them via the right next-hop. `None` when v6 is not
     /// carried (or no v6 default route exists) — a resolved v6 bypass is then a safe no-op.
     pub orig_gateway6: Option<IpAddr>,
+    /// Active IPv6 handling policy for this plan.
+    pub ipv6_policy: Ipv6Policy,
+    /// Active kill-switch policy for this plan.
+    pub kill_switch: KillSwitchMode,
+    /// Blackhole routes to install when traffic must fail closed (e.g. `::/1` + `8000::/1`
+    /// under `Ipv6Policy::BlockIpv6`, `Ipv6Policy::Ipv4Only` full-tunnel, or `Ipv6Policy::Auto`
+    /// without a v6 gateway).
+    pub blackhole: Vec<Cidr>,
+    /// Whether OS-level IPv6 fail-closed kill-switch mitigation should be engaged.
+    pub ipv6_killswitch: bool,
+    /// Whether non-tunnel egress must be blocked outside `server_exception` (+ allowed LAN
+    /// bypasses under `KillSwitchMode::AlwaysOn`).
+    pub block_non_tunnel: bool,
+    /// Whether LAN CIDRs are allowed to bypass the tunnel (`false` under `KillSwitchMode::Strict`).
+    pub allow_lan_bypass: bool,
 }
 
 /// Convert a `leshiy-client` split CIDR into the route planner's `Cidr` at the crate boundary
@@ -153,16 +243,8 @@ impl RoutePlan {
         }
     }
 
-    /// Build a two-directional plan: `include_cidrs` ride the TUN, `exclude_cidrs` bypass via
-    /// the original gateway, and `base_mode` picks the default policy:
-    /// - **Exclude** (default): install the `0.0.0.0/1`+`128.0.0.0/1` override so the default
-    ///   route is tunneled; excludes carve more-specific bypass holes; includes can re-tunnel
-    ///   a more-specific net inside a broader exclude.
-    /// - **Include**: NO override — the default stays direct; only the includes ride the TUN.
-    ///
-    /// The server exception is always emitted. Overlaps are resolved by the kernel's
-    /// longest-prefix-match. `server_ip`/`orig_gateway` must share a family; IPv6 CIDRs are
-    /// retained for the per-OS backends to filter.
+    /// Build a two-directional plan with default [`KillSwitchMode::Session`] and an inferred
+    /// [`Ipv6Policy`] (`DualStackVpn` when `tun_addr6.is_some()`, else `Ipv4Only`).
     #[allow(clippy::too_many_arguments)] // a routing plan legitimately needs all of these
     pub fn from_split(
         base_mode: leshiy_client::SplitMode,
@@ -173,6 +255,54 @@ impl RoutePlan {
         orig_gateway6: Option<IpAddr>,
         tun_addr: IpAddr,
         tun_addr6: Option<IpAddr>,
+    ) -> Result<RoutePlan, RoutePlanError> {
+        let inferred_policy = if tun_addr6.is_some() {
+            Ipv6Policy::DualStackVpn
+        } else {
+            Ipv6Policy::Ipv4Only
+        };
+        Self::from_split_with_policy(
+            base_mode,
+            include_cidrs,
+            exclude_cidrs,
+            server_ip,
+            orig_gateway,
+            orig_gateway6,
+            tun_addr,
+            tun_addr6,
+            inferred_policy,
+            KillSwitchMode::Session,
+        )
+    }
+
+    /// Build a policy-aware two-directional plan honoring [`Ipv6Policy`] and [`KillSwitchMode`]:
+    ///
+    /// - **`Ipv6Policy::BlockIpv6`**: installs IPv6 blackhole/kill-switch routes (`::/1`,
+    ///   `8000::/1`) unconditionally and drops IPv6 TUN address / v6 split routes.
+    /// - **`Ipv6Policy::Ipv4Only`**: keeps the tunnel IPv4-only and installs IPv6 blackhole /
+    ///   kill-switch routes whenever full-tunnel routing is active (`Exclude` base or
+    ///   `AlwaysOn`/`Strict` kill-switch).
+    /// - **`Ipv6Policy::Auto`**: carries IPv6 through the tunnel when a v6 gateway is available;
+    ///   otherwise falls back to `Ipv4Only` with IPv6 blackhole/kill-switch routes.
+    /// - **`Ipv6Policy::DualStackVpn`**: carries IPv6 through the tunnel (`::/1` + `8000::/1` via
+    ///   TUN under full-tunnel), never installing IPv6 blackhole routes.
+    /// - **`KillSwitchMode::Off` / `Session`**: respects `base_mode` and all configured excludes.
+    /// - **`KillSwitchMode::AlwaysOn`**: forces full-tunnel override, sets `block_non_tunnel`, and
+    ///   restricts bypasses to `server_exception` plus LAN CIDRs (`Cidr::is_lan`).
+    /// - **`KillSwitchMode::Strict`**: forces full-tunnel override, sets `block_non_tunnel`, and
+    ///   drops ALL bypass routes (including LAN), leaving only `server_exception`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_split_with_policy(
+        base_mode: leshiy_client::SplitMode,
+        include_cidrs: &[Cidr],
+        exclude_cidrs: &[Cidr],
+        server_ip: IpAddr,
+        orig_gateway: IpAddr,
+        orig_gateway6: Option<IpAddr>,
+        tun_addr: IpAddr,
+        tun_addr6: Option<IpAddr>,
+        ipv6_policy: Ipv6Policy,
+        kill_switch: KillSwitchMode,
     ) -> Result<RoutePlan, RoutePlanError> {
         if server_ip.is_ipv4() != orig_gateway.is_ipv4() {
             return Err(RoutePlanError::FamilyMismatch {
@@ -188,7 +318,52 @@ impl RoutePlan {
             },
             gateway: orig_gateway,
         };
-        let mut via_tun = if matches!(base_mode, leshiy_client::SplitMode::Exclude) {
+
+        let orig_gateway4 = orig_gateway.is_ipv4().then_some(orig_gateway);
+        let v6_gateway = if orig_gateway.is_ipv6() {
+            Some(orig_gateway)
+        } else {
+            orig_gateway6
+        };
+
+        let block_non_tunnel = matches!(
+            kill_switch,
+            KillSwitchMode::AlwaysOn | KillSwitchMode::Strict
+        );
+        let allow_lan_bypass = !matches!(kill_switch, KillSwitchMode::Strict);
+        let full_tunnel =
+            matches!(base_mode, leshiy_client::SplitMode::Exclude) || block_non_tunnel;
+
+        let default_v6 = IpAddr::V6(DEFAULT_TUN_ADDR6);
+        let (effective_tun_addr6, ipv6_killswitch) = match ipv6_policy {
+            Ipv6Policy::BlockIpv6 => (None, true),
+            Ipv6Policy::DualStackVpn => (Some(tun_addr6.unwrap_or(default_v6)), false),
+            Ipv6Policy::Auto => {
+                if v6_gateway.is_some() {
+                    (Some(tun_addr6.unwrap_or(default_v6)), false)
+                } else {
+                    (None, full_tunnel)
+                }
+            }
+            Ipv6Policy::Ipv4Only => (None, full_tunnel),
+        };
+
+        let blackhole = if ipv6_killswitch {
+            vec![
+                Cidr {
+                    addr: "::".parse().unwrap(),
+                    prefix: 1,
+                },
+                Cidr {
+                    addr: "8000::".parse().unwrap(),
+                    prefix: 1,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+
+        let mut via_tun = if full_tunnel {
             let mut v = vec![
                 Cidr {
                     addr: "0.0.0.0".parse().unwrap(),
@@ -199,10 +374,7 @@ impl RoutePlan {
                     prefix: 1,
                 },
             ];
-            // Dual-stack: send all IPv6 through the tunnel too (`::/1`+`8000::/1`, the
-            // same override-without-deleting trick as v4). Only when a v6 TUN address is
-            // present — otherwise IPv6 is fail-closed by the backend's kill-switch.
-            if tun_addr6.is_some() {
+            if effective_tun_addr6.is_some() {
                 v.push(Cidr {
                     addr: "::".parse().unwrap(),
                     prefix: 1,
@@ -216,38 +388,131 @@ impl RoutePlan {
         } else {
             Vec::new()
         };
-        via_tun.extend(include_cidrs.iter().cloned());
-        // Each bypass escapes via the original gateway of its OWN family. `orig_gateway` is the
-        // server-family gateway; `orig_gateway6` is the v6 gateway (used for v6 excludes when the
-        // server is reached over v4). A v6 exclude with no v6 gateway is dropped rather than
-        // routed via a v4 gateway — under a dual-stack Exclude base it then rides the `::/1`
-        // override through the tunnel (fail-safe, never leaked).
-        let v6_gateway = if orig_gateway.is_ipv6() {
-            Some(orig_gateway)
-        } else {
-            orig_gateway6
+
+        for c in include_cidrs {
+            if ipv6_policy == Ipv6Policy::BlockIpv6 && c.addr.is_ipv6() {
+                continue;
+            }
+            // Never install an exact host via-tun route for the VPN server itself (avoids loops).
+            if *c == server_exception.dest {
+                continue;
+            }
+            via_tun.push(c.clone());
+        }
+
+        // Bypass routes escape via the original gateway of their OWN address family.
+        // - Strict: no bypass routes at all (only `server_exception` escapes).
+        // - AlwaysOn: only LAN CIDRs may bypass; non-LAN excludes are dropped.
+        // - Off / Session: all configured excludes bypass via their family's gateway.
+        let bypass = match kill_switch {
+            KillSwitchMode::Strict => Vec::new(),
+            KillSwitchMode::AlwaysOn | KillSwitchMode::Session | KillSwitchMode::Off => {
+                exclude_cidrs
+                    .iter()
+                    .filter(|c| {
+                        if ipv6_policy == Ipv6Policy::BlockIpv6 && c.addr.is_ipv6() {
+                            return false;
+                        }
+                        if kill_switch == KillSwitchMode::AlwaysOn {
+                            return c.is_lan();
+                        }
+                        true
+                    })
+                    .filter_map(|c| {
+                        let gw = if c.addr.is_ipv4() {
+                            orig_gateway4
+                        } else {
+                            v6_gateway
+                        };
+                        gw.map(|gateway| ServerException {
+                            dest: c.clone(),
+                            gateway,
+                        })
+                    })
+                    .collect()
+            }
         };
-        let bypass = exclude_cidrs
-            .iter()
-            .filter_map(|c| {
-                let gw = if c.addr.is_ipv4() {
-                    orig_gateway.is_ipv4().then_some(orig_gateway)
-                } else {
-                    v6_gateway
-                };
-                gw.map(|gateway| ServerException {
-                    dest: c.clone(),
-                    gateway,
-                })
-            })
-            .collect();
+
         Ok(RoutePlan {
             tun_addr,
-            tun_addr6,
+            tun_addr6: effective_tun_addr6,
             via_tun,
             server_exception,
             bypass,
+            orig_gateway4,
             orig_gateway6: v6_gateway,
+            ipv6_policy,
+            kill_switch,
+            blackhole,
+            ipv6_killswitch,
+            block_non_tunnel,
+            allow_lan_bypass,
+        })
+    }
+
+    /// Synchronize the server host bypass route when the dialer resolves or reconnects to a
+    /// different server IP, preventing tunneling loops back into the TUN interface.
+    ///
+    /// Uses the stored original gateway matching `new_ip`'s address family (`orig_gateway4` or
+    /// `orig_gateway6`). Returns [`RoutePlanError::FamilyMismatch`] if no gateway of that family
+    /// is known. Removes any exact host route matching `new_ip` from `via_tun`.
+    pub fn update_server_ip(&mut self, new_ip: IpAddr) -> Result<ServerIpUpdate, RoutePlanError> {
+        if new_ip == self.server_exception.dest.addr {
+            return Ok(ServerIpUpdate {
+                removed: None,
+                active: self.server_exception.clone(),
+            });
+        }
+        let gateway = if new_ip.is_ipv4() {
+            self.orig_gateway4
+        } else {
+            self.orig_gateway6
+        }
+        .ok_or(RoutePlanError::FamilyMismatch {
+            server: new_ip,
+            gateway: self.server_exception.gateway,
+        })?;
+        self.update_server_ip_with_gateway(new_ip, gateway)
+    }
+
+    /// Like [`update_server_ip`](Self::update_server_ip), but also accepts an explicit
+    /// same-family `gateway` (e.g. after a network interface / gateway transition).
+    pub fn update_server_ip_with_gateway(
+        &mut self,
+        new_ip: IpAddr,
+        gateway: IpAddr,
+    ) -> Result<ServerIpUpdate, RoutePlanError> {
+        if new_ip.is_ipv4() != gateway.is_ipv4() {
+            return Err(RoutePlanError::FamilyMismatch {
+                server: new_ip,
+                gateway,
+            });
+        }
+        if new_ip.is_ipv4() {
+            self.orig_gateway4 = Some(gateway);
+        } else {
+            self.orig_gateway6 = Some(gateway);
+        }
+        let host_prefix = if new_ip.is_ipv4() { 32 } else { 128 };
+        let new_exc = ServerException {
+            dest: Cidr {
+                addr: new_ip,
+                prefix: host_prefix,
+            },
+            gateway,
+        };
+        if self.server_exception == new_exc {
+            return Ok(ServerIpUpdate {
+                removed: None,
+                active: new_exc,
+            });
+        }
+        // Strip any conflicting exact-host via_tun route so server traffic never loops.
+        self.via_tun.retain(|c| *c != new_exc.dest);
+        let old = std::mem::replace(&mut self.server_exception, new_exc.clone());
+        Ok(ServerIpUpdate {
+            removed: Some(old),
+            active: new_exc,
         })
     }
 }
@@ -540,5 +805,411 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RoutePlanError::FamilyMismatch { .. }));
+    }
+
+    #[test]
+    fn kill_switch_and_ipv6_policy_defaults_and_serde_kebab_case() {
+        assert_eq!(KillSwitchMode::default(), KillSwitchMode::Session);
+        assert_eq!(Ipv6Policy::default(), Ipv6Policy::Ipv4Only);
+
+        for (mode, expected_json) in [
+            (KillSwitchMode::Off, "\"off\""),
+            (KillSwitchMode::Session, "\"session\""),
+            (KillSwitchMode::AlwaysOn, "\"always-on\""),
+            (KillSwitchMode::Strict, "\"strict\""),
+        ] {
+            let serialized = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serialized, expected_json);
+            let parsed: KillSwitchMode = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, mode);
+        }
+
+        for (policy, expected_json) in [
+            (Ipv6Policy::Ipv4Only, "\"ipv4-only\""),
+            (Ipv6Policy::Auto, "\"auto\""),
+            (Ipv6Policy::DualStackVpn, "\"dual-stack-vpn\""),
+            (Ipv6Policy::BlockIpv6, "\"block-ipv6\""),
+        ] {
+            let serialized = serde_json::to_string(&policy).unwrap();
+            assert_eq!(serialized, expected_json);
+            let parsed: Ipv6Policy = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, policy);
+        }
+    }
+
+    #[test]
+    fn lan_cidr_detection_handles_private_and_rejects_widened_or_public() {
+        for lan in [
+            "10.0.0.0/8",
+            "10.20.30.0/24",
+            "172.16.0.0/12",
+            "172.31.255.0/24",
+            "192.168.1.0/24",
+            "169.254.0.0/16",
+            "127.0.0.0/8",
+            "fc00::/7",
+            "fd00:71::/64",
+            "fe80::/10",
+            "::1/128",
+        ] {
+            let (addr, prefix) = lan.split_once('/').unwrap();
+            let c = Cidr {
+                addr: addr.parse().unwrap(),
+                prefix: prefix.parse().unwrap(),
+            };
+            assert!(c.is_lan(), "{lan} should be recognized as LAN");
+        }
+        for non_lan in [
+            "10.0.0.0/7",
+            "10.0.0.0/1",
+            "172.15.0.0/16",
+            "172.32.0.0/16",
+            "172.16.0.0/11",
+            "192.168.0.0/15",
+            "198.51.100.0/24",
+            "8.8.8.8/32",
+            "2001:db8::/32",
+            "fc00::/6",
+            "fe80::/9",
+            "::1/64",
+        ] {
+            let (addr, prefix) = non_lan.split_once('/').unwrap();
+            let c = Cidr {
+                addr: addr.parse().unwrap(),
+                prefix: prefix.parse().unwrap(),
+            };
+            assert!(!c.is_lan(), "{non_lan} must not be treated as LAN");
+        }
+    }
+
+    #[test]
+    fn ipv6_policy_all_four_variants() {
+        let server: IpAddr = "203.0.113.7".parse().unwrap();
+        let gw4: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+        let gw6: IpAddr = "fe80::1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+        let tun6: IpAddr = "fd00:71::2".parse().unwrap();
+        let v6_inc = [Cidr {
+            addr: "2001:db8:1::".parse().unwrap(),
+            prefix: 48,
+        }];
+        let v6_exc = [Cidr {
+            addr: "2001:db8:2::".parse().unwrap(),
+            prefix: 48,
+        }];
+
+        // 1. Ipv4Only (Exclude base): IPv6 blackhole installed, no v6 TUN address or v6 via_tun override.
+        let v4_only = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server,
+            gw4,
+            Some(gw6),
+            tun4,
+            Some(tun6), // ignored by Ipv4Only
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        assert_eq!(v4_only.ipv6_policy, Ipv6Policy::Ipv4Only);
+        assert_eq!(v4_only.tun_addr6, None);
+        assert!(v4_only.ipv6_killswitch);
+        assert!(v4_only.blackhole.iter().any(|r| r.to_string() == "::/1"));
+        assert!(
+            v4_only
+                .blackhole
+                .iter()
+                .any(|r| r.to_string() == "8000::/1")
+        );
+        assert!(!v4_only.via_tun.iter().any(|r| r.addr.is_ipv6()));
+
+        // 2a. Auto WITHOUT v6 gateway: falls back to IPv4-only + IPv6 blackhole/killswitch.
+        let auto_no_gw6 = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Auto,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        assert_eq!(auto_no_gw6.ipv6_policy, Ipv6Policy::Auto);
+        assert_eq!(auto_no_gw6.tun_addr6, None);
+        assert!(auto_no_gw6.ipv6_killswitch);
+        assert_eq!(auto_no_gw6.blackhole.len(), 2);
+
+        // 2b. Auto WITH v6 gateway: carries IPv6 through TUN, no IPv6 blackhole.
+        let auto_with_gw6 = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &v6_exc,
+            server,
+            gw4,
+            Some(gw6),
+            tun4,
+            None,
+            Ipv6Policy::Auto,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        assert_eq!(auto_with_gw6.ipv6_policy, Ipv6Policy::Auto);
+        assert_eq!(auto_with_gw6.tun_addr6, Some(tun6));
+        assert!(!auto_with_gw6.ipv6_killswitch);
+        assert!(auto_with_gw6.blackhole.is_empty());
+        assert!(
+            auto_with_gw6
+                .via_tun
+                .iter()
+                .any(|r| r.to_string() == "::/1")
+        );
+        assert!(
+            auto_with_gw6
+                .via_tun
+                .iter()
+                .any(|r| r.to_string() == "8000::/1")
+        );
+        assert_eq!(auto_with_gw6.bypass.len(), 1);
+
+        // 3. DualStackVpn: always carries IPv6 through TUN even without a host v6 gateway.
+        let dual = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &[],
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::DualStackVpn,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        assert_eq!(dual.ipv6_policy, Ipv6Policy::DualStackVpn);
+        assert_eq!(dual.tun_addr6, Some(tun6));
+        assert!(!dual.ipv6_killswitch);
+        assert!(dual.blackhole.is_empty());
+        assert!(dual.via_tun.iter().any(|r| r.to_string() == "::/1"));
+        assert!(dual.via_tun.iter().any(|r| r.to_string() == "8000::/1"));
+
+        // 4. BlockIpv6: unconditionally blocks IPv6 even in Include mode with tun_addr6/v6 gateway.
+        let blocked = RoutePlan::from_split_with_policy(
+            SplitMode::Include,
+            &v6_inc,
+            &v6_exc,
+            server,
+            gw4,
+            Some(gw6),
+            tun4,
+            Some(tun6),
+            Ipv6Policy::BlockIpv6,
+            KillSwitchMode::Off,
+        )
+        .unwrap();
+        assert_eq!(blocked.ipv6_policy, Ipv6Policy::BlockIpv6);
+        assert_eq!(blocked.tun_addr6, None);
+        assert!(blocked.ipv6_killswitch);
+        assert!(blocked.blackhole.iter().any(|r| r.to_string() == "::/1"));
+        assert!(
+            blocked
+                .blackhole
+                .iter()
+                .any(|r| r.to_string() == "8000::/1")
+        );
+        assert!(!blocked.via_tun.iter().any(|r| r.addr.is_ipv6()));
+        assert!(!blocked.bypass.iter().any(|b| b.dest.addr.is_ipv6()));
+    }
+
+    #[test]
+    fn kill_switch_all_four_variants() {
+        let server: IpAddr = "203.0.113.7".parse().unwrap();
+        let gw4: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+        let lan_cidr = Cidr {
+            addr: "192.168.1.0".parse().unwrap(),
+            prefix: 24,
+        };
+        let public_cidr = Cidr {
+            addr: "198.51.100.0".parse().unwrap(),
+            prefix: 24,
+        };
+        let excludes = [lan_cidr.clone(), public_cidr.clone()];
+
+        // 1. Off: no non-tunnel block, honors Include mode and all excludes.
+        let off = RoutePlan::from_split_with_policy(
+            SplitMode::Include,
+            &[],
+            &excludes,
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Off,
+        )
+        .unwrap();
+        assert_eq!(off.kill_switch, KillSwitchMode::Off);
+        assert!(!off.block_non_tunnel);
+        assert!(off.allow_lan_bypass);
+        assert!(!off.via_tun.iter().any(|r| r.to_string() == "0.0.0.0/1"));
+        assert_eq!(off.bypass.len(), 2);
+
+        // 2. Session: session-scoped; honors Exclude base and all excludes (LAN + public).
+        let session = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[],
+            &excludes,
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Session,
+        )
+        .unwrap();
+        assert_eq!(session.kill_switch, KillSwitchMode::Session);
+        assert!(!session.block_non_tunnel);
+        assert!(session.allow_lan_bypass);
+        assert!(session.via_tun.iter().any(|r| r.to_string() == "0.0.0.0/1"));
+        assert_eq!(session.bypass.len(), 2);
+
+        // 3. AlwaysOn: blocks non-tunnel traffic, forces full-tunnel even on Include base,
+        //    retains LAN bypass + server exception, drops public excludes.
+        let always_on = RoutePlan::from_split_with_policy(
+            SplitMode::Include,
+            &[],
+            &excludes,
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::AlwaysOn,
+        )
+        .unwrap();
+        assert_eq!(always_on.kill_switch, KillSwitchMode::AlwaysOn);
+        assert!(always_on.block_non_tunnel);
+        assert!(always_on.allow_lan_bypass);
+        assert!(
+            always_on
+                .via_tun
+                .iter()
+                .any(|r| r.to_string() == "0.0.0.0/1")
+        );
+        assert!(
+            always_on
+                .via_tun
+                .iter()
+                .any(|r| r.to_string() == "128.0.0.0/1")
+        );
+        assert!(always_on.ipv6_killswitch);
+        assert_eq!(
+            always_on.server_exception.dest.to_string(),
+            "203.0.113.7/32"
+        );
+        assert_eq!(always_on.bypass.len(), 1);
+        assert_eq!(always_on.bypass[0].dest, lan_cidr);
+
+        // 4. Strict: blocks ALL non-tunnel traffic including LAN; ONLY server_exception bypasses.
+        let strict = RoutePlan::from_split_with_policy(
+            SplitMode::Include,
+            &[],
+            &excludes,
+            server,
+            gw4,
+            None,
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(strict.kill_switch, KillSwitchMode::Strict);
+        assert!(strict.block_non_tunnel);
+        assert!(!strict.allow_lan_bypass);
+        assert!(strict.via_tun.iter().any(|r| r.to_string() == "0.0.0.0/1"));
+        assert!(strict.ipv6_killswitch);
+        assert_eq!(strict.server_exception.dest.to_string(), "203.0.113.7/32");
+        assert!(
+            strict.bypass.is_empty(),
+            "Strict kill-switch must drop all bypasses including LAN"
+        );
+    }
+
+    #[test]
+    fn update_server_ip_synchronizes_bypass_and_prevents_loops() {
+        let old_ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let new_ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let new_v6: IpAddr = "2001:db8::99".parse().unwrap();
+        let gw4: IpAddr = Ipv4Addr::new(192, 168, 1, 1).into();
+        let gw6: IpAddr = "fe80::1".parse().unwrap();
+        let tun4: IpAddr = "10.71.0.2".parse().unwrap();
+
+        // Include the new server IP explicitly in `via_tun` to confirm `update_server_ip` strips
+        // conflicting host routes and prevents a tunneling loop.
+        let mut plan = RoutePlan::from_split_with_policy(
+            SplitMode::Exclude,
+            &[Cidr {
+                addr: new_ip,
+                prefix: 32,
+            }],
+            &[],
+            old_ip,
+            gw4,
+            Some(gw6),
+            tun4,
+            None,
+            Ipv6Policy::Ipv4Only,
+            KillSwitchMode::Strict,
+        )
+        .unwrap();
+
+        // Same IP is a no-op.
+        let noop = plan.update_server_ip(old_ip).unwrap();
+        assert_eq!(noop.removed, None);
+        assert_eq!(noop.active.dest.to_string(), "203.0.113.7/32");
+
+        // Switch to another IPv4: old bypass is returned for removal, new bypass becomes active,
+        // and the conflicting host route in `via_tun` is removed.
+        let upd = plan.update_server_ip(new_ip).unwrap();
+        assert_eq!(
+            upd.removed.as_ref().map(|e| e.dest.to_string()),
+            Some("203.0.113.7/32".into())
+        );
+        assert_eq!(upd.active.dest.to_string(), "198.51.100.42/32");
+        assert_eq!(upd.active.gateway, gw4);
+        assert_eq!(plan.server_exception, upd.active);
+        assert!(
+            !plan.via_tun.contains(&Cidr {
+                addr: new_ip,
+                prefix: 32
+            }),
+            "new server host route must be stripped from via_tun to avoid routing loops"
+        );
+
+        // Switch to IPv6 when orig_gateway6 is known: switches cleanly to /128 via gw6.
+        let upd_v6 = plan.update_server_ip(new_v6).unwrap();
+        assert_eq!(
+            upd_v6.removed.as_ref().map(|e| e.dest.to_string()),
+            Some("198.51.100.42/32".into())
+        );
+        assert_eq!(upd_v6.active.dest.to_string(), "2001:db8::99/128");
+        assert_eq!(upd_v6.active.gateway, gw6);
+
+        // Without a v6 gateway, switching to an IPv6 server IP fails with FamilyMismatch.
+        let mut v4_only_plan = RoutePlan::full_tunnel(old_ip, gw4, tun4).unwrap();
+        let err = v4_only_plan.update_server_ip(new_v6).unwrap_err();
+        assert!(matches!(err, RoutePlanError::FamilyMismatch { .. }));
+        assert_eq!(
+            v4_only_plan.server_exception.dest.to_string(),
+            "203.0.113.7/32"
+        );
     }
 }

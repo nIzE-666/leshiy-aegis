@@ -19,8 +19,10 @@
 
 set -euo pipefail
 
-readonly SCRIPT_NAME="$(basename "$0")"
-readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_NAME
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
 readonly TEMPLATE_FILE="${SCRIPT_DIR}/self-steal-nginx.conf.tpl"
 readonly DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/99-leshiy-aegis-reload.sh"
 readonly LESHIY_CERT_DIR="/etc/leshiy/certs"

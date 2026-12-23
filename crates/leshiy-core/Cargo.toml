@@ -15,9 +15,11 @@ rand.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 # `test-util` (not part of `full`) enables `#[tokio::test(start_paused = true)]` so timeout
 # tests fast-forward virtual time instead of blocking on the real wall clock.
 tokio = { workspace = true, features = ["full", "test-util"] }

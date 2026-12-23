@@ -5,7 +5,7 @@ pub mod dns;
 pub mod quic;
 pub mod reality;
 
-pub use dial::RealTransport;
+pub use dial::{FreezeDetectingTunnel, RealTransport};
 pub use dns::DnsTunnel;
 pub use quic::QuicTunnel;
 pub use reality::RealityTunnel;

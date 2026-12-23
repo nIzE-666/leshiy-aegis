@@ -298,6 +298,28 @@ fn created_summary(uri: &str) -> Vec<String> {
     out
 }
 
+/// Rewrite `dnsk=<master_psk>` in a control-socket issued AEGIS URI into the per-device
+/// HKDF-SHA256 derived PSK (`derive_device_psk(master, short_id)`) so clients receive
+/// their isolated per-device credential matching `InMemoryDnsCredentials` on the server.
+pub(crate) fn personalize_dns_psk_in_uri(uri: &str) -> String {
+    let Ok(parsed) = leshiy_reality::config::RealityUri::parse(uri) else {
+        return uri.to_string();
+    };
+    let Some(dns) = parsed.dns else {
+        return uri.to_string();
+    };
+    let master_hex = hex::encode(dns.psk);
+    let derived_hex = hex::encode(leshiy_dns::auth::derive_device_psk(
+        &dns.psk,
+        &parsed.client.short_id,
+    ));
+    uri.replacen(
+        &format!("dnsk={master_hex}"),
+        &format!("dnsk={derived_hex}"),
+        1,
+    )
+}
+
 // ── Main dispatch ──────────────────────────────────────────────────────────────
 
 pub async fn run(cmd: UserCmd) -> Result<()> {
@@ -332,14 +354,15 @@ pub async fn run(cmd: UserCmd) -> Result<()> {
                 "rate_down": rate_down_bps,
             });
             let resp = call(&sock, req).await?;
-            if let Some(uri) = resp["uri"].as_str() {
+            if let Some(raw_uri) = resp["uri"].as_str() {
+                let uri = personalize_dns_psk_in_uri(raw_uri);
                 // stdout: the raw URI ONLY (script-consumable). stderr: the human summary.
                 println!("{uri}");
-                for line in created_summary(uri) {
+                for line in created_summary(&uri) {
                     crate::ui::eline(&line);
                 }
                 if qr {
-                    crate::ui::eline(&crate::quickstart::qr_for_stdout(uri));
+                    crate::ui::eline(&crate::quickstart::qr_for_stdout(&uri));
                 } else {
                     crate::ui::hint("re-run with --qr for a scannable QR code");
                 }
@@ -458,10 +481,11 @@ pub async fn run(cmd: UserCmd) -> Result<()> {
                 json!({"cmd": "uri", "short_id": short_id, "sni": sni}),
             )
             .await?;
-            if let Some(uri) = resp["uri"].as_str() {
+            if let Some(raw_uri) = resp["uri"].as_str() {
+                let uri = personalize_dns_psk_in_uri(raw_uri);
                 println!("{uri}");
                 if qr {
-                    crate::ui::eline(&crate::quickstart::qr_for_stdout(uri));
+                    crate::ui::eline(&crate::quickstart::qr_for_stdout(&uri));
                 } else {
                     crate::ui::hint("re-run with --qr for a scannable QR code");
                 }
@@ -550,5 +574,27 @@ mod tests {
             joined.to_lowercase().contains("shared"),
             "summary must note shared parts: {joined}"
         );
+    }
+
+    #[test]
+    fn personalize_dns_psk_in_uri_derives_isolated_device_key_and_preserves_extensions() {
+        let master = [0x5au8; 32];
+        let sid = [0x8e, 0x99, 0x19, 0xe1, 0x61, 0x5b, 0x6b, 0xf1];
+        let master_hex = hex::encode(master);
+        let derived_hex = hex::encode(leshiy_dns::auth::derive_device_psk(&master, &sid));
+        let raw = format!(
+            "leshiy://BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc@vps.example.com:443?v=2&sni=www.microsoft.com&sid={}&fp=chrome_pq&desync=combined&dns=t.aegis.test&dnsk={master_hex}#phone",
+            hex::encode(sid)
+        );
+        let personalized = personalize_dns_psk_in_uri(&raw);
+        assert!(personalized.contains(&format!("dnsk={derived_hex}")));
+        assert!(!personalized.contains(&format!("dnsk={master_hex}")));
+        assert!(personalized.contains("fp=chrome_pq"));
+        assert!(personalized.contains("desync=combined"));
+        assert!(personalized.ends_with("#phone"));
+
+        // Non-DNS URIs pass through unchanged.
+        let plain = "leshiy://BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc@vps.example.com:443?v=2&sni=www.microsoft.com&sid=8e9919e1615b6bf1";
+        assert_eq!(personalize_dns_psk_in_uri(plain), plain);
     }
 }

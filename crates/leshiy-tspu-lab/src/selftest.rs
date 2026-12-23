@@ -1,11 +1,17 @@
 //! Built-in end-to-end self-test suite exercising all 7 adversarial TSPU 2026
-//! censorship modes plus `Aparecium` active TLS probing on loopback sockets.
+//! censorship modes, `Aparecium` active TLS probing, organic 16 KiB freeze
+//! auto-promotion (from an empty cache), idle-stream negative control, and
+//! per-network isolation on loopback sockets.
 
 use crate::probe::probe_tls_server_flight;
 use crate::proxy::{TspuDnsProxy, TspuTcpProxy, TspuUdpProxy};
 use crate::rules::{CensorRule, TspuStatsSnapshot};
 use bytes::{Buf, Bytes};
 use ed25519_dalek::SigningKey;
+use leshiy_client::{
+    AegisTier, ClientError, HandshakePacer, NetworkProfileCache, RealTransport, ReconnectParams,
+    ReconnectingTunnel, Transport, TransportPref, Tunnel,
+};
 use leshiy_core::mux::{Mux, Role};
 use leshiy_core::version::{CAP_FLOWCONTROL, CAP_KEEPALIVE, Hello};
 use leshiy_dns::{
@@ -20,7 +26,13 @@ use leshiy_quic::endpoint::{
 };
 use leshiy_quic::masquerade::Masquerade;
 use leshiy_quic::server::serve_quic_on_endpoint;
+use leshiy_reality::config::{
+    AegisUriOptions, QuicEndpoint, RealityUri, ServerAuthConfig, format_reality_uri_aegis,
+};
 use leshiy_reality::egress::DirectEgress;
+use leshiy_reality::handshake::ServerCert;
+use leshiy_reality::micro_pool::SessionRegistry;
+use leshiy_reality::server::{run_reality_server, run_reality_server_with_sessions};
 use leshiy_reality::user::InMemoryUserStore;
 use leshiy_tls::client_hello::build_client_hello;
 use leshiy_tls::desync::{DesyncMode, write_client_hello_desync};
@@ -28,7 +40,10 @@ use leshiy_tls::fingerprint::Profile;
 use leshiy_tls::ja::extract_client_hello_fields;
 use leshiy_tls::record::{APPLICATION_DATA, HANDSHAKE, Record, read_client_hello_message};
 use rand::rngs::OsRng;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +51,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 /// Structured outcome for one self-test scenario.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,7 +66,9 @@ pub struct ScenarioResult {
     pub stats: TspuStatsSnapshot,
 }
 
-/// Run all 7 TSPU 2026 scenarios plus the `Aparecium` active TLS probe check.
+/// Run all 7 TSPU 2026 modes, `Aparecium` active TLS probe, organic 16 KiB freeze
+/// auto-promotion (empty initial cache), idle-stream negative control, and per-network
+/// isolation check.
 pub async fn run_all_scenarios() -> Vec<ScenarioResult> {
     vec![
         run_scenario(
@@ -97,6 +117,24 @@ pub async fn run_all_scenarios() -> Vec<ScenarioResult> {
             "8. Aparecium Active Probe",
             "aparecium-probe",
             scenario_aparecium_probe(),
+        )
+        .await,
+        run_scenario(
+            "9. Organic 16 KiB -> L3 Auto",
+            "organic-16kb-l3",
+            scenario_organic_16kb_auto_promotion(),
+        )
+        .await,
+        run_scenario(
+            "10. Idle Stream Neg-Control",
+            "neg-idle-stream",
+            scenario_idle_stream_negative_control(),
+        )
+        .await,
+        run_scenario(
+            "11. Network Isolation Check",
+            "net-isolation",
+            scenario_network_isolation_control(),
         )
         .await,
     ]
@@ -663,6 +701,21 @@ async fn scenario_pq_drop_vs_classic() -> Result<(String, TspuStatsSnapshot), St
 }
 
 async fn scenario_mobile_whitelist_dns() -> Result<(String, TspuStatsSnapshot), String> {
+    tokio::task::spawn_blocking(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build isolated dns runtime: {e}"))?;
+        let res = rt.block_on(scenario_mobile_whitelist_dns_inner());
+        rt.shutdown_timeout(Duration::from_millis(50));
+        res
+    })
+    .await
+    .map_err(|e| format!("dns scenario task join error: {e}"))?
+}
+
+async fn scenario_mobile_whitelist_dns_inner() -> Result<(String, TspuStatsSnapshot), String> {
     let signing_key = SigningKey::generate(&mut OsRng);
     let verifying_key = signing_key.verifying_key();
     let manifest = ServerManifest {
@@ -854,5 +907,534 @@ async fn scenario_aparecium_probe() -> Result<(String, TspuStatsSnapshot), Strin
             report.initial_flight.server_hello_len, report.initial_flight.encrypted_flight_len
         ),
         TspuStatsSnapshot::default(),
+    ))
+}
+
+async fn spawn_selftest_rustls_dest(snis: &[&str]) -> Result<(String, JoinHandle<()>), String> {
+    let names: Vec<String> = snis.iter().map(|s| (*s).to_string()).collect();
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(names).map_err(|e| e.to_string())?;
+    let cert_der: CertificateDer<'static> = cert.into();
+    let key_der: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let server_cfg = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .map_err(|e| e.to_string())?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acc.accept(stream).await;
+            });
+        }
+    });
+    Ok((addr, task))
+}
+
+struct SelftestReality {
+    addr: SocketAddr,
+    public_key: [u8; 32],
+    short_id: [u8; 8],
+    server_task: JoinHandle<()>,
+    dest_task: JoinHandle<()>,
+}
+
+impl SelftestReality {
+    fn abort(self) {
+        self.server_task.abort();
+        self.dest_task.abort();
+    }
+}
+
+async fn spawn_selftest_reality(
+    snis: &[&str],
+    sessions: Option<Arc<SessionRegistry>>,
+) -> Result<SelftestReality, String> {
+    let (dest, dest_task) = spawn_selftest_rustls_dest(snis).await?;
+    let server_static = [0x63u8; 32];
+    let public_key = PublicKey::from(&StaticSecret::from(server_static)).to_bytes();
+    let short_id = [0xA1, 0xB2, 0xC3, 0xD4, 0x05, 0x06, 0x07, 0x08];
+    let scfg = Arc::new(ServerAuthConfig {
+        static_secret: Zeroizing::new(server_static),
+        server_names: snis.iter().map(|s| (*s).to_string()).collect(),
+        short_ids: HashSet::from([short_id]),
+        max_time_diff: Duration::from_secs(120),
+        dest,
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    });
+    let cert = Arc::new(ServerCert::generate());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let server_task = tokio::spawn(async move {
+        let store = Arc::new(InMemoryUserStore::from_short_ids(
+            scfg.short_ids.iter().copied(),
+        ));
+        let egress = Arc::new(DirectEgress::allowing_private());
+        if let Some(reg) = sessions {
+            let _ =
+                run_reality_server_with_sessions(listener, scfg, store, egress, cert, reg).await;
+        } else {
+            let _ = run_reality_server(listener, scfg, store, egress, cert).await;
+        }
+    });
+    Ok(SelftestReality {
+        addr,
+        public_key,
+        short_id,
+        server_task,
+        dest_task,
+    })
+}
+
+async fn tunnel_echo_check(
+    tunnel: &dyn Tunnel,
+    target: &str,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    let stream = tunnel
+        .open(target)
+        .await
+        .map_err(|e| format!("tunnel.open failed: {e}"))?;
+    let total = payload.len();
+
+    let send_fut = async {
+        for chunk in payload.chunks(2048) {
+            stream
+                .send(Bytes::copy_from_slice(chunk))
+                .await
+                .map_err(|e| format!("stream.send failed: {e}"))?;
+        }
+        Ok::<(), String>(())
+    };
+    let recv_fut = async {
+        let mut got = Vec::with_capacity(total);
+        while got.len() < total {
+            let chunk = stream
+                .recv()
+                .await
+                .map_err(|e| format!("stream.recv failed: {e}"))?;
+            if chunk.is_empty() {
+                return Err(format!("stream EOF after {}/{total} bytes", got.len()));
+            }
+            got.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, String>(got)
+    };
+
+    let (send_res, recv_res) =
+        tokio::time::timeout(timeout, async { tokio::join!(send_fut, recv_fut) })
+            .await
+            .map_err(|_| "echo roundtrip timed out".to_string())?;
+    send_res?;
+    let got = recv_res?;
+    let _ = stream.close().await;
+    if got != payload {
+        return Err(format!(
+            "echo integrity mismatch ({} vs {} bytes)",
+            got.len(),
+            payload.len()
+        ));
+    }
+    Ok(())
+}
+
+async fn scenario_organic_16kb_auto_promotion() -> Result<(String, TspuStatsSnapshot), String> {
+    let (echo_addr, echo_task) = spawn_tcp_echo().await;
+    let snis = ["a.example.com", "b.example.com"];
+    let sessions = Arc::new(SessionRegistry::new());
+    let reality = spawn_selftest_reality(&snis, Some(Arc::clone(&sessions))).await?;
+    let tcp_proxy = TspuTcpProxy::start(reality.addr, CensorRule::tcp_16kb_broadband())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let proxy_addr_str = tcp_proxy.local_addr().to_string();
+    let sni_pool: Vec<String> = snis.iter().map(|s| (*s).to_string()).collect();
+    let uri = format_reality_uri_aegis(
+        &reality.public_key,
+        &proxy_addr_str,
+        "a.example.com",
+        &reality.short_id,
+        &AegisUriOptions {
+            sni_pool: &sni_pool,
+            fingerprint: Some("chrome_classic"),
+            desync: Some("off"),
+            ..Default::default()
+        },
+    );
+    let parsed = RealityUri::parse(&uri).map_err(|e| e.to_string())?;
+
+    // Brand-new EMPTY cache — NO manual mark_16kb_freeze!
+    let cache = Arc::new(NetworkProfileCache::new());
+    if cache.is_16kb_cut(&proxy_addr_str) {
+        return Err("cache did not start empty".into());
+    }
+    let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(15)));
+    let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
+
+    let seed = tokio::time::timeout(
+        Duration::from_secs(6),
+        transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .map_err(|_| "initial L2 dial timed out".to_string())?
+    .map_err(|e| format!("initial L2 dial failed: {e}"))?;
+
+    let reconnecting = ReconnectingTunnel::spawn(
+        transport.clone(),
+        uri.clone(),
+        TransportPref::Auto,
+        Arc::from(seed),
+        ReconnectParams {
+            base: Duration::from_millis(25),
+            max: Duration::from_millis(100),
+            hold: Duration::from_secs(12),
+        },
+    );
+
+    // Send 40 KiB over L2 to organically trigger FreezeDetectingTunnel.
+    let trigger_payload = vec![0x5Au8; 40 * 1024];
+    let probe_stream = reconnecting
+        .open(&echo_addr.to_string())
+        .await
+        .map_err(|e| format!("open initial stream: {e}"))?;
+    let send_fut = async {
+        for chunk in trigger_payload.chunks(2048) {
+            if probe_stream
+                .send(Bytes::copy_from_slice(chunk))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    };
+    let recv_fut = async {
+        let mut received = 0usize;
+        loop {
+            match probe_stream.recv().await {
+                Ok(c) if c.is_empty() => return Err(ClientError::ConnectFailed),
+                Ok(c) => {
+                    received += c.len();
+                    if received >= trigger_payload.len() {
+                        return Ok(received);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    let (_, recv_outcome) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(send_fut, recv_fut)
+    })
+    .await
+    .map_err(|_| "organic freeze detection timed out".to_string())?;
+
+    match recv_outcome {
+        Err(ClientError::Io(io))
+            if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::BrokenPipe) => {}
+        other => return Err(format!("expected organic freeze timeout, got {other:?}")),
+    }
+
+    let stats_after_freeze = tcp_proxy.stats().snapshot();
+    if stats_after_freeze.frozen_16kb_conns != 1 {
+        return Err(format!(
+            "expected exactly 1 organic L2 freeze before promotion, got {stats_after_freeze:?}"
+        ));
+    }
+    if !cache.is_16kb_cut(&proxy_addr_str) {
+        return Err("FreezeDetectingTunnel did not auto-populate cut_16kb".into());
+    }
+    if cache.recommended_plan(&proxy_addr_str, &parsed) != vec![AegisTier::L3MicroPool] {
+        return Err("cache did not promote plan to L3MicroPool".into());
+    }
+
+    // ReconnectingTunnel auto-promotes to L3MicroPool and streams 64 KiB cleanly!
+    let payload: Vec<u8> = (0usize..(64 * 1024))
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 4)) & 0xFF) as u8)
+        .collect();
+    tunnel_echo_check(
+        reconnecting.as_ref(),
+        &echo_addr.to_string(),
+        &payload,
+        Duration::from_secs(25),
+    )
+    .await?;
+
+    let snap = tcp_proxy.stats().snapshot();
+    drop(reconnecting);
+    tcp_proxy.shutdown().await;
+    reality.abort();
+    echo_task.abort();
+
+    if snap.total_tcp_conns < 7 {
+        return Err(format!(
+            "expected >= 7 rotated TCP carriers after L3 promotion, got {snap:?}"
+        ));
+    }
+    Ok((
+        format!(
+            "empty->L3 auto, 64KB intact ({} rotated conns)",
+            snap.total_tcp_conns
+        ),
+        snap,
+    ))
+}
+
+async fn scenario_idle_stream_negative_control() -> Result<(String, TspuStatsSnapshot), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let idle_srv_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let idle_srv_task = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = sock.set_nodelay(true);
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        if sock.write_all(b"SSH-IDLE-OK\n").await.is_err() {
+            return;
+        }
+        let mut ping = [0u8; 256];
+        if sock.read_exact(&mut ping).await.is_err() {
+            return;
+        }
+        // Exceed DEFAULT_FREEZE_STALL_TIMEOUT (4s) while traffic stays <1 KiB.
+        tokio::time::sleep(Duration::from_millis(4200)).await;
+        if sock.write_all(b"PONG-AFTER-4S\n").await.is_err() {
+            return;
+        }
+        let mut body = vec![0u8; 2048];
+        if sock.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let _ = sock.write_all(&body).await;
+        let _ = sock.flush().await;
+        let mut drain = [0u8; 16];
+        while matches!(sock.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+
+    let reality = spawn_selftest_reality(&["idle.example.com"], None).await?;
+    let tcp_proxy = TspuTcpProxy::start(reality.addr, CensorRule::Passthrough)
+        .await
+        .map_err(|e| e.to_string())?;
+    let proxy_addr_str = tcp_proxy.local_addr().to_string();
+    let uri = format_reality_uri_aegis(
+        &reality.public_key,
+        &proxy_addr_str,
+        "idle.example.com",
+        &reality.short_id,
+        &AegisUriOptions {
+            fingerprint: Some("chrome_classic"),
+            desync: Some("off"),
+            ..Default::default()
+        },
+    );
+
+    let cache = Arc::new(NetworkProfileCache::new());
+    let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10)));
+    let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
+
+    let tunnel = transport
+        .dial(&uri, TransportPref::Auto)
+        .await
+        .map_err(|e| format!("Auto L2 dial: {e}"))?;
+    let stream = tunnel
+        .open(&idle_srv_addr.to_string())
+        .await
+        .map_err(|e| format!("open idle stream: {e}"))?;
+
+    async fn read_n(
+        stream: &dyn leshiy_client::ProxyStream,
+        n: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        tokio::time::timeout(timeout, async {
+            let mut out = Vec::with_capacity(n);
+            while out.len() < n {
+                let c = stream
+                    .recv()
+                    .await
+                    .map_err(|e| format!("idle stream falsely errored: {e}"))?;
+                if c.is_empty() {
+                    return Err("idle stream closed prematurely".into());
+                }
+                out.extend_from_slice(&c);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| "idle stream read timed out".to_string())?
+    }
+
+    let banner = read_n(stream.as_ref(), 12, Duration::from_secs(5)).await?;
+    if banner != b"SSH-IDLE-OK\n" {
+        return Err("banner mismatch".into());
+    }
+    stream
+        .send(Bytes::from(vec![0x11u8; 256]))
+        .await
+        .map_err(|e| format!("send keepalive: {e}"))?;
+    let pong = read_n(stream.as_ref(), 14, Duration::from_secs(7)).await?;
+    if pong != b"PONG-AFTER-4S\n" {
+        return Err("keepalive pong mismatch".into());
+    }
+    let payload = vec![0x33u8; 2048];
+    stream
+        .send(Bytes::from(payload.clone()))
+        .await
+        .map_err(|e| format!("send post-idle data: {e}"))?;
+    let echoed = read_n(stream.as_ref(), payload.len(), Duration::from_secs(5)).await?;
+    if echoed != payload {
+        return Err("post-idle echo mismatch".into());
+    }
+
+    let false_triggered = cache.is_16kb_cut(&proxy_addr_str);
+    let snap = tcp_proxy.stats().snapshot();
+    drop(stream);
+    drop(tunnel);
+    tcp_proxy.shutdown().await;
+    reality.abort();
+    idle_srv_task.abort();
+
+    if false_triggered {
+        return Err("FreezeDetectingTunnel falsely triggered on idle stream".into());
+    }
+    Ok((
+        "idle 1.6s+4.2s + 2KB echo OK, 0 false triggers".into(),
+        snap,
+    ))
+}
+
+async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapshot), String> {
+    let (echo_addr, echo_task) = spawn_tcp_echo().await;
+    let reality = spawn_selftest_reality(&["iso.example.com"], None).await?;
+    let tcp_proxy = TspuTcpProxy::start(reality.addr, CensorRule::Passthrough)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (certs, key) = self_signed_cert();
+    let pin = cert_sha256(certs[0].as_ref());
+    let q_ep = server_endpoint("127.0.0.1:0".parse().expect("addr"), certs, key)
+        .map_err(|e| format!("quic server_endpoint: {e}"))?;
+    let q_addr = q_ep.local_addr().map_err(|e| e.to_string())?;
+    let q_task = tokio::spawn(serve_quic_on_endpoint(
+        q_ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([reality.short_id])),
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+    ));
+    let udp_proxy = TspuUdpProxy::start(q_addr, CensorRule::UdpBlackout)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let tcp_addr_str = tcp_proxy.local_addr().to_string();
+    let qep = QuicEndpoint {
+        addr: udp_proxy.local_addr().to_string(),
+        sni: "example.test".into(),
+        cert_sha256: Some(pin),
+    };
+    let uri = format_reality_uri_aegis(
+        &reality.public_key,
+        &tcp_addr_str,
+        "iso.example.com",
+        &reality.short_id,
+        &AegisUriOptions {
+            quic: Some(&qep),
+            ..Default::default()
+        },
+    );
+
+    let cache = Arc::new(NetworkProfileCache::new());
+    let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10)));
+    let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
+
+    // Network A (mobile): UDP blackholed -> marks udp_dead & falls back to L2 TCP.
+    cache.set_network(Some("selftest-mobile-a"));
+    let mob_tun = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .map_err(|_| "mobile Auto dial timed out".to_string())?
+    .map_err(|e| format!("mobile Auto dial failed: {e}"))?;
+    if !cache.is_udp_dead(&tcp_addr_str) {
+        return Err("Network A did not mark udp_dead".into());
+    }
+    tunnel_echo_check(
+        mob_tun.as_ref(),
+        &echo_addr.to_string(),
+        b"net-a-l2-ok",
+        Duration::from_secs(5),
+    )
+    .await?;
+    drop(mob_tun);
+
+    // Switch to Network B (Wi-Fi) with open UDP -> must connect on L1 QUICv2 (0 TCP conns!).
+    udp_proxy.set_rule(CensorRule::Passthrough);
+    udp_proxy.stats().reset();
+    tcp_proxy.stats().reset();
+    cache.on_network_changed(Some("selftest-wifi-b"));
+    if cache.is_udp_dead(&tcp_addr_str) {
+        return Err("Network B was poisoned by Network A udp_dead".into());
+    }
+
+    let wifi_tun = tokio::time::timeout(
+        Duration::from_secs(6),
+        transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .map_err(|_| "Wi-Fi Auto dial timed out".to_string())?
+    .map_err(|e| format!("Wi-Fi Auto L1 QUIC dial failed: {e}"))?;
+    tunnel_echo_check(
+        wifi_tun.as_ref(),
+        &echo_addr.to_string(),
+        b"net-b-l1-quic-ok",
+        Duration::from_secs(5),
+    )
+    .await?;
+    drop(wifi_tun);
+
+    let wifi_tcp_conns = tcp_proxy.stats().snapshot().total_tcp_conns;
+    let wifi_udp_snap = udp_proxy.stats().snapshot();
+
+    cache.set_network(Some("selftest-mobile-a"));
+    let mob_still_dead = cache.is_udp_dead(&tcp_addr_str);
+
+    q_ep.close(0u32.into(), b"done");
+    q_task.abort();
+    udp_proxy.shutdown().await;
+    tcp_proxy.shutdown().await;
+    reality.abort();
+    echo_task.abort();
+
+    if wifi_tcp_conns != 0 || wifi_udp_snap.total_udp_packets == 0 || !mob_still_dead {
+        return Err(format!(
+            "isolation violated: wifi_tcp={wifi_tcp_conns}, wifi_udp={}, mob_still_dead={mob_still_dead}",
+            wifi_udp_snap.total_udp_packets
+        ));
+    }
+    Ok((
+        format!(
+            "NetA udp_dead, NetB L1 QUIC ({} UDP, 0 TCP)",
+            wifi_udp_snap.total_udp_packets
+        ),
+        wifi_udp_snap,
     ))
 }

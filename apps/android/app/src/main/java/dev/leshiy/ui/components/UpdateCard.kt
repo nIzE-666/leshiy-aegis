@@ -92,6 +92,11 @@ fun UpdateSettingsSection() {
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(statusLine(s, u), style = MaterialTheme.typography.labelSmall, color = Dim)
+                Text(
+                    "${UpdateManager.buildSource.brandName} · ${UpdateManager.buildSource.repository}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Dim,
+                )
             }
             Spacer(Modifier.size(12.dp))
             when (u) {

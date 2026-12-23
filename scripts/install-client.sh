@@ -3,7 +3,7 @@
 # and prints how to start the local SOCKS5 proxy. POSIX sh.
 set -eu
 
-REPO="${LESHIY_REPO:-bigunmd/leshiy}"     # override with LESHIY_REPO for forks
+REPO="${LESHIY_REPO:-nIzE-666/leshiy-aegis}"     # override with LESHIY_REPO or --upstream-leshiy
 BINDIR="${LESHIY_BINDIR:-$HOME/.local/bin}"
 # Embedded minisign public key — the base64 key line of scripts/minisign.pub.
 MINISIGN_PUB="RWTdtVTZBm+928JVtALfb1pBJf013uPjatAh3WwNV20EqaEoQmulZgXU"
@@ -14,6 +14,8 @@ while [ $# -gt 0 ]; do
     --uri) URI="$2"; shift ;;
     --socks) SOCKS="$2"; shift ;;
     --version) VERSION="$2"; shift ;;
+    # Explicit opt-in for upstream compatibility testing only — never falls back silently.
+    --upstream-leshiy) REPO="bigunmd/leshiy" ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
   shift

@@ -1905,8 +1905,37 @@ async fn aegis_micropool_and_dns_cli_end_to_end() {
     }
     assert!(mp_ok, "--transport micropool failed: {last_err}");
 
-    // ── 2. Tier-4 DNS client ─────────────────────────────────────────────
-    let dns_uri = format!("{base_uri}&dns={dns_domain}&dnsr={dns_bind}&dnsk={dns_psk}");
+    // ── 2. Tier-4 DNS client (Stage 7.3 per-device derived PSK + Stage 8.1 AEGIS URI) ──
+    let parsed_base = leshiy_reality::config::RealityUri::parse(&base_uri).expect("parse base_uri");
+    let short_id_hex = hex::encode(parsed_base.client.short_id);
+    let uri_out = std::process::Command::new(bin)
+        .args(["user", "uri", &short_id_hex, "--config", cfg_str])
+        .output()
+        .expect("leshiy user uri");
+    assert!(
+        uri_out.status.success(),
+        "leshiy user uri failed: {}",
+        String::from_utf8_lossy(&uri_out.stderr)
+    );
+    let issued_uri = String::from_utf8_lossy(&uri_out.stdout).trim().to_string();
+    let expected_device_psk = hex::encode(leshiy_dns::auth::derive_device_psk(
+        &[0x5a; 32],
+        &parsed_base.client.short_id,
+    ));
+    assert!(
+        issued_uri.contains(&format!("dns={dns_domain}")),
+        "control-socket issued URI must preserve dns= extension: {issued_uri}"
+    );
+    assert!(
+        issued_uri.contains(&format!("dnsk={expected_device_psk}")),
+        "control-socket issued URI must contain per-device derived dnsk=: {issued_uri}"
+    );
+    assert!(
+        !issued_uri.contains(&format!("dnsk={dns_psk}")),
+        "control-socket issued URI must NEVER expose the raw master DNS PSK: {issued_uri}"
+    );
+
+    let dns_uri = format!("{issued_uri}&dnsr={dns_bind}");
     drop(socks_dns_l);
     let socks_dns_addr = format!("127.0.0.1:{socks_dns_port}");
     let _dns_client = Kill(

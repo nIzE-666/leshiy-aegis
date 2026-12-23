@@ -11,6 +11,9 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly Monday 04:00 UTC supply-chain audit (cargo-deny) & full regression check.
+    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
@@ -32,15 +35,23 @@ jobs:
         with: { components: rustfmt, clippy }
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
       # The ICMP echo tests (ADR-0030) need unprivileged ping sockets. The kernel default for
       # ping_group_range is `1 0` — an empty range — so without this they skip silently, and a
       # test that always skips reads as coverage while providing none. This is the same setting
       # the server container gets; it affects only the runner.
       - name: Allow unprivileged ICMP sockets (for the ADR-0030 echo tests)
         run: sudo sysctl -w 'net.ipv4.ping_group_range=0 2147483647'
-      # Runs the full workspace suite, including leshiy-dns, leshiy-tspu-lab, and leshiy-tun.
-      - run: cargo test --all
+      # Runs the full workspace suite with --locked for reproducible dependency resolution.
+      - run: cargo test --all --locked
+      - name: Generate Cargo metadata SBOM JSON
+        run: cargo metadata --format-version 1 --locked > sbom-cargo-metadata.json
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cargo-metadata
+          path: sbom-cargo-metadata.json
+          retention-days: 30
 
   # macOS: no /proc, no systemd, BSD socket semantics.
   macos:
@@ -51,21 +62,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all --locked
 
-  # Shell unit tests + AEGIS hardening script syntax checks (no network).
+  # Shell unit tests + per-file syntax checks + ShellCheck linting (no network).
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: sh scripts/test/check_latest_pointer_test.sh
-      - name: Check AEGIS server-hardening bash scripts syntax
-        run: bash -n scripts/server-hardening/*.sh
+      - name: Run release-pointer shell unit tests
+        run: sh scripts/test/check_latest_pointer_test.sh
+      - name: Check syntax of every shell script individually
+        run: |
+          for f in scripts/*.sh scripts/server-hardening/*.sh scripts/test/*.sh scripts/leshiyctl; do
+            echo "Checking syntax: $f"
+            bash -n "$f"
+          done
+      - name: Lint every shell script with ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          for f in scripts/*.sh scripts/server-hardening/*.sh scripts/test/*.sh scripts/leshiyctl; do
+            echo "ShellCheck: $f"
+            shellcheck -S warning "$f"
+          done
+      - name: Smoke-test hardening script dry-run modes
+        run: |
+          ./scripts/server-hardening/aegis-server-harden.sh --role entry --exit-ip 198.51.100.10 --dry-run >/dev/null
+          ./scripts/server-hardening/aegis-server-harden.sh --role exit --entry-ip 203.0.113.5 --dry-run >/dev/null
+          ./scripts/server-hardening/aegis-server-harden.sh --uninstall --dry-run >/dev/null
 
   # Supply-chain / advisory gate (L7): RustSec advisories, no git/unknown
-  # sources. Config in deny.toml.
+  # sources. Config in deny.toml. Also runs weekly via `schedule`.
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15

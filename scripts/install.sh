@@ -3,7 +3,7 @@
 # `leshiy quickstart` and wires up systemd + firewall. POSIX sh.
 set -eu
 
-REPO="${LESHIY_REPO:-bigunmd/leshiy}"    # override with LESHIY_REPO for forks
+REPO="${LESHIY_REPO:-nIzE-666/leshiy-aegis}"    # override with LESHIY_REPO or --upstream-leshiy
 BINDIR="${LESHIY_BINDIR:-/usr/local/bin}"
 CFGDIR="/etc/leshiy"
 # Embedded minisign public key — the base64 key line of scripts/minisign.pub.
@@ -32,6 +32,8 @@ while [ $# -gt 0 ]; do
     --version) VERSION="$2"; shift ;;
     --role) ROLE="$2"; shift ;;
     --exit-uri) EXIT_URI="$2"; shift ;;
+    # Explicit opt-in for upstream compatibility testing only — never falls back silently.
+    --upstream-leshiy) REPO="bigunmd/leshiy" ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
   shift
@@ -261,7 +263,9 @@ main() {
     if [ "$IMG_TAG" = "latest" ]; then
       IMG_TAG="$(resolve_version)"
     fi
-    IMG="ghcr.io/$REPO:$IMG_TAG"
+    # GHCR requires strictly lowercase repository paths (e.g. nIzE-666 -> nize-666).
+    REPO_LC="$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+    IMG="ghcr.io/$REPO_LC:$IMG_TAG"
     if [ -f "$CFGDIR/server.toml" ]; then
       echo "existing install detected at $CFGDIR/server.toml — keeping identity, recreating container."
     else

@@ -10,6 +10,7 @@ leshiy-tls = { path = "../leshiy-tls" }
 leshiy-quic = { path = "../leshiy-quic" }
 leshiy-dns = { path = "../leshiy-dns" }
 leshiy-reality = { path = "../leshiy-reality" }
+leshiy-client = { path = "../leshiy-client" }
 tokio = { workspace = true, features = ["signal"] }
 bytes = { workspace = true }
 thiserror = { workspace = true }
@@ -22,12 +23,13 @@ serde_json = { workspace = true }
 socket2 = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
-rustls-pki-types = { workspace = true }
-ed25519-dalek = { workspace = true }
-
-[dev-dependencies]
-leshiy-client = { path = "../leshiy-client" }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+sha2 = { workspace = true }

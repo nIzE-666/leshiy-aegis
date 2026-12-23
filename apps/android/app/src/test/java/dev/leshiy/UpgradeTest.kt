@@ -48,7 +48,7 @@ class UpgradeTest {
     }
 
     @Test fun short_version_reads_the_tag() {
-        assertEquals("v1.9.0", shortVersion("ghcr.io/bigunmd/leshiy:v1.9.0"))
+        assertEquals("v1.9.0", shortVersion("ghcr.io/nize-666/leshiy-aegis:v1.9.0"))
     }
 
     @Test fun short_version_does_not_read_a_registry_port_as_a_tag() {
@@ -56,7 +56,7 @@ class UpgradeTest {
     }
 
     @Test fun short_version_leaves_a_digest_ref_whole() {
-        val ref = "ghcr.io/bigunmd/leshiy@sha256:0123456789abcdef"
+        val ref = "ghcr.io/nize-666/leshiy-aegis@sha256:0123456789abcdef"
         assertEquals(ref, shortVersion(ref))
     }
 

@@ -1055,3 +1055,106 @@ async fn legacy_leshiy_auth_header_and_quicv1_remain_compatible() {
         b"legacy-ok"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 10: Happy Eyeballs multi-candidate dialing, cache promotion & remote_addr()
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn connect_quic_multi_happy_eyeballs_bypasses_blackhole_and_exposes_remote_addr() {
+    let sid = [80; 8];
+    let echo = spawn_echo().await;
+    let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+    let (server, pin) = start_server(store).await;
+
+    // Bind a local UDP socket that silently drops/ignores all packets (no ICMP Port Unreachable),
+    // simulating a blackholed leading DNS/port-hop candidate.
+    let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+
+    // First dial: blackhole is index 0, live server is index 1. Happy Eyeballs must stagger to the
+    // live server after 250ms instead of stalling on the blackholed candidate's QUIC timeout.
+    let t1 = std::time::Instant::now();
+    let conn1 = leshiy_quic::client::connect_quic_multi(
+        &[blackhole_addr, server],
+        "example.test",
+        sid,
+        CertVerification::Pinned(pin),
+    )
+    .await
+    .expect("Happy Eyeballs must connect via live candidate 1");
+    let first_elapsed = t1.elapsed();
+    assert!(
+        first_elapsed < Duration::from_millis(1500),
+        "first dial should stagger past blackhole quickly, took {first_elapsed:?}"
+    );
+    assert_eq!(
+        conn1.remote_addr(),
+        server,
+        "remote_addr() must expose the actually connected server SocketAddr"
+    );
+
+    // Confirm real H3 CONNECT traffic works over the winning connection.
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn1, &echo)
+        .await
+        .expect("H3 CONNECT over Happy Eyeballs winner");
+    send.send_data(Bytes::from_static(b"happy-eyeballs-e2e"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chunk.copy_to_bytes(chunk.remaining()).as_ref(),
+        b"happy-eyeballs-e2e"
+    );
+
+    // Second dial with the same candidate slice: LastGoodAddrCache promotes `server` ahead of
+    // `blackhole_addr`, so this connects immediately without waiting for the 250ms stagger delay.
+    let t2 = std::time::Instant::now();
+    let conn2 = leshiy_quic::client::connect_quic_multi(
+        &[blackhole_addr, server],
+        "example.test",
+        sid,
+        CertVerification::Pinned(pin),
+    )
+    .await
+    .expect("second dial should reuse cached winning address");
+    let second_elapsed = t2.elapsed();
+    assert_eq!(conn2.remote_addr(), server);
+    assert!(
+        second_elapsed < Duration::from_millis(200),
+        "cached preferred address should connect before 250ms stagger, took {second_elapsed:?}"
+    );
+
+    // Direct single-address connect_quic also exposes remote_addr().
+    let direct = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("direct connect_quic");
+    assert_eq!(direct.remote_addr(), server);
+
+    // When all candidates are blackholed, connect_quic_multi_with_budget fails within the budget.
+    let blackhole2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let t3 = std::time::Instant::now();
+    let err = leshiy_quic::client::connect_quic_multi_with_budget(
+        &[blackhole_addr, blackhole2.local_addr().unwrap()],
+        "example.test",
+        sid,
+        CertVerification::Pinned(pin),
+        leshiy_quic::endpoint::QuicTransportProfile::default(),
+        Duration::from_millis(350),
+    )
+    .await;
+    assert!(err.is_err(), "all-blackholed candidates must fail");
+    assert!(
+        t3.elapsed() < Duration::from_millis(900),
+        "total budget must bound all-blackholed dial, took {:?}",
+        t3.elapsed()
+    );
+
+    // Keep the blackhole sockets bound for the entire test so no ICMP unreachable is generated.
+    drop(blackhole);
+    drop(blackhole2);
+}

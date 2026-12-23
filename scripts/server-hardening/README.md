@@ -70,16 +70,24 @@
 
 На **Exit VPS**:
 
-1. Запустите `leshiy` в роли `exit` (`leshiy quickstart --role exit --quic-listen 0.0.0.0:443`) и сохраните выданный connector URI (`leshiy://...`).
-2. Проверьте правила файрвола и `sysctl` в режиме `--dry-run`, затем примените харденинг (ограничив доступ к туннельным портам **только** с IP вашего Entry VPS):
+1. Запустите `leshiy` в роли `exit` (неинтерактивно с обязательными `--host` и `--dest`, либо интерактивно через `-i`) и сохраните выданный connector URI (`leshiy://...`):
+   ```bash
+   # Неинтерактивный режим (требует --host и --dest):
+   leshiy quickstart --host <EXIT_IP>:443 --dest www.microsoft.com:443 --role exit --quic-listen 0.0.0.0:443
+
+   # Или интерактивный мастер:
+   leshiy quickstart -i --role exit
+   ```
+2. Проверьте правила файрвола и `sysctl` в режиме `--dry-run` (проверяет синтаксис через `nft -c -f`, автоопределяет SSH-порт и печатает diff без изменения хоста), затем примените харденинг (ограничив доступ к туннельным портам **только** с IP вашего Entry VPS):
 
 ```bash
 cd /path/to/leshiy-aegis/scripts/server-hardening
 
-# Предпросмотр без изменений (root не нужен)
+# Предпросмотр + валидация nft -c -f + diff без изменений (root не нужен)
 ./aegis-server-harden.sh --role exit --entry-ip <ENTRY_IP> --quic-port 443 --dry-run
 
-# Боевое применение (BBR, fq, ping_group_range, буферы 16 МБ, nftables)
+# Боевое применение (автобэкап в /var/backups/leshiy-aegis/<timestamp>/,
+# валидация nft -c -f до изменений, автооткат по ERR trap, BBR + fq + 16 MiB + nftables)
 sudo apt-get update && sudo apt-get install -y nftables
 sudo ./aegis-server-harden.sh --role exit --entry-ip <ENTRY_IP> --quic-port 443
 ```
@@ -194,12 +202,15 @@ sudo make status
 
 ### Шаг 4. Включение жёсткого файрвола `Ingress ≠ Egress` + Port Hopping на Entry VPS (1 минута)
 
-> **Важно:** если ваш SSH висит на нестандартном порту, обязательно передайте `--ssh-port <PORT>`, чтобы не потерять доступ!
+> **Автозащита от потери SSH и безопасное применение:**
+> - **Автоопределение SSH-порта:** если `--ssh-port` не задан, скрипт автоматически собирает порты из `sshd -T`, `/etc/ssh/sshd_config*`, активных сокетов `sshd` и `$SSH_CONNECTION` и гарантированно разрешает их в `nftables` до включения `output policy drop`. При необходимости можно задать порт(ы) явно через `--ssh-port <PORT[,PORT...]>`.
+> - **Атомарная проверка до изменений:** сначала рендерятся файлы и проверяется `nft -c -f`; только после успешной проверки создаётся бэкап текущего `nft list ruleset` и живых `sysctl`-параметров в `/var/backups/leshiy-aegis/<UTC-timestamp>/` (и симлинк `latest`).
+> - **Автооткат (`ERR` trap):** при любой ошибке посередине применения `trap` автоматически восстанавливает прежние `sysctl` и таблицу `inet leshiy_aegis`, не трогая чужие таблицы файрвола.
 
 ```bash
 cd /path/to/leshiy-aegis/scripts/server-hardening
 
-# 1. Проверьте генерируемый nftables-конфиг и sysctl в dry-run
+# 1. Проверьте генерируемый nftables-конфиг, nft -c -f и diff в dry-run (без изменений хоста)
 ./aegis-server-harden.sh \
   --role entry \
   --exit-ip <EXIT_IP> \
@@ -275,11 +286,20 @@ sudo ./aegis-server-harden.sh --role entry --exit-ip <EXIT_IP> \
 
 ---
 
-## Аварийный откат (Rollback)
+## Удаление и аварийный откат (`--uninstall` / `--rollback`)
+
+Удаление затрагивает **только** таблицу `table inet leshiy_aegis`, `/etc/nftables.d/leshiy-aegis.nft` и `/etc/sysctl.d/99-leshiy-aegis.conf` — сторонние таблицы файрвола (`ufw`, `docker`, `fail2ban` и др.) и сервисы не затрагиваются.
 
 ```bash
-# Снять nftables-таблицу leshiy_aegis и sysctl 99-leshiy-aegis.conf
-sudo ./aegis-server-harden.sh --rollback
+# Предпросмотр удаления без изменений
+./aegis-server-harden.sh --uninstall --dry-run
+
+# Чистое удаление таблицы leshiy_aegis и sysctl 99-leshiy-aegis.conf
+sudo ./aegis-server-harden.sh --uninstall
+
+# Или откат с восстановлением предыдущих sysctl-значений и состояния таблицы из бэкапа:
+sudo ./aegis-server-harden.sh --rollback --restore-backup
+# (можно указать конкретный каталог: --restore-backup /var/backups/leshiy-aegis/<timestamp>)
 
 # Отключить и выгрузить eBPF-программу
 sudo make unload

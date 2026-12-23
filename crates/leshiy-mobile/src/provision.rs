@@ -59,7 +59,7 @@ pub trait ProvisionListener: Send + Sync {
 /// version. Deploy's default and Upgrade's target read the same value, so they cannot drift.
 #[uniffi::export]
 pub fn default_image_ref() -> String {
-    concat!("ghcr.io/bigunmd/leshiy:v", env!("CARGO_PKG_VERSION")).to_string()
+    concat!("ghcr.io/nize-666/leshiy-aegis:v", env!("CARGO_PKG_VERSION")).to_string()
 }
 
 /// An image ref with blank/whitespace treated as "unset" — the UI sends an empty Advanced field
@@ -340,10 +340,15 @@ mod tests {
 
     #[test]
     fn default_image_ref_is_the_tag_ci_publishes_for_this_build() {
+        let img = default_image_ref();
         assert_eq!(
-            default_image_ref(),
-            format!("ghcr.io/bigunmd/leshiy:v{}", env!("CARGO_PKG_VERSION"))
+            img,
+            format!(
+                "ghcr.io/nize-666/leshiy-aegis:v{}",
+                env!("CARGO_PKG_VERSION")
+            )
         );
+        assert!(!img.contains("bigunmd"));
     }
 
     #[test]

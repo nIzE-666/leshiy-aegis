@@ -4,6 +4,9 @@
 //! 3. `micro_pool_streams_100kb_across_rotated_12kb_connections`
 //! 4. `blackhole_egress_refuses_direct_exit`
 //! 5. `resumable_session_survives_manual_carrier_swap`
+//! 6. `continuity_1mib_bidirectional_integrity_across_migration`
+//! 7. `continuity_ten_concurrent_streams_survive_carrier_swap`
+//! 8. `micro_pool_realistic_default_pacing_throughput_measurement`
 
 use bytes::Bytes;
 use leshiy_reality::client::{
@@ -637,4 +640,457 @@ async fn resumable_session_survives_manual_carrier_swap() {
         .await
         .unwrap();
     assert_eq!(stream.recv().await.unwrap().as_ref(), b"after-handover");
+}
+
+#[tokio::test]
+async fn continuity_1mib_bidirectional_integrity_across_migration() {
+    let dest = spawn_rustls_dest(vec!["www.example.com".to_string()]).await;
+    let echo = spawn_echo().await;
+
+    let scfg = Arc::new(ServerAuthConfig {
+        static_secret: Zeroizing::new(SERVER_SECRET),
+        server_names: HashSet::from(["www.example.com".to_string()]),
+        short_ids: HashSet::from([SHORT_ID]),
+        max_time_diff: Duration::from_secs(120),
+        dest,
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    });
+    let cert = Arc::new(ServerCert::generate());
+    let sessions = Arc::new(SessionRegistry::new());
+    let sl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let saddr = sl.local_addr().unwrap().to_string();
+    {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let store = Arc::new(InMemoryUserStore::from_short_ids([SHORT_ID]));
+            let _ = run_reality_server_with_sessions(
+                sl,
+                scfg,
+                store,
+                Arc::new(DirectEgress::allowing_private()),
+                cert,
+                sessions,
+            )
+            .await;
+        });
+    }
+
+    let cfg = ClientAuthConfig {
+        server_public: server_public(),
+        short_id: SHORT_ID,
+        sni: "www.example.com".into(),
+    };
+    let opts = ClientDialOptions::default();
+
+    let (conn, controller) = connect_reality_resumable(&saddr, cfg.clone(), opts.clone())
+        .await
+        .expect("connect_reality_resumable");
+    let stream = Arc::new(conn.open(&echo).await.expect("open 1 MiB echo stream"));
+
+    const TOTAL_BYTES: usize = 1024 * 1024; // 1 MiB TX + 1 MiB RX = 2 MiB bidirectional
+    const QUARTER: usize = TOTAL_BYTES / 4;
+    const CHUNK: usize = 8 * 1024;
+
+    // Non-repeating deterministic 1 MiB payload (SplitMix-derived byte stream).
+    let expected: Vec<u8> = (0..TOTAL_BYTES)
+        .map(|i| {
+            let mut x = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)) as u8
+        })
+        .collect();
+
+    let received_bytes = Arc::new(AtomicUsize::new(0));
+    let rx_notify = Arc::new(tokio::sync::Notify::new());
+
+    // Reader drains all 1 MiB continuously across all carrier migrations.
+    let recv_stream = stream.clone();
+    let recv_counter = received_bytes.clone();
+    let recv_notify = rx_notify.clone();
+    let reader_task = tokio::spawn(async move {
+        let mut got = Vec::with_capacity(TOTAL_BYTES);
+        while got.len() < TOTAL_BYTES {
+            let chunk = recv_stream
+                .recv()
+                .await
+                .expect("1 MiB stream recv must survive carrier migrations");
+            got.extend_from_slice(&chunk);
+            recv_counter.store(got.len(), Ordering::Release);
+            recv_notify.notify_waiters();
+        }
+        got
+    });
+
+    // Helper to send one 256 KiB quarter in 8 KiB chunks.
+    let send_quarter = |s: Arc<leshiy_core::mux::Stream>, data: Vec<u8>| async move {
+        for piece in data.chunks(CHUNK) {
+            s.send(Bytes::copy_from_slice(piece))
+                .await
+                .expect("1 MiB stream send must survive carrier migrations");
+        }
+    };
+
+    // Wait until `received_bytes >= target`.
+    let wait_rx = |target: usize, counter: Arc<AtomicUsize>, notify: Arc<tokio::sync::Notify>| async move {
+        loop {
+            let notified = notify.notified();
+            if counter.load(Ordering::Acquire) >= target {
+                break;
+            }
+            notified.await;
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Quarter 0 on epoch 0.
+        send_quarter(stream.clone(), expected[0..QUARTER].to_vec()).await;
+        wait_rx(QUARTER / 2, received_bytes.clone(), rx_notify.clone()).await;
+
+        // Quarters 1, 2, 3 each execute concurrently with a live carrier handover!
+        for q in 1..4 {
+            let start = q * QUARTER;
+            let end = start + QUARTER;
+            let send_fut = send_quarter(stream.clone(), expected[start..end].to_vec());
+            let swap_fut = async {
+                let (new_r, new_w) = dial_reality_carrier(&saddr, &cfg, &opts)
+                    .await
+                    .expect("dial replacement carrier");
+                controller
+                    .swap_carrier(new_r, new_w)
+                    .await
+                    .expect("mid-transfer carrier swap must succeed");
+            };
+            tokio::join!(send_fut, swap_fut);
+            wait_rx(
+                start + QUARTER / 2,
+                received_bytes.clone(),
+                rx_notify.clone(),
+            )
+            .await;
+        }
+
+        let got = reader_task.await.expect("reader task clean join");
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(
+            got, expected,
+            "1 MiB bidirectional echo across 3 migrations must have zero corrupted bytes"
+        );
+        assert_eq!(controller.epoch(), 3);
+    })
+    .await
+    .expect("1 MiB bidirectional continuity migration timed out");
+}
+
+#[tokio::test]
+async fn continuity_ten_concurrent_streams_survive_carrier_swap() {
+    let dest = spawn_rustls_dest(vec!["www.example.com".to_string()]).await;
+    let echo = spawn_echo().await;
+
+    let scfg = Arc::new(ServerAuthConfig {
+        static_secret: Zeroizing::new(SERVER_SECRET),
+        server_names: HashSet::from(["www.example.com".to_string()]),
+        short_ids: HashSet::from([SHORT_ID]),
+        max_time_diff: Duration::from_secs(120),
+        dest,
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    });
+    let cert = Arc::new(ServerCert::generate());
+    let sessions = Arc::new(SessionRegistry::new());
+    let sl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let saddr = sl.local_addr().unwrap().to_string();
+    {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let store = Arc::new(InMemoryUserStore::from_short_ids([SHORT_ID]));
+            let _ = run_reality_server_with_sessions(
+                sl,
+                scfg,
+                store,
+                Arc::new(DirectEgress::allowing_private()),
+                cert,
+                sessions,
+            )
+            .await;
+        });
+    }
+
+    let cfg = ClientAuthConfig {
+        server_public: server_public(),
+        short_id: SHORT_ID,
+        sni: "www.example.com".into(),
+    };
+    let opts = ClientDialOptions::default();
+
+    let (conn, controller) = connect_reality_resumable(&saddr, cfg.clone(), opts.clone())
+        .await
+        .expect("connect_reality_resumable");
+
+    const NUM_STREAMS: usize = 10;
+    const PHASE1_BYTES: usize = 8 * 1024;
+    const PHASE2_BYTES: usize = 24 * 1024;
+    const TOTAL_PER_STREAM: usize = PHASE1_BYTES + PHASE2_BYTES;
+
+    let mut streams = Vec::with_capacity(NUM_STREAMS);
+    for _ in 0..NUM_STREAMS {
+        streams.push(Arc::new(
+            conn.open(&echo)
+                .await
+                .expect("open multiplexed stream before migration"),
+        ));
+    }
+
+    let barrier_before_swap = Arc::new(tokio::sync::Barrier::new(NUM_STREAMS + 1));
+    let barrier_after_swap1 = Arc::new(tokio::sync::Barrier::new(NUM_STREAMS + 1));
+
+    let mut handles = Vec::with_capacity(NUM_STREAMS);
+    for (idx, stream) in streams.into_iter().enumerate() {
+        let b1 = barrier_before_swap.clone();
+        let b2 = barrier_after_swap1.clone();
+        handles.push(tokio::spawn(async move {
+            let expected: Vec<u8> = (0..TOTAL_PER_STREAM)
+                .map(|j| ((j.wrapping_mul(37) ^ (idx.wrapping_mul(97)) ^ (j >> 4)) & 0xff) as u8)
+                .collect();
+
+            // Phase 1: prove stream is live on epoch 0.
+            let p1 = expected[..PHASE1_BYTES].to_vec();
+            let s_send = stream.clone();
+            let send1 = async move {
+                s_send.send(Bytes::from(p1)).await.expect("phase 1 send");
+            };
+            let recv1 = async {
+                let mut got = Vec::with_capacity(PHASE1_BYTES);
+                while got.len() < PHASE1_BYTES {
+                    let chunk = stream.recv().await.expect("phase 1 recv");
+                    got.extend_from_slice(&chunk);
+                }
+                got
+            };
+            let (_, got1) = tokio::join!(send1, recv1);
+            assert_eq!(
+                got1,
+                expected[..PHASE1_BYTES],
+                "stream {idx} phase 1 mismatch"
+            );
+
+            // Synchronize all 10 streams so swap 1 executes with all 10 streams open.
+            b1.wait().await;
+            b2.wait().await;
+
+            // Phase 2: stream remaining 24 KiB in 2 KiB chunks concurrently across swap 2.
+            let p2 = expected[PHASE1_BYTES..].to_vec();
+            let s_send2 = stream.clone();
+            let send2 = async move {
+                for chunk in p2.chunks(2048) {
+                    s_send2
+                        .send(Bytes::copy_from_slice(chunk))
+                        .await
+                        .expect("phase 2 send must survive carrier swap");
+                }
+            };
+            let recv2 = async {
+                let mut got = Vec::with_capacity(PHASE2_BYTES);
+                while got.len() < PHASE2_BYTES {
+                    let chunk = stream
+                        .recv()
+                        .await
+                        .expect("phase 2 recv must survive carrier swap");
+                    got.extend_from_slice(&chunk);
+                }
+                got
+            };
+            let (_, got2) = tokio::join!(send2, recv2);
+            assert_eq!(
+                got2,
+                expected[PHASE1_BYTES..],
+                "stream {idx} phase 2 mismatch after carrier swaps"
+            );
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Wait until all 10 streams completed Phase 1, then execute Swap 1 cleanly.
+        barrier_before_swap.wait().await;
+        let (r1, w1) = dial_reality_carrier(&saddr, &cfg, &opts).await.unwrap();
+        controller
+            .swap_carrier(r1, w1)
+            .await
+            .expect("swap 1 across 10 open streams must succeed");
+        assert_eq!(controller.epoch(), 1);
+        barrier_after_swap1.wait().await;
+
+        // Execute Swap 2 live while all 10 streams are actively transferring Phase 2 concurrently!
+        let (r2, w2) = dial_reality_carrier(&saddr, &cfg, &opts).await.unwrap();
+        controller
+            .swap_carrier(r2, w2)
+            .await
+            .expect("swap 2 during active 10-stream burst must succeed");
+        assert_eq!(controller.epoch(), 2);
+
+        for (idx, h) in handles.into_iter().enumerate() {
+            h.await
+                .unwrap_or_else(|e| panic!("stream {idx} task failed: {e}"));
+        }
+    })
+    .await
+    .expect("10 concurrent streams carrier swap test timed out");
+}
+
+#[tokio::test]
+async fn micro_pool_realistic_default_pacing_throughput_measurement() {
+    let dest = spawn_rustls_dest(vec![
+        "www.example.com".to_string(),
+        "cdn.example.com".to_string(),
+    ])
+    .await;
+    let echo = spawn_echo().await;
+
+    let scfg = Arc::new(ServerAuthConfig {
+        static_secret: Zeroizing::new(SERVER_SECRET),
+        server_names: HashSet::from(["www.example.com".to_string(), "cdn.example.com".to_string()]),
+        short_ids: HashSet::from([SHORT_ID]),
+        max_time_diff: Duration::from_secs(120),
+        dest,
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    });
+    let cert = Arc::new(ServerCert::generate());
+    let sessions = Arc::new(SessionRegistry::new());
+
+    let sl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let saddr = sl.local_addr().unwrap().to_string();
+    {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let store = Arc::new(InMemoryUserStore::from_short_ids([SHORT_ID]));
+            let _ = run_reality_server_with_sessions(
+                sl,
+                scfg,
+                store,
+                Arc::new(DirectEgress::allowing_private()),
+                cert,
+                sessions,
+            )
+            .await;
+        });
+    }
+
+    // Counting TCP proxy to observe exact rotated connection count and total wire bytes
+    // under realistic MicroPoolConfig::default() (12 KiB per connection, 16 records, 450ms pacing).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap().to_string();
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let wire_bytes = Arc::new(AtomicUsize::new(0));
+    {
+        let accepted = accepted_conns.clone();
+        let wire = wire_bytes.clone();
+        tokio::spawn(async move {
+            while let Ok((mut cli, _)) = proxy_listener.accept().await {
+                cli.set_nodelay(true).ok();
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let up = saddr.clone();
+                let wire = wire.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut srv) = TcpStream::connect(&up).await {
+                        srv.set_nodelay(true).ok();
+                        if let Ok((a, b)) = tokio::io::copy_bidirectional(&mut cli, &mut srv).await
+                        {
+                            wire.fetch_add((a + b) as usize, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let cfg = ClientAuthConfig {
+        server_public: server_public(),
+        short_id: SHORT_ID,
+        sni: "www.example.com".into(),
+    };
+    let opts = ClientDialOptions {
+        profile: Profile::yandex(),
+        desync: DesyncMode::Off,
+        aegis_mux: true,
+    };
+    let pool = MicroPoolConfig {
+        sni_pool: vec!["www.example.com".into(), "cdn.example.com".into()],
+        ..MicroPoolConfig::default()
+    };
+    assert_eq!(pool.max_bytes_per_conn, 12 * 1024);
+    assert_eq!(pool.max_records_per_conn, 16);
+    assert_eq!(pool.min_dial_pacing, Duration::from_millis(450));
+
+    let conn = connect_reality_micro_pool(&proxy_addr, cfg, opts, pool)
+        .await
+        .expect("micro-pool connect with realistic default pacing");
+    let stream = conn.open(&echo).await.expect("open echo stream");
+
+    // 32 KiB echoed (64 KiB bidirectional application payload) triggers multiple 450ms-paced
+    // 12 KiB carrier rotations in ~3-5 seconds on loopback.
+    const TOTAL_BYTES: usize = 32 * 1024;
+    let expected: Vec<u8> = (0..TOTAL_BYTES)
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+
+    let started = std::time::Instant::now();
+    let send_data = expected.clone();
+    let send_fut = async {
+        stream
+            .send(Bytes::from(send_data))
+            .await
+            .expect("default-pacing micro-pool send");
+    };
+    let recv_fut = async {
+        let mut got = Vec::with_capacity(TOTAL_BYTES);
+        while got.len() < TOTAL_BYTES {
+            let chunk = stream.recv().await.expect("default-pacing micro-pool recv");
+            got.extend_from_slice(&chunk);
+        }
+        got
+    };
+
+    let (_, got) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(send_fut, recv_fut)
+    })
+    .await
+    .expect("default-pacing micro-pool throughput test timed out");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        got, expected,
+        "32 KiB echo payload must match byte-for-byte"
+    );
+
+    let conns_used = accepted_conns.load(Ordering::Relaxed);
+    let total_wire = wire_bytes.load(Ordering::Relaxed);
+    assert!(
+        conns_used >= 4,
+        "expected multiple rotated connections under 12 KiB default cap, got {conns_used}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450),
+        "450ms dial pacing must be enforced across rotations (elapsed={elapsed:?})"
+    );
+
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let one_way_kbps = ((TOTAL_BYTES as f64) * 8.0) / (secs * 1000.0);
+    let bidir_kbps = ((TOTAL_BYTES as f64) * 2.0 * 8.0) / (secs * 1000.0);
+    let bidir_mbps = bidir_kbps / 1000.0;
+    assert!(bidir_kbps.is_finite() && bidir_kbps > 0.0);
+
+    eprintln!(
+        "[MicroPool default 450ms/12KiB benchmark] payload={} KiB one-way ({} KiB bidir) \
+         rotations={} wire_bytes={} elapsed={:.2}s one_way={:.1} kbps bidir={:.1} kbps ({:.3} Mbps)",
+        TOTAL_BYTES / 1024,
+        (TOTAL_BYTES * 2) / 1024,
+        conns_used,
+        total_wire,
+        secs,
+        one_way_kbps,
+        bidir_kbps,
+        bidir_mbps
+    );
 }

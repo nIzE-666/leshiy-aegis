@@ -2,18 +2,19 @@
 //! generic over it, so unit tests drive a privilege-free fake while production uses
 //! `EngineRunner` (builds the tunnel + runs `TunEngine` in a managed task).
 use crate::error::HelperError;
-use crate::proto::StartParams;
+use crate::proto::{HelperPhase, StartParams, StatusTelemetry};
 use leshiy_client::settings::TransportPref;
 use leshiy_client::{
     ByteCounters, Rates, RealTransport, ReconnectParams, ReconnectingTunnel, State, Throughput,
     Transport, Tunnel,
 };
 use leshiy_reality::config::RealityUri;
-use leshiy_tun::{TunConfig, TunEngine};
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::Duration;
-use tokio::sync::watch;
+use leshiy_tun::{MAX_TUN_MTU, MIN_TUN_MTU, TunConfig, TunEngine, TunReadyInfo, clamp_tun_mtu};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// How long to wait for the REALITY dial/handshake before giving up. A stuck dial must fail so
@@ -24,7 +25,9 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Process exit or a new session before route/DNS restoration is unsafe.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Zeroed rates — the resting value published before connecting and after disconnect.
+/// Capacity for the ordered telemetry event broadcast channel (phase transitions + updates).
+const TELEMETRY_EVENT_CAPACITY: usize = 64;
+
 /// Validate a client-supplied TUN interface name before it reaches privileged
 /// command construction (H5).
 ///
@@ -48,12 +51,64 @@ fn validate_tun_name(name: &str) -> Result<(), HelperError> {
     Ok(())
 }
 
+fn transport_label(t: TransportPref) -> &'static str {
+    match t {
+        TransportPref::Auto => "auto",
+        TransportPref::Quic => "quic",
+        TransportPref::Tcp => "tcp",
+        TransportPref::MicroPool => "micropool",
+        TransportPref::Dns => "dns",
+    }
+}
+
+/// Zeroed rates — the resting value published before connecting and after disconnect.
 fn zero_rates() -> Rates {
     Rates {
         up_bps: 0,
         down_bps: 0,
         total_up: 0,
         total_down: 0,
+    }
+}
+
+/// Validate `StartParams` and construct a [`TunConfig`] with clamped MTU and full policy wiring.
+fn build_tun_config(
+    params: &StartParams,
+    dns_ip: IpAddr,
+    server_ip: IpAddr,
+    orig_gateway: IpAddr,
+    orig_gateway6: Option<IpAddr>,
+) -> TunConfig {
+    let clamped_mtu = clamp_tun_mtu(params.mtu);
+    if clamped_mtu != params.mtu {
+        tracing::warn!(
+            requested_mtu = params.mtu,
+            clamped_mtu,
+            "TUN MTU clamped to safe range [{MIN_TUN_MTU}..={MAX_TUN_MTU}]"
+        );
+    }
+    let ipv6_policy = params.effective_ipv6_policy();
+    let tun_addr6 = match ipv6_policy {
+        leshiy_tun::Ipv6Policy::DualStackVpn => Some(TunConfig::default_tun_addr6()),
+        leshiy_tun::Ipv6Policy::Auto => {
+            let has_v6_gw = orig_gateway.is_ipv6() || orig_gateway6.is_some();
+            has_v6_gw.then(TunConfig::default_tun_addr6)
+        }
+        leshiy_tun::Ipv6Policy::Ipv4Only | leshiy_tun::Ipv6Policy::BlockIpv6 => None,
+    };
+    TunConfig {
+        tun_name: params.tun_name.clone(),
+        mtu: clamped_mtu,
+        server_ip,
+        orig_gateway,
+        orig_gateway6,
+        dns: vec![dns_ip],
+        split: params.split_tunnel.clone(),
+        tun_addr6,
+        suppress_aaaa_when_v4_only: params.suppress_aaaa,
+        kill_switch: params.kill_switch,
+        ipv6_policy,
+        ..TunConfig::default()
     }
 }
 
@@ -71,32 +126,68 @@ async fn sample_throughput(counters: Arc<ByteCounters>, stats_tx: watch::Sender<
     }
 }
 
-/// Abstracts a running (or idle) VPN session. `start` is expected to return promptly
-/// once the tunnel is dialed and the engine task is spawned; ongoing state/stats are
-/// published on the `watch` channels.
+/// Abstracts a running (or idle) VPN session. `start` returns only once the tunnel is dialed
+/// AND the TUN engine reports interface/route/DNS readiness; ongoing state/stats/telemetry are
+/// published on the `watch` (and optional ordered `broadcast`) channels.
 #[async_trait::async_trait]
 pub trait VpnRunner: Send + Sync {
     async fn start(&self, params: &StartParams) -> Result<(), HelperError>;
     async fn stop(&self);
     fn state(&self) -> State;
+    fn telemetry(&self) -> StatusTelemetry {
+        StatusTelemetry::default()
+    }
     fn subscribe_state(&self) -> watch::Receiver<State>;
     fn subscribe_stats(&self) -> watch::Receiver<Rates>;
+    fn subscribe_telemetry(&self) -> watch::Receiver<StatusTelemetry>;
+    /// Optional lossless ordered stream of telemetry/phase updates (prevents `watch` coalescing
+    /// of rapid startup phase transitions on `Subscribe`).
+    fn subscribe_telemetry_events(&self) -> Option<broadcast::Receiver<StatusTelemetry>> {
+        None
+    }
 }
 
-/// A running engine session: the spawned task plus the `Notify` used to ask it to stop
-/// gracefully (see [`EngineRunner::stop`] — we cancel cooperatively, never `abort`, so the
-/// Wintun adapter is released cleanly on Windows).
+/// Internal updater keeping the latest `watch` telemetry snapshot and ordered `broadcast` stream
+/// strictly synchronized.
+#[derive(Clone)]
+struct TelemetryUpdater {
+    watch_tx: watch::Sender<StatusTelemetry>,
+    events_tx: broadcast::Sender<StatusTelemetry>,
+}
+
+impl TelemetryUpdater {
+    fn update(&self, f: impl FnOnce(&mut StatusTelemetry)) {
+        let mut next = self.watch_tx.borrow().clone();
+        f(&mut next);
+        self.watch_tx.send_replace(next.clone());
+        let _ = self.events_tx.send(next);
+    }
+
+    fn set_phase(&self, phase: HelperPhase) {
+        self.update(|t| {
+            t.phase = phase;
+        });
+    }
+}
+
+/// A running engine session: the spawned task plus the `Notify` + cancellation flag used to ask
+/// it to stop gracefully (see [`EngineRunner::stop`] — we cancel cooperatively, never `abort`,
+/// so the Wintun adapter is released cleanly on Windows).
 struct Session {
     task: JoinHandle<()>,
     cancel: Arc<tokio::sync::Notify>,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Production runner: dials the URI to a `Tunnel`, resolves the server IP + original
-/// gateway, and runs `TunEngine::run` in a spawned task. On exit (engine returns or it's
-/// cancelled by `stop`), state flips back to `Disconnected`.
+/// gateway, and runs `TunEngine::run_with_ready` in a managed task. Publishes `State::Connected`
+/// and `HelperPhase::Connected` ONLY AFTER the tunnel dial succeeds AND `TunEngine` signals
+/// interface/route/DNS readiness.
 pub struct EngineRunner {
     state_tx: watch::Sender<State>,
     stats_tx: watch::Sender<Rates>,
+    telemetry_tx: watch::Sender<StatusTelemetry>,
+    telemetry_events_tx: broadcast::Sender<StatusTelemetry>,
     session: tokio::sync::Mutex<Option<Session>>,
 }
 
@@ -110,10 +201,21 @@ impl EngineRunner {
     pub fn new() -> Self {
         let (state_tx, _) = watch::channel(State::Disconnected);
         let (stats_tx, _) = watch::channel(zero_rates());
+        let (telemetry_tx, _) = watch::channel(StatusTelemetry::default());
+        let (telemetry_events_tx, _) = broadcast::channel(TELEMETRY_EVENT_CAPACITY);
         EngineRunner {
             state_tx,
             stats_tx,
+            telemetry_tx,
+            telemetry_events_tx,
             session: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn telemetry_updater(&self) -> TelemetryUpdater {
+        TelemetryUpdater {
+            watch_tx: self.telemetry_tx.clone(),
+            events_tx: self.telemetry_events_tx.clone(),
         }
     }
 
@@ -125,12 +227,39 @@ impl EngineRunner {
     }
 
     /// Preparation has no TUN/route mutations and may be cancelled by Stop.
-    async fn prepare(params: &StartParams) -> Result<(Arc<dyn Tunnel>, TunConfig), HelperError> {
+    /// Advances phases through `ValidatingConfig` -> `ResolvingServer` -> `Connecting`.
+    async fn prepare(
+        params: &StartParams,
+        telemetry: &TelemetryUpdater,
+    ) -> Result<(Arc<dyn Tunnel>, TunConfig), HelperError> {
+        // Phase 1: ValidatingConfig
+        let applied_mtu = clamp_tun_mtu(params.mtu);
+        let effective_ipv6_policy = params.effective_ipv6_policy();
+        telemetry.update(|t| {
+            *t = StatusTelemetry {
+                phase: HelperPhase::ValidatingConfig,
+                applied_mtu: Some(applied_mtu),
+                dns_servers: vec![params.dns.clone()],
+                ipv6_policy: effective_ipv6_policy,
+                kill_switch: params.kill_switch,
+                suppress_aaaa: params.suppress_aaaa,
+                active_transport: Some(transport_label(params.transport).to_string()),
+                ..StatusTelemetry::default()
+            };
+        });
+
         // Validate the client-supplied interface name before it can reach any
         // privileged command construction (H5).
         validate_tun_name(&params.tun_name)?;
         let parsed = RealityUri::parse(&params.uri)
             .map_err(|e| HelperError::Engine(format!("bad uri: {e}")))?;
+        let dns_ip: IpAddr = params
+            .dns
+            .parse()
+            .map_err(|_| HelperError::Engine("invalid dns address".into()))?;
+
+        // Phase 2: ResolvingServer
+        telemetry.set_phase(HelperPhase::ResolvingServer);
         let server_ip = tokio::net::lookup_host(&parsed.server_addr)
             .await
             .map_err(|e| HelperError::Engine(format!("resolve server addr: {e}")))?
@@ -150,8 +279,14 @@ impl EngineRunner {
         } else {
             leshiy_tun::discover::default_gateway_v6().await.ok()
         };
+        telemetry.update(|t| {
+            t.active_server_ip = Some(server_ip.to_string());
+        });
 
+        // Phase 3: Connecting
+        telemetry.set_phase(HelperPhase::Connecting);
         tracing::info!(server = %parsed.server_addr, %server_ip, %orig_gateway, "dialing server");
+        let dial_start = Instant::now();
         // Bound the dial so a stuck handshake fails (and resets state) instead of pinning the GUI
         // on "Connecting" indefinitely.
         let dialed = tokio::time::timeout(
@@ -162,6 +297,11 @@ impl EngineRunner {
         .map_err(|_| HelperError::Engine("dial timed out".into()))?
         // Surface the real dial error (don't swallow it) so failures are diagnosable.
         .map_err(|e| HelperError::Engine(format!("dial failed: {e}")))?;
+        let dial_rtt_ms = dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        telemetry.update(|t| {
+            t.rtt_ms = Some(dial_rtt_ms);
+        });
+
         let seed: Arc<dyn Tunnel> = Arc::from(dialed);
         // Auto-reconnect the full-tunnel session if the upstream drops (WSL2 NAT reset,
         // sleep/resume, idle eviction). Without this the engine keeps running over a dead tunnel:
@@ -176,35 +316,25 @@ impl EngineRunner {
         );
         tracing::info!("tunnel dialed; bringing up the TUN engine");
 
-        let cfg = TunConfig {
-            tun_name: params.tun_name.clone(),
-            mtu: params.mtu,
-            server_ip,
-            orig_gateway,
-            orig_gateway6,
-            dns: vec![
-                params
-                    .dns
-                    .parse()
-                    .map_err(|_| HelperError::Engine("invalid dns address".into()))?,
-            ],
-            split: params.split_tunnel.clone(),
-            // Dual-stack is opt-in: only carry v6 when the caller asked (and the server supports
-            // it), else stay IPv4-only with the v6 kill-switch.
-            tun_addr6: params.ipv6.then(TunConfig::default_tun_addr6),
-            ..TunConfig::default()
-        };
-
+        let cfg = build_tun_config(params, dns_ip, server_ip, orig_gateway, orig_gateway6);
         Ok((tunnel, cfg))
     }
 
-    /// Own the worker before polling preparation. The same seam drives hermetic lifecycle tests.
-    async fn start_prepared<P, T, R, F>(&self, prepare: P, run: R) -> Result<(), HelperError>
+    /// Own the worker before polling preparation, and gate `State::Connected` strictly on the
+    /// engine signalling [`TunReadyInfo`]. The same seam drives hermetic lifecycle tests.
+    async fn start_prepared<P, PFut, T, R, RFut>(
+        &self,
+        prepare: P,
+        run: R,
+    ) -> Result<(), HelperError>
     where
-        P: std::future::Future<Output = Result<T, HelperError>> + Send + 'static,
+        P: FnOnce(TelemetryUpdater) -> PFut + Send + 'static,
+        PFut: std::future::Future<Output = Result<T, HelperError>> + Send + 'static,
         T: Send + 'static,
-        R: FnOnce(T, Arc<tokio::sync::Notify>) -> F + Send + 'static,
-        F: std::future::Future<Output = ()> + Send + 'static,
+        R: FnOnce(T, Arc<tokio::sync::Notify>, oneshot::Sender<TunReadyInfo>) -> RFut
+            + Send
+            + 'static,
+        RFut: std::future::Future<Output = Result<(), HelperError>> + Send + 'static,
     {
         let mut slot = self
             .session
@@ -214,34 +344,219 @@ impl EngineRunner {
             return Err(HelperError::AlreadyRunning);
         }
         let cancel = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let worker_cancelled = cancelled.clone();
         let state = self.state_tx.clone();
         let stats = self.stats_tx.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let telemetry = self.telemetry_updater();
+        let (start_reply_tx, start_reply_rx) = oneshot::channel();
+
         state.send_replace(State::Connecting);
         let task = tokio::spawn(async move {
             let prepared = tokio::select! {
                 biased;
                 () = worker_cancel.notified() => Err(HelperError::Engine("startup cancelled".into())),
-                result = prepare => result,
+                result = prepare(telemetry.clone()) => result,
             };
-            match prepared {
-                Ok(prepared) => {
-                    state.send_replace(State::Connected);
-                    let _ = ready_tx.send(Ok(()));
-                    // Never select cancellation against the running engine: it owns OS cleanup.
-                    run(prepared, worker_cancel).await;
-                }
+
+            let prepared = match prepared {
+                Ok(p) => p,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+                    let reason = e.to_string();
+                    stats.send_replace(zero_rates());
+                    if worker_cancelled.load(Ordering::SeqCst) {
+                        telemetry.update(|t| {
+                            t.phase = HelperPhase::Disconnected;
+                            t.last_reason = None;
+                            t.tun_ip = None;
+                            t.active_server_ip = None;
+                            t.rtt_ms = None;
+                        });
+                    } else {
+                        telemetry.update(|t| {
+                            t.phase = HelperPhase::Error;
+                            t.last_reason = Some(reason);
+                            t.tun_ip = None;
+                        });
+                    }
+                    state.send_replace(State::Disconnected);
+                    let _ = start_reply_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            // Phase 4: ConfiguringInterface — launch the TUN engine and wait for its readiness
+            // signal before ever transitioning to `Connected`. Never abort `engine_task`: it
+            // owns OS route/DNS cleanup on teardown.
+            telemetry.set_phase(HelperPhase::ConfiguringInterface);
+            let (engine_ready_tx, engine_ready_rx) = oneshot::channel::<TunReadyInfo>();
+            let engine_cancel = worker_cancel.clone();
+            let mut engine_task = tokio::spawn(run(prepared, engine_cancel, engine_ready_tx));
+
+            let ready_result: Result<TunReadyInfo, HelperError> = tokio::select! {
+                ready = engine_ready_rx => match ready {
+                    Ok(info) => Ok(info),
+                    Err(_) => match (&mut engine_task).await {
+                        Ok(Err(e)) => Err(e),
+                        Ok(Ok(())) => Err(HelperError::Engine(
+                            "tun engine exited before interface became ready".into(),
+                        )),
+                        Err(join_err) => Err(HelperError::Engine(format!(
+                            "tun engine task failed: {join_err}"
+                        ))),
+                    },
+                },
+                finished = &mut engine_task => match finished {
+                    Ok(Err(e)) => Err(e),
+                    Ok(Ok(())) => Err(HelperError::Engine(
+                        "tun engine exited before interface became ready".into(),
+                    )),
+                    Err(join_err) => Err(HelperError::Engine(format!(
+                        "tun engine task failed: {join_err}"
+                    ))),
+                },
+            };
+
+            let ready_info = match ready_result {
+                Ok(info) => info,
+                Err(e) => {
+                    let reason = e.to_string();
+                    stats.send_replace(zero_rates());
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::Error;
+                        t.last_reason = Some(reason);
+                        t.tun_ip = None;
+                    });
+                    state.send_replace(State::Disconnected);
+                    let _ = start_reply_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            // If Stop raced with readiness, do NOT publish Connected — drain teardown cleanly.
+            if worker_cancelled.load(Ordering::SeqCst) {
+                telemetry.set_phase(HelperPhase::RestoringNetwork);
+                let _ = engine_task.await;
+                stats.send_replace(zero_rates());
+                telemetry.update(|t| {
+                    t.phase = HelperPhase::Disconnected;
+                    t.last_reason = None;
+                    t.tun_ip = None;
+                    t.active_server_ip = None;
+                    t.rtt_ms = None;
+                });
+                state.send_replace(State::Disconnected);
+                let _ = start_reply_tx.send(Err(HelperError::Engine("startup cancelled".into())));
+                return;
+            }
+
+            // Phase 5: ConfiguringDns — populate real interface/DNS/policy telemetry from the
+            // engine's readiness snapshot.
+            telemetry.update(|t| {
+                t.phase = HelperPhase::ConfiguringDns;
+                t.tun_ip = Some(ready_info.tun_addr.to_string());
+                t.applied_mtu = Some(ready_info.applied_mtu);
+                t.dns_servers = ready_info
+                    .dns_servers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                t.ipv6_policy = ready_info.ipv6_policy;
+                t.kill_switch = ready_info.kill_switch;
+                t.suppress_aaaa = ready_info.suppress_aaaa;
+                t.active_server_ip = Some(ready_info.server_ip.to_string());
+                t.last_reason = None;
+            });
+
+            // Phase 6: VerifyingConnection — confirm MTU invariants and that the engine task
+            // did not immediately die after signalling ready.
+            telemetry.set_phase(HelperPhase::VerifyingConnection);
+            if !(MIN_TUN_MTU..=MAX_TUN_MTU).contains(&ready_info.applied_mtu) {
+                worker_cancel.notify_one();
+                let _ = engine_task.await;
+                let err = HelperError::Engine(format!(
+                    "applied MTU {} outside safe bounds [{MIN_TUN_MTU}..={MAX_TUN_MTU}]",
+                    ready_info.applied_mtu
+                ));
+                stats.send_replace(zero_rates());
+                telemetry.update(|t| {
+                    t.phase = HelperPhase::Error;
+                    t.last_reason = Some(err.to_string());
+                    t.tun_ip = None;
+                });
+                state.send_replace(State::Disconnected);
+                let _ = start_reply_tx.send(Err(err));
+                return;
+            }
+            if engine_task.is_finished() {
+                let err = match engine_task.await {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(())) => HelperError::Engine(
+                        "tun engine stopped during connection verification".into(),
+                    ),
+                    Err(join_err) => HelperError::Engine(format!(
+                        "tun engine panicked during connection verification: {join_err}"
+                    )),
+                };
+                stats.send_replace(zero_rates());
+                telemetry.update(|t| {
+                    t.phase = HelperPhase::Error;
+                    t.last_reason = Some(err.to_string());
+                    t.tun_ip = None;
+                });
+                state.send_replace(State::Disconnected);
+                let _ = start_reply_tx.send(Err(err));
+                return;
+            }
+
+            // Phase 7: Connected — ONLY published after tunnel dial + TUN/route/DNS readiness.
+            telemetry.update(|t| {
+                t.phase = HelperPhase::Connected;
+                t.last_reason = None;
+            });
+            state.send_replace(State::Connected);
+            let _ = start_reply_tx.send(Ok(()));
+
+            // Keep driving the engine until graceful stop or unexpected exit.
+            let run_result = engine_task.await;
+            stats.send_replace(zero_rates());
+            match run_result {
+                Ok(Ok(())) => {
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::Disconnected;
+                        t.tun_ip = None;
+                        t.active_server_ip = None;
+                        t.rtt_ms = None;
+                        t.last_reason = None;
+                    });
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("tun engine exited with error: {e}");
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::Error;
+                        t.tun_ip = None;
+                        t.last_reason = Some(e.to_string());
+                    });
+                }
+                Err(join_err) => {
+                    tracing::warn!("tun engine task panicked: {join_err}");
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::Error;
+                        t.tun_ip = None;
+                        t.last_reason = Some(format!("tun engine panicked: {join_err}"));
+                    });
                 }
             }
-            stats.send_replace(zero_rates());
             state.send_replace(State::Disconnected);
         });
-        *slot = Some(Session { task, cancel });
+        *slot = Some(Session {
+            task,
+            cancel,
+            cancelled,
+        });
         drop(slot);
-        ready_rx
+        start_reply_rx
             .await
             .unwrap_or_else(|_| Err(HelperError::Engine("startup worker exited".into())))
     }
@@ -253,14 +568,13 @@ impl VpnRunner for EngineRunner {
         let params = params.clone();
         let stats = self.stats_tx.clone();
         self.start_prepared(
-            async move { Self::prepare(&params).await },
-            move |(tunnel, cfg), cancel| async move {
+            move |telemetry| async move { Self::prepare(&params, &telemetry).await },
+            move |(tunnel, cfg), cancel, ready_tx| async move {
                 let counters = Arc::new(ByteCounters::new());
                 let sampler = tokio::spawn(sample_throughput(counters.clone(), stats));
-                if let Err(e) = TunEngine::run(tunnel, cfg, counters, cancel).await {
-                    tracing::warn!("tun engine exited: {e}");
-                }
+                let res = TunEngine::run_with_ready(tunnel, cfg, counters, cancel, ready_tx).await;
                 sampler.abort();
+                res.map_err(|e| HelperError::Engine(format!("tun engine failed: {e}")))
             },
         )
         .await
@@ -270,7 +584,17 @@ impl VpnRunner for EngineRunner {
         // Keep the handle in the slot even if this stop future is cancelled. Holding the lock
         // serializes concurrent stops; start uses try_lock and rejects while we drain.
         let mut slot = self.session.lock().await;
-        if let Some(Session { task, cancel }) = slot.as_mut() {
+        if let Some(Session {
+            task,
+            cancel,
+            cancelled,
+        }) = slot.as_mut()
+        {
+            if !task.is_finished() {
+                self.telemetry_updater()
+                    .set_phase(HelperPhase::RestoringNetwork);
+            }
+            cancelled.store(true, Ordering::SeqCst);
             cancel.notify_one();
             if tokio::time::timeout(STOP_TIMEOUT, &mut *task)
                 .await
@@ -281,17 +605,38 @@ impl VpnRunner for EngineRunner {
             }
         }
         *slot = None;
+        self.stats_tx.send_replace(zero_rates());
+        self.telemetry_updater().update(|t| {
+            t.phase = HelperPhase::Disconnected;
+            t.tun_ip = None;
+            t.active_server_ip = None;
+            t.rtt_ms = None;
+        });
         self.state_tx.send_replace(State::Disconnected);
     }
 
     fn state(&self) -> State {
         *self.state_tx.borrow()
     }
+
+    fn telemetry(&self) -> StatusTelemetry {
+        self.telemetry_tx.borrow().clone()
+    }
+
     fn subscribe_state(&self) -> watch::Receiver<State> {
         self.state_tx.subscribe()
     }
+
     fn subscribe_stats(&self) -> watch::Receiver<Rates> {
         self.stats_tx.subscribe()
+    }
+
+    fn subscribe_telemetry(&self) -> watch::Receiver<StatusTelemetry> {
+        self.telemetry_tx.subscribe()
+    }
+
+    fn subscribe_telemetry_events(&self) -> Option<broadcast::Receiver<StatusTelemetry>> {
+        Some(self.telemetry_events_tx.subscribe())
     }
 }
 
@@ -305,6 +650,7 @@ pub mod test_support {
     pub struct FakeRunner {
         pub state_tx: watch::Sender<State>,
         pub stats_tx: watch::Sender<Rates>,
+        pub telemetry_tx: watch::Sender<StatusTelemetry>,
         pub started: Arc<Mutex<Vec<StartParams>>>,
     }
 
@@ -312,9 +658,11 @@ pub mod test_support {
         pub fn new() -> Self {
             let (state_tx, _) = watch::channel(State::Disconnected);
             let (stats_tx, _) = watch::channel(zero_rates());
+            let (telemetry_tx, _) = watch::channel(StatusTelemetry::default());
             FakeRunner {
                 state_tx,
                 stats_tx,
+                telemetry_tx,
                 started: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -330,20 +678,41 @@ pub mod test_support {
     impl VpnRunner for FakeRunner {
         async fn start(&self, params: &StartParams) -> Result<(), HelperError> {
             self.started.lock().unwrap().push(params.clone());
+            self.telemetry_tx.send_replace(StatusTelemetry {
+                phase: HelperPhase::Connected,
+                tun_ip: Some("10.71.0.2".into()),
+                applied_mtu: Some(clamp_tun_mtu(params.mtu)),
+                dns_servers: vec![params.dns.clone()],
+                ipv6_policy: params.effective_ipv6_policy(),
+                kill_switch: params.kill_switch,
+                suppress_aaaa: params.suppress_aaaa,
+                active_server_ip: Some("1.2.3.4".into()),
+                active_transport: Some(transport_label(params.transport).to_string()),
+                rtt_ms: Some(1),
+                reconnect_count: 0,
+                last_reason: None,
+            });
             self.state_tx.send_replace(State::Connected);
             Ok(())
         }
         async fn stop(&self) {
+            self.telemetry_tx.send_replace(StatusTelemetry::default());
             self.state_tx.send_replace(State::Disconnected);
         }
         fn state(&self) -> State {
             *self.state_tx.borrow()
+        }
+        fn telemetry(&self) -> StatusTelemetry {
+            self.telemetry_tx.borrow().clone()
         }
         fn subscribe_state(&self) -> watch::Receiver<State> {
             self.state_tx.subscribe()
         }
         fn subscribe_stats(&self) -> watch::Receiver<Rates> {
             self.stats_tx.subscribe()
+        }
+        fn subscribe_telemetry(&self) -> watch::Receiver<StatusTelemetry> {
+            self.telemetry_tx.subscribe()
         }
     }
 }
@@ -353,36 +722,255 @@ mod tests {
     use super::test_support::FakeRunner;
     use super::*;
     use leshiy_client::settings::TransportPref;
+    use leshiy_tun::{AEGIS_SAFE_MTU, Ipv6Policy, KillSwitchMode};
 
     fn params() -> StartParams {
         StartParams {
             uri: "leshiy://abc@1.2.3.4:443?sni=x&sid=0102030400000000".into(),
             transport: TransportPref::Tcp,
-            mtu: 1400,
+            mtu: AEGIS_SAFE_MTU,
             tun_name: "leshiy0".into(),
             dns: "1.1.1.1".into(),
             split_tunnel: Default::default(),
             ipv6: false,
+            kill_switch: KillSwitchMode::default(),
+            ipv6_policy: Ipv6Policy::default(),
+            suppress_aaaa: false,
         }
+    }
+
+    fn ready_info() -> TunReadyInfo {
+        TunReadyInfo {
+            tun_name: "leshiy0".into(),
+            tun_addr: "10.71.0.2".parse().unwrap(),
+            tun_addr6: None,
+            applied_mtu: AEGIS_SAFE_MTU,
+            dns_servers: vec!["1.1.1.1".parse().unwrap()],
+            ipv6_policy: Ipv6Policy::BlockIpv6,
+            kill_switch: KillSwitchMode::Strict,
+            suppress_aaaa: true,
+            server_ip: "203.0.113.7".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn build_tun_config_wires_aegis_policies_and_clamps_mtu() {
+        let mut p = params();
+        p.mtu = 1500; // above MAX_TUN_MTU (1420)
+        p.suppress_aaaa = true;
+        p.kill_switch = KillSwitchMode::Strict;
+        p.ipv6_policy = Ipv6Policy::BlockIpv6;
+
+        let cfg = build_tun_config(
+            &p,
+            "1.1.1.1".parse().unwrap(),
+            "203.0.113.7".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+            Some("fe80::1".parse().unwrap()),
+        );
+        assert_eq!(cfg.mtu, MAX_TUN_MTU);
+        assert!(cfg.suppress_aaaa_when_v4_only);
+        assert_eq!(cfg.kill_switch, KillSwitchMode::Strict);
+        assert_eq!(cfg.ipv6_policy, Ipv6Policy::BlockIpv6);
+        assert_eq!(cfg.tun_addr6, None);
+
+        // Low MTU clamps up to MIN_TUN_MTU (1280) and legacy ipv6=true enables DualStackVpn.
+        let mut p_low = params();
+        p_low.mtu = 900;
+        p_low.ipv6 = true;
+        let cfg_v6 = build_tun_config(
+            &p_low,
+            "1.1.1.1".parse().unwrap(),
+            "203.0.113.7".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+            None,
+        );
+        assert_eq!(cfg_v6.mtu, MIN_TUN_MTU);
+        assert_eq!(cfg_v6.ipv6_policy, Ipv6Policy::DualStackVpn);
+        assert_eq!(cfg_v6.tun_addr6, Some(TunConfig::default_tun_addr6()));
+    }
+
+    #[tokio::test]
+    async fn failing_engine_startup_never_emits_connected_and_populates_error_phase() {
+        let runner = Arc::new(EngineRunner::new());
+        let mut state_rx = runner.subscribe_state();
+        let mut telemetry_events = runner.subscribe_telemetry_events().unwrap();
+
+        let states_seen = Arc::new(Mutex::new(Vec::<State>::new()));
+        let states_collector = states_seen.clone();
+        let watcher = tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                states_collector.lock().unwrap().push(*state_rx.borrow());
+            }
+        });
+
+        let err = runner
+            .start_prepared(
+                |telemetry| async move {
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::ValidatingConfig;
+                        t.applied_mtu = Some(AEGIS_SAFE_MTU);
+                        t.active_transport = Some("tcp".into());
+                    });
+                    telemetry.set_phase(HelperPhase::ResolvingServer);
+                    telemetry.set_phase(HelperPhase::Connecting);
+                    Ok(())
+                },
+                |(), _cancel, _ready_tx| async move {
+                    // Simulate TUN open / route install / DNS write failing BEFORE ready_tx fires.
+                    Err(HelperError::Engine(
+                        "failed to bind TUN device: permission denied".into(),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("permission denied"));
+
+        // Allow watcher task a tick to drain state updates.
+        tokio::task::yield_now().await;
+        watcher.abort();
+
+        // State::Connected MUST NEVER be emitted on engine startup failure.
+        let states = states_seen.lock().unwrap().clone();
+        assert!(
+            !states.contains(&State::Connected),
+            "failing engine startup must NEVER emit State::Connected, saw {states:?}"
+        );
+        assert_eq!(runner.state(), State::Disconnected);
+
+        // Telemetry must reflect HelperPhase::Error and preserve the explicit failure reason.
+        let t = runner.telemetry();
+        assert_eq!(t.phase, HelperPhase::Error);
+        assert!(
+            t.last_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("permission denied")),
+            "expected error reason in telemetry, got {:?}",
+            t.last_reason
+        );
+        assert_eq!(t.tun_ip, None);
+
+        // Drain ordered telemetry events and confirm Connected never appeared and Error did.
+        let mut phases = Vec::new();
+        while let Ok(evt) = telemetry_events.try_recv() {
+            phases.push(evt.phase);
+        }
+        assert_eq!(
+            phases,
+            vec![
+                HelperPhase::ValidatingConfig,
+                HelperPhase::ResolvingServer,
+                HelperPhase::Connecting,
+                HelperPhase::ConfiguringInterface,
+                HelperPhase::Error,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_engine_readiness_emits_ordered_phases_and_accurate_telemetry() {
+        let runner = Arc::new(EngineRunner::new());
+        let mut telemetry_events = runner.subscribe_telemetry_events().unwrap();
+        let (entered_engine_tx, entered_engine_rx) = oneshot::channel();
+        let (release_ready_tx, release_ready_rx) = oneshot::channel();
+
+        let r = runner.clone();
+        let start_handle = tokio::spawn(async move {
+            r.start_prepared(
+                |telemetry| async move {
+                    telemetry.update(|t| {
+                        t.phase = HelperPhase::ValidatingConfig;
+                        t.applied_mtu = Some(AEGIS_SAFE_MTU);
+                        t.active_transport = Some("tcp".into());
+                    });
+                    telemetry.set_phase(HelperPhase::ResolvingServer);
+                    telemetry.set_phase(HelperPhase::Connecting);
+                    Ok(())
+                },
+                move |(), cancel, ready_tx| async move {
+                    let _ = entered_engine_tx.send(());
+                    let _ = release_ready_rx.await;
+                    let _ = ready_tx.send(ready_info());
+                    cancel.notified().await;
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        // Wait until the engine task is running ConfiguringInterface (BEFORE readiness fires).
+        entered_engine_rx.await.unwrap();
+        assert_eq!(
+            runner.state(),
+            State::Connecting,
+            "state must stay Connecting until TunEngine signals readiness"
+        );
+        assert_eq!(runner.telemetry().phase, HelperPhase::ConfiguringInterface);
+
+        // Now release engine readiness -> transitions ConfiguringDns -> VerifyingConnection -> Connected.
+        release_ready_tx.send(()).unwrap();
+        start_handle.await.unwrap().unwrap();
+
+        assert_eq!(runner.state(), State::Connected);
+        let t = runner.telemetry();
+        assert_eq!(t.phase, HelperPhase::Connected);
+        assert_eq!(t.tun_ip.as_deref(), Some("10.71.0.2"));
+        assert_eq!(t.applied_mtu, Some(AEGIS_SAFE_MTU));
+        assert_eq!(t.dns_servers, vec!["1.1.1.1".to_string()]);
+        assert_eq!(t.ipv6_policy, Ipv6Policy::BlockIpv6);
+        assert_eq!(t.kill_switch, KillSwitchMode::Strict);
+        assert!(t.suppress_aaaa);
+        assert_eq!(t.active_server_ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(t.active_transport.as_deref(), Some("tcp"));
+        assert_eq!(t.last_reason, None);
+
+        let mut phases = Vec::new();
+        while let Ok(evt) = telemetry_events.try_recv() {
+            phases.push(evt.phase);
+        }
+        assert_eq!(
+            phases,
+            vec![
+                HelperPhase::ValidatingConfig,
+                HelperPhase::ResolvingServer,
+                HelperPhase::Connecting,
+                HelperPhase::ConfiguringInterface,
+                HelperPhase::ConfiguringDns,
+                HelperPhase::VerifyingConnection,
+                HelperPhase::Connected,
+            ]
+        );
+
+        runner.stop().await;
+        assert_eq!(runner.state(), State::Disconnected);
+        assert_eq!(runner.telemetry().phase, HelperPhase::Disconnected);
+        let mut stop_phases = Vec::new();
+        while let Ok(evt) = telemetry_events.try_recv() {
+            stop_phases.push(evt.phase);
+        }
+        assert!(stop_phases.contains(&HelperPhase::RestoringNetwork));
+        assert_eq!(stop_phases.last(), Some(&HelperPhase::Disconnected));
     }
 
     #[tokio::test]
     async fn stop_cancels_pending_startup_before_engine_install() {
         let runner = Arc::new(EngineRunner::new());
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel::<()>();
+        let installed = Arc::new(AtomicBool::new(false));
         let installed_worker = installed.clone();
         let r = runner.clone();
         let start = tokio::spawn(async move {
             r.start_prepared(
-                async move {
+                |_| async move {
                     let _ = entered_tx.send(());
                     let _ = release_rx.await;
                     Ok(())
                 },
-                move |(), _| async move {
-                    installed_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+                move |(), _, _| async move {
+                    installed_worker.store(true, Ordering::SeqCst);
+                    Ok(())
                 },
             )
             .await
@@ -390,21 +978,26 @@ mod tests {
         entered_rx.await.unwrap();
         runner.stop().await;
         assert!(start.await.unwrap().is_err());
-        assert!(!installed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!installed.load(Ordering::SeqCst));
         assert_eq!(runner.state(), State::Disconnected);
     }
 
     #[tokio::test]
     async fn stop_timeout_and_cancelled_wait_keep_draining_owned() {
         let runner = Arc::new(EngineRunner::new());
-        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
-        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+        let (stopping_tx, stopping_rx) = oneshot::channel();
+        let (cleanup_tx, cleanup_rx) = oneshot::channel();
         runner
-            .start_prepared(async { Ok(()) }, move |(), cancel| async move {
-                cancel.notified().await;
-                let _ = stopping_tx.send(());
-                let _ = cleanup_rx.await;
-            })
+            .start_prepared(
+                |_| async { Ok(()) },
+                move |(), cancel, ready_tx| async move {
+                    let _ = ready_tx.send(ready_info());
+                    cancel.notified().await;
+                    let _ = stopping_tx.send(());
+                    let _ = cleanup_rx.await;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         let r = runner.clone();
@@ -419,7 +1012,14 @@ mod tests {
         assert_ne!(runner.state(), State::Disconnected);
         assert!(matches!(
             runner
-                .start_prepared(async { Ok(()) }, |(), _| async {})
+                .start_prepared(
+                    |_| async { Ok(()) },
+                    |(), cancel, ready_tx| async move {
+                        let _ = ready_tx.send(ready_info());
+                        cancel.notified().await;
+                        Ok(())
+                    }
+                )
                 .await,
             Err(HelperError::AlreadyRunning)
         ));
@@ -435,7 +1035,14 @@ mod tests {
         );
         assert!(matches!(
             runner
-                .start_prepared(async { Ok(()) }, |(), _| async {})
+                .start_prepared(
+                    |_| async { Ok(()) },
+                    |(), cancel, ready_tx| async move {
+                        let _ = ready_tx.send(ready_info());
+                        cancel.notified().await;
+                        Ok(())
+                    }
+                )
                 .await,
             Err(HelperError::AlreadyRunning)
         ));
@@ -446,7 +1053,14 @@ mod tests {
         assert_eq!(runner.state(), State::Disconnected);
         assert!(runner.session.lock().await.is_none());
         runner
-            .start_prepared(async { Ok(()) }, |(), _| async {})
+            .start_prepared(
+                |_| async { Ok(()) },
+                |(), cancel, ready_tx| async move {
+                    let _ = ready_tx.send(ready_info());
+                    cancel.notified().await;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         runner.stop().await;
@@ -458,17 +1072,27 @@ mod tests {
         assert!(
             runner
                 .start_prepared(
-                    async { Err::<(), _>(HelperError::Engine("test failure".into())) },
-                    |(), _| async {}
+                    |_| async { Err::<(), _>(HelperError::Engine("test failure".into())) },
+                    |(), _, _| async { Ok(()) }
                 )
                 .await
                 .is_err()
         );
         assert_eq!(runner.state(), State::Disconnected);
+        assert_eq!(runner.telemetry().phase, HelperPhase::Error);
         runner
-            .start_prepared(async { Ok(()) }, |(), _| async {})
+            .start_prepared(
+                |_| async { Ok(()) },
+                |(), cancel, ready_tx| async move {
+                    let _ = ready_tx.send(ready_info());
+                    cancel.notified().await;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
+        assert_eq!(runner.state(), State::Connected);
+        assert_eq!(runner.telemetry().phase, HelperPhase::Connected);
         runner.stop().await;
     }
 
@@ -496,8 +1120,11 @@ mod tests {
         assert_eq!(r.state(), State::Disconnected);
         r.start(&params()).await.unwrap();
         assert_eq!(r.state(), State::Connected);
+        assert_eq!(r.telemetry().phase, HelperPhase::Connected);
+        assert_eq!(r.telemetry().applied_mtu, Some(AEGIS_SAFE_MTU));
         assert_eq!(r.started.lock().unwrap().len(), 1);
         r.stop().await;
         assert_eq!(r.state(), State::Disconnected);
+        assert_eq!(r.telemetry().phase, HelperPhase::Disconnected);
     }
 }

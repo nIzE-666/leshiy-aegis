@@ -7,7 +7,7 @@ body:
       value: |
         Need help using or self-hosting Leshiy? Ask away.
 
-        Please check the [README](https://github.com/bigunmd/leshiy#readme) first — the
+        Please check the [README](https://github.com/nIzE-666/leshiy-aegis#readme) first — the
         quick-start and self-hosting sections cover most setup questions.
   - type: textarea
     id: question

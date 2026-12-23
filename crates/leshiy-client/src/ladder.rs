@@ -9,14 +9,19 @@
 //!    Continuity defeating TSPU's 16 KiB mid-stream TCP freeze.
 //! 4. [`AegisTier::L4DnsEmergency`] — Multipath UDP/53 + RFC 7766 TCP/53 emergency tunnel.
 
+use crate::health::NetworkFingerprint;
 use leshiy_reality::config::RealityUri;
 use leshiy_tls::desync::DesyncMode;
 use leshiy_tls::fingerprint::Profile;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Initial anonymized network scope prefix used before an explicit OS network fingerprint is set.
+pub const DEFAULT_NETWORK_SCOPE: &str = "net-0";
 
 /// TTL for remembering that UDP/QUIC is blackholed on a route (10 minutes).
 pub const UDP_DEAD_TTL: Duration = Duration::from_secs(10 * 60);
@@ -114,23 +119,98 @@ impl RouteHealth {
 }
 
 /// Thread-safe cache of per-network / per-server DPI observations (`RouteHealth`), keyed
-/// by `server_addr` or `"{network_sig}::{server_addr}"`.
-#[derive(Clone, Debug, Default)]
+/// by `"{network_sig}::{server_addr}"`.
+///
+/// Bare `server_addr` keys are automatically scoped under the active network identifier
+/// (`DEFAULT_NETWORK_SCOPE` initially, or the fingerprint/generation set via
+/// [`Self::set_network`], [`Self::set_network_fingerprint`], or [`Self::on_network_changed`])
+/// so mobile and Wi-Fi observations never contaminate each other.
+#[derive(Clone, Debug)]
 pub struct NetworkProfileCache {
     entries: Arc<Mutex<HashMap<String, RouteHealth>>>,
+    active_network: Arc<Mutex<String>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Default for NetworkProfileCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NetworkProfileCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            active_network: Arc::new(Mutex::new(DEFAULT_NETWORK_SCOPE.to_string())),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
     }
 
-    /// Build a canonical cache key from an optional network signature (e.g. Wi-Fi SSID /
-    /// cellular MCC+MNC) and `server_addr`.
+    /// Build a canonical cache key from an optional network signature (e.g. anonymized
+    /// [`NetworkFingerprint`] hash) and `server_addr`.
     pub fn route_key(network_sig: Option<&str>, server_addr: &str) -> String {
         match network_sig.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sig) => format!("{sig}::{server_addr}"),
             None => server_addr.to_string(),
+        }
+    }
+
+    /// Return the current active network scope identifier (default `"net-0"`).
+    pub fn current_network(&self) -> String {
+        self.active_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Build a network-scoped route key for `server_addr` under the cache's current network.
+    pub fn scoped_route_key(&self, server_addr: &str) -> String {
+        let net = self.current_network();
+        Self::route_key(Some(&net), server_addr)
+    }
+
+    /// Switch the active network scope to `network_sig` (or allocate a fresh isolated
+    /// generation `"net-<N>"` if `None`/empty). Returns the new active scope identifier.
+    pub fn set_network(&self, network_sig: Option<&str>) -> String {
+        let next = match network_sig.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sig) => sig.to_string(),
+            None => {
+                let epoch = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                format!("net-{epoch}")
+            }
+        };
+        let mut active = self
+            .active_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = next.clone();
+        next
+    }
+
+    /// Switch the active network scope to an anonymized [`NetworkFingerprint`].
+    pub fn set_network_fingerprint(&self, fp: &NetworkFingerprint) -> String {
+        self.set_network(Some(fp.as_str()))
+    }
+
+    /// Notify the cache that the OS network changed (e.g. Wi-Fi <-> cellular handoff).
+    ///
+    /// Switches to `new_network_sig` when known, or advances to a fresh isolated scope
+    /// generation when `None`, ensuring prior-network impairments never leak into the new
+    /// network.
+    pub fn on_network_changed(&self, new_network_sig: Option<&str>) -> String {
+        self.set_network(new_network_sig)
+    }
+
+    /// Resolve a caller-supplied key: explicit `"{net}::{server}"` keys are kept verbatim,
+    /// while bare `server_addr` keys are scoped under the active network so two networks
+    /// never collide.
+    fn resolve_key(&self, key: &str) -> String {
+        if key.contains("::") {
+            key.to_string()
+        } else {
+            let net = self.current_network();
+            Self::route_key(Some(&net), key)
         }
     }
 
@@ -140,8 +220,9 @@ impl NetworkProfileCache {
     }
 
     pub fn mark_udp_dead_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string()).or_default().udp_dead_until = Some(now + UDP_DEAD_TTL);
+        map.entry(resolved).or_default().udp_dead_until = Some(now + UDP_DEAD_TTL);
     }
 
     /// Record that long TCP connections freeze near 16 KiB on `key` (TTL: 2 hours).
@@ -150,8 +231,9 @@ impl NetworkProfileCache {
     }
 
     pub fn mark_16kb_freeze_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string()).or_default().cut_16kb_until = Some(now + CUT_16KB_TTL);
+        map.entry(resolved).or_default().cut_16kb_until = Some(now + CUT_16KB_TTL);
     }
 
     /// Record that multi-segment post-quantum ClientHellos are dropped on `key` (TTL: 2 hours).
@@ -160,8 +242,9 @@ impl NetworkProfileCache {
     }
 
     pub fn mark_pq_dropped_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string()).or_default().pq_dropped_until = Some(now + PQ_DROPPED_TTL);
+        map.entry(resolved).or_default().pq_dropped_until = Some(now + PQ_DROPPED_TTL);
     }
 
     /// Record that SNI inspection injected a TCP RST on `key` (TTL: 2 hours).
@@ -170,8 +253,9 @@ impl NetworkProfileCache {
     }
 
     pub fn mark_sni_rst_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string()).or_default().sni_rst_until = Some(now + SNI_RST_TTL);
+        map.entry(resolved).or_default().sni_rst_until = Some(now + SNI_RST_TTL);
     }
 
     /// Record a TSPU behavioral freeze on `key`, activating the 120-second **Anti-Flap Shield**.
@@ -180,17 +264,17 @@ impl NetworkProfileCache {
     }
 
     pub fn mark_behavioral_freeze_at(&self, key: &str, now: Instant) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string())
-            .or_default()
-            .freeze_cooldown_until = Some(now + FREEZE_COOLDOWN_TTL);
+        map.entry(resolved).or_default().freeze_cooldown_until = Some(now + FREEZE_COOLDOWN_TTL);
     }
 
     /// Lock a TLS profile name on `key` so [`Self::effective_profile`] preserves it while
     /// the 120-second behavioral freeze cooldown is active.
     pub fn lock_profile(&self, key: &str, profile_name: &str) {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key.to_string()).or_default().locked_profile = Some(profile_name.to_string());
+        map.entry(resolved).or_default().locked_profile = Some(profile_name.to_string());
     }
 
     /// Returns `true` while the 120-second behavioral freeze cooldown is active on `key`.
@@ -201,8 +285,10 @@ impl NetworkProfileCache {
     }
 
     pub fn should_preserve_fingerprint_at(&self, key: &str, now: Instant) -> bool {
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).is_some_and(|h| h.is_freeze_cooldown(now))
+        map.get(&resolved)
+            .is_some_and(|h| h.is_freeze_cooldown(now))
     }
 
     pub fn is_udp_dead(&self, key: &str) -> bool {
@@ -210,8 +296,9 @@ impl NetworkProfileCache {
     }
 
     pub fn is_udp_dead_at(&self, key: &str, now: Instant) -> bool {
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).is_some_and(|h| h.is_udp_dead(now))
+        map.get(&resolved).is_some_and(|h| h.is_udp_dead(now))
     }
 
     pub fn is_16kb_cut(&self, key: &str) -> bool {
@@ -219,8 +306,9 @@ impl NetworkProfileCache {
     }
 
     pub fn is_16kb_cut_at(&self, key: &str, now: Instant) -> bool {
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).is_some_and(|h| h.is_16kb_cut(now))
+        map.get(&resolved).is_some_and(|h| h.is_16kb_cut(now))
     }
 
     pub fn is_pq_dropped(&self, key: &str) -> bool {
@@ -228,8 +316,9 @@ impl NetworkProfileCache {
     }
 
     pub fn is_pq_dropped_at(&self, key: &str, now: Instant) -> bool {
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).is_some_and(|h| h.is_pq_dropped(now))
+        map.get(&resolved).is_some_and(|h| h.is_pq_dropped(now))
     }
 
     pub fn is_sni_rst(&self, key: &str) -> bool {
@@ -237,20 +326,24 @@ impl NetworkProfileCache {
     }
 
     pub fn is_sni_rst_at(&self, key: &str, now: Instant) -> bool {
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).is_some_and(|h| h.is_sni_rst(now))
+        map.get(&resolved).is_some_and(|h| h.is_sni_rst(now))
     }
 
     /// Clear cached health state for a specific route key or for all routes belonging to a
-    /// network signature prefix (`"{network_sig}::..."`). Passing `""` clears the entire cache.
+    /// network signature prefix (`"{network_sig}::..."`). Passing `""` clears the entire cache
+    /// and advances the active network scope generation.
     pub fn clear_network(&self, key_or_network_sig: &str) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if key_or_network_sig.is_empty() {
-            map.clear();
+            self.clear_all();
+            let _ = self.on_network_changed(None);
             return;
         }
+        let scoped = self.resolve_key(key_or_network_sig);
         let prefix = format!("{key_or_network_sig}::");
-        map.retain(|k, _| k != key_or_network_sig && !k.starts_with(&prefix));
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|k, _| k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix));
     }
 
     /// Clear every entry from the cache (e.g. on OS network interface change).
@@ -263,10 +356,11 @@ impl NetworkProfileCache {
 
     /// Snapshot the current [`RouteHealth`] for `key`, if present.
     pub fn snapshot(&self, key: &str) -> Option<RouteHealth> {
+        let resolved = self.resolve_key(key);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
+            .get(&resolved)
             .cloned()
     }
 
@@ -275,15 +369,17 @@ impl NetworkProfileCache {
         if sni_pool.is_empty() {
             return fallback;
         }
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor = map.get(key).map_or(0, |h| h.sni_cursor);
+        let cursor = map.get(&resolved).map_or(0, |h| h.sni_cursor);
         sni_pool[cursor % sni_pool.len()].as_str()
     }
 
     /// Advance the rotating SNI cursor for `key` and return the new index.
     pub fn advance_sni(&self, key: &str) -> usize {
+        let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key.to_string()).or_default();
+        let entry = map.entry(resolved).or_default();
         entry.sni_cursor = entry.sni_cursor.wrapping_add(1);
         entry.sni_cursor
     }
@@ -302,8 +398,9 @@ impl NetworkProfileCache {
             .and_then(Profile::by_name)
             .unwrap_or_else(Profile::yandex);
 
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(health) = map.get(key) else {
+        let Some(health) = map.get(&resolved) else {
             return base;
         };
 
@@ -334,8 +431,9 @@ impl NetworkProfileCache {
             .and_then(|s| s.parse::<DesyncMode>().ok())
             .unwrap_or(DesyncMode::Off);
 
+        let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(key).is_some_and(|h| h.is_sni_rst(now)) {
+        if map.get(&resolved).is_some_and(|h| h.is_sni_rst(now)) {
             return DesyncMode::Combined;
         }
         base
@@ -352,11 +450,12 @@ impl NetworkProfileCache {
     }
 
     pub fn recommended_plan_at(&self, key: &str, uri: &RealityUri, now: Instant) -> Vec<AegisTier> {
+        let resolved = self.resolve_key(key);
         let health = self
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
+            .get(&resolved)
             .cloned()
             .unwrap_or_default();
 
@@ -921,5 +1020,47 @@ mod tests {
         det.record_bytes(20 * 1024, t2);
         assert_eq!(det.bytes_moved(), 36 * 1024);
         assert!(!det.is_16kb_frozen(t2 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn network_profile_cache_isolates_mobile_and_wifi_and_resets_on_change() {
+        use crate::health::{InterfaceType, IpFamily};
+
+        let cache = NetworkProfileCache::new();
+        let addr = "203.0.113.10:443";
+        let mobile_fp =
+            NetworkFingerprint::from_typed(InterfaceType::Cellular, "carrier-gw", IpFamily::Ipv4);
+        let wifi_fp =
+            NetworkFingerprint::from_typed(InterfaceType::Wifi, "home-gw", IpFamily::DualStack);
+
+        cache.set_network_fingerprint(&mobile_fp);
+        cache.mark_udp_dead(addr);
+        cache.mark_16kb_freeze(addr);
+        assert!(cache.is_udp_dead(addr));
+        assert!(cache.is_16kb_cut(addr));
+
+        // Switching to Wi-Fi must NOT inherit mobile's udp_dead or 16 KiB cut!
+        cache.set_network_fingerprint(&wifi_fp);
+        assert!(!cache.is_udp_dead(addr));
+        assert!(!cache.is_16kb_cut(addr));
+
+        // Explicit mobile route_key still remembers mobile impairments.
+        let mobile_key = NetworkProfileCache::route_key(Some(mobile_fp.as_str()), addr);
+        assert!(cache.is_udp_dead(&mobile_key));
+        assert!(cache.is_16kb_cut(&mobile_key));
+
+        // Anonymous network change (`on_network_changed(None)`) isolates from previous scope.
+        cache.mark_udp_dead(addr);
+        assert!(cache.is_udp_dead(addr));
+        let next_scope = cache.on_network_changed(None);
+        assert!(next_scope.starts_with("net-"));
+        assert!(!cache.is_udp_dead(addr));
+
+        // clear_network("") clears all entries and advances scope.
+        cache.mark_sni_rst(addr);
+        assert!(cache.is_sni_rst(addr));
+        cache.clear_network("");
+        assert!(!cache.is_sni_rst(addr));
+        assert!(!cache.is_udp_dead(&mobile_key));
     }
 }

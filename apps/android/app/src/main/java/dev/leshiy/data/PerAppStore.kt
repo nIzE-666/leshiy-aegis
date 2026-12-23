@@ -5,11 +5,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Persistence contract for per-app split-tunnel rules (implemented by [PerAppStore] and test fakes). */
+interface PerAppRuleStore {
+    fun mode(): PerAppMode
+    fun packages(): Set<String>
+    fun setMode(m: PerAppMode)
+    fun toggle(pkg: String)
+    fun setRules(mode: PerAppMode, packages: Set<String>)
+}
+
 /**
  * Per-app split-tunnel rules in SharedPreferences. Synchronous by design — [LeshiyVpnService]
  * reads them at `establish()` time (including on always-on start, where no coroutine scope exists).
  */
-class PerAppStore(context: Context) {
+class PerAppStore(context: Context) : PerAppRuleStore {
     private val prefs =
         context.applicationContext.getSharedPreferences("perapp", Context.MODE_PRIVATE)
 
@@ -22,22 +31,22 @@ class PerAppStore(context: Context) {
         return mode to (prefs.getStringSet("pkgs", emptySet()) ?: emptySet())
     }
 
-    fun mode(): PerAppMode = _rules.value.first
-    fun packages(): Set<String> = _rules.value.second
+    override fun mode(): PerAppMode = _rules.value.first
+    override fun packages(): Set<String> = _rules.value.second
 
-    fun setMode(m: PerAppMode) {
+    override fun setMode(m: PerAppMode) {
         prefs.edit().putString("mode", m.name).apply()
         _rules.value = read()
     }
 
-    fun toggle(pkg: String) {
+    override fun toggle(pkg: String) {
         val next = packages().toMutableSet().apply { if (!add(pkg)) remove(pkg) }
         prefs.edit().putStringSet("pkgs", next).apply()
         _rules.value = read()
     }
 
-    /** Atomically update both the per-app mode and package set (used by one-tap presets). */
-    fun setRules(mode: PerAppMode, packages: Set<String>) {
+    /** Atomically update both the per-app mode and package set (used by one-tap presets and undo). */
+    override fun setRules(mode: PerAppMode, packages: Set<String>) {
         prefs.edit()
             .putString("mode", mode.name)
             .putStringSet("pkgs", HashSet(packages))

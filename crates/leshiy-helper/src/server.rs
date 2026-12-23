@@ -188,6 +188,7 @@ where
             let status = Status {
                 state: runner.state(),
                 rates: *runner.subscribe_stats().borrow(),
+                telemetry: runner.telemetry(),
             };
             write_line(stream, &Response::Status { status }).await?;
             Ok(Handled::Other)
@@ -205,10 +206,13 @@ where
 {
     let mut state_rx = runner.subscribe_state();
     let mut stats_rx = runner.subscribe_stats();
-    // Copy values out of their watch::Ref guards before awaiting (the guards are !Send).
+    let mut telemetry_rx = runner.subscribe_telemetry();
+    let mut telemetry_events_rx = runner.subscribe_telemetry_events();
+    // Copy/clone values out of their watch::Ref guards before awaiting (the guards are !Send).
     let snapshot = Event {
         state: Some(*state_rx.borrow_and_update()),
         rates: Some(*stats_rx.borrow_and_update()),
+        telemetry: Some(telemetry_rx.borrow_and_update().clone()),
     };
     if write_line(stream, &Response::Event(snapshot))
         .await
@@ -219,11 +223,45 @@ where
     loop {
         let evt = tokio::select! {
             changed = state_rx.changed() => match changed {
-                Ok(()) => Event { state: Some(*state_rx.borrow_and_update()), rates: None },
+                Ok(()) => Event {
+                    state: Some(*state_rx.borrow_and_update()),
+                    rates: None,
+                    telemetry: Some(runner.telemetry()),
+                },
                 Err(_) => break,
             },
             changed = stats_rx.changed() => match changed {
-                Ok(()) => Event { state: None, rates: Some(*stats_rx.borrow_and_update()) },
+                Ok(()) => Event {
+                    state: None,
+                    rates: Some(*stats_rx.borrow_and_update()),
+                    telemetry: None,
+                },
+                Err(_) => break,
+            },
+            event = async {
+                match telemetry_events_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match event {
+                Ok(telemetry) => Event {
+                    state: None,
+                    rates: None,
+                    telemetry: Some(telemetry),
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event {
+                    state: None,
+                    rates: None,
+                    telemetry: Some(runner.telemetry()),
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            changed = telemetry_rx.changed(), if telemetry_events_rx.is_none() => match changed {
+                Ok(()) => Event {
+                    state: None,
+                    rates: None,
+                    telemetry: Some(telemetry_rx.borrow_and_update().clone()),
+                },
                 Err(_) => break,
             },
             // The caller closed the connection: a zero-length read wakes us so we can notice
@@ -307,11 +345,14 @@ mod tests {
         StartParams {
             uri: "leshiy://abc@1.2.3.4:443?sni=x&sid=0102030400000000".into(),
             transport: TransportPref::Tcp,
-            mtu: 1400,
+            mtu: leshiy_tun::AEGIS_SAFE_MTU,
             tun_name: "leshiy0".into(),
             dns: "1.1.1.1".into(),
             split_tunnel: Default::default(),
             ipv6: false,
+            kill_switch: leshiy_tun::KillSwitchMode::default(),
+            ipv6_policy: leshiy_tun::Ipv6Policy::default(),
+            suppress_aaaa: false,
         }
     }
 

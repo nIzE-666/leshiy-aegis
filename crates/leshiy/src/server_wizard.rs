@@ -31,12 +31,13 @@ const ROLES: &[(Role, &str)] = &[
     ),
     (
         Role::Entry,
-        "censor-facing — forwards to an exit you already stood up",
+        "censor-facing — forwards to an exit you already stood up (auto strict-entry)",
     ),
     (
         Role::Exit,
         "clean egress — hands out a connector credential for the entry in front",
     ),
+    (Role::Standby, "warm standby — ready for failover promotion"),
 ];
 
 pub struct ServerFlags {
@@ -367,8 +368,6 @@ pub fn equivalent_command(plan: &ServerPlan, mode: ServerMode) -> String {
     c.opt("--listen", plan.listen.as_deref())
         .opt("--quic-listen", plan.quic_listen.as_deref());
     match mode {
-        // Only `quickstart` has --role/--exit-uri; `server-init` expresses an entry purely
-        // by carrying the downstream credential in --connector.
         ServerMode::Quickstart => {
             c.opt("--quic-sni", plan.quic_sni.as_deref());
             if plan.role != Role::Single {
@@ -385,6 +384,9 @@ pub fn equivalent_command(plan: &ServerPlan, mode: ServerMode) -> String {
             c.opt("--quic-domain", plan.quic_sni.as_deref())
                 .opt("--quic-cert", plan.quic_cert.as_deref())
                 .opt("--quic-key", plan.quic_key.as_deref());
+            if plan.role != Role::Single {
+                c.opt("--role", Some(plan.role.as_flag()));
+            }
             if plan.exit_uri.is_some() {
                 c.opt("--connector", Some(CRED_PLACEHOLDER));
             }
@@ -534,8 +536,8 @@ mod tests {
         }
     }
 
-    /// `--role` and `--exit-uri` exist only on quickstart; emitting them for `server-init`
-    /// would print a command that does not parse.
+    /// `--exit-uri` and `--quic-sni` exist only on quickstart; `server-init` spells them
+    /// `--connector` and `--quic-domain` while both commands now support `--role`.
     #[test]
     fn the_echo_uses_only_flags_the_target_command_has() {
         let p = plan_from_flags(
@@ -550,7 +552,10 @@ mod tests {
         .unwrap();
         let out = equivalent_command(&p, ServerMode::Init);
         assert!(out.starts_with("leshiy server-init "), "got: {out}");
-        assert!(!out.contains("--role"), "server-init has no --role: {out}");
+        assert!(
+            out.contains("--role entry"),
+            "server-init emits --role entry: {out}"
+        );
         assert!(
             !out.contains("--exit-uri"),
             "server-init has no --exit-uri: {out}"

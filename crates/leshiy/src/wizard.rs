@@ -269,8 +269,8 @@ mod tests {
             "/home/u/.ssh/id_ed25519"
         );
         assert_eq!(
-            shell_quote("ghcr.io/bigunmd/leshiy:v1.0.0"),
-            "ghcr.io/bigunmd/leshiy:v1.0.0"
+            shell_quote("ghcr.io/nize-666/leshiy-aegis:v1.0.0"),
+            "ghcr.io/nize-666/leshiy-aegis:v1.0.0"
         );
     }
 
@@ -301,7 +301,7 @@ mod tests {
         let mut c = CommandLine::new("leshiy remote provision");
         c.opt("--host", Some("root@203.0.113.5"))
             .opt("--dest", Some("www.microsoft.com:443"))
-            .opt("--image", Some("ghcr.io/bigunmd/leshiy:v1.12.4"));
+            .opt("--image", Some("ghcr.io/nize-666/leshiy-aegis:v1.12.4"));
         let out = c.render(60);
         assert!(out.contains(" \\\n"), "expected a wrapped line, got: {out}");
         // Every continuation is indented, and joining the pieces recovers the argv.
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(
             flat,
             "leshiy remote provision --host root@203.0.113.5 \
-             --dest www.microsoft.com:443 --image ghcr.io/bigunmd/leshiy:v1.12.4"
+             --dest www.microsoft.com:443 --image ghcr.io/nize-666/leshiy-aegis:v1.12.4"
         );
     }
 

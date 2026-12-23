@@ -17,7 +17,7 @@ private fun srv(
 ) = ServerInfo(
     id = id, label = label, host = host, port = 443u, sudo = false,
     role = role, downstream = downstream, hasConnector = role == "exit" || role == "middle",
-    imageRef = "ghcr.io/bigunmd/leshiy:v1.11.1",
+    imageRef = "ghcr.io/nize-666/leshiy-aegis:v1.11.1",
 )
 
 class VaultIdTest {

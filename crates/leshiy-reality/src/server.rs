@@ -95,8 +95,8 @@ pub fn classify(ch: &[u8], cfg: &ServerAuthConfig, now_secs: u32) -> Classificat
 
 use crate::egress::Egress;
 use crate::handshake::ServerCert;
-pub use crate::micro_pool::SessionRegistry;
 use crate::micro_pool::{MICRO_POOL_MAX_DATA_CHUNK, derive_resume_key};
+pub use crate::session_registry::{RegistryLimits, SessionRegistry};
 use crate::tunnel::{DEFAULT_POST_HANDSHAKE_TICKETS, establish_server, into_transport};
 use crate::user::{UserLimits, UserStore};
 use leshiy_core::continuity::{

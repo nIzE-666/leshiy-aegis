@@ -1,5 +1,6 @@
 package dev.leshiy.data
 
+import dev.leshiy.RouteApplyReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,8 +17,19 @@ object TunnelRepository {
     private val _running = MutableStateFlow(false)
     val running: StateFlow<Boolean> = _running.asStateFlow()
 
+    private val _routeApplyReport = MutableStateFlow<RouteApplyReport?>(null)
+    val routeApplyReport: StateFlow<RouteApplyReport?> = _routeApplyReport.asStateFlow()
+
     fun onStatus(s: Status) {
         _status.value = s
+    }
+
+    fun onRouteApplyReport(report: RouteApplyReport) {
+        _routeApplyReport.value = report
+    }
+
+    fun clearRouteApplyReport() {
+        _routeApplyReport.value = null
     }
 
     fun setRunning(v: Boolean) {

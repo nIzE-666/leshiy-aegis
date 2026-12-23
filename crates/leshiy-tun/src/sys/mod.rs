@@ -137,6 +137,18 @@ pub trait RouteController: Send + Sync {
     /// finds an empty list and does nothing. Default: no-op (NullController; Linux, whose `Drop`
     /// already batches all deletes through a single `ip -batch` process).
     async fn teardown_bypass(&self) {}
+
+    /// Synchronize the live server bypass route when the dialer reconnects to a different
+    /// resolved server IP: installs the new host bypass FIRST, then removes the old one so
+    /// encrypted traffic to the new server never loops into the TUN interface.
+    async fn update_server_bypass(&self, old: &Cidr, new: &Cidr) -> std::io::Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        self.add_bypass(new).await?;
+        let _ = self.remove_bypass(old).await;
+        Ok(())
+    }
 }
 
 /// No-op controller for sessions without runtime route control (no domain rules, the stub

@@ -1905,6 +1905,8 @@ dependencies = [
  "hmac 0.12.1",
  "proptest",
  "rand 0.8.6",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "snow",
  "subtle",
@@ -2082,6 +2084,7 @@ dependencies = [
 name = "leshiy-tspu-lab"
 version = "1.17.2"
 dependencies = [
+ "async-trait",
  "bytes",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -2098,6 +2101,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
@@ -2119,6 +2123,8 @@ dependencies = [
  "leshiy-core",
  "net-route",
  "nix 0.29.0",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

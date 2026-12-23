@@ -1,22 +1,249 @@
 //! REALITY server CLI: init (keygen + config + URI) and run.
-use crate::reality_config::RealityServerConfig;
+pub use crate::metrics::ServerReadiness;
+use crate::metrics::{ServerMetrics, serve_metrics, validate_metrics_listen_addr};
+use crate::reality_config::{RealityServerConfig, ServerRole};
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use leshiy_reality::config::{QuicEndpoint, format_reality_uri_full};
-use leshiy_reality::control::{UriIssuer, serve_control};
+use leshiy_dns::auth::{DnsDeviceCredential, InMemoryDnsCredentials, derive_device_psk};
+use leshiy_reality::config::{
+    AegisProfile, DnsEndpoint, QuicEndpoint, format_aegis_uri, format_aegis_uri_with_quic,
+};
+use leshiy_reality::control::{AegisIssuerExtras, UriIssuer, serve_control_aegis};
 use leshiy_reality::egress::{BlackholeEgress, DirectEgress, Egress};
 use leshiy_reality::handshake::ServerCert;
-use leshiy_reality::server::run_reality_server;
+use leshiy_reality::server::run_reality_server_with_sessions;
+use leshiy_reality::session_registry::{RegistryLimits, SessionRegistry};
 use leshiy_reality::sqlite_store::SqliteUserStore;
-use leshiy_reality::user::{InMemoryUserStore, User, UserAdmin, UserStore};
+use leshiy_reality::user::{InMemoryUserStore, User, UserAdmin, UserStatus, UserStore};
 use rand::RngCore;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
+
+/// Stateful tracker for the AEGIS server readiness state machine (Stage 7.2).
+///
+/// Tracks `Starting -> Ready | Degraded | Unavailable`, plus `Recovering` and `Stopping`,
+/// synchronizing every transition into [`ServerMetrics`] when attached.
+#[derive(Debug)]
+pub struct ReadinessTracker {
+    state: ServerReadiness,
+    degradation_reasons: Vec<String>,
+    metrics: Option<Arc<ServerMetrics>>,
+}
+
+impl ReadinessTracker {
+    pub fn new(metrics: Option<Arc<ServerMetrics>>) -> Self {
+        if let Some(ref m) = metrics {
+            m.set_readiness(ServerReadiness::Starting);
+        }
+        Self {
+            state: ServerReadiness::Starting,
+            degradation_reasons: Vec::new(),
+            metrics,
+        }
+    }
+
+    pub fn state(&self) -> ServerReadiness {
+        self.state
+    }
+
+    pub fn degradation_reasons(&self) -> &[String] {
+        &self.degradation_reasons
+    }
+
+    /// Evaluate listener startup confirmations and transition out of `Starting`.
+    ///
+    /// - If the primary REALITY listener or a required QUIC listener (Exit role) failed -> `Unavailable`.
+    /// - Else if any optional secondary listener (QUIC, DNS, metrics) failed OR Entry egress
+    ///   is blocked (`BlackholeEgress` without connector) -> `Degraded`.
+    /// - Else -> `Ready`.
+    pub fn evaluate_startup(
+        &mut self,
+        primary_reality_ok: bool,
+        required_quic_ok: bool,
+        mut optional_failures: Vec<String>,
+        egress_blocked: bool,
+    ) -> ServerReadiness {
+        self.degradation_reasons.clear();
+        if egress_blocked {
+            optional_failures.push(
+                "strict-entry active without upstream connector (BlackholeEgress installed)"
+                    .to_string(),
+            );
+        }
+        let next = if !primary_reality_ok || !required_quic_ok {
+            if !primary_reality_ok {
+                self.degradation_reasons
+                    .push("primary REALITY listener failed to bind".to_string());
+            }
+            if !required_quic_ok {
+                self.degradation_reasons
+                    .push("required QUIC listener failed to bind".to_string());
+            }
+            self.degradation_reasons.extend(optional_failures);
+            ServerReadiness::Unavailable
+        } else if !optional_failures.is_empty() {
+            self.degradation_reasons = optional_failures;
+            ServerReadiness::Degraded
+        } else {
+            ServerReadiness::Ready
+        };
+        self.transition(next);
+        next
+    }
+
+    pub fn transition(&mut self, next: ServerReadiness) {
+        self.state = next;
+        if let Some(ref m) = self.metrics {
+            m.set_readiness(next);
+        }
+    }
+}
+
+/// Map a [`leshiy_core::ResourceProfile`] to concrete [`SessionRegistry`] [`RegistryLimits`]
+/// (Stage 4.3: default `SmallVps` caps at 128 sessions / 128 MiB for 2 GB VPS safety).
+pub fn registry_limits_for_profile(profile: leshiy_core::ResourceProfile) -> RegistryLimits {
+    let lim = profile.limits();
+    RegistryLimits {
+        max_sessions: lim.max_logical_sessions,
+        max_total_buffer_bytes: lim.max_total_buffer_bytes,
+        max_sessions_per_user: lim.max_sessions_per_user,
+        max_orphaned_sessions: lim.max_orphaned_sessions,
+        orphan_ttl: lim.orphan_ttl,
+    }
+}
+
+/// Seed an [`InMemoryDnsCredentials`] store from every user in `admin`, deriving
+/// cryptographically isolated per-device PSKs via HKDF-SHA256 (`derive_device_psk`).
+pub(crate) fn seed_dns_credentials(
+    admin: &dyn UserAdmin,
+    creds: &InMemoryDnsCredentials,
+    master_psk: &[u8; 32],
+) {
+    for status in admin.snapshot() {
+        let user = status.user;
+        let psk = derive_device_psk(master_psk, &user.short_id);
+        creds.add_device(DnsDeviceCredential {
+            device_id: user.short_id,
+            label: hex::encode(user.short_id),
+            psk,
+            revoked: false,
+            expires_at_unix: user.expires_at,
+        });
+        if !user.enabled {
+            creds.set_suspended(&user.short_id, true);
+        }
+    }
+}
+
+/// [`UserAdmin`] decorator that keeps [`SessionRegistry`] (Stage 4.3) and
+/// [`InMemoryDnsCredentials`] (Stage 7.3) synchronized on live user add/disable/remove.
+pub(crate) struct SyncedUserAdmin {
+    inner: Arc<dyn UserAdmin>,
+    sessions: Arc<SessionRegistry>,
+    dns_sync: Option<(Arc<InMemoryDnsCredentials>, [u8; 32])>,
+}
+
+impl SyncedUserAdmin {
+    pub(crate) fn new(
+        inner: Arc<dyn UserAdmin>,
+        sessions: Arc<SessionRegistry>,
+        dns_sync: Option<(Arc<InMemoryDnsCredentials>, [u8; 32])>,
+    ) -> Self {
+        Self {
+            inner,
+            sessions,
+            dns_sync,
+        }
+    }
+}
+
+impl UserAdmin for SyncedUserAdmin {
+    fn upsert(&self, user: User) {
+        self.inner.upsert(user.clone());
+        if let Some((ref creds, ref master_psk)) = self.dns_sync {
+            let psk = derive_device_psk(master_psk, &user.short_id);
+            creds.add_device(DnsDeviceCredential {
+                device_id: user.short_id,
+                label: hex::encode(user.short_id),
+                psk,
+                revoked: false,
+                expires_at_unix: user.expires_at,
+            });
+            if !user.enabled {
+                creds.set_suspended(&user.short_id, true);
+            }
+        }
+        if !user.enabled {
+            self.sessions.revoke_user(user.short_id);
+        }
+    }
+
+    fn remove(&self, short_id: &[u8; 8]) -> bool {
+        let removed = self.inner.remove(short_id);
+        if let Some((ref creds, _)) = self.dns_sync {
+            creds.revoke_device(short_id);
+        }
+        self.sessions.revoke_user(*short_id);
+        removed
+    }
+
+    fn set_enabled(&self, short_id: &[u8; 8], on: bool) -> bool {
+        let found = self.inner.set_enabled(short_id, on);
+        if let Some((ref creds, _)) = self.dns_sync {
+            creds.set_suspended(short_id, !on);
+        }
+        if !on {
+            self.sessions.revoke_user(*short_id);
+        }
+        found
+    }
+
+    fn reset_usage(&self, short_id: &[u8; 8]) -> bool {
+        self.inner.reset_usage(short_id)
+    }
+
+    fn snapshot(&self) -> Vec<UserStatus> {
+        self.inner.snapshot()
+    }
+}
+
+/// Build [`AegisIssuerExtras`] from server config + active DNS config so `user add`,
+/// `user uri`, and startup URI issuance NEVER drop AEGIS extensions (`&snis=`, `&fp=`,
+/// `&desync=`, `&qhop=`, `&dns=`).
+pub fn build_aegis_issuer_extras(
+    cfg: &RealityServerConfig,
+    dns_cfg: Option<&leshiy_dns::DnsServerConfig>,
+) -> AegisIssuerExtras {
+    let sni_pool = if cfg.server_names.len() > 1 {
+        cfg.server_names.clone()
+    } else {
+        Vec::new()
+    };
+    let dns = dns_cfg.and_then(|dc| {
+        let psk: [u8; 32] = dc.psk.as_slice().try_into().ok()?;
+        Some(DnsEndpoint {
+            domain: dc.base_domain.clone(),
+            resolvers: cfg.dns_resolvers.clone(),
+            psk,
+        })
+    });
+    AegisIssuerExtras {
+        sni_pool,
+        fingerprint: cfg.fingerprint.clone(),
+        desync: cfg.desync.clone(),
+        quic_port: None,
+        quic_hop_ports: cfg.quic_hop_ports,
+        dns,
+        label: cfg.profile_label.clone(),
+        experimental_features: cfg.experimental_features.clone(),
+    }
+}
 
 /// What `init` produced — consumed by `quickstart` and the installer.
 pub struct InitOutput {
@@ -43,8 +270,13 @@ pub struct InitOptions<'a> {
     pub connector: Option<&'a str>,
     /// Also serve Telegram MTProxy clients on the REALITY listener (ADR-0035).
     pub mtproxy: bool,
+    /// Server operational role (`single`, `entry`, `exit`, `standby`).
+    pub role: ServerRole,
     /// Enforce `Ingress != Egress` (install `BlackholeEgress` if `connector` is absent).
+    /// Always forced to `true` when `role == ServerRole::Entry`.
     pub strict_entry: bool,
+    /// VPS resource profile persisted in config (`SmallVps` default for 2 GB VPS safety).
+    pub resource_profile: leshiy_core::ResourceProfile,
 }
 
 /// Ensure a borrowed-site `dest` carries an explicit port, defaulting to 443.
@@ -101,8 +333,12 @@ pub fn init(opts: InitOptions<'_>) -> Result<InitOutput> {
         quic_key,
         connector,
         mtproxy,
+        role,
         strict_entry,
+        resource_profile,
     } = opts;
+    // Stage 7.1: Entry role ALWAYS enforces strict_entry = true automatically.
+    let strict_entry = strict_entry || role == ServerRole::Entry;
     // Borrowed sites are host:port; default the port so the REALITY server can
     // dial dest even when the operator passed a bare hostname (`--dest host`).
     let dest_owned = ensure_dest_port(dest);
@@ -274,13 +510,27 @@ pub fn init(opts: InitOptions<'_>) -> Result<InitOutput> {
         connector: connector.map(|s| s.to_string()),
         allow_private_egress: false,
         mtproxy_secret: mtproxy_secret.as_ref().map(|s| s.to_hex()),
+        role,
         strict_entry,
+        resource_profile,
         dns_domain: None,
         dns_listen_udp: None,
         dns_listen_tcp: None,
         dns_psk: None,
+        dns_resolvers: Vec::new(),
+        fingerprint: None,
+        desync: None,
+        quic_hop_ports: None,
+        profile_label: None,
+        experimental_features: Vec::new(),
+        metrics_listen: None,
     };
-    let uri = format_reality_uri_full(&pk, host, &sni, &short_id, quic_endpoint.as_ref());
+    let aegis_profile = AegisProfile::new(host, pk, short_id, sni.clone());
+    let uri = if quic_endpoint.is_some() {
+        format_aegis_uri_with_quic(&aegis_profile, quic_endpoint.as_ref())
+    } else {
+        format_aegis_uri(&aegis_profile)
+    };
     write_secret_file(out, &toml::to_string_pretty(&cfg)?)?;
     crate::ui::ok(&format!("REALITY server config written to {out}"));
     crate::ui::eline(&crate::ui::heading("Share this URI with clients:"));
@@ -354,8 +604,24 @@ pub struct BootConfig {
     pub connector: Option<String>,
     /// `LESHIY_MTPROXY=1`: enable the Telegram MTProxy on first boot.
     pub mtproxy: bool,
-    /// `LESHIY_STRICT_ENTRY=1`: enforce `Ingress != Egress` (`BlackholeEgress` if no connector).
+    /// `LESHIY_ROLE=single|entry|exit|standby` (defaults to `entry` if `LESHIY_CONNECTOR` is set).
+    pub role: ServerRole,
+    /// `LESHIY_STRICT_ENTRY=1` (always forced `true` for `ServerRole::Entry`).
     pub strict_entry: bool,
+    /// `LESHIY_RESOURCE_PROFILE=small|standard|performance` (default `small`).
+    pub resource_profile: leshiy_core::ResourceProfile,
+}
+
+fn parse_env_role(raw: &str) -> Result<ServerRole> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "single" => Ok(ServerRole::Single),
+        "entry" => Ok(ServerRole::Entry),
+        "exit" => Ok(ServerRole::Exit),
+        "standby" => Ok(ServerRole::Standby),
+        other => anyhow::bail!(
+            "invalid LESHIY_ROLE {other:?} (expected single, entry, exit, or standby)"
+        ),
+    }
 }
 
 /// Read boot config from an env accessor. `LESHIY_HOST` and `LESHIY_DEST` are
@@ -363,6 +629,20 @@ pub struct BootConfig {
 pub fn resolve_boot_config(get: impl Fn(&str) -> Option<String>) -> Result<BootConfig> {
     let host = get("LESHIY_HOST").ok_or_else(|| anyhow::anyhow!("LESHIY_HOST is required"))?;
     let dest = get("LESHIY_DEST").ok_or_else(|| anyhow::anyhow!("LESHIY_DEST is required"))?;
+    let connector = get("LESHIY_CONNECTOR");
+    let role = match get("LESHIY_ROLE") {
+        Some(raw) => parse_env_role(&raw)?,
+        None if connector.is_some() => ServerRole::Entry,
+        None => ServerRole::Single,
+    };
+    let env_strict =
+        get("LESHIY_STRICT_ENTRY").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let resource_profile = match get("LESHIY_RESOURCE_PROFILE") {
+        Some(raw) => raw
+            .parse::<leshiy_core::ResourceProfile>()
+            .map_err(|e| anyhow::anyhow!("invalid LESHIY_RESOURCE_PROFILE: {e}"))?,
+        None => leshiy_core::ResourceProfile::SmallVps,
+    };
     Ok(BootConfig {
         host,
         dest,
@@ -370,10 +650,11 @@ pub fn resolve_boot_config(get: impl Fn(&str) -> Option<String>) -> Result<BootC
         quic_listen: get("LESHIY_QUIC_LISTEN"),
         quic_domain: get("LESHIY_QUIC_DOMAIN"),
         config: get("LESHIY_CONFIG").unwrap_or_else(|| "/etc/leshiy/server.toml".to_string()),
-        connector: get("LESHIY_CONNECTOR"),
+        connector,
         mtproxy: get("LESHIY_MTPROXY").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
-        strict_entry: get("LESHIY_STRICT_ENTRY")
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+        role,
+        strict_entry: env_strict || role == ServerRole::Entry,
+        resource_profile,
     })
 }
 
@@ -395,13 +676,17 @@ pub async fn boot() -> Result<()> {
             quic_key: None,
             connector: c.connector.as_deref(),
             mtproxy: c.mtproxy,
+            role: c.role,
             strict_entry: c.strict_entry,
+            resource_profile: c.resource_profile,
         })?;
     }
     run_with_overrides(
         &c.config,
         ServerRunOverrides {
+            role: Some(c.role),
             strict_entry: c.strict_entry,
+            resource_profile: Some(c.resource_profile),
             ..Default::default()
         },
     )
@@ -411,23 +696,41 @@ pub async fn boot() -> Result<()> {
 /// Optional CLI runtime overrides applied on top of `RealityServerConfig`.
 #[derive(Debug, Default, Clone)]
 pub struct ServerRunOverrides {
+    pub role: Option<ServerRole>,
     pub strict_entry: bool,
+    pub resource_profile: Option<leshiy_core::ResourceProfile>,
     pub dns_domain: Option<String>,
     pub dns_listen_udp: Option<String>,
     pub dns_listen_tcp: Option<String>,
     pub dns_psk: Option<String>,
+    pub metrics_listen: Option<String>,
+}
+
+/// Result of constructing the server's shared [`Egress`].
+pub(crate) struct BuiltEgress {
+    pub egress: Arc<dyn Egress>,
+    /// `true` when `strict_entry` or `ServerRole::Entry` is active.
+    pub strict_entry: bool,
+    /// `true` when `BlackholeEgress` was installed because no upstream connector is configured.
+    pub blocked: bool,
 }
 
 /// Build the shared [`Egress`] for REALITY, QUIC, and Tier-4 DNS fronts.
 ///
-/// Enforces the AEGIS `Ingress != Egress` invariant: when `strict_entry` is enabled
-/// (either via TOML or CLI `--strict-entry`) and no upstream `connector` (exit) is
-/// configured, `DirectEgress` is refused and [`BlackholeEgress`] is installed instead.
+/// Enforces the AEGIS `Ingress != Egress` invariant (Stage 7.1):
+/// - Whenever `role == ServerRole::Entry` (from TOML or CLI `--role entry`), `strict_entry`
+///   is ALWAYS enforced automatically.
+/// - If `connector` is absent under `strict_entry` / `Entry`, `DirectEgress` is REFUSED and
+///   [`BlackholeEgress`] is installed instead (`blocked = true`).
+/// - If `connector` is present and invalid or unreachable, returns `Err` (NEVER silently
+///   falls back to `DirectEgress`).
 pub(crate) async fn build_egress(
     cfg: &RealityServerConfig,
+    role_override: Option<ServerRole>,
     strict_entry_override: bool,
-) -> Result<Arc<dyn Egress>> {
-    let strict_entry = cfg.strict_entry || strict_entry_override;
+) -> Result<BuiltEgress> {
+    let effective_role = cfg.effective_role(role_override);
+    let strict_entry = cfg.effective_strict_entry(role_override, strict_entry_override);
     match &cfg.connector {
         Some(uri) => {
             let u = leshiy_reality::config::RealityUri::parse(uri)
@@ -444,7 +747,12 @@ pub(crate) async fn build_egress(
             if addrs.is_empty() {
                 return Err(anyhow::anyhow!("resolve connector addr {}", q.addr));
             }
-            tracing::info!(exit = %q.addr, strict_entry, "connector enabled");
+            tracing::info!(
+                exit = %q.addr,
+                role = %effective_role,
+                strict_entry,
+                "connector enabled"
+            );
             // Try each resolved address (e.g. AAAA then A) until the exit connects, so a
             // leading unreachable address doesn't fail the whole connector chain.
             let mut egress = None;
@@ -465,25 +773,40 @@ pub(crate) async fn build_egress(
                     Err(e) => last_err = Some(e),
                 }
             }
-            Ok(Arc::new(egress.ok_or_else(|| {
+            let conn = egress.ok_or_else(|| {
                 last_err
                     .map(|e| anyhow::anyhow!("connect to exit: {e}"))
                     .unwrap_or_else(|| anyhow::anyhow!("connect to exit"))
-            })?) as Arc<dyn Egress>)
+            })?;
+            Ok(BuiltEgress {
+                egress: Arc::new(conn) as Arc<dyn Egress>,
+                strict_entry,
+                blocked: false,
+            })
         }
         None if strict_entry => {
             tracing::warn!(
+                role = %effective_role,
                 "strict-entry mode enabled without an upstream connector (exit); \
                  refusing DirectEgress and installing BlackholeEgress (Ingress != Egress)"
             );
-            Ok(Arc::new(BlackholeEgress))
+            Ok(BuiltEgress {
+                egress: Arc::new(BlackholeEgress),
+                strict_entry: true,
+                blocked: true,
+            })
         }
         None => {
-            if cfg.allow_private_egress {
-                Ok(Arc::new(DirectEgress::allowing_private()))
+            let egress: Arc<dyn Egress> = if cfg.allow_private_egress {
+                Arc::new(DirectEgress::allowing_private())
             } else {
-                Ok(Arc::new(DirectEgress::new()))
-            }
+                Arc::new(DirectEgress::new())
+            };
+            Ok(BuiltEgress {
+                egress,
+                strict_entry: false,
+                blocked: false,
+            })
         }
     }
 }
@@ -781,6 +1104,23 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     let cfg: RealityServerConfig = toml::from_str(&toml_str).context("parse config")?;
     let auth = Arc::new(cfg.to_auth_config()?);
 
+    let effective_role = cfg.effective_role(overrides.role);
+    let effective_profile = overrides.resource_profile.unwrap_or(cfg.resource_profile);
+    let registry_limits = registry_limits_for_profile(effective_profile);
+    let sessions = Arc::new(SessionRegistry::with_limits(registry_limits));
+
+    let metrics = Arc::new(ServerMetrics::new());
+    let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
+
+    // Validate optional DNS and loopback-only metrics configs up front before binding sockets.
+    let dns_cfg_opt = build_dns_server_config(&cfg, &overrides)?;
+    let metrics_addr_opt = overrides
+        .metrics_listen
+        .as_deref()
+        .or(cfg.metrics_listen.as_deref())
+        .map(validate_metrics_listen_addr)
+        .transpose()?;
+
     // Build the user store. When user_db is configured, open the sqlite store and spawn
     // a background flusher (sqlite off the tokio runtime via spawn_blocking). Otherwise,
     // fall back to the M1.5b in-memory store seeded from short_ids (back-compat).
@@ -819,29 +1159,78 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         (store.clone(), store)
     };
 
-    // --- Build the egress (shared by REALITY, QUIC, and Tier-4 DNS fronts) ---
-    let egress = build_egress(&cfg, overrides.strict_entry).await?;
+    // --- Stage 7.3: Per-device DNS credentials synced from UserStore via derive_device_psk ---
+    let dns_sync = if let Some(ref dns_cfg) = dns_cfg_opt {
+        let master_psk: [u8; 32] = dns_cfg
+            .psk
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Tier-4 DNS master PSK must be 32 bytes"))?;
+        let creds = Arc::new(InMemoryDnsCredentials::new());
+        seed_dns_credentials(admin_store.as_ref(), &creds, &master_psk);
+        Some((creds, master_psk))
+    } else {
+        None
+    };
 
-    // --- Optional Tier-4 DNS tunnel server (shares the SAME egress) ---
-    if let Some(dns_cfg) = build_dns_server_config(&cfg, &overrides)? {
-        let domain = dns_cfg.base_domain.clone();
-        let dns_server = leshiy_dns::DnsTunnelServer::bind(dns_cfg)
-            .await
-            .context("bind Tier-4 DNS tunnel server")?;
-        tracing::info!(
-            domain = %domain,
-            udp = ?dns_server.udp_local_addr(),
-            tcp = ?dns_server.tcp_local_addr(),
-            "leshiy Tier-4 DNS tunnel server up"
-        );
+    let synced_admin: Arc<dyn UserAdmin> = Arc::new(SyncedUserAdmin::new(
+        admin_store,
+        sessions.clone(),
+        dns_sync.clone(),
+    ));
+
+    // --- Stage 7.1: Build the shared egress (Entry ALWAYS forces strict_entry) ---
+    let built_egress = build_egress(&cfg, overrides.role, overrides.strict_entry).await?;
+    let egress = built_egress.egress;
+
+    let mut spawned_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut optional_failures: Vec<String> = Vec::new();
+
+    // --- Optional loopback-only Prometheus metrics server (Stage 2.6) ---
+    let metrics_ready_rx = metrics_addr_opt.map(|maddr| {
+        let (tx, rx) = oneshot::channel();
+        let m = metrics.clone();
+        spawned_handles.push(tokio::spawn(async move {
+            serve_metrics(maddr, m, tx).await;
+        }));
+        rx
+    });
+
+    // --- Optional Tier-4 DNS tunnel server (shares egress + synced per-device credentials) ---
+    let dns_ready_rx = if let Some(dns_cfg) = dns_cfg_opt.clone() {
+        let (tx, rx) = oneshot::channel::<
+            std::result::Result<
+                (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
+                String,
+            >,
+        >();
         let dns_egress = egress.clone();
-        tokio::spawn(async move {
-            serve_dns_tunnel_server(dns_server, dns_egress).await;
-        });
-    }
+        let dns_creds = dns_sync.as_ref().map(|(c, _)| c.clone());
+        spawned_handles.push(tokio::spawn(async move {
+            match leshiy_dns::DnsTunnelServer::bind(dns_cfg).await {
+                Ok(mut dns_server) => {
+                    if let Some(creds) = dns_creds {
+                        dns_server = dns_server.with_credential_store(creds);
+                    }
+                    let addrs = (dns_server.udp_local_addr(), dns_server.tcp_local_addr());
+                    let _ = tx.send(Ok(addrs));
+                    serve_dns_tunnel_server(dns_server, dns_egress).await;
+                }
+                Err(e) => {
+                    let msg = format!("bind Tier-4 DNS tunnel server: {e}");
+                    tracing::error!("{msg}");
+                    let _ = tx.send(Err(msg));
+                }
+            }
+        }));
+        Some(rx)
+    } else {
+        None
+    };
 
-    // --- Optional QUIC server (shares the SAME UserStore) ---
-    let quic_endpoint_cfg: Option<QuicEndpoint> = if let Some(ref ql) = cfg.quic_listen {
+    // --- Optional (or required for Exit) QUIC server (shares UserStore + egress) ---
+    let mut quic_candidate_cfg: Option<QuicEndpoint> = None;
+    let quic_ready_rx = if let Some(ref ql) = cfg.quic_listen {
         let qaddr: std::net::SocketAddr = ql
             .parse()
             .with_context(|| format!("quic_listen addr: {ql}"))?;
@@ -875,7 +1264,6 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         // Always derive the pin from the cert we actually loaded, so issued URIs stay
         // consistent even if the operator rotated the cert without updating the config hash.
         let pin = leshiy_quic::endpoint::cert_sha256(certs[0].as_ref());
-        // Warn if the operator's config hash is present but doesn't match the real cert.
         if let Some(config_hash) = cfg.quic_cert_sha256.as_deref() {
             let config_bytes: Option<[u8; 32]> = hex::decode(config_hash)
                 .ok()
@@ -889,36 +1277,164 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         }
         let cert_sha256 = Some(pin);
 
-        // Spawn QUIC server with the SAME store and the SAME egress.
+        quic_candidate_cfg = Some(QuicEndpoint {
+            // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
+            addr: advertised_quic_addr(&cfg.host, ql),
+            sni: domain,
+            cert_sha256,
+        });
+
         let qstore: Arc<dyn UserStore> = user_store.clone();
         let masq = match &cfg.masquerade_origin {
             Some(origin) => leshiy_quic::masquerade::Masquerade::Reverse(origin.clone()),
             None => leshiy_quic::masquerade::Masquerade::default(),
         };
         let qegress = egress.clone();
-        tokio::spawn(async move {
-            if let Err(e) =
-                leshiy_quic::server::run_quic_server(qaddr, certs, key, qstore, masq, qegress).await
-            {
-                tracing::error!(error = %e, "QUIC server exited");
+        let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
+        spawned_handles.push(tokio::spawn(async move {
+            match leshiy_quic::endpoint::server_endpoint(qaddr, certs, key) {
+                Ok(ep) => {
+                    let local = ep.local_addr().unwrap_or(qaddr);
+                    let _ = tx.send(Ok(local));
+                    if let Err(e) =
+                        leshiy_quic::server::serve_quic_on_endpoint(ep, qstore, masq, qegress).await
+                    {
+                        tracing::error!(error = %e, "QUIC server exited");
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("bind QUIC endpoint on {qaddr}: {e}");
+                    tracing::error!("{msg}");
+                    let _ = tx.send(Err(msg));
+                }
             }
-        });
-        tracing::info!(quic_listen = %qaddr, "leshiy QUIC server up");
-
-        Some(QuicEndpoint {
-            // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
-            addr: advertised_quic_addr(&cfg.host, ql),
-            sni: domain,
-            cert_sha256,
-        })
+        }));
+        Some(rx)
     } else {
         None
     };
 
+    // --- Primary REALITY/TCP listener (required; confirmed via oneshot) ---
     let cert = Arc::new(ServerCert::generate());
-    let listener = bind_reality_listener(&cfg.listen).await?;
+    let (reality_ready_tx, reality_ready_rx) =
+        oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
+    let reality_handle = {
+        let listen_addr = cfg.listen.clone();
+        let auth = auth.clone();
+        let user_store = user_store.clone();
+        let egress = egress.clone();
+        let cert = cert.clone();
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let listener = match bind_reality_listener(&listen_addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let _ = reality_ready_tx.send(Err(msg.clone()));
+                    return Err(anyhow::anyhow!(msg));
+                }
+            };
+            let local = listener
+                .local_addr()
+                .map_err(|e| anyhow::anyhow!("reality local_addr: {e}"))?;
+            let _ = reality_ready_tx.send(Ok(local));
+            run_reality_server_with_sessions(listener, auth, user_store, egress, cert, sessions)
+                .await
+                .map_err(|e| anyhow::anyhow!("server: {e}"))
+        })
+    };
 
-    // Spawn the control socket alongside the REALITY server.
+    // --- Stage 7.2: Await actual listener bind confirmations before reporting readiness ---
+    let mut primary_err: Option<String> = None;
+    let reality_local_addr = match reality_ready_rx.await {
+        Ok(Ok(addr)) => Some(addr),
+        Ok(Err(msg)) => {
+            primary_err = Some(msg);
+            None
+        }
+        Err(_) => {
+            primary_err = Some("primary REALITY listener task exited before binding".to_string());
+            None
+        }
+    };
+
+    let quic_required = effective_role == ServerRole::Exit;
+    let mut required_quic_ok = true;
+    let mut quic_endpoint_cfg = quic_candidate_cfg;
+    if let Some(rx) = quic_ready_rx {
+        match rx.await {
+            Ok(Ok(addr)) => {
+                tracing::info!(quic_listen = %addr, "leshiy QUIC listener bound");
+            }
+            Ok(Err(msg)) => {
+                quic_endpoint_cfg = None;
+                if quic_required {
+                    required_quic_ok = false;
+                }
+                optional_failures.push(msg);
+            }
+            Err(_) => {
+                quic_endpoint_cfg = None;
+                let msg = "QUIC listener task exited before binding".to_string();
+                if quic_required {
+                    required_quic_ok = false;
+                }
+                optional_failures.push(msg);
+            }
+        }
+    }
+
+    let mut active_dns_cfg = dns_cfg_opt;
+    if let Some(rx) = dns_ready_rx {
+        match rx.await {
+            Ok(Ok((udp, tcp))) => {
+                if let Some(ref dc) = active_dns_cfg {
+                    tracing::info!(
+                        domain = %dc.base_domain,
+                        ?udp,
+                        ?tcp,
+                        "leshiy Tier-4 DNS listener bound (per-device credentials active)"
+                    );
+                }
+            }
+            Ok(Err(msg)) => {
+                active_dns_cfg = None;
+                optional_failures.push(msg);
+            }
+            Err(_) => {
+                active_dns_cfg = None;
+                optional_failures.push("DNS listener task exited before binding".to_string());
+            }
+        }
+    }
+
+    if let Some(rx) = metrics_ready_rx {
+        match rx.await {
+            Ok(Ok(addr)) => {
+                tracing::info!(metrics_listen = %addr, "privacy-safe Prometheus metrics bound");
+            }
+            Ok(Err(msg)) => optional_failures.push(msg),
+            Err(_) => optional_failures.push("metrics listener task exited before binding".into()),
+        }
+    }
+
+    let state = readiness.evaluate_startup(
+        reality_local_addr.is_some(),
+        required_quic_ok,
+        optional_failures,
+        built_egress.blocked,
+    );
+
+    if state == ServerReadiness::Unavailable {
+        reality_handle.abort();
+        for h in spawned_handles {
+            h.abort();
+        }
+        let reason = primary_err.unwrap_or_else(|| readiness.degradation_reasons().join("; "));
+        anyhow::bail!("server startup failed (readiness=unavailable): {reason}");
+    }
+
+    // --- Stage 8.1: Spawn control socket using serve_control_aegis + AegisIssuerExtras ---
     let sock_path = cfg
         .control_socket
         .clone()
@@ -930,21 +1446,83 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         quic: quic_endpoint_cfg,
         default_sni: cfg.server_names.first().cloned(),
     };
+    let aegis_extras = build_aegis_issuer_extras(&cfg, active_dns_cfg.as_ref());
     {
         let sp = sock_path.clone();
-        tokio::spawn(async move {
-            let _ = serve_control(Path::new(&sp), admin_store, issuer).await;
-        });
+        spawned_handles.push(tokio::spawn(async move {
+            if let Err(e) =
+                serve_control_aegis(Path::new(&sp), synced_admin, issuer, aegis_extras).await
+            {
+                tracing::error!(sock = %sp, error = %e, "control socket server exited");
+            }
+        }));
     }
 
-    tracing::info!(listen = %cfg.listen, dest = %cfg.dest, sock = %sock_path, "leshiy REALITY server up");
+    // Periodically mirror bounded SessionRegistry stats into privacy-safe aggregate metrics.
+    {
+        let m = metrics.clone();
+        let s = sessions.clone();
+        spawned_handles.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                m.set_active_sessions(s.len() as u64);
+                m.set_buffer_memory_bytes(s.total_buffer_bytes() as u64);
+            }
+        }));
+    }
+
+    let bound_listen = reality_local_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| cfg.listen.clone());
+    match state {
+        ServerReadiness::Ready => {
+            tracing::info!(
+                readiness = %state,
+                role = %effective_role,
+                resource_profile = %effective_profile,
+                max_sessions = registry_limits.max_sessions,
+                max_buffer_mib = registry_limits.max_total_buffer_bytes / (1024 * 1024),
+                strict_entry = built_egress.strict_entry,
+                listen = %bound_listen,
+                dest = %cfg.dest,
+                sock = %sock_path,
+                "leshiy REALITY server ready"
+            );
+            crate::sdnotify::ready(&format!(
+                "ready (role={effective_role}, profile={effective_profile}, listen={bound_listen})"
+            ));
+        }
+        ServerReadiness::Degraded => {
+            let reasons = readiness.degradation_reasons().join("; ");
+            tracing::warn!(
+                readiness = %state,
+                role = %effective_role,
+                resource_profile = %effective_profile,
+                listen = %bound_listen,
+                sock = %sock_path,
+                reasons = %reasons,
+                "leshiy REALITY server started in DEGRADED state"
+            );
+            crate::sdnotify::ready(&format!("degraded ({reasons})"));
+        }
+        _ => {}
+    }
+
     if auth.mtproxy.is_some() {
         tracing::info!("Telegram MTProxy enabled on the REALITY listener");
     }
 
-    run_reality_server(listener, auth, user_store, egress, cert)
-        .await
-        .map_err(|e| anyhow::anyhow!("server: {e}"))
+    let res = match reality_handle.await {
+        Ok(r) => r,
+        Err(e) => Err(anyhow::anyhow!("REALITY server task panicked: {e}")),
+    };
+    readiness.transition(ServerReadiness::Stopping);
+    tracing::info!(readiness = %readiness.state(), "leshiy server stopping");
+    for h in spawned_handles {
+        h.abort();
+    }
+    res
 }
 
 #[cfg(test)]
@@ -1073,10 +1651,17 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
         })
         .unwrap();
         assert!(res.uri.starts_with("leshiy://"));
+        assert!(
+            res.uri.contains("v=2"),
+            "init emits unified AEGIS v2 URI: {}",
+            res.uri
+        );
         assert_eq!(res.listen, "0.0.0.0:443");
         assert!(res.quic_listen.is_none());
         assert_eq!(res.config_path, out_s);
@@ -1099,7 +1684,9 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: true,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
         })
         .unwrap();
         let cfg: RealityServerConfig =
@@ -1182,7 +1769,9 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
         })
         .unwrap();
         // The client URI must advertise the PUBLIC host, never the all-interfaces bind addr.
@@ -1228,13 +1817,51 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
         })
         .unwrap();
         assert!(
             res.uri.contains("qsni=cdn.cloudflare.com"),
             "explicit --quic-sni must win: {}",
             res.uri
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn init_entry_role_always_forces_strict_entry_in_config() {
+        let dir = std::env::temp_dir().join(format!("leshiy-entry-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("entry.toml");
+        let key = URL_SAFE_NO_PAD.encode([9u8; 32]);
+        let exit_uri = format!(
+            "leshiy://{key}@198.51.100.7:443?sni=www.cloudflare.com&sid=0102030405060708&quic=198.51.100.7:443&qsni=www.cloudflare.com"
+        );
+        init(InitOptions {
+            host: "203.0.113.9:443",
+            dest: "www.microsoft.com:443",
+            listen: None,
+            out: out.to_str().unwrap(),
+            quic_listen: None,
+            quic_domain: None,
+            quic_cert: None,
+            quic_key: None,
+            connector: Some(&exit_uri),
+            mtproxy: false,
+            role: ServerRole::Entry,
+            // Even when caller passes strict_entry: false, ServerRole::Entry MUST force true!
+            strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
+        })
+        .unwrap();
+        let cfg: RealityServerConfig =
+            toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(cfg.role, ServerRole::Entry);
+        assert!(
+            cfg.strict_entry,
+            "ServerRole::Entry must always persist strict_entry = true"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1276,26 +1903,38 @@ mod tests {
             allow_private_egress: true,
             masquerade_origin: None,
             mtproxy_secret: None,
+            role: ServerRole::Single,
             strict_entry: false,
+            resource_profile: leshiy_core::ResourceProfile::SmallVps,
             dns_domain: None,
             dns_listen_udp: None,
             dns_listen_tcp: None,
             dns_psk: None,
+            dns_resolvers: Vec::new(),
+            fingerprint: None,
+            desync: None,
+            quic_hop_ports: None,
+            profile_label: None,
+            experimental_features: Vec::new(),
+            metrics_listen: None,
         }
     }
 
-    /// AEGIS invariant (`Ingress != Egress`): `--strict-entry` (or TOML `strict_entry = true`)
-    /// without a configured `connector` must install `BlackholeEgress` and refuse all direct
-    /// TCP/UDP/ICMP outbound connections — even when `allow_private_egress = true`.
+    /// AEGIS invariant (`Ingress != Egress`): `--strict-entry`, TOML `strict_entry = true`, OR
+    /// `role = ServerRole::Entry` (from TOML or CLI) without a configured `connector` must
+    /// install `BlackholeEgress` and refuse all direct TCP/UDP/ICMP outbound connections —
+    /// even when `allow_private_egress = true` and `strict_entry = false` in TOML.
     #[tokio::test]
-    async fn strict_entry_without_connector_installs_blackhole_egress() {
+    async fn strict_entry_and_entry_role_without_connector_install_blackhole_egress() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap().to_string();
 
         // 1. CLI override `--strict-entry`
         let cfg_cli = minimal_server_cfg();
-        let egress_cli = build_egress(&cfg_cli, true).await.unwrap();
-        let err = match egress_cli.open(&target).await {
+        let built_cli = build_egress(&cfg_cli, None, true).await.unwrap();
+        assert!(built_cli.strict_entry);
+        assert!(built_cli.blocked);
+        let err = match built_cli.egress.open(&target).await {
             Err(e) => e.to_string(),
             Ok(_) => panic!("strict-entry CLI override must refuse direct TCP egress"),
         };
@@ -1303,25 +1942,170 @@ mod tests {
             err.contains(leshiy_reality::egress::BLACKHOLE_EGRESS_ERROR),
             "expected BlackholeEgress error, got: {err}"
         );
-        assert!(egress_cli.open_udp(&target).await.is_err());
-        assert!(egress_cli.open_icmp("127.0.0.1").await.is_err());
+        assert!(built_cli.egress.open_udp(&target).await.is_err());
+        assert!(built_cli.egress.open_icmp("127.0.0.1").await.is_err());
 
         // 2. TOML `strict_entry = true`
         let mut cfg_toml = minimal_server_cfg();
         cfg_toml.strict_entry = true;
-        let egress_toml = build_egress(&cfg_toml, false).await.unwrap();
-        let err = match egress_toml.open(&target).await {
+        let built_toml = build_egress(&cfg_toml, None, false).await.unwrap();
+        assert!(built_toml.strict_entry);
+        assert!(built_toml.blocked);
+        assert!(built_toml.egress.open(&target).await.is_err());
+
+        // 3. TOML `role = Entry` with `strict_entry = false` MUST still forbid DirectEgress!
+        let mut cfg_entry = minimal_server_cfg();
+        cfg_entry.role = ServerRole::Entry;
+        cfg_entry.strict_entry = false;
+        let built_entry = build_egress(&cfg_entry, None, false).await.unwrap();
+        assert!(built_entry.strict_entry);
+        assert!(built_entry.blocked);
+        let err = match built_entry.egress.open(&target).await {
             Err(e) => e.to_string(),
-            Ok(_) => panic!("strict_entry = true in TOML must refuse direct TCP egress"),
+            Ok(_) => panic!("Entry role without connector must NEVER fall back to DirectEgress"),
         };
+        assert!(err.contains(leshiy_reality::egress::BLACKHOLE_EGRESS_ERROR));
+
+        // 4. CLI `--role entry` on a `Single` config MUST also forbid DirectEgress!
+        let built_cli_entry = build_egress(&cfg_cli, Some(ServerRole::Entry), false)
+            .await
+            .unwrap();
+        assert!(built_cli_entry.strict_entry);
+        assert!(built_cli_entry.blocked);
+        assert!(built_cli_entry.egress.open(&target).await.is_err());
+
+        // 5. Control: `Single` without strict_entry allows direct egress when permitted.
+        let built_direct = build_egress(&cfg_cli, None, false).await.unwrap();
+        assert!(!built_direct.strict_entry);
+        assert!(!built_direct.blocked);
+        assert!(built_direct.egress.open(&target).await.is_ok());
+    }
+
+    #[test]
+    fn server_readiness_state_machine_transitions() {
+        let metrics = Arc::new(ServerMetrics::new());
+
+        // Starting -> Ready when all listeners succeed and egress is healthy.
+        let mut t1 = ReadinessTracker::new(Some(metrics.clone()));
+        assert_eq!(t1.state(), ServerReadiness::Starting);
+        assert_eq!(metrics.readiness(), ServerReadiness::Starting);
+        assert_eq!(
+            t1.evaluate_startup(true, true, Vec::new(), false),
+            ServerReadiness::Ready
+        );
+        assert_eq!(metrics.readiness(), ServerReadiness::Ready);
+        assert!(t1.degradation_reasons().is_empty());
+
+        // Starting -> Degraded when optional secondary listener fails while primary REALITY is up.
+        let mut t2 = ReadinessTracker::new(Some(metrics.clone()));
+        assert_eq!(
+            t2.evaluate_startup(true, true, vec!["QUIC bind failed".into()], false),
+            ServerReadiness::Degraded
+        );
+        assert_eq!(metrics.readiness(), ServerReadiness::Degraded);
+        assert_eq!(t2.degradation_reasons(), &["QUIC bind failed"]);
+
+        // Degraded -> Recovering -> Ready -> Stopping.
+        t2.transition(ServerReadiness::Recovering);
+        assert_eq!(t2.state(), ServerReadiness::Recovering);
+        assert_eq!(metrics.readiness(), ServerReadiness::Recovering);
+        t2.transition(ServerReadiness::Ready);
+        assert_eq!(t2.state(), ServerReadiness::Ready);
+        t2.transition(ServerReadiness::Stopping);
+        assert_eq!(t2.state(), ServerReadiness::Stopping);
+        assert_eq!(metrics.readiness(), ServerReadiness::Stopping);
+
+        // Starting -> Degraded when Entry node has blocked egress (BlackholeEgress).
+        let mut t3 = ReadinessTracker::new(None);
+        assert_eq!(
+            t3.evaluate_startup(true, true, Vec::new(), true),
+            ServerReadiness::Degraded
+        );
         assert!(
-            err.contains(leshiy_reality::egress::BLACKHOLE_EGRESS_ERROR),
-            "expected BlackholeEgress error, got: {err}"
+            t3.degradation_reasons()
+                .iter()
+                .any(|r| r.contains("BlackholeEgress"))
         );
 
-        // 3. Control: without strict_entry, direct egress works when allowed.
-        let egress_direct = build_egress(&cfg_cli, false).await.unwrap();
-        assert!(egress_direct.open(&target).await.is_ok());
+        // Starting -> Unavailable when primary REALITY or required Exit QUIC listener fails.
+        let mut t4 = ReadinessTracker::new(Some(metrics.clone()));
+        assert_eq!(
+            t4.evaluate_startup(false, true, Vec::new(), false),
+            ServerReadiness::Unavailable
+        );
+        assert_eq!(metrics.readiness(), ServerReadiness::Unavailable);
+
+        let mut t5 = ReadinessTracker::new(None);
+        assert_eq!(
+            t5.evaluate_startup(true, false, Vec::new(), false),
+            ServerReadiness::Unavailable
+        );
+    }
+
+    #[test]
+    fn registry_limits_match_resource_profiles() {
+        let small = registry_limits_for_profile(leshiy_core::ResourceProfile::SmallVps);
+        assert_eq!(small.max_sessions, 128);
+        assert_eq!(small.max_total_buffer_bytes, 128 * 1024 * 1024);
+        assert_eq!(small.max_sessions_per_user, 8);
+        assert_eq!(small.max_orphaned_sessions, 32);
+
+        let std_lim = registry_limits_for_profile(leshiy_core::ResourceProfile::StandardVps);
+        assert_eq!(std_lim.max_sessions, 512);
+        assert_eq!(std_lim.max_total_buffer_bytes, 512 * 1024 * 1024);
+
+        let perf = registry_limits_for_profile(leshiy_core::ResourceProfile::PerformanceVps);
+        assert_eq!(perf.max_sessions, 1024);
+        assert_eq!(perf.max_total_buffer_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn aegis_issuer_extras_preserves_all_extensions_on_uri_issuance() {
+        let mut cfg = minimal_server_cfg();
+        cfg.server_names = vec!["www.microsoft.com".into(), "www.apple.com".into()];
+        cfg.fingerprint = Some("chrome120".into());
+        cfg.desync = Some("split2".into());
+        cfg.quic_hop_ports = Some((40000, 41000));
+        cfg.dns_resolvers = vec!["1.1.1.1:53".into()];
+        cfg.profile_label = Some("frankfurt".into());
+        cfg.experimental_features = vec!["pq".into()];
+
+        let psk = [0x33u8; 32];
+        let dns_cfg = leshiy_dns::DnsServerConfig::new(
+            "t.aegis.test",
+            psk.to_vec(),
+            Some("127.0.0.1:5353".parse().unwrap()),
+            None,
+        );
+        let extras = build_aegis_issuer_extras(&cfg, Some(&dns_cfg));
+        let issuer = UriIssuer {
+            server_public: [0x11u8; 32],
+            host: "203.0.113.5:443".into(),
+            quic: Some(QuicEndpoint {
+                addr: "203.0.113.5:443".into(),
+                sni: "www.microsoft.com".into(),
+                cert_sha256: Some([0x22u8; 32]),
+            }),
+            default_sni: Some("www.microsoft.com".into()),
+        };
+        let ctx = issuer.with_aegis(extras);
+        let uri = ctx.issue_uri(&[1, 2, 3, 4, 5, 6, 7, 8], None, None);
+
+        assert!(uri.contains("v=2"), "uri: {uri}");
+        assert!(
+            uri.contains("snis=www.microsoft.com,www.apple.com"),
+            "uri: {uri}"
+        );
+        assert!(uri.contains("fp=chrome120"), "uri: {uri}");
+        assert!(uri.contains("desync=split2"), "uri: {uri}");
+        assert!(uri.contains("qhop=40000-41000"), "uri: {uri}");
+        assert!(uri.contains("dns=t.aegis.test"), "uri: {uri}");
+        assert!(uri.contains("dnsr=1.1.1.1:53"), "uri: {uri}");
+        assert!(
+            uri.contains(&format!("dnsk={}", hex::encode(psk))),
+            "uri: {uri}"
+        );
+        assert!(uri.ends_with("#frankfurt"), "uri: {uri}");
     }
 
     #[test]
@@ -1335,11 +2119,14 @@ mod tests {
 
         let psk = "11".repeat(32);
         let overrides = ServerRunOverrides {
+            role: None,
             strict_entry: false,
+            resource_profile: None,
             dns_domain: Some("t.example.com".into()),
             dns_listen_udp: Some("127.0.0.1:5353".into()),
             dns_listen_tcp: Some("127.0.0.1:5354".into()),
             dns_psk: Some(psk.clone()),
+            metrics_listen: None,
         };
         let built = build_dns_server_config(&cfg, &overrides)
             .unwrap()
@@ -1385,6 +2172,60 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn synced_user_admin_derives_and_revokes_per_device_dns_credentials() {
+        use leshiy_dns::auth::DnsCredentialStore as _;
+
+        let master_psk = [0x55u8; 32];
+        let alice: [u8; 8] = [0xaa; 8];
+        let bob: [u8; 8] = [0xbb; 8];
+
+        let base_store = Arc::new(InMemoryUserStore::from_short_ids([alice]));
+        let creds = Arc::new(InMemoryDnsCredentials::new());
+        seed_dns_credentials(base_store.as_ref(), &creds, &master_psk);
+
+        let sessions = Arc::new(SessionRegistry::with_limits(registry_limits_for_profile(
+            leshiy_core::ResourceProfile::SmallVps,
+        )));
+        let admin = SyncedUserAdmin::new(base_store, sessions, Some((creds.clone(), master_psk)));
+
+        // Alice was seeded from UserStore with her derived per-device PSK.
+        assert_eq!(
+            creds.resolve_key(&alice),
+            Some(derive_device_psk(&master_psk, &alice))
+        );
+        assert_eq!(creds.resolve_key(&bob), None);
+
+        // Adding Bob syncs his derived per-device PSK into InMemoryDnsCredentials.
+        admin.upsert(User {
+            short_id: bob,
+            enabled: true,
+            expires_at: None,
+            data_cap: None,
+            rate_up: None,
+            rate_down: None,
+        });
+        assert_eq!(
+            creds.resolve_key(&bob),
+            Some(derive_device_psk(&master_psk, &bob))
+        );
+
+        // Disabling Alice suspends her DNS access without touching Bob.
+        assert!(admin.set_enabled(&alice, false));
+        assert_eq!(creds.resolve_key(&alice), None);
+        assert!(creds.resolve_key(&bob).is_some());
+
+        // Re-enabling Alice restores her DNS access.
+        assert!(admin.set_enabled(&alice, true));
+        assert!(creds.resolve_key(&alice).is_some());
+
+        // Removing Bob permanently revokes his DNS access.
+        assert!(admin.remove(&bob));
+        assert!(creds.is_revoked(&bob));
+        assert_eq!(creds.resolve_key(&bob), None);
+        assert!(creds.resolve_key(&alice).is_some());
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ pub mod netguard;
 pub mod ratelimit;
 pub mod replay;
 pub mod server;
+pub mod session_registry;
 pub mod sqlite_store;
 pub mod tunnel;
 pub mod user;

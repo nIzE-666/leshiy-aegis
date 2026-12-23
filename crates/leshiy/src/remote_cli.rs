@@ -339,12 +339,15 @@ pub async fn run(cmd: crate::cli::RemoteCmd, interactive: bool) -> Result<()> {
             quic,
             port: cli_port,
             image,
+            upstream_leshiy,
             label,
             user_label,
             role,
             downstream,
             mtproxy,
         } => {
+            let image = image
+                .or_else(|| upstream_leshiy.then(|| crate::cli::UPSTREAM_COMPAT_IMAGE.to_string()));
             let flags = crate::remote_wizard::ProvisionFlags {
                 host,
                 key,
@@ -672,14 +675,21 @@ pub async fn run(cmd: crate::cli::RemoteCmd, interactive: bool) -> Result<()> {
         RemoteCmd::Upgrade {
             server,
             image,
+            upstream_leshiy,
             latest,
         } => {
             // Resolved before the vault passphrase prompt so a network failure doesn't
             // strand the user having already typed it.
             let image = if latest {
-                let repo = crate::lifecycle::DEFAULT_REPO;
+                let repo = if upstream_leshiy {
+                    crate::lifecycle::UPSTREAM_COMPAT_REPO
+                } else {
+                    crate::lifecycle::DEFAULT_REPO
+                };
                 let tag = crate::lifecycle::latest_version(repo)?;
-                format!("ghcr.io/{repo}:{tag}")
+                format!("ghcr.io/{}:{tag}", repo.to_ascii_lowercase())
+            } else if upstream_leshiy {
+                crate::cli::UPSTREAM_COMPAT_IMAGE.to_string()
             } else {
                 image.unwrap_or_else(|| crate::cli::DEFAULT_IMAGE.to_string())
             };

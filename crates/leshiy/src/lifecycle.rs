@@ -5,8 +5,22 @@ use crate::reality_config::RealityServerConfig;
 use crate::ui;
 use anyhow::{Context, Result};
 
-/// Upstream release repository. `cli.rs` repeats the literal because `concat!` needs one.
-pub const DEFAULT_REPO: &str = "bigunmd/leshiy";
+/// Default Leshiy-AEGIS release repository. `cli.rs` repeats the lowercase GHCR path because
+/// `concat!` requires a literal.
+pub const DEFAULT_REPO: &str = "nIzE-666/leshiy-aegis";
+
+/// Explicit upstream compatibility repository, used ONLY when `--upstream-leshiy` is passed.
+pub const UPSTREAM_COMPAT_REPO: &str = "bigunmd/leshiy";
+
+/// Resolve the effective GitHub release repository without ever silently falling back to
+/// `bigunmd/leshiy`.
+pub fn resolve_release_repo(repo: &str, upstream_leshiy: bool) -> String {
+    if upstream_leshiy {
+        UPSTREAM_COMPAT_REPO.to_string()
+    } else {
+        repo.to_string()
+    }
+}
 
 /// A renderable snapshot of server state. Pure data → `render_status` is golden-testable.
 pub struct StatusReport {
@@ -343,14 +357,14 @@ mod tests {
         let dir = tmpdir("dg");
         let dest = dir.join("leshiy");
         let host = MockHostOps::new(true);
-        let err = update("bigunmd/leshiy", "v0.0.1", &dest, false, &host).unwrap_err();
+        let err = update(DEFAULT_REPO, "v0.0.1", &dest, false, &host).unwrap_err();
         assert!(format!("{err}").contains("older than the running"));
         assert!(
             host.calls().is_empty(),
             "must not fetch a refused downgrade"
         );
 
-        update("bigunmd/leshiy", "v0.0.1", &dest, true, &host).unwrap();
+        update(DEFAULT_REPO, "v0.0.1", &dest, true, &host).unwrap();
         assert!(host.calls().iter().any(|c| c.starts_with("fetch:")));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -361,7 +375,7 @@ mod tests {
         let dir = tmpdir("up");
         let dest = dir.join("leshiy");
         let host = MockHostOps::new(true);
-        update("bigunmd/leshiy", "v99.0.0", &dest, false, &host).unwrap();
+        update(DEFAULT_REPO, "v99.0.0", &dest, false, &host).unwrap();
         let c = host.calls();
         assert_eq!(c.len(), 1, "exactly one host call expected: {c:?}");
         assert!(c[0].ends_with(&format!(":{}", dest.display())), "{c:?}");
@@ -381,7 +395,7 @@ mod tests {
         std::fs::set_permissions(&dir, perms).unwrap();
 
         let host = MockHostOps::new(true);
-        let res = update("bigunmd/leshiy", "v99.0.0", &dest, false, &host);
+        let res = update(DEFAULT_REPO, "v99.0.0", &dest, false, &host);
 
         let mut perms = std::fs::metadata(&dir).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
@@ -402,11 +416,11 @@ mod tests {
     #[test]
     fn upgrade_fetches_then_restarts_in_order() {
         let host = MockHostOps::new(true);
-        upgrade("bigunmd/leshiy", "v0.2.0", &host).unwrap();
+        upgrade(DEFAULT_REPO, "v0.2.0", &host).unwrap();
         let c = host.calls();
         let fetch = c
             .iter()
-            .position(|s| s.starts_with("fetch:bigunmd/leshiy:v0.2.0:"))
+            .position(|s| s.starts_with("fetch:nIzE-666/leshiy-aegis:v0.2.0:"))
             .unwrap();
         let restart = c
             .iter()
@@ -417,5 +431,16 @@ mod tests {
             "must fetch+verify before restarting: {c:?}"
         );
         assert!(c[fetch].ends_with(":/usr/local/bin/leshiy"));
+    }
+
+    #[test]
+    fn default_repo_is_decoupled_from_upstream_leshiy() {
+        assert_eq!(DEFAULT_REPO, "nIzE-666/leshiy-aegis");
+        assert_eq!(
+            resolve_release_repo(DEFAULT_REPO, false),
+            "nIzE-666/leshiy-aegis"
+        );
+        assert_eq!(resolve_release_repo("custom/fork", false), "custom/fork");
+        assert_eq!(resolve_release_repo(DEFAULT_REPO, true), "bigunmd/leshiy");
     }
 }

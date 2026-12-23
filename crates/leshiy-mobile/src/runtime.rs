@@ -20,6 +20,16 @@ pub fn validate_uri(uri: &str) -> Result<RealityUri, BridgeError> {
     })
 }
 
+/// Build the `TunConfig` for a mobile session with MTU clamped to the safe operational range
+/// (`[leshiy_tun::MIN_TUN_MTU..=leshiy_tun::MAX_TUN_MTU]`, default [`leshiy_tun::AEGIS_SAFE_MTU`]).
+pub(crate) fn build_tun_config(server_ip: std::net::IpAddr, mtu: u16) -> TunConfig {
+    TunConfig {
+        mtu: leshiy_tun::clamp_tun_mtu(mtu),
+        server_ip,
+        ..TunConfig::default()
+    }
+}
+
 /// Resolve the server IP, build a reconnecting tunnel, and run the engine until `cancel`.
 ///
 /// The TUN fd must already be injected (android) via `leshiy_tun::sys::android::set_tun_fd`
@@ -27,6 +37,7 @@ pub fn validate_uri(uri: &str) -> Result<RealityUri, BridgeError> {
 #[allow(clippy::too_many_arguments)] // one handle per bridge control/observation channel
 pub async fn run_engine(
     uri: String,
+    mtu: u16,
     counters: Arc<ByteCounters>,
     cancel: Arc<Notify>,
     reattach: Arc<Notify>,
@@ -103,11 +114,7 @@ pub async fn run_engine(
     };
     // On Android the VpnService owns routing/DNS; `server_ip` is still excepted from the
     // tunnel to avoid a routing loop. `orig_gateway` is unused by the android backend.
-    let cfg = TunConfig {
-        mtu: 1400,
-        server_ip,
-        ..TunConfig::default()
-    };
+    let cfg = build_tun_config(server_ip, mtu);
     // `run_with_reattach`, not `run`: on Android a split-tunnel route change means the service
     // establishes a fresh interface and hands us its fd, and the engine must pick it up without
     // re-dialing (see `LeshiyBridge::reattach_tun`).
@@ -301,5 +308,25 @@ mod tests {
         .await;
         assert_eq!(attempts.get(), 2);
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn build_tun_config_clamps_mtu_around_aegis_safe_mtu() {
+        let ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+
+        let default_cfg = super::build_tun_config(ip, leshiy_tun::AEGIS_SAFE_MTU);
+        assert_eq!(default_cfg.mtu, 1340);
+        assert_eq!(default_cfg.server_ip, ip);
+
+        assert_eq!(
+            super::build_tun_config(ip, 576).mtu,
+            leshiy_tun::MIN_TUN_MTU
+        );
+        assert_eq!(super::build_tun_config(ip, 1280).mtu, 1280);
+        assert_eq!(super::build_tun_config(ip, 1400).mtu, 1400);
+        assert_eq!(
+            super::build_tun_config(ip, 1500).mtu,
+            leshiy_tun::MAX_TUN_MTU
+        );
     }
 }

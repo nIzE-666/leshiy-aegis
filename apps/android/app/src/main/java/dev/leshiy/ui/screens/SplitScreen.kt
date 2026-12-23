@@ -84,9 +84,49 @@ private fun ColumnScope.AppSplit(vm: AppsViewModel) {
     }
 
     val s = LocalStrings.current
+    val preview by vm.presetPreview.collectAsStateWithLifecycle()
+    val previousSnapshot by vm.previousSnapshot.collectAsStateWithLifecycle()
     var presetMsg by remember { mutableStateOf<String?>(null) }
+    var presetIsWarn by remember { mutableStateOf(false) }
+
+    fun applyAndFormatPreset() {
+        val res = vm.applyRuPreset()
+        presetIsWarn = res.switchedFromIncludeToExclude
+        presetMsg = when {
+            res.switchedFromIncludeToExclude -> s.ruPresetSwitchedAppliedFmt.format(res.totalPresetExcluded)
+            res.totalPresetExcluded > 0 -> s.ruPresetAppliedFmt.format(res.totalPresetExcluded)
+            else -> s.ruPresetNoneFound
+        }
+    }
+
+    preview?.takeIf { it.willSwitchFromIncludeToExclude }?.let { pending ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { vm.dismissPresetPreview() },
+            title = { Text(s.ruPresetSwitchTitle) },
+            text = {
+                Text(
+                    s.ruPresetSwitchBodyFmt.format(
+                        pending.previousIncludedCount,
+                        pending.packagesToAdd.size,
+                    ),
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { applyAndFormatPreset() }) {
+                    Text(s.ruPresetSwitchConfirm, color = Wisp)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { vm.dismissPresetPreview() }) {
+                    Text(s.ruPresetSwitchCancel, color = Dim)
+                }
+            },
+        )
+    }
+
     ModeSelector(mode) {
         presetMsg = null
+        presetIsWarn = false
         vm.setMode(it)
     }
     Spacer(Modifier.size(8.dp))
@@ -100,11 +140,9 @@ private fun ColumnScope.AppSplit(vm: AppsViewModel) {
     Spacer(Modifier.size(10.dp))
     androidx.compose.material3.OutlinedButton(
         onClick = {
-            val res = vm.applyRuAntiBanPreset()
-            presetMsg = if (res.totalPresetExcluded > 0) {
-                s.ruPresetAppliedFmt.format(res.totalPresetExcluded)
-            } else {
-                s.ruPresetNoneFound
+            val p = vm.previewRuPreset()
+            if (!p.willSwitchFromIncludeToExclude) {
+                applyAndFormatPreset()
             }
         },
         modifier = Modifier.fillMaxWidth(),
@@ -121,9 +159,34 @@ private fun ColumnScope.AppSplit(vm: AppsViewModel) {
             overflow = TextOverflow.Ellipsis,
         )
     }
-    presetMsg?.let {
+    if (presetMsg != null || previousSnapshot != null) {
         Spacer(Modifier.size(4.dp))
-        Text(it, style = MaterialTheme.typography.labelSmall, color = Wisp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            presetMsg?.let { msg ->
+                Text(
+                    msg,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (presetIsWarn) MaterialTheme.colorScheme.error else Wisp,
+                )
+            }
+            if (previousSnapshot != null) {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        if (vm.undoLastPreset() != null) {
+                            presetIsWarn = false
+                            presetMsg = s.ruPresetUndone
+                        }
+                    },
+                ) {
+                    Text(s.ruPresetUndo, color = Wisp, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
     }
     Spacer(Modifier.size(10.dp))
     Field(query, { query = it }, s.searchApps, trailing = { Icon(LeshiyIcons.Search, null, tint = Dim, modifier = Modifier.size(18.dp)) })

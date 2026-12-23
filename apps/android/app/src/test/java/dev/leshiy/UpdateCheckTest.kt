@@ -163,4 +163,52 @@ class UpdateCheckTest {
         assertFalse(offerUpdate(current = "1.6.4", candidate = "1.7.0", dismissed = "1.7.0"))
         assertTrue(offerUpdate(current = "1.6.4", candidate = "1.7.1", dismissed = "1.7.0"))
     }
+
+    // --- Leshiy-AEGIS upstream decoupling ---
+
+    @Test
+    fun `update manager targets leshiy-aegis repository and exposes build source metadata`() {
+        assertEquals("Leshiy-AEGIS", dev.leshiy.update.UpdateManager.BRAND_NAME)
+        assertEquals("nIzE-666/leshiy-aegis", dev.leshiy.update.UpdateManager.REPOSITORY)
+        assertEquals(
+            "https://api.github.com/repos/nIzE-666/leshiy-aegis/releases?per_page=30",
+            dev.leshiy.update.UpdateManager.RELEASES_URL,
+        )
+        assertFalse(dev.leshiy.update.UpdateManager.RELEASES_URL.contains("bigunmd", ignoreCase = true))
+
+        val meta = dev.leshiy.update.UpdateManager.buildSource
+        assertEquals("Leshiy-AEGIS", meta.brandName)
+        assertEquals("nIzE-666/leshiy-aegis", meta.repository)
+        assertEquals(dev.leshiy.update.UpdateManager.RELEASES_URL, meta.releasesUrl)
+    }
+
+    @Test
+    fun `update check queries only leshiy-aegis and never falls back to upstream on error`() {
+        val requestedUrls = mutableListOf<String>()
+        val json = "[" + release("android-v1.18.0") + "]"
+        val candidate = dev.leshiy.update.UpdateManager.fetchLatestRelease(listOf("arm64-v8a")) { url ->
+            requestedUrls += url
+            json
+        }
+        assertEquals(listOf(dev.leshiy.update.UpdateManager.RELEASES_URL), requestedUrls)
+        assertEquals("1.18.0", candidate?.version)
+
+        val failedUrls = mutableListOf<String>()
+        var threw = false
+        try {
+            dev.leshiy.update.UpdateManager.fetchLatestRelease(listOf("arm64-v8a")) { url ->
+                failedUrls += url
+                throw java.io.IOException("HTTP 503")
+            }
+        } catch (_: java.io.IOException) {
+            threw = true
+        }
+        assertTrue("release fetch failure must propagate", threw)
+        assertEquals(
+            "must query only Leshiy-AEGIS with zero silent upstream fallback",
+            listOf(dev.leshiy.update.UpdateManager.RELEASES_URL),
+            failedUrls,
+        )
+        assertTrue(failedUrls.none { it.contains("bigunmd", ignoreCase = true) })
+    }
 }

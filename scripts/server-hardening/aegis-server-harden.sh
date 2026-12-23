@@ -8,23 +8,34 @@
 #     allows outbound traffic ONLY to `lo` (local Self-Steal Nginx 127.0.0.1:8443),
 #     explicit `--exit-ip`, and optional opt-in maintenance flags (`--allow-dns`,
 #     `--allow-updates`, `--allow-ntp`, `--allow-ssh-out`)
-#   - Kernel network & anti-DoS tuning (`sysctl`): BBR, fq, unprivileged ICMP
-#     `ping_group_range`, 16 MiB socket buffers, no ICMP redirects, SYN cookies
+#   - Automatic SSH port detection (`sshd -T`, `/etc/ssh/sshd_config*`, active
+#     listening `sshd` sockets, `$SSH_CONNECTION`, plus `--ssh-port` override)
+#   - Pre-apply backup of live `nft list ruleset` + `sysctl` parameters into
+#     `/var/backups/leshiy-aegis/<timestamp>/`
+#   - Atomic validation-first order: validates `nft -c -f` BEFORE modifying
+#     sysctl or live nftables, with an `ERR` rollback trap on mid-apply failure
+#   - Safe `--uninstall` / `--rollback` that removes ONLY `table inet leshiy_aegis`
+#     and `/etc/sysctl.d/99-leshiy-aegis.conf` (never touches unrelated tables)
 #
 # Usage:
 #   ./aegis-server-harden.sh --role entry --exit-ip 198.51.100.10 --dry-run
 #   sudo ./aegis-server-harden.sh --role entry --exit-ip 198.51.100.10 \
 #       --quic-port 443 --hop-range 20000-40000
 #   sudo ./aegis-server-harden.sh --role exit --entry-ip 203.0.113.5 --quic-port 443
+#   sudo ./aegis-server-harden.sh --uninstall
 
-set -euo pipefail
+set -Eeuo pipefail
 
-readonly SCRIPT_NAME="$(basename "$0")"
+SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_NAME
 readonly NFT_TABLE="leshiy_aegis"
 readonly NFT_DIR="/etc/nftables.d"
 readonly NFT_FILE="${NFT_DIR}/leshiy-aegis.nft"
 readonly NFT_MAIN_CONF="/etc/nftables.conf"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-leshiy-aegis.conf"
+readonly BACKUP_ROOT="${AEGIS_BACKUP_ROOT:-/var/backups/leshiy-aegis}"
+readonly SSHD_CONFIG="${AEGIS_SSHD_CONFIG:-/etc/ssh/sshd_config}"
+readonly SSHD_CONFIG_D="${AEGIS_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
 
 # Defaults
 ROLE=""
@@ -35,7 +46,8 @@ TCP_PORT="443"
 QUIC_PORT="443"
 HOP_RANGE=""
 NO_HOP=0
-SSH_PORT="22"
+SSH_PORTS_OVERRIDE=""
+SSH_PORT_EXPLICIT=0
 SSH_ALLOW_FROM=""
 SELF_STEAL_PORT="8443"
 ALLOW_DNS=0
@@ -47,6 +59,13 @@ ALLOW_HTTP_ACME=0
 NO_LOG=0
 DRY_RUN=0
 ROLLBACK=0
+RESTORE_BACKUP=0
+RESTORE_BACKUP_DIR=""
+
+# Runtime state (for traps and backups)
+WORK_TMPDIR=""
+CURRENT_BACKUP_DIR=""
+APPLY_IN_PROGRESS=0
 
 # Parsed arrays
 declare -a EXIT_V4=()
@@ -58,15 +77,25 @@ declare -a SSH_ALLOW_V6=()
 declare -a DNS_V4=()
 declare -a DNS_V6=()
 declare -a EXIT_PORT_LIST=()
+declare -a SSH_PORT_LIST=()
 
 HOP_START=""
 HOP_END=""
 
+cleanup_tmpdir() {
+  if [[ -n "$WORK_TMPDIR" && -d "$WORK_TMPDIR" ]]; then
+    rm -rf "$WORK_TMPDIR"
+  fi
+}
+
+trap cleanup_tmpdir EXIT
+
 usage() {
   cat <<EOF
 Usage: ${SCRIPT_NAME} --role <entry|exit> [OPTIONS]
+       ${SCRIPT_NAME} --uninstall|--rollback [--restore-backup [DIR]] [--dry-run]
 
-Required (unless --rollback):
+Required (unless --uninstall / --rollback):
   --role <entry|exit>          Server role in Leshiy-AEGIS cascade.
   --exit-ip <IP[,IP...]>       Required for --role entry. Exit VPS IPv4/IPv6
                                address(es) or CIDR(s), comma-separated.
@@ -82,7 +111,9 @@ Ports & Hopping:
   --self-steal-port <PORT>     Loopback Self-Steal Nginx port (default: 8443).
 
 Access & Egress Controls:
-  --ssh-port <PORT>            Inbound SSH port to keep open (default: 22).
+  --ssh-port <PORT[,PORT...]>  Explicit inbound SSH port(s) to allow. When omitted,
+                               automatically detected from sshd -T, /etc/ssh/sshd_config*,
+                               listening sshd sockets, and \$SSH_CONNECTION (fallback: 22).
   --ssh-allow-from <CIDR,...>  Restrict inbound SSH to listed IPv4/IPv6 CIDRs.
   --entry-ip <IP[,IP...]>      Optional for --role exit: restrict Exit tunnel
                                ports so ONLY listed Entry VPS IP(s) can connect.
@@ -96,14 +127,24 @@ Access & Egress Controls:
   --no-log                     [entry] Omit nftables kernel log rule on egress drop
                                (for stripped container kernels lacking nft_log).
 
-Execution:
-  --dry-run                    Render full nftables + sysctl configs and exit
-                               without modifying the host (no root needed).
-  --rollback                   Remove table inet ${NFT_TABLE} and sysctl file.
+Execution & Rollback:
+  --dry-run                    Validate config + nft -c -f, print unified diff &
+                               full nftables/sysctl preview, and exit 0 without
+                               modifying any host state.
+  --uninstall, --rollback      Remove ONLY table inet ${NFT_TABLE}, ${NFT_FILE},
+                               and ${SYSCTL_FILE} without touching unrelated
+                               firewall tables or services.
+  --restore-backup [DIR]       Used with --uninstall/--rollback to also restore
+                               prior sysctl values and table inet ${NFT_TABLE}
+                               from a backup directory (default: ${BACKUP_ROOT}/latest).
   -h, --help                   Show this help message.
 
+Backups:
+  Every live apply saves pre-apply nftables + sysctl snapshots under:
+    ${BACKUP_ROOT}/<UTC-timestamp>/
+
 Examples:
-  # Dry-run strict Entry VPS hardening
+  # Dry-run strict Entry VPS hardening (auto-detects SSH port, validates nft, prints diff)
   ${SCRIPT_NAME} --role entry --exit-ip 198.51.100.10 --dry-run
 
   # Apply strict Entry VPS hardening (Ingress != Egress, UDP Port Hopping)
@@ -115,6 +156,10 @@ Examples:
 
   # Apply Exit VPS hardening (accepts tunnel only from Entry IP)
   sudo ${SCRIPT_NAME} --role exit --entry-ip 203.0.113.5 --quic-port 443
+
+  # Clean uninstall (removes only Leshiy-AEGIS table + sysctl) or restore latest backup
+  sudo ${SCRIPT_NAME} --uninstall
+  sudo ${SCRIPT_NAME} --rollback --restore-backup
 EOF
 }
 
@@ -137,11 +182,16 @@ need_arg() {
   [[ -n "$val" && "$val" != -* ]] || die "option ${opt} requires a value"
 }
 
+is_valid_port() {
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
 validate_port() {
   local name="$1"
   local p="$2"
   [[ "$p" =~ ^[0-9]+$ ]] || die "${name} must be an integer (got '${p}')"
-  (( p >= 1 && p <= 65535 )) || die "${name} out of range 1..65535 (got '${p}')"
+  (( 10#$p >= 1 && 10#$p <= 65535 )) || die "${name} out of range 1..65535 (got '${p}')"
 }
 
 is_ipv4_or_cidr() {
@@ -152,7 +202,7 @@ is_ipv4_or_cidr() {
     ip="${s%/*}"
     prefix="${s#*/}"
     [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
-    (( prefix >= 0 && prefix <= 32 )) || return 1
+    (( 10#$prefix >= 0 && 10#$prefix <= 32 )) || return 1
   fi
   [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   local IFS=.
@@ -173,7 +223,7 @@ is_ipv6_or_cidr() {
     ip="${s%/*}"
     prefix="${s#*/}"
     [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
-    (( prefix >= 0 && prefix <= 128 )) || return 1
+    (( 10#$prefix >= 0 && 10#$prefix <= 128 )) || return 1
   fi
   # Must contain at least one colon and only valid IPv6 hex/colon/dot chars.
   [[ "$ip" == *:* ]] || return 1
@@ -225,6 +275,114 @@ join_csv_space() {
   printf '%s' "$out"
 }
 
+join_csv_compact() {
+  local out=""
+  local item
+  for item in "$@"; do
+    if [[ -n "$out" ]]; then
+      out+=",${item}"
+    else
+      out="${item}"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+format_nft_port_expr() {
+  if (( $# == 1 )); then
+    printf '%s' "$1"
+  else
+    printf '{ %s }' "$(join_csv_space "$@")"
+  fi
+}
+
+# Detect SSH listening ports from sshd -T, /etc/ssh/sshd_config*, active sshd
+# sockets, and $SSH_CONNECTION so custom SSH ports are NEVER locked out.
+detect_ssh_ports() {
+  local -a candidates=()
+  local line port addr conf_file
+
+  # 1) Authoritative effective config via `sshd -T` (when accessible)
+  if command -v sshd >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^[Pp][Oo][Rr][Tt][[:space:]]+([0-9]+)$ ]]; then
+        port="${BASH_REMATCH[1]}"
+        if is_valid_port "$port"; then
+          candidates+=("$((10#$port))")
+        fi
+      fi
+    done < <(sshd -T 2>/dev/null || true)
+  fi
+
+  # 2) Static sshd_config and sshd_config.d/*.conf (works even without root)
+  local -a ssh_cfg_files=()
+  if [[ -r "$SSHD_CONFIG" ]]; then
+    ssh_cfg_files+=("$SSHD_CONFIG")
+  fi
+  if [[ -d "$SSHD_CONFIG_D" ]]; then
+    for conf_file in "${SSHD_CONFIG_D}"/*.conf; do
+      [[ -r "$conf_file" ]] && ssh_cfg_files+=("$conf_file")
+    done
+  fi
+  for conf_file in "${ssh_cfg_files[@]}"; do
+    while IFS= read -r line; do
+      # Strip inline comments
+      line="${line%%#*}"
+      if [[ "$line" =~ ^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+([0-9]+)[[:space:]]*$ ]]; then
+        port="${BASH_REMATCH[1]}"
+        if is_valid_port "$port"; then
+          candidates+=("$((10#$port))")
+        fi
+      fi
+    done < "$conf_file"
+  done
+
+  # 3) Active listening sshd sockets (`ss` preferred, `netstat` fallback)
+  if command -v ss >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" == *'"sshd"'* || "$line" == *'sshd'* ]] || continue
+      # 4th whitespace-delimited column is Local Address:Port
+      addr="$(awk '{print $4}' <<< "$line")"
+      port="${addr##*:}"
+      if is_valid_port "$port"; then
+        candidates+=("$((10#$port))")
+      fi
+    done < <(ss -Htlpn 2>/dev/null || true)
+  elif command -v netstat >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" == *'/sshd'* ]] || continue
+      addr="$(awk '{print $4}' <<< "$line")"
+      port="${addr##*:}"
+      if is_valid_port "$port"; then
+        candidates+=("$((10#$port))")
+      fi
+    done < <(netstat -tlpn 2>/dev/null || true)
+  fi
+
+  # 4) Current interactive SSH session's server port ($SSH_CONNECTION field 4)
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    port="$(awk '{print $4}' <<< "$SSH_CONNECTION")"
+    if is_valid_port "$port"; then
+      candidates+=("$((10#$port))")
+    fi
+  fi
+
+  # Deduplicate and sort numerically
+  SSH_PORT_LIST=()
+  if (( ${#candidates[@]} > 0 )); then
+    while IFS= read -r port; do
+      [[ -n "$port" ]] && SSH_PORT_LIST+=("$port")
+    done < <(printf '%s\n' "${candidates[@]}" | sort -nu)
+  fi
+
+  if (( ${#SSH_PORT_LIST[@]} == 0 )); then
+    SSH_PORT_LIST=("22")
+    info "SSH port auto-detection found no custom sshd config/socket; defaulting to port 22 (override with --ssh-port)"
+  else
+    info "Auto-detected SSH port(s): $(join_csv_compact "${SSH_PORT_LIST[@]}") (override with --ssh-port)"
+  fi
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -269,7 +427,8 @@ parse_args() {
         ;;
       --ssh-port)
         need_arg "$1" "${2:-}"
-        SSH_PORT="$2"
+        SSH_PORTS_OVERRIDE="$2"
+        SSH_PORT_EXPLICIT=1
         shift 2
         ;;
       --ssh-allow-from)
@@ -316,9 +475,18 @@ parse_args() {
         DRY_RUN=1
         shift
         ;;
-      --rollback)
+      --rollback|--uninstall)
         ROLLBACK=1
         shift
+        ;;
+      --restore-backup)
+        RESTORE_BACKUP=1
+        if [[ -n "${2:-}" && "${2:-}" != -* ]]; then
+          RESTORE_BACKUP_DIR="$2"
+          shift 2
+        else
+          shift
+        fi
         ;;
       -h|--help)
         usage
@@ -344,15 +512,50 @@ validate_config() {
 
   validate_port "--quic-port" "$QUIC_PORT"
   validate_port "--tcp-port" "$TCP_PORT"
-  validate_port "--ssh-port" "$SSH_PORT"
   validate_port "--self-steal-port" "$SELF_STEAL_PORT"
+
+  # Resolve SSH ports: explicit override OR automatic detection
+  if (( SSH_PORT_EXPLICIT == 1 )); then
+    local IFS=,
+    local sp
+    local -a raw_ssh=()
+    for sp in $SSH_PORTS_OVERRIDE; do
+      validate_port "--ssh-port" "$sp"
+      raw_ssh+=("$((10#$sp))")
+    done
+    (( ${#raw_ssh[@]} > 0 )) || die "--ssh-port cannot be empty"
+    SSH_PORT_LIST=()
+    while IFS= read -r sp; do
+      [[ -n "$sp" ]] && SSH_PORT_LIST+=("$sp")
+    done < <(printf '%s\n' "${raw_ssh[@]}" | sort -nu)
+
+    # Warn if the active SSH_CONNECTION port is missing from the explicit override
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+      local active_ssh_port
+      active_ssh_port="$(awk '{print $4}' <<< "$SSH_CONNECTION")"
+      if is_valid_port "$active_ssh_port"; then
+        local found=0
+        for sp in "${SSH_PORT_LIST[@]}"; do
+          if (( sp == 10#$active_ssh_port )); then
+            found=1
+            break
+          fi
+        done
+        if (( found == 0 )); then
+          warn "active SSH session uses port ${active_ssh_port}, which is NOT in --ssh-port ($(join_csv_compact "${SSH_PORT_LIST[@]}")) — you may lose SSH access!"
+        fi
+      fi
+    fi
+  else
+    detect_ssh_ports
+  fi
 
   # Parse and validate --exit-port list
   local IFS=,
   local ep
   for ep in $EXIT_PORTS; do
     validate_port "--exit-port" "$ep"
-    EXIT_PORT_LIST+=("$ep")
+    EXIT_PORT_LIST+=("$((10#$ep))")
   done
   (( ${#EXIT_PORT_LIST[@]} > 0 )) || die "--exit-port cannot be empty"
 
@@ -368,11 +571,14 @@ validate_config() {
       HOP_END="${BASH_REMATCH[2]}"
       validate_port "--hop-range start" "$HOP_START"
       validate_port "--hop-range end" "$HOP_END"
-      (( HOP_START >= 1024 )) || die "--hop-range start must be >= 1024 (got ${HOP_START})"
-      (( HOP_START < HOP_END )) || die "--hop-range start (${HOP_START}) must be < end (${HOP_END})"
-      if (( SSH_PORT >= HOP_START && SSH_PORT <= HOP_END )); then
-        warn "--ssh-port (${SSH_PORT}) is inside UDP --hop-range (${HOP_START}-${HOP_END}); SSH uses TCP so it will not collide, but prefer separate ranges"
-      fi
+      (( 10#$HOP_START >= 1024 )) || die "--hop-range start must be >= 1024 (got ${HOP_START})"
+      (( 10#$HOP_START < 10#$HOP_END )) || die "--hop-range start (${HOP_START}) must be < end (${HOP_END})"
+      local sp
+      for sp in "${SSH_PORT_LIST[@]}"; do
+        if (( sp >= 10#$HOP_START && sp <= 10#$HOP_END )); then
+          warn "SSH port (${sp}) is inside UDP --hop-range (${HOP_START}-${HOP_END}); SSH uses TCP so it will not collide, but prefer separate ranges"
+        fi
+      done
     fi
   else
     HOP_RANGE=""
@@ -398,13 +604,15 @@ validate_config() {
 }
 
 render_nftables() {
-  local exit_ports_set
+  local exit_ports_set ssh_ports_expr ssh_ports_label
   exit_ports_set="$(join_csv_space "${EXIT_PORT_LIST[@]}")"
+  ssh_ports_expr="$(format_nft_port_expr "${SSH_PORT_LIST[@]}")"
+  ssh_ports_label="$(join_csv_compact "${SSH_PORT_LIST[@]}")"
 
   cat <<EOF
 #!/usr/sbin/nft -f
 # Generated by Leshiy-AEGIS (${SCRIPT_NAME})
-# Role: ${ROLE} | TCP: ${TCP_PORT} | QUIC: ${QUIC_PORT} | Hop: ${HOP_RANGE:-disabled} | SSH: ${SSH_PORT}
+# Role: ${ROLE} | TCP: ${TCP_PORT} | QUIC: ${QUIC_PORT} | Hop: ${HOP_RANGE:-disabled} | SSH: ${ssh_ports_label}
 #
 # Atomic idempotent reload: ensure table exists, delete old rules/sets, recreate.
 table inet ${NFT_TABLE}
@@ -543,18 +751,18 @@ EOF
         icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
         icmpv6 type echo-request limit rate 5/second burst 10 packets accept
 
-        # 4. Administrative SSH (port ${SSH_PORT})
+        # 4. Administrative SSH (port(s): ${ssh_ports_label})
 EOF
 
   if (( ${#SSH_ALLOW_V4[@]} > 0 || ${#SSH_ALLOW_V6[@]} > 0 )); then
     if (( ${#SSH_ALLOW_V4[@]} > 0 )); then
-      printf '        ip saddr @ssh_allow_v4 tcp dport %s ct state new accept comment "Admin SSH (IPv4 allowlist)"\n' "$SSH_PORT"
+      printf '        ip saddr @ssh_allow_v4 tcp dport %s ct state new accept comment "Admin SSH (IPv4 allowlist)"\n' "$ssh_ports_expr"
     fi
     if (( ${#SSH_ALLOW_V6[@]} > 0 )); then
-      printf '        ip6 saddr @ssh_allow_v6 tcp dport %s ct state new accept comment "Admin SSH (IPv6 allowlist)"\n' "$SSH_PORT"
+      printf '        ip6 saddr @ssh_allow_v6 tcp dport %s ct state new accept comment "Admin SSH (IPv6 allowlist)"\n' "$ssh_ports_expr"
     fi
   else
-    printf '        tcp dport %s ct state new accept comment "Admin SSH"\n' "$SSH_PORT"
+    printf '        tcp dport %s ct state new accept comment "Admin SSH"\n' "$ssh_ports_expr"
   fi
 
   # Role-specific inbound service rules
@@ -752,6 +960,259 @@ net.netfilter.nf_conntrack_tcp_timeout_established = 7200
 EOF
 }
 
+# Render sysctl to $1, gracefully commenting out keys unsupported by the host kernel.
+prepare_sysctl_file() {
+  local target_tmp="$1"
+  render_sysctl > "$target_tmp"
+
+  if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]] && \
+     ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+    warn "Kernel does not advertise 'bbr' in tcp_available_congestion_control; skipping bbr override"
+    sed -i 's/^net\.ipv4\.tcp_congestion_control = bbr$/# & (unavailable on this kernel)/' "$target_tmp"
+  fi
+
+  if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    warn "/proc/sys/net/netfilter/nf_conntrack_max unavailable; skipping conntrack sysctl keys"
+    sed -i 's/^net\.netfilter\.nf_conntrack_/# & (unavailable on this kernel)/' "$target_tmp"
+  fi
+}
+
+# Validate rendered nftables file with `nft -c -f` (never mutates live ruleset).
+# $1 = path to rendered .nft file
+# $2 = "strict" (live apply as root) or "dry-run"
+validate_nft_file() {
+  local nft_tmp="$1"
+  local mode="$2"
+  local err_file
+  err_file="${WORK_TMPDIR}/nft-check.err"
+
+  if ! command -v nft >/dev/null 2>&1; then
+    if [[ "$mode" == "strict" ]]; then
+      die "nftables ('nft') not found. Install with: sudo apt-get install -y nftables"
+    fi
+    warn "'nft' binary not found — skipping kernel nft -c -f check during --dry-run"
+    return 0
+  fi
+
+  local rc=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    nft -c -f "$nft_tmp" 2>"$err_file" || rc=$?
+  elif command -v unshare >/dev/null 2>&1; then
+    unshare -Urn nft -c -f "$nft_tmp" 2>"$err_file" || rc=$?
+  else
+    nft -c -f "$nft_tmp" 2>"$err_file" || rc=$?
+  fi
+
+  if (( rc == 0 )); then
+    info "nftables validation (nft -c -f): PASSED"
+    return 0
+  fi
+
+  local err_text
+  err_text="$(cat "$err_file" 2>/dev/null || true)"
+
+  if [[ "$mode" == "dry-run" && "$(id -u)" -ne 0 ]]; then
+    if grep -Eiq 'Operation not permitted|Permission denied' "$err_file"; then
+      warn "nft -c -f requires root or unprivileged user namespaces on this host; run 'sudo ${SCRIPT_NAME} ... --dry-run' for kernel verification."
+      return 0
+    fi
+    if grep -Fq 'Could not process rule: No such file or directory' "$err_file" && \
+       ! grep -Eiq 'syntax error|unexpected' "$err_file"; then
+      warn "nftables syntax parsed cleanly, but kernel modules (e.g. nft_redir/nft_log) are not loaded in this non-root namespace:"
+      printf '%s\n' "$err_text" >&2
+      warn "Live apply with sudo loads these modules via modprobe (or pass --no-log / --no-hop on stripped containers)."
+      return 0
+    fi
+  fi
+
+  printf '%s\n' "$err_text" >&2
+  die "nftables syntax/semantic check (nft -c -f) FAILED — live firewall and sysctl untouched (if kernel lacks nft_log, retry with --no-log)"
+}
+
+print_diff_preview() {
+  local label="$1"
+  local existing_path="$2"
+  local rendered_path="$3"
+
+  printf '\n-------------------- DIFF: %s --------------------\n' "$label"
+  if [[ -f "$existing_path" ]]; then
+    if [[ ! -r "$existing_path" ]]; then
+      printf '(existing file %s is not readable without root; diff skipped)\n' "$existing_path"
+    elif command -v diff >/dev/null 2>&1; then
+      local diff_rc=0
+      diff -u --label "current:${existing_path}" --label "proposed:${existing_path}" \
+        "$existing_path" "$rendered_path" || diff_rc=$?
+      if (( diff_rc == 0 )); then
+        printf '(no changes — already matches proposed configuration)\n'
+      fi
+    else
+      printf '(diff utility not installed; see full preview below)\n'
+    fi
+  else
+    printf '(new file — %s does not exist yet)\n' "$existing_path"
+  fi
+}
+
+# Snapshot existing live nftables ruleset, config files, and managed sysctl values
+# into /var/backups/leshiy-aegis/<UTC-timestamp>/ BEFORE touching anything.
+create_pre_apply_backup() {
+  local ts backup_dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_dir="${BACKUP_ROOT}/${ts}"
+  # Avoid collision if invoked twice within the same second
+  if [[ -e "$backup_dir" ]]; then
+    backup_dir="${backup_dir}-$$"
+  fi
+
+  install -d -m 700 "$BACKUP_ROOT" "$backup_dir"
+  CURRENT_BACKUP_DIR="$backup_dir"
+
+  # 1) Full nftables ruleset + dedicated leshiy_aegis table snapshot
+  if command -v nft >/dev/null 2>&1; then
+    nft list ruleset > "${backup_dir}/nft-ruleset.nft" 2>/dev/null || true
+    if nft list table inet "${NFT_TABLE}" > "${backup_dir}/nft-table-${NFT_TABLE}.nft" 2>/dev/null; then
+      printf 'TABLE_EXISTED=1\n' > "${backup_dir}/backup-meta.env"
+    else
+      rm -f "${backup_dir}/nft-table-${NFT_TABLE}.nft"
+      printf 'TABLE_EXISTED=0\n' > "${backup_dir}/backup-meta.env"
+    fi
+  else
+    printf 'TABLE_EXISTED=0\n' > "${backup_dir}/backup-meta.env"
+  fi
+
+  # 2) Existing config files
+  if [[ -f "$NFT_FILE" ]]; then
+    cp -a "$NFT_FILE" "${backup_dir}/leshiy-aegis.nft.orig"
+    printf 'NFT_FILE_EXISTED=1\n' >> "${backup_dir}/backup-meta.env"
+  else
+    printf 'NFT_FILE_EXISTED=0\n' >> "${backup_dir}/backup-meta.env"
+  fi
+
+  if [[ -f "$NFT_MAIN_CONF" ]]; then
+    cp -a "$NFT_MAIN_CONF" "${backup_dir}/nftables.conf.orig"
+    printf 'NFT_MAIN_CONF_EXISTED=1\n' >> "${backup_dir}/backup-meta.env"
+  else
+    printf 'NFT_MAIN_CONF_EXISTED=0\n' >> "${backup_dir}/backup-meta.env"
+  fi
+
+  if [[ -f "$SYSCTL_FILE" ]]; then
+    cp -a "$SYSCTL_FILE" "${backup_dir}/99-leshiy-aegis.conf.orig"
+    printf 'SYSCTL_FILE_EXISTED=1\n' >> "${backup_dir}/backup-meta.env"
+  else
+    printf 'SYSCTL_FILE_EXISTED=0\n' >> "${backup_dir}/backup-meta.env"
+  fi
+
+  # 3) Live sysctl values for every key managed by render_sysctl()
+  local key val
+  : > "${backup_dir}/sysctl-live-before.conf"
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    if val="$(sysctl -n "$key" 2>/dev/null)"; then
+      # Collapse internal tabs/newlines into single spaces for valid sysctl.conf syntax
+      val="$(printf '%s' "$val" | tr '\t\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+      printf '%s = %s\n' "$key" "$val" >> "${backup_dir}/sysctl-live-before.conf"
+    fi
+  done < <(render_sysctl | sed -nE 's/^[[:space:]]*([a-z0-9._-]+)[[:space:]]*=.*/\1/p')
+
+  sysctl -a > "${backup_dir}/sysctl-all.txt" 2>/dev/null || true
+  chmod 600 "${backup_dir}"/* 2>/dev/null || true
+  ln -sfn "$backup_dir" "${BACKUP_ROOT}/latest"
+
+  info "Saved pre-apply backup to ${backup_dir}"
+}
+
+# Restore ONLY Leshiy-AEGIS managed state (table inet leshiy_aegis, managed files,
+# and backed-up sysctl parameters) from a backup directory.
+restore_from_backup_dir() {
+  local bdir="$1"
+  [[ -d "$bdir" ]] || die "backup directory not found: ${bdir}"
+
+  local table_existed=0 nft_file_existed=0 nft_main_existed=0 sysctl_file_existed=0
+  if [[ -r "${bdir}/backup-meta.env" ]]; then
+    # Parse only expected boolean flags (avoid sourcing untrusted code)
+    table_existed="$(sed -n 's/^TABLE_EXISTED=\([01]\)$/\1/p' "${bdir}/backup-meta.env" | head -n1)"
+    nft_file_existed="$(sed -n 's/^NFT_FILE_EXISTED=\([01]\)$/\1/p' "${bdir}/backup-meta.env" | head -n1)"
+    nft_main_existed="$(sed -n 's/^NFT_MAIN_CONF_EXISTED=\([01]\)$/\1/p' "${bdir}/backup-meta.env" | head -n1)"
+    sysctl_file_existed="$(sed -n 's/^SYSCTL_FILE_EXISTED=\([01]\)$/\1/p' "${bdir}/backup-meta.env" | head -n1)"
+    table_existed="${table_existed:-0}"
+    nft_file_existed="${nft_file_existed:-0}"
+    nft_main_existed="${nft_main_existed:-0}"
+    sysctl_file_existed="${sysctl_file_existed:-0}"
+  fi
+
+  # 1) Restore ONLY table inet leshiy_aegis (never flush unrelated firewall tables!)
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet "${NFT_TABLE}" 2>/dev/null || true
+    if (( table_existed == 1 )) && [[ -s "${bdir}/nft-table-${NFT_TABLE}.nft" ]]; then
+      nft -f "${bdir}/nft-table-${NFT_TABLE}.nft" 2>/dev/null || \
+        warn "Could not reload prior table inet ${NFT_TABLE} from ${bdir}/nft-table-${NFT_TABLE}.nft"
+      info "Restored prior nftables table inet ${NFT_TABLE}"
+    else
+      info "Removed nftables table inet ${NFT_TABLE} (did not exist prior to apply)"
+    fi
+  fi
+
+  # 2) Restore managed nftables files
+  if (( nft_file_existed == 1 )) && [[ -f "${bdir}/leshiy-aegis.nft.orig" ]]; then
+    install -Dm644 "${bdir}/leshiy-aegis.nft.orig" "$NFT_FILE"
+  else
+    rm -f "$NFT_FILE"
+  fi
+
+  if (( nft_main_existed == 1 )) && [[ -f "${bdir}/nftables.conf.orig" ]]; then
+    install -Dm644 "${bdir}/nftables.conf.orig" "$NFT_MAIN_CONF"
+  elif [[ -f "$NFT_MAIN_CONF" ]]; then
+    remove_nft_include
+  fi
+
+  # 3) Restore managed sysctl drop-in and live kernel parameters
+  if (( sysctl_file_existed == 1 )) && [[ -f "${bdir}/99-leshiy-aegis.conf.orig" ]]; then
+    install -Dm644 "${bdir}/99-leshiy-aegis.conf.orig" "$SYSCTL_FILE"
+  else
+    rm -f "$SYSCTL_FILE"
+  fi
+
+  if [[ -s "${bdir}/sysctl-live-before.conf" ]]; then
+    local line key val
+    while IFS= read -r line; do
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      val="${line#*=}"
+      key="${key%"${key##*[![:space:]]}"}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      sysctl -w "${key}=${val}" >/dev/null 2>&1 || true
+    done < "${bdir}/sysctl-live-before.conf"
+    info "Restored pre-apply live sysctl parameters from ${bdir}/sysctl-live-before.conf"
+  else
+    sysctl --system >/dev/null 2>&1 || true
+  fi
+}
+
+# Automatic ERR rollback handler invoked if anything fails mid-apply.
+rollback_on_apply_error() {
+  local err_line="$1"
+  local err_cmd="$2"
+
+  trap - ERR
+  set +e
+
+  if (( APPLY_IN_PROGRESS == 1 )); then
+    APPLY_IN_PROGRESS=0
+    warn "Apply failed at line ${err_line} (command: ${err_cmd}) — initiating automatic rollback!"
+    if [[ -n "$CURRENT_BACKUP_DIR" && -d "$CURRENT_BACKUP_DIR" ]]; then
+      restore_from_backup_dir "$CURRENT_BACKUP_DIR"
+      warn "Automatic rollback completed using backup: ${CURRENT_BACKUP_DIR}"
+    else
+      warn "No backup directory was created; attempting safe cleanup of table inet ${NFT_TABLE} and ${SYSCTL_FILE}"
+      command -v nft >/dev/null 2>&1 && nft delete table inet "${NFT_TABLE}" 2>/dev/null || true
+      rm -f "$NFT_FILE" "$SYSCTL_FILE"
+      sysctl --system >/dev/null 2>&1 || true
+    fi
+  fi
+
+  exit 1
+}
+
 ensure_nft_include() {
   local include_line="include \"${NFT_FILE}\""
   if [[ ! -f "$NFT_MAIN_CONF" ]]; then
@@ -767,26 +1228,7 @@ EOF
   fi
 }
 
-do_rollback() {
-  if (( DRY_RUN == 1 )); then
-    info "[DRY-RUN] Would delete nftables table inet ${NFT_TABLE}"
-    info "[DRY-RUN] Would remove ${NFT_FILE} and its include in ${NFT_MAIN_CONF}"
-    info "[DRY-RUN] Would remove ${SYSCTL_FILE} and reload sysctl"
-    return 0
-  fi
-
-  [[ "$(id -u)" -eq 0 ]] || die "rollback requires root (run with sudo)"
-
-  if command -v nft >/dev/null 2>&1; then
-    nft delete table inet "${NFT_TABLE}" 2>/dev/null || true
-    info "Removed nftables table inet ${NFT_TABLE} (if present)"
-  fi
-
-  if [[ -f "$NFT_FILE" ]]; then
-    rm -f "$NFT_FILE"
-    info "Removed ${NFT_FILE}"
-  fi
-
+remove_nft_include() {
   if [[ -f "$NFT_MAIN_CONF" ]]; then
     local tmp
     tmp="$(mktemp)"
@@ -794,6 +1236,50 @@ do_rollback() {
     mv "$tmp" "$NFT_MAIN_CONF"
     chmod 644 "$NFT_MAIN_CONF"
   fi
+}
+
+do_rollback() {
+  local target_backup=""
+  if (( RESTORE_BACKUP == 1 )); then
+    if [[ -n "$RESTORE_BACKUP_DIR" ]]; then
+      target_backup="$RESTORE_BACKUP_DIR"
+    else
+      target_backup="${BACKUP_ROOT}/latest"
+    fi
+  fi
+
+  if (( DRY_RUN == 1 )); then
+    info "[DRY-RUN] Would remove ONLY nftables table inet ${NFT_TABLE} (unrelated tables untouched)"
+    info "[DRY-RUN] Would remove ${NFT_FILE} and its include line in ${NFT_MAIN_CONF}"
+    info "[DRY-RUN] Would remove ${SYSCTL_FILE} and reload sysctl defaults"
+    if (( RESTORE_BACKUP == 1 )); then
+      info "[DRY-RUN] Would restore prior sysctl values & table inet ${NFT_TABLE} from: ${target_backup}"
+    fi
+    return 0
+  fi
+
+  [[ "$(id -u)" -eq 0 ]] || die "uninstall/rollback requires root (run with sudo)"
+
+  if (( RESTORE_BACKUP == 1 )); then
+    local resolved_backup
+    resolved_backup="$(readlink -f "$target_backup" 2>/dev/null || printf '%s' "$target_backup")"
+    info "Restoring Leshiy-AEGIS backup from ${resolved_backup}..."
+    restore_from_backup_dir "$resolved_backup"
+    info "Rollback + backup restore complete (unrelated firewall tables untouched)."
+    return 0
+  fi
+
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet "${NFT_TABLE}" 2>/dev/null || true
+    info "Removed nftables table inet ${NFT_TABLE} (if present; unrelated tables untouched)"
+  fi
+
+  if [[ -f "$NFT_FILE" ]]; then
+    rm -f "$NFT_FILE"
+    info "Removed ${NFT_FILE}"
+  fi
+
+  remove_nft_include
 
   if [[ -f "$SYSCTL_FILE" ]]; then
     rm -f "$SYSCTL_FILE"
@@ -801,66 +1287,7 @@ do_rollback() {
     info "Removed ${SYSCTL_FILE} and reloaded sysctl defaults"
   fi
 
-  info "Rollback complete."
-}
-
-apply_sysctl() {
-  # Load kernel modules best-effort before applying sysctl
-  modprobe tcp_bbr 2>/dev/null || true
-  modprobe nf_conntrack 2>/dev/null || true
-
-  mkdir -p "$(dirname "$SYSCTL_FILE")"
-  local tmp
-  tmp="$(mktemp)"
-  render_sysctl > "$tmp"
-
-  # If tcp_bbr is unavailable in this kernel, comment it out instead of failing
-  if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]] && \
-     ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
-    warn "Kernel does not advertise 'bbr' in tcp_available_congestion_control; skipping bbr override"
-    sed -i 's/^net\.ipv4\.tcp_congestion_control = bbr$/# & (unavailable on this kernel)/' "$tmp"
-  fi
-
-  # If nf_conntrack proc entries are absent (e.g. unprivileged container), skip them gracefully
-  if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
-    warn "/proc/sys/net/netfilter/nf_conntrack_max unavailable; skipping conntrack sysctl keys"
-    sed -i 's/^net\.netfilter\.nf_conntrack_/# & (unavailable on this kernel)/' "$tmp"
-  fi
-
-  install -Dm644 "$tmp" "$SYSCTL_FILE"
-  rm -f "$tmp"
-
-  sysctl -p "$SYSCTL_FILE" >/dev/null
-  info "Applied kernel tuning via ${SYSCTL_FILE}"
-}
-
-apply_nftables() {
-  command -v nft >/dev/null 2>&1 \
-    || die "nftables ('nft') not found. Install with: sudo apt-get install -y nftables"
-
-  # Load required nftables modules best-effort on standard Linux VPS kernels
-  modprobe -a nf_tables nft_ct nft_nat nft_redir nft_log 2>/dev/null || true
-
-  mkdir -p "$NFT_DIR"
-  local tmp
-  tmp="$(mktemp)"
-  render_nftables > "$tmp"
-
-  # Validate syntax against kernel BEFORE replacing live ruleset
-  if ! nft -c -f "$tmp"; then
-    rm -f "$tmp"
-    die "nftables syntax/semantic check failed — live firewall untouched (if kernel lacks nft_log, retry with --no-log)"
-  fi
-
-  install -Dm644 "$tmp" "$NFT_FILE"
-  rm -f "$tmp"
-
-  nft -f "$NFT_FILE"
-  ensure_nft_include
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable nftables.service >/dev/null 2>&1 || true
-  fi
-  info "Loaded atomic nftables ruleset from ${NFT_FILE} (table inet ${NFT_TABLE})"
+  info "Uninstall/rollback complete."
 }
 
 main() {
@@ -872,33 +1299,92 @@ main() {
     exit 0
   fi
 
+  WORK_TMPDIR="$(mktemp -d)"
+  local tmp_nft tmp_sysctl ssh_label
+  tmp_nft="${WORK_TMPDIR}/leshiy-aegis.nft"
+  tmp_sysctl="${WORK_TMPDIR}/99-leshiy-aegis.conf"
+  ssh_label="$(join_csv_compact "${SSH_PORT_LIST[@]}")"
+
+  render_nftables > "$tmp_nft"
+  prepare_sysctl_file "$tmp_sysctl"
+
   if (( DRY_RUN == 1 )); then
     info "DRY-RUN mode: no host changes will be made."
-    info "Summary: role=${ROLE} tcp=${TCP_PORT} quic=${QUIC_PORT} hop=${HOP_RANGE:-off} ssh=${SSH_PORT} self_steal=${SELF_STEAL_PORT}"
+    info "Summary: role=${ROLE} tcp=${TCP_PORT} quic=${QUIC_PORT} hop=${HOP_RANGE:-off} ssh=${ssh_label} self_steal=${SELF_STEAL_PORT}"
     if [[ "$ROLE" == "entry" ]]; then
       info "Entry egress policy: DROP (allowed: lo, exit=[${EXIT_IPS}] ports=[${EXIT_PORTS}], dns=${ALLOW_DNS}, ntp=${ALLOW_NTP}, ssh_out=${ALLOW_SSH_OUT}, updates=${ALLOW_UPDATES})"
     fi
+
+    # Validate generated nftables via `nft -c -f` (without mutating system state)
+    validate_nft_file "$tmp_nft" "dry-run"
+
+    # Exact diffs against currently installed host files (if present)
+    print_diff_preview "$NFT_FILE" "$NFT_FILE" "$tmp_nft"
+    print_diff_preview "$SYSCTL_FILE" "$SYSCTL_FILE" "$tmp_sysctl"
+
     printf '\n==================== %s ====================\n' "$NFT_FILE"
-    render_nftables
+    cat "$tmp_nft"
     printf '\n==================== %s ====================\n' "$SYSCTL_FILE"
-    render_sysctl
+    cat "$tmp_sysctl"
     printf '\n'
     info "DRY-RUN complete. Re-run with sudo (without --dry-run) to apply."
     exit 0
   fi
 
   [[ "$(id -u)" -eq 0 ]] || die "must run as root (use sudo, or preview with --dry-run)"
+  command -v nft >/dev/null 2>&1 \
+    || die "nftables ('nft') not found. Install with: sudo apt-get install -y nftables"
+  command -v sysctl >/dev/null 2>&1 \
+    || die "'sysctl' not found. Install procps before running."
 
-  apply_sysctl
-  apply_nftables
+  # Load required kernel modules best-effort BEFORE validation so `nft -c -f`
+  # and sysctl see the real host capabilities.
+  modprobe -a nf_tables nft_ct nft_nat nft_redir nft_log 2>/dev/null || true
+  modprobe tcp_bbr 2>/dev/null || true
+  modprobe nf_conntrack 2>/dev/null || true
 
-  info "Hardening applied successfully for role='${ROLE}'."
+  # Re-render sysctl after modprobe in case tcp_bbr / nf_conntrack just became available
+  prepare_sysctl_file "$tmp_sysctl"
+
+  # ATOMIC VALIDATION-FIRST ORDER:
+  # Validate ALL nftables rules (`nft -c -f`) BEFORE backing up or modifying
+  # sysctl, /etc files, or the live firewall!
+  validate_nft_file "$tmp_nft" "strict"
+
+  # Snapshot current nftables ruleset, config files, and live sysctl values
+  create_pre_apply_backup
+
+  # Arm automatic ERR rollback trap BEFORE mutating live host state
+  APPLY_IN_PROGRESS=1
+  trap 'rollback_on_apply_error $LINENO "$BASH_COMMAND"' ERR
+
+  # 1) Apply kernel sysctl tuning
+  mkdir -p "$(dirname "$SYSCTL_FILE")"
+  install -Dm644 "$tmp_sysctl" "$SYSCTL_FILE"
+  sysctl -p "$SYSCTL_FILE" >/dev/null
+  info "Applied kernel tuning via ${SYSCTL_FILE}"
+
+  # 2) Apply atomic nftables ruleset (only table inet leshiy_aegis)
+  mkdir -p "$NFT_DIR"
+  install -Dm644 "$tmp_nft" "$NFT_FILE"
+  nft -f "$NFT_FILE"
+  ensure_nft_include
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable nftables.service >/dev/null 2>&1 || true
+  fi
+  info "Loaded atomic nftables ruleset from ${NFT_FILE} (table inet ${NFT_TABLE})"
+
+  # Disarm ERR rollback trap once all live mutations succeeded
+  APPLY_IN_PROGRESS=0
+  trap - ERR
+
+  info "Hardening applied successfully for role='${ROLE}' (SSH port(s): ${ssh_label})."
+  info "Pre-apply backup stored at: ${CURRENT_BACKUP_DIR}"
   if [[ "$ROLE" == "entry" ]]; then
     info "Verify strict egress lockdown: curl -m 3 https://1.1.1.1 (MUST fail & log [AEGIS-EGRESS-BLOCK])"
-    info "Inspect live counters: sudo nft list table inet ${NFT_TABLE}"
-  else
-    info "Inspect live counters: sudo nft list table inet ${NFT_TABLE}"
   fi
+  info "Inspect live counters: sudo nft list table inet ${NFT_TABLE}"
+  info "Uninstall safely anytime: sudo ${SCRIPT_NAME} --uninstall"
 }
 
 main "$@"

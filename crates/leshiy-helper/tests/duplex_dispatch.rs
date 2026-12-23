@@ -12,11 +12,14 @@ fn params() -> StartParams {
     StartParams {
         uri: "leshiy://abc@1.2.3.4:443?sni=x&sid=0102030400000000".into(),
         transport: TransportPref::Tcp,
-        mtu: 1400,
+        mtu: leshiy_tun::AEGIS_SAFE_MTU,
         tun_name: "leshiy0".into(),
         dns: "1.1.1.1".into(),
         split_tunnel: Default::default(),
         ipv6: false,
+        kill_switch: leshiy_tun::KillSwitchMode::default(),
+        ipv6_policy: leshiy_tun::Ipv6Policy::default(),
+        suppress_aaaa: false,
     }
 }
 
@@ -38,13 +41,38 @@ async fn roundtrip(runner: Arc<FakeRunner>, req: &Request) -> Response {
 #[tokio::test]
 async fn start_then_status_over_duplex() {
     let runner = Arc::new(FakeRunner::new());
+    let mut p = params();
+    p.suppress_aaaa = true;
+    p.kill_switch = leshiy_tun::KillSwitchMode::Strict;
+    p.ipv6_policy = leshiy_tun::Ipv6Policy::BlockIpv6;
     assert_eq!(
-        roundtrip(runner.clone(), &Request::StartVpn(params())).await,
+        roundtrip(runner.clone(), &Request::StartVpn(p)).await,
         Response::Ok
     );
     assert_eq!(runner.started.lock().unwrap().len(), 1);
     match roundtrip(runner.clone(), &Request::GetStatus).await {
-        Response::Status { status } => assert_eq!(status.state, State::Connected),
+        Response::Status { status } => {
+            assert_eq!(status.state, State::Connected);
+            assert_eq!(
+                status.telemetry.phase,
+                leshiy_helper::HelperPhase::Connected
+            );
+            assert_eq!(status.telemetry.tun_ip.as_deref(), Some("10.71.0.2"));
+            assert_eq!(
+                status.telemetry.applied_mtu,
+                Some(leshiy_tun::AEGIS_SAFE_MTU)
+            );
+            assert_eq!(status.telemetry.dns_servers, vec!["1.1.1.1".to_string()]);
+            assert_eq!(
+                status.telemetry.kill_switch,
+                leshiy_tun::KillSwitchMode::Strict
+            );
+            assert_eq!(
+                status.telemetry.ipv6_policy,
+                leshiy_tun::Ipv6Policy::BlockIpv6
+            );
+            assert!(status.telemetry.suppress_aaaa);
+        }
         other => panic!("expected Status, got {other:?}"),
     }
     assert_eq!(roundtrip(runner, &Request::Stop).await, Response::Ok);

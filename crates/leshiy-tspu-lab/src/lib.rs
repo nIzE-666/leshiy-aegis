@@ -16,6 +16,7 @@
 
 pub mod probe;
 pub mod proxy;
+pub mod reliability;
 pub mod rules;
 pub mod selftest;
 
@@ -24,5 +25,9 @@ pub use probe::{
     probe_tls_server_flight,
 };
 pub use proxy::{TspuDnsProxy, TspuTcpProxy, TspuUdpProxy};
+pub use reliability::{
+    ImpairmentProfile, ImpairmentStats, ImpairmentStatsSnapshot, ImpairmentTcpProxy,
+    ImpairmentUdpProxy, OutageBehavior, OutageWindow,
+};
 pub use rules::{CensorRule, QUIC_VERSION_V1, QUIC_VERSION_V2, TspuStats, TspuStatsSnapshot};
 pub use selftest::{ScenarioResult, format_results_table, run_all_scenarios};

@@ -24,9 +24,9 @@ with the new key *before* the first release signed by it.
 # Generates a real keypair. Keep the secret key OUT of git.
 minisign -G -p scripts/minisign.pub -s /tmp/leshiy-minisign.key
 
-# Embed the new public key's base64 line into install.sh's MINISIGN_PUB=.
+# Embed the new public key's base64 line into install.sh and install-client.sh MINISIGN_PUB=.
 PUB="$(tail -1 scripts/minisign.pub)"
-sed -i -E "s|^MINISIGN_PUB=\".*\"|MINISIGN_PUB=\"$PUB\"|" scripts/install.sh
+sed -i -E "s|^MINISIGN_PUB=\".*\"|MINISIGN_PUB=\"$PUB\"|" scripts/install.sh scripts/install-client.sh
 ```
 
 Commit both updated files. (`leshiy upgrade` embeds `scripts/minisign.pub` at build time via
@@ -34,7 +34,7 @@ Commit both updated files. (`leshiy upgrade` embeds `scripts/minisign.pub` at bu
 
 ## 2. Store the secret key as GitHub Actions secrets (one-time)
 
-In the repo: **Settings → Secrets and variables → Actions**, add:
+In the `nIzE-666/leshiy-aegis` repo: **Settings → Secrets and variables → Actions**, add:
 
 - `MINISIGN_SECRET_KEY` — the full contents of `/tmp/leshiy-minisign.key`
 - `MINISIGN_PASSWORD` — the password chosen during `minisign -G`
@@ -48,12 +48,12 @@ shred -u /tmp/leshiy-minisign.key 2>/dev/null || rm -f /tmp/leshiy-minisign.key
 ## 3. Cut a release
 
 ```sh
-git tag v1.0.0 && git push github v1.0.0
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
-The workflow will publish (to the GitHub Release): both arch tarballs, `SHA256SUMS`,
-`SHA256SUMS.minisig`, `install.sh`, and `minisign.pub`; and push + cosign-sign the image at
-`ghcr.io/bigunmd/leshiy:v1.0.0` and `:latest`.
+The workflow will publish (to the `nIzE-666/leshiy-aegis` GitHub Release): arch tarballs, `SHA256SUMS`,
+optional `SHA256SUMS.minisig`, `install.sh`, `install-client.sh`, `leshiyctl`, and `minisign.pub`;
+and push + cosign-sign the image at `ghcr.io/nize-666/leshiy-aegis:v1.0.0` and `:latest`.
 
 ## 4. Verify a release locally (recommended)
 
@@ -70,12 +70,12 @@ minisign -Vm SHA256SUMS -p scripts/minisign.pub
   `cargo-zigbuild` building `aws-lc-rs` + bundled SQLite for both `x86_64` and `aarch64`
   musl. If a target fails, the CI install of `nasm`/`cmake` (already in the workflow) is the
   usual fix; check the build logs for the failing C dependency.
-- **Image name casing:** `ghcr.io/${{ github.repository }}` is `ghcr.io/bigunmd/leshiy`
-  (lowercase) — valid for GHCR. If the repo is ever moved to an owner with uppercase letters,
-  add a step to lowercase the image name before build + cosign.
+- **Image name casing:** GHCR requires strictly lowercase image names. `nIzE-666/leshiy-aegis`
+  contains uppercase characters, so both `.github/workflows/release.yml` and `scripts/install.sh`
+  lowercase `${REPO}` to `ghcr.io/nize-666/leshiy-aegis` before building, signing, or pulling.
 - The signing key is the **root of trust** for the native installer. Treat the secret key
   like any production signing key; rotating it means re-publishing `minisign.pub` and the
-  embedded `MINISIGN_PUB` line in `install.sh`.
+  embedded `MINISIGN_PUB` line in `install.sh` and `install-client.sh`.
 - **Pin third-party actions to commit SHAs before the first signed release.** The `release`
   job has `MINISIGN_SECRET_KEY` in its environment, so any action it runs is inside the
   signing-key blast radius. The workflow currently pins to mutable tags

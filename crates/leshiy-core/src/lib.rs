@@ -12,10 +12,17 @@ pub mod mux;
 // reality/quic dial crates. No-op (absent) on every other platform.
 #[cfg(target_os = "android")]
 pub mod protect;
+pub mod resource_profile;
 pub mod session;
+pub mod session_lifecycle;
 pub mod shaping;
 pub mod transport;
 pub mod version;
 
 pub use error::{Error, Result};
+pub use resource_profile::{ParseResourceProfileError, ResourceLimits, ResourceProfile};
+pub use session_lifecycle::{
+    LifecycleError, OrphanLease, OrphanLimiter, ReapTicket, ResumeReservation, SessionLifecycle,
+    SessionState, UserId,
+};
 pub use transport::{FrameRead, FrameWrite};

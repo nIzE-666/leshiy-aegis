@@ -3,6 +3,8 @@ use bytes::{Buf, Bytes};
 use http::Method;
 use leshiy_reality::client::socks5_accept;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -45,6 +47,14 @@ impl QuicConn {
     /// ([`crate::endpoint::QUIC_VERSION_V2`] or [`crate::endpoint::QUIC_VERSION_V1`]).
     pub fn quic_version(&self) -> u32 {
         self.quic_version
+    }
+
+    /// The remote server [`SocketAddr`] that this QUIC connection actually connected to.
+    ///
+    /// Allows route management to exclude the exact dialed server IP when DNS or port-hopping
+    /// supplied multiple candidates.
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.dgram_conn.remote_address()
     }
 
     /// Open a CONNECT-UDP association (RFC 9298) to `target` ("host:port") and return a
@@ -235,9 +245,28 @@ pub async fn connect_quic_with_profile(
     })
 }
 
-/// Try each resolved address in turn (e.g. AAAA then A), returning the first QUIC connection
-/// that establishes. A leading unreachable address — an AAAA on an IPv4-only host — then falls
-/// through to the next instead of failing the whole dial.
+static LAST_GOOD_ADDRS: OnceLock<crate::happy_eyeballs::LastGoodAddrCache> = OnceLock::new();
+
+/// Process-local Happy Eyeballs cache of the last working server [`SocketAddr`] per host key.
+pub fn last_good_addr_cache() -> &'static crate::happy_eyeballs::LastGoodAddrCache {
+    LAST_GOOD_ADDRS.get_or_init(crate::happy_eyeballs::LastGoodAddrCache::new)
+}
+
+fn host_cache_key(server_name: &str, verification: &crate::endpoint::CertVerification) -> String {
+    match verification {
+        crate::endpoint::CertVerification::Roots => format!("{server_name}|roots"),
+        crate::endpoint::CertVerification::Pinned(pin) => {
+            format!("{server_name}|pin:{}", hex::encode(pin))
+        }
+    }
+}
+
+/// Race resolved candidate addresses (e.g. AAAA/A or port-hopped targets) using RFC 8305-inspired
+/// Happy Eyeballs ordering and staggered bounded concurrency, returning the first QUIC connection
+/// that establishes and cleanly aborting losing in-flight attempts.
+///
+/// The winning [`SocketAddr`] is cached in the process-local [`last_good_addr_cache`] so subsequent
+/// reconnects promote it first.
 pub async fn connect_quic_multi(
     addrs: &[SocketAddr],
     server_name: &str,
@@ -262,16 +291,58 @@ pub async fn connect_quic_multi_with_profile(
     verification: crate::endpoint::CertVerification,
     profile: crate::endpoint::QuicTransportProfile,
 ) -> Result<QuicConn> {
-    let mut last: Option<QuicError> = None;
-    for &addr in addrs {
-        match connect_quic_with_profile(addr, server_name, short_id, verification.clone(), profile)
-            .await
-        {
-            Ok(c) => return Ok(c),
-            Err(e) => last = Some(e),
+    connect_quic_multi_with_budget(
+        addrs,
+        server_name,
+        short_id,
+        verification,
+        profile,
+        crate::happy_eyeballs::DEFAULT_TOTAL_BUDGET,
+    )
+    .await
+}
+
+/// As [`connect_quic_multi_with_profile`], with an explicit overall dial budget shared across all
+/// Happy Eyeballs candidate attempts (max 2 concurrent, 250 ms stagger).
+pub async fn connect_quic_multi_with_budget(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    short_id: [u8; 8],
+    verification: crate::endpoint::CertVerification,
+    profile: crate::endpoint::QuicTransportProfile,
+    total_budget: Duration,
+) -> Result<QuicConn> {
+    let cache = last_good_addr_cache();
+    let cache_key = host_cache_key(server_name, &verification);
+    let preferred = cache.get(&cache_key);
+    let ordered = crate::happy_eyeballs::interleave_candidates(addrs.to_vec(), preferred);
+    let server_name_owned = server_name.to_owned();
+
+    let race_result = crate::happy_eyeballs::race_candidates(
+        ordered,
+        total_budget,
+        crate::happy_eyeballs::DEFAULT_STAGGER_DELAY,
+        crate::happy_eyeballs::DEFAULT_MAX_CONCURRENT,
+        move |addr| {
+            let sni = server_name_owned.clone();
+            let ver = verification.clone();
+            async move { connect_quic_with_profile(addr, &sni, short_id, ver, profile).await }
+        },
+    )
+    .await;
+
+    match race_result {
+        Ok((winning_addr, conn)) => {
+            cache.record(&cache_key, winning_addr);
+            Ok(conn)
+        }
+        Err(err) => {
+            if !matches!(err, crate::happy_eyeballs::RaceError::EmptyCandidates) {
+                cache.invalidate(&cache_key);
+            }
+            Err(err.into())
         }
     }
-    Err(last.unwrap_or_else(|| QuicError::Conn("no address resolved".into())))
 }
 
 /// Bind a SOCKS5 listener on `socks_addr` and forward every CONNECT request

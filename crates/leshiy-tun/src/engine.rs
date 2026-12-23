@@ -5,6 +5,7 @@
 //! on exit, and the override routes auto-clear when the device drops.
 use crate::netstack;
 use crate::route_plan::RoutePlan;
+pub use crate::route_plan::{Ipv6Policy, KillSwitchMode};
 use crate::sys::{PlatformOps, PrivilegedOps, TunSession};
 use ipstack::IpStackStream;
 use leshiy_client::{ByteCounters, ProxyStream, Tunnel};
@@ -14,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
+use tun::AbstractDevice;
 
 /// Safe TUN MTU for Russian LTE / NAT64 / obfuscated transport paths. Leaves headroom for
 /// outer IP + UDP/TCP + TLS/QUIC + mux/padding overhead without triggering PMTU blackholes.
@@ -35,12 +37,14 @@ pub fn clamp_tun_mtu(mtu: u16) -> u16 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunConfig {
     pub tun_name: String,
-    /// TUN MTU — kept below the transport's to absorb TLS + mux framing overhead.
+    /// TUN MTU — defaults to [`AEGIS_SAFE_MTU`] (`1340`) and is clamped to
+    /// `[MIN_TUN_MTU..=MAX_TUN_MTU]` (`1280..=1420`) before bringing up the interface.
     pub mtu: u16,
     pub tun_addr: IpAddr,
     /// IPv6 address for the TUN interface. `Some` carries IPv6 *through* the tunnel
     /// (dual-stack); `None` keeps the session IPv4-only with the v6 kill-switch. Best-effort
     /// on the host side — a backend that can't assign it fails closed to the kill-switch.
+    /// Kept synchronized with [`ipv6_policy`](Self::ipv6_policy) for backward compatibility.
     pub tun_addr6: Option<IpAddr>,
     /// The VPN server's own IP (excepted from the tunnel to avoid a routing loop).
     pub server_ip: IpAddr,
@@ -56,23 +60,29 @@ pub struct TunConfig {
     /// default) = plain full tunnel.
     pub split: leshiy_client::SplitPlan,
     /// Synthesize local empty DNS `NOERROR` (`ANCOUNT = 0`) responses for UDP/53 `AAAA` queries
-    /// when the tunnel is IPv4-only (`tun_addr6.is_none()`), preventing 30–180 s app stalls on
-    /// broken IPv6 fallbacks. Defaults to `false` in [`TunConfig::default`] and `true` in
-    /// [`TunConfig::aegis_default`].
+    /// when the tunnel is IPv4-only (`effective_tun_addr6().is_none()`), preventing 30–180 s
+    /// app stalls on broken IPv6 fallbacks. Defaults to `false` in [`TunConfig::default`] and
+    /// `true` in [`TunConfig::aegis_default`].
     pub suppress_aaaa_when_v4_only: bool,
+    /// Kill-switch policy controlling non-tunnel traffic blocking (`Off`, `Session`, `AlwaysOn`,
+    /// `Strict`). Defaults to [`KillSwitchMode::Session`].
+    pub kill_switch: KillSwitchMode,
+    /// IPv6 routing policy (`Ipv4Only`, `Auto`, `DualStackVpn`, `BlockIpv6`). Defaults to
+    /// [`Ipv6Policy::Ipv4Only`].
+    pub ipv6_policy: Ipv6Policy,
 }
 
 impl Default for TunConfig {
     fn default() -> Self {
         TunConfig {
             tun_name: "leshiy0".into(),
-            mtu: 1400,
+            mtu: AEGIS_SAFE_MTU,
             tun_addr: "10.71.0.2".parse().unwrap(),
-            // IPv4-only by default; dual-stack is opt-in via `with_ipv6()`. Carrying IPv6 through
-            // the tunnel requires the *server* to have working outbound v6 — otherwise the client
-            // OS (which prefers IPv6) blackholes every v6-preferred flow and the VPN appears dead.
-            // The default therefore fail-closes v6 with the kill-switch; callers that know their
-            // server carries v6 opt in explicitly.
+            // IPv4-only by default; dual-stack is opt-in via `with_ipv6()` or `ipv6_policy`.
+            // Carrying IPv6 through the tunnel requires the *server* to have working outbound v6 —
+            // otherwise the client OS (which prefers IPv6) blackholes every v6-preferred flow and
+            // the VPN appears dead. The default therefore fail-closes v6 with the kill-switch;
+            // callers that know their server carries v6 opt in explicitly.
             tun_addr6: None,
             server_ip: "0.0.0.0".parse().unwrap(),
             orig_gateway: "0.0.0.0".parse().unwrap(),
@@ -80,6 +90,8 @@ impl Default for TunConfig {
             dns: vec!["1.1.1.1".parse().unwrap()],
             split: leshiy_client::SplitPlan::default(),
             suppress_aaaa_when_v4_only: false,
+            kill_switch: KillSwitchMode::Session,
+            ipv6_policy: Ipv6Policy::Ipv4Only,
         }
     }
 }
@@ -103,38 +115,133 @@ impl TunConfig {
         "fd00:71::2".parse().unwrap()
     }
 
-    /// Opt into carrying IPv6 *through* the tunnel (dual-stack), assigning the TUN's v6 ULA.
-    /// Only meaningful when the server has working outbound IPv6; otherwise leave it off so v6
-    /// is fail-closed by the kill-switch. Backends that can't carry v6 (Android/stub) still zero
-    /// this via the [`PrivilegedOps::CARRIES_V6`](crate::sys::PrivilegedOps::CARRIES_V6) gate.
+    /// Opt into carrying IPv6 *through* the tunnel (dual-stack), assigning the TUN's v6 ULA and
+    /// setting `ipv6_policy = Ipv6Policy::DualStackVpn`. Only meaningful when the server has
+    /// working outbound IPv6; otherwise leave it off so v6 is fail-closed by the kill-switch.
+    /// Backends that can't carry v6 (Android/stub) still zero this via the
+    /// [`PrivilegedOps::CARRIES_V6`](crate::sys::PrivilegedOps::CARRIES_V6) gate.
     #[must_use]
     pub fn with_ipv6(mut self) -> Self {
         self.tun_addr6 = Some(Self::default_tun_addr6());
+        self.ipv6_policy = Ipv6Policy::DualStackVpn;
         self
     }
 
-    /// Force the system DNS through the tunnel? Only when the base policy is Exclude
-    /// (full-tunnel-ish); under an Include base most traffic is direct, so the resolver is left
+    /// Configure [`ipv6_policy`](Self::ipv6_policy) and keep `tun_addr6` synchronized.
+    #[must_use]
+    pub fn with_ipv6_policy(mut self, policy: Ipv6Policy) -> Self {
+        self.ipv6_policy = policy;
+        match policy {
+            Ipv6Policy::DualStackVpn => {
+                if self.tun_addr6.is_none() {
+                    self.tun_addr6 = Some(Self::default_tun_addr6());
+                }
+            }
+            Ipv6Policy::Ipv4Only | Ipv6Policy::BlockIpv6 => {
+                self.tun_addr6 = None;
+            }
+            Ipv6Policy::Auto => {}
+        }
+        self
+    }
+
+    /// Configure [`kill_switch`](Self::kill_switch).
+    #[must_use]
+    pub fn with_kill_switch(mut self, mode: KillSwitchMode) -> Self {
+        self.kill_switch = mode;
+        self
+    }
+
+    /// True if either `orig_gateway` or `orig_gateway6` provides an IPv6 default gateway.
+    fn has_v6_gateway(&self) -> bool {
+        self.orig_gateway.is_ipv6() || self.orig_gateway6.is_some()
+    }
+
+    /// Effective IPv6 policy reconciling legacy callers that set `tun_addr6 = Some(..)` while
+    /// leaving `ipv6_policy` at `Ipv6Policy::Ipv4Only`.
+    pub fn effective_ipv6_policy(&self) -> Ipv6Policy {
+        if self.tun_addr6.is_some() && self.ipv6_policy == Ipv6Policy::Ipv4Only {
+            Ipv6Policy::DualStackVpn
+        } else {
+            self.ipv6_policy
+        }
+    }
+
+    /// Effective IPv6 TUN address after applying [`effective_ipv6_policy`](Self::effective_ipv6_policy).
+    pub fn effective_tun_addr6(&self) -> Option<IpAddr> {
+        match self.effective_ipv6_policy() {
+            Ipv6Policy::DualStackVpn => {
+                Some(self.tun_addr6.unwrap_or_else(Self::default_tun_addr6))
+            }
+            Ipv6Policy::Auto => self
+                .has_v6_gateway()
+                .then(|| self.tun_addr6.unwrap_or_else(Self::default_tun_addr6)),
+            Ipv6Policy::Ipv4Only | Ipv6Policy::BlockIpv6 => None,
+        }
+    }
+
+    /// Force the system DNS through the tunnel? Active when the base policy is Exclude
+    /// (full-tunnel) OR when `kill_switch` is `AlwaysOn`/`Strict` (which enforces full-tunnel).
+    /// Under an Include base with `Off`/`Session`, most traffic is direct, so the resolver is left
     /// untouched.
     pub fn force_dns(&self) -> bool {
         matches!(self.split.base_mode, leshiy_client::SplitMode::Exclude)
+            || matches!(
+                self.kill_switch,
+                KillSwitchMode::AlwaysOn | KillSwitchMode::Strict
+            )
     }
 
-    /// Apply the IPv6 fail-closed kill-switch? Only when we are **not** carrying IPv6 through
-    /// the tunnel (`tun_addr6` is `None`) AND the base mode tunnels the default route (Exclude).
-    /// With a v6 TUN address, IPv6 rides the tunnel via the `::/1` override, so killing it would
-    /// break connectivity; under an Include base the un-tunneled majority must stay reachable.
+    /// Apply the IPv6 fail-closed kill-switch?
+    /// - `BlockIpv6`: always `true`.
+    /// - `DualStackVpn`: always `false` (v6 rides the tunnel).
+    /// - `Auto`: `false` when a host v6 gateway is available; otherwise follows `Ipv4Only`.
+    /// - `Ipv4Only`: `true` whenever full-tunnel routing is active (`Exclude` base or
+    ///   `AlwaysOn`/`Strict` kill-switch).
     pub fn ipv6_killswitch(&self) -> bool {
-        self.tun_addr6.is_none()
-            && matches!(self.split.base_mode, leshiy_client::SplitMode::Exclude)
+        let full_tunnel = matches!(self.split.base_mode, leshiy_client::SplitMode::Exclude)
+            || matches!(
+                self.kill_switch,
+                KillSwitchMode::AlwaysOn | KillSwitchMode::Strict
+            );
+        match self.effective_ipv6_policy() {
+            Ipv6Policy::BlockIpv6 => true,
+            Ipv6Policy::DualStackVpn => false,
+            Ipv6Policy::Auto => !self.has_v6_gateway() && full_tunnel,
+            Ipv6Policy::Ipv4Only => full_tunnel,
+        }
     }
 
     /// Synthesize empty `NOERROR` replies for UDP/53 `AAAA` queries? Active only when
-    /// `suppress_aaaa_when_v4_only` is enabled AND the tunnel does not carry IPv6 (`tun_addr6` is
-    /// `None`).
+    /// `suppress_aaaa_when_v4_only` is enabled AND the tunnel does not carry IPv6
+    /// (`effective_tun_addr6().is_none()`).
     pub fn should_suppress_aaaa(&self) -> bool {
-        self.suppress_aaaa_when_v4_only && self.tun_addr6.is_none()
+        self.suppress_aaaa_when_v4_only && self.effective_tun_addr6().is_none()
     }
+}
+
+/// Snapshot signalled by [`TunEngine::run_with_ready`] once the TUN interface, routes, DNS,
+/// IPv6 policy, and userspace netstack have all been initialized and are ready to pass traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunReadyInfo {
+    /// Actual OS TUN interface name (e.g. `leshiy0` or `utun7`).
+    pub tun_name: String,
+    /// Assigned TUN IPv4 address.
+    pub tun_addr: IpAddr,
+    /// Assigned TUN IPv6 address when dual-stack is active (`None` when IPv4-only / blocked).
+    pub tun_addr6: Option<IpAddr>,
+    /// Applied (clamped) MTU in `[MIN_TUN_MTU..=MAX_TUN_MTU]`.
+    pub applied_mtu: u16,
+    /// DNS servers forced on the tunnel (empty if DNS was not overridden, e.g. Include mode).
+    pub dns_servers: Vec<IpAddr>,
+    /// Effective IPv6 policy applied to the session.
+    pub ipv6_policy: Ipv6Policy,
+    /// Effective kill-switch mode applied to the session.
+    pub kill_switch: KillSwitchMode,
+    /// Whether local `AAAA` DNS suppression is active.
+    pub suppress_aaaa: bool,
+    /// VPN server IP excepted from the tunnel.
+    pub server_ip: IpAddr,
 }
 
 /// Format a destination as the `host:port` target the egress expects. `SocketAddr`'s Display
@@ -207,7 +314,37 @@ impl TunEngine {
         counters: Arc<ByteCounters>,
         cancel: Arc<Notify>,
     ) -> std::io::Result<()> {
-        Self::run_with_reattach(tunnel, cfg, counters, cancel, Arc::new(Notify::new())).await
+        Self::run_with_reattach_and_ready(
+            tunnel,
+            cfg,
+            counters,
+            cancel,
+            Arc::new(Notify::new()),
+            None,
+        )
+        .await
+    }
+
+    /// As [`run`](Self::run), signalling `ready_tx` with [`TunReadyInfo`] ONLY AFTER the TUN
+    /// device, routes, DNS, IPv6 policy, and userspace netstack have all been brought up
+    /// successfully. If any startup step fails, `ready_tx` is dropped without sending so callers
+    /// never publish a premature `Connected` state.
+    pub async fn run_with_ready(
+        tunnel: Arc<dyn Tunnel>,
+        cfg: TunConfig,
+        counters: Arc<ByteCounters>,
+        cancel: Arc<Notify>,
+        ready_tx: tokio::sync::oneshot::Sender<TunReadyInfo>,
+    ) -> std::io::Result<()> {
+        Self::run_with_reattach_and_ready(
+            tunnel,
+            cfg,
+            counters,
+            cancel,
+            Arc::new(Notify::new()),
+            Some(ready_tx),
+        )
+        .await
     }
 
     /// As [`run`](Self::run), but re-attaches to a newly-established TUN device each time
@@ -223,12 +360,32 @@ impl TunEngine {
         cancel: Arc<Notify>,
         reattach: Arc<Notify>,
     ) -> std::io::Result<()> {
+        Self::run_with_reattach_and_ready(tunnel, cfg, counters, cancel, reattach, None).await
+    }
+
+    /// Core engine entry point combining Android reattach and optional readiness signalling.
+    pub async fn run_with_reattach_and_ready(
+        tunnel: Arc<dyn Tunnel>,
+        cfg: TunConfig,
+        counters: Arc<ByteCounters>,
+        cancel: Arc<Notify>,
+        reattach: Arc<Notify>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<TunReadyInfo>>,
+    ) -> std::io::Result<()> {
         // Platforms whose backend doesn't carry IPv6 (Android/stub) must not leave a v6 TUN
         // address set — otherwise the kill-switch would be skipped and v6 would leak around a
-        // v6-unaware backend. Zero it here so those platforms fail closed.
+        // v6-unaware backend. Fail closed here on those platforms.
         let mut cfg = cfg;
+        let mut effective_ipv6_policy = cfg.effective_ipv6_policy();
         if !<PlatformOps as PrivilegedOps>::CARRIES_V6 {
             cfg.tun_addr6 = None;
+            if matches!(
+                effective_ipv6_policy,
+                Ipv6Policy::DualStackVpn | Ipv6Policy::Auto
+            ) {
+                effective_ipv6_policy = Ipv6Policy::Ipv4Only;
+            }
+            cfg.ipv6_policy = effective_ipv6_policy;
         }
         let clamped_mtu = clamp_tun_mtu(cfg.mtu);
         if clamped_mtu != cfg.mtu {
@@ -239,7 +396,6 @@ impl TunEngine {
             );
             cfg.mtu = clamped_mtu;
         }
-        let suppress_aaaa = cfg.should_suppress_aaaa();
         // Drop provably-redundant rules (e.g. Include rules under an Exclude base with no
         // excludes are already tunneled) before installing routes / resolving domains.
         let (eff_include, eff_exclude) = cfg.split.effective();
@@ -247,7 +403,7 @@ impl TunEngine {
             eff_include.cidrs.iter().copied().map(Into::into).collect();
         let exclude_cidrs: Vec<crate::route_plan::Cidr> =
             eff_exclude.cidrs.iter().copied().map(Into::into).collect();
-        let plan = RoutePlan::from_split(
+        let plan = RoutePlan::from_split_with_policy(
             cfg.split.base_mode,
             &include_cidrs,
             &exclude_cidrs,
@@ -256,8 +412,11 @@ impl TunEngine {
             cfg.orig_gateway6,
             cfg.tun_addr,
             cfg.tun_addr6,
+            effective_ipv6_policy,
+            cfg.kill_switch,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let suppress_aaaa = cfg.suppress_aaaa_when_v4_only && plan.tun_addr6.is_none();
         // Large rule sets bloat the routing table — and on macOS/Windows each route is a
         // separate `route`/`netsh` subprocess, so a big list installs slowly. Warn so it's
         // diagnosable (the engine still proceeds).
@@ -283,13 +442,28 @@ impl TunEngine {
                 &plan,
                 &cfg.dns,
                 cfg.force_dns(),
-                cfg.ipv6_killswitch(),
+                plan.ipv6_killswitch,
             )
             .await?;
+
+        let actual_tun_name = device.tun_name().unwrap_or_else(|_| cfg.tun_name.clone());
+        // Build the initial userspace netstack BEFORE signalling readiness so a netstack failure
+        // tears down `guard` cleanly and never reports a false Connected state.
+        let ip_stack = match netstack::build(device, cfg.mtu) {
+            Ok(stack) => stack,
+            Err(e) => {
+                controller.teardown_bypass().await;
+                drop(guard);
+                return Err(e);
+            }
+        };
+
         tracing::info!(
-            tun = %cfg.tun_name,
+            tun = %actual_tun_name,
             mtu = cfg.mtu,
             server_ip = %cfg.server_ip,
+            ipv6_policy = ?plan.ipv6_policy,
+            kill_switch = ?plan.kill_switch,
             suppress_aaaa,
             "tun engine running; reading packets from the device"
         );
@@ -310,6 +484,26 @@ impl TunEngine {
             )))
         });
 
+        // Signal readiness ONLY AFTER device creation, route installation, DNS/IPv6 setup, and
+        // userspace netstack construction have all succeeded.
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(TunReadyInfo {
+                tun_name: actual_tun_name,
+                tun_addr: plan.tun_addr,
+                tun_addr6: plan.tun_addr6,
+                applied_mtu: cfg.mtu,
+                dns_servers: if cfg.force_dns() {
+                    cfg.dns.clone()
+                } else {
+                    Vec::new()
+                },
+                ipv6_policy: plan.ipv6_policy,
+                kill_switch: plan.kill_switch,
+                suppress_aaaa,
+                server_ip: plan.server_exception.dest.addr,
+            });
+        }
+
         // Run until the accept loop errors OR the caller signals a graceful stop. We must NOT rely
         // on the spawned task being aborted for teardown: aborting drops the netstack mid-flight,
         // and the Wintun reader's blocking `WaitForMultipleObjects` is only released by the
@@ -317,8 +511,8 @@ impl TunEngine {
         // never releases and the next session fails with "rings already registered" (0x4DF). So the
         // caller signals `cancel`; we return normally and tear down in a controlled order, which
         // guarantees the route/DNS restore (`guard`) runs to completion before we return.
-        let result = pump(
-            device,
+        let result = pump_stack(
+            ip_stack,
             cfg.mtu,
             suppress_aaaa,
             tunnel,
@@ -337,7 +531,7 @@ impl TunEngine {
         // doesn't hit the guard's slow per-route subprocess fallback (which makes disconnect take
         // minutes and wedges reconnect). No-op on Linux (its guard batches) / when there are none.
         teardown_controller.teardown_bypass().await;
-        // `pump` already dropped the netstack + device (override routes auto-clear).
+        // `pump_stack` already dropped the netstack + device (override routes auto-clear).
         drop(guard); // restore DNS + IPv6 (bypass list now empty) — runs to completion here
         result
     }
@@ -359,8 +553,8 @@ enum Pumped {
 ///
 /// This returns before the caller's teardown so the netstack and device are released in the
 /// controlled order the Wintun path needs (see `run_with_reattach`).
-async fn pump(
-    mut device: tun::AsyncDevice,
+async fn pump_stack(
+    mut ip_stack: ipstack::IpStack,
     mtu: u16,
     suppress_aaaa: bool,
     tunnel: Arc<dyn Tunnel>,
@@ -371,7 +565,6 @@ async fn pump(
     // Shared across reattach so the flow cap is global to the session, not reset per device.
     let flow_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FLOWS));
     loop {
-        let mut ip_stack = netstack::build(device, mtu)?;
         let pumped = tokio::select! {
             biased;
             () = cancel.notified() => {
@@ -390,7 +583,8 @@ async fn pump(
         match pumped {
             Pumped::Stop(r) => return r,
             Pumped::Reattach => {
-                device = PlatformOps.reattach_device().await?;
+                let device = PlatformOps.reattach_device().await?;
+                ip_stack = netstack::build(device, mtu)?;
                 tracing::info!("tun device reattached; routes updated, tunnel kept");
             }
         }
@@ -703,8 +897,9 @@ mod tests {
     }
 
     #[test]
-    fn default_mtu_is_1400() {
-        assert_eq!(TunConfig::default().mtu, 1400);
+    fn default_mtu_is_aegis_safe_1340() {
+        assert_eq!(AEGIS_SAFE_MTU, 1340);
+        assert_eq!(TunConfig::default().mtu, AEGIS_SAFE_MTU);
     }
 
     #[test]
@@ -720,6 +915,8 @@ mod tests {
         // and IPv6 is fail-closed by the kill-switch rather than carried through the tunnel.
         let c = TunConfig::default();
         assert_eq!(c.tun_addr6, None);
+        assert_eq!(c.kill_switch, KillSwitchMode::Session);
+        assert_eq!(c.ipv6_policy, Ipv6Policy::Ipv4Only);
         assert!(c.force_dns());
         assert!(c.ipv6_killswitch());
     }
@@ -730,6 +927,7 @@ mod tests {
         // carries IPv6 through the tunnel (no kill-switch).
         let c = TunConfig::default().with_ipv6();
         assert_eq!(c.tun_addr6, Some(TunConfig::default_tun_addr6()));
+        assert_eq!(c.ipv6_policy, Ipv6Policy::DualStackVpn);
         assert!(c.force_dns());
         assert!(!c.ipv6_killswitch());
     }
@@ -950,7 +1148,9 @@ mod tests {
     #[test]
     fn default_vs_aegis_default_config() {
         let d = TunConfig::default();
-        assert_eq!(d.mtu, 1400);
+        assert_eq!(d.mtu, AEGIS_SAFE_MTU);
+        assert_eq!(d.kill_switch, KillSwitchMode::Session);
+        assert_eq!(d.ipv6_policy, Ipv6Policy::Ipv4Only);
         assert!(!d.suppress_aaaa_when_v4_only);
         assert!(!d.should_suppress_aaaa());
 
@@ -964,6 +1164,75 @@ mod tests {
         let aegis_v6 = TunConfig::aegis_default().with_ipv6();
         assert!(aegis_v6.suppress_aaaa_when_v4_only);
         assert!(!aegis_v6.should_suppress_aaaa());
+    }
+
+    #[test]
+    fn tun_config_honors_all_ipv6_policies_and_legacy_tun_addr6() {
+        use leshiy_client::{SplitMode, SplitPlan};
+
+        // Legacy struct-literal caller setting tun_addr6 with ..TunConfig::default()
+        let legacy_v6 = TunConfig {
+            tun_addr6: Some(TunConfig::default_tun_addr6()),
+            suppress_aaaa_when_v4_only: true,
+            ..TunConfig::default()
+        };
+        assert_eq!(legacy_v6.effective_ipv6_policy(), Ipv6Policy::DualStackVpn);
+        assert!(!legacy_v6.ipv6_killswitch());
+        assert!(!legacy_v6.should_suppress_aaaa());
+
+        // BlockIpv6 always enables kill-switch & suppresses AAAA even in Include mode or with tun_addr6.
+        let blocked = TunConfig {
+            split: SplitPlan {
+                base_mode: SplitMode::Include,
+                ..Default::default()
+            },
+            tun_addr6: Some(TunConfig::default_tun_addr6()),
+            suppress_aaaa_when_v4_only: true,
+            ipv6_policy: Ipv6Policy::BlockIpv6,
+            ..TunConfig::default()
+        };
+        assert_eq!(blocked.effective_tun_addr6(), None);
+        assert!(blocked.ipv6_killswitch());
+        assert!(blocked.should_suppress_aaaa());
+
+        // Auto without v6 gateway fails closed and suppresses AAAA.
+        let auto_no_gw = TunConfig {
+            suppress_aaaa_when_v4_only: true,
+            ipv6_policy: Ipv6Policy::Auto,
+            orig_gateway6: None,
+            ..TunConfig::default()
+        };
+        assert_eq!(auto_no_gw.effective_tun_addr6(), None);
+        assert!(auto_no_gw.ipv6_killswitch());
+        assert!(auto_no_gw.should_suppress_aaaa());
+
+        // Auto with v6 gateway carries IPv6 and disables AAAA suppression.
+        let auto_with_gw = TunConfig {
+            suppress_aaaa_when_v4_only: true,
+            ipv6_policy: Ipv6Policy::Auto,
+            orig_gateway6: Some("fe80::1".parse().unwrap()),
+            ..TunConfig::default()
+        };
+        assert_eq!(
+            auto_with_gw.effective_tun_addr6(),
+            Some(TunConfig::default_tun_addr6())
+        );
+        assert!(!auto_with_gw.ipv6_killswitch());
+        assert!(!auto_with_gw.should_suppress_aaaa());
+
+        // AlwaysOn and Strict force DNS + IPv6 kill-switch even under Include base.
+        for mode in [KillSwitchMode::AlwaysOn, KillSwitchMode::Strict] {
+            let ks = TunConfig {
+                split: SplitPlan {
+                    base_mode: SplitMode::Include,
+                    ..Default::default()
+                },
+                kill_switch: mode,
+                ..TunConfig::default()
+            };
+            assert!(ks.force_dns(), "{mode:?} must force DNS");
+            assert!(ks.ipv6_killswitch(), "{mode:?} must enable v6 kill-switch");
+        }
     }
 
     fn make_dns_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {

@@ -1,5 +1,24 @@
 //! CLI subcommand definitions via clap derive.
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+pub use crate::reality_config::ServerRole;
+pub type Role = ServerRole;
+
+/// Build identity metadata injected by `crates/leshiy/build.rs` (Stage 2.1).
+pub const BUILD_SOURCE: &str = env!("AEGIS_BUILD_SOURCE");
+pub const BUILD_GIT_SHA: &str = env!("AEGIS_GIT_SHA");
+pub const BUILD_DATE: &str = env!("AEGIS_BUILD_DATE");
+pub const VERSION_INFO: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AEGIS_BUILD_SOURCE"),
+    ", commit ",
+    env!("AEGIS_GIT_SHA"),
+    ", built ",
+    env!("AEGIS_BUILD_DATE"),
+    ")"
+);
 
 /// Shown after `leshiy tun --help`. Elevation is automatic, so the only thing left to warn
 /// about is the shortcut users reach for when they want it to stop asking for a password.
@@ -22,8 +41,8 @@ proxy mode or --tun.";
 #[derive(Parser)]
 #[command(
     name = "leshiy",
-    version,
-    about = "Leshiy REALITY-style stealth tunnel"
+    version = VERSION_INFO,
+    about = "Leshiy-AEGIS stealth tunnel"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -82,19 +101,31 @@ pub enum Cmd {
         /// app (MTProxy, fake-TLS). Off by default — see `leshiy mtproxy --help` for the risk.
         #[arg(long)]
         mtproxy: bool,
+        /// Operational server role: single (default), entry (forces strict-entry), exit, or standby.
+        #[arg(long)]
+        role: Option<ServerRole>,
         /// Enforce `Ingress != Egress`: refuse direct egress (use BlackholeEgress) when no
-        /// upstream `--connector` (exit) is configured.
+        /// upstream `--connector` (exit) is configured. Always enabled for `--role entry`.
         #[arg(long)]
         strict_entry: bool,
+        /// VPS resource sizing profile: small (default, 2 GB VPS safe), standard, or performance.
+        #[arg(long)]
+        resource_profile: Option<CliResourceProfile>,
     },
     /// Run the REALITY server from a config file.
     Server {
         #[arg(long, default_value = "leshiy-server.toml")]
         config: String,
+        /// Override operational role: single, entry (forces strict-entry), exit, or standby.
+        #[arg(long)]
+        role: Option<ServerRole>,
         /// Enforce `Ingress != Egress`: refuse direct egress (install BlackholeEgress) when
-        /// no upstream `connector` (exit) is configured.
+        /// no upstream `connector` (exit) is configured. Always enforced for `entry` role.
         #[arg(long)]
         strict_entry: bool,
+        /// VPS resource sizing profile: small (default, 128 MiB / 128 sessions), standard, or performance.
+        #[arg(long)]
+        resource_profile: Option<CliResourceProfile>,
         /// Authoritative base domain for the Tier-4 DNS tunnel (e.g. t.example.com).
         #[arg(long)]
         dns_domain: Option<String>,
@@ -107,6 +138,9 @@ pub enum Cmd {
         /// 32-byte pre-shared key (64 hex chars) for the Tier-4 DNS tunnel.
         #[arg(long)]
         dns_psk: Option<String>,
+        /// Optional loopback-only address for privacy-safe Prometheus metrics (e.g. 127.0.0.1:9100).
+        #[arg(long)]
+        metrics_listen: Option<String>,
     },
     /// Run a local SOCKS5 proxy tunneling to the REALITY server URI.
     Client {
@@ -168,7 +202,7 @@ pub enum Cmd {
         /// Transport: tcp (REALITY — default for full tunnel), quic, auto, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
-        /// TUN MTU (kept below the transport's to absorb TLS + mux framing; clamped to 1280..=1420) [default: 1400].
+        /// TUN MTU (kept below the transport's to absorb TLS + mux framing; clamped to 1280..=1420) [default: 1340].
         #[arg(long)]
         mtu: Option<u16>,
         /// TUN interface name [default: leshiy0].
@@ -200,13 +234,15 @@ pub enum Cmd {
     /// Run a full-tunnel VPN via the privileged `leshiy-helper` daemon (this process
     /// stays unprivileged). Requires `leshiy-helper` to be installed + running.
     Vpn {
+        #[command(subcommand)]
+        cmd: Option<VpnCmd>,
         /// The leshiy:// server URI.
         #[arg(long)]
         uri: Option<String>,
         /// Transport: tcp (REALITY — default for full tunnel), quic, auto, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
-        /// TUN MTU (clamped to 1280..=1420) [default: 1400].
+        /// TUN MTU (clamped to 1280..=1420) [default: 1340].
         #[arg(long)]
         mtu: Option<u16>,
         /// TUN interface name [default: leshiy0].
@@ -222,6 +258,12 @@ pub enum Cmd {
         /// server has working outbound IPv6, else v6-preferred traffic blackholes.
         #[arg(long)]
         ipv6: bool,
+        /// Kill-switch policy: off, session (default), always-on, or strict.
+        #[arg(long)]
+        kill_switch: Option<CliKillSwitchMode>,
+        /// IPv6 handling policy: auto, ipv4-only (default), dual-stack-vpn, or block-ipv6.
+        #[arg(long)]
+        ipv6_policy: Option<CliIpv6Policy>,
         /// Synthesize empty DNS NOERROR replies for AAAA queries while IPv4-only (AEGIS hardening).
         #[arg(long)]
         suppress_aaaa: bool,
@@ -261,7 +303,7 @@ pub enum Cmd {
         /// Emit one machine-readable JSON summary line on stdout (for install.sh).
         #[arg(long)]
         summary_json: bool,
-        /// Connector role: single (default), entry, or exit.
+        /// Connector role: single (default), entry (auto strict-entry), exit, or standby.
         #[arg(long)]
         role: Option<Role>,
         /// Exit node's `leshiy://` URI (the connector credential) — required for --role entry.
@@ -271,6 +313,9 @@ pub enum Cmd {
         /// app (MTProxy, fake-TLS). Off by default — see `leshiy mtproxy --help` for the risk.
         #[arg(long)]
         mtproxy: bool,
+        /// VPS resource sizing profile: small (default, 2 GB VPS safe), standard, or performance.
+        #[arg(long)]
+        resource_profile: Option<CliResourceProfile>,
     },
     /// Show service + config status for an installed server.
     Status {
@@ -296,8 +341,11 @@ pub enum Cmd {
     /// `leshiy` systemd unit. To update the client you are running, use `leshiy update`.
     Upgrade {
         /// GitHub repo to pull from.
-        #[arg(long, default_value = "bigunmd/leshiy")]
+        #[arg(long, default_value = crate::lifecycle::DEFAULT_REPO)]
         repo: String,
+        /// Explicitly pull from upstream `bigunmd/leshiy` for compatibility testing only.
+        #[arg(long, conflicts_with = "repo")]
+        upstream_leshiy: bool,
         /// Release tag to install (e.g. v0.2.0). Defaults to the latest release.
         #[arg(long)]
         version: Option<String>,
@@ -309,8 +357,11 @@ pub enum Cmd {
     /// Requires `minisign` on PATH, the same as the client installer.
     Update {
         /// GitHub repo to pull from.
-        #[arg(long, default_value = "bigunmd/leshiy")]
+        #[arg(long, default_value = crate::lifecycle::DEFAULT_REPO)]
         repo: String,
+        /// Explicitly pull from upstream `bigunmd/leshiy` for compatibility testing only.
+        #[arg(long, conflicts_with = "repo")]
+        upstream_leshiy: bool,
         /// Release tag to install (e.g. v1.11.3). Defaults to the latest release.
         #[arg(long)]
         version: Option<String>,
@@ -353,6 +404,71 @@ pub enum Cmd {
         #[arg(long)]
         enable: bool,
     },
+    /// Run AEGIS diagnostics (build identity, URI validation, DNS, reachability, routes, helper).
+    Doctor {
+        /// Diagnostic scope: all (default), network, dns, routes, server, performance, or report.
+        #[arg(value_enum)]
+        scope: Option<DoctorScope>,
+        /// Optional `leshiy://` URI to validate and probe (secrets are always redacted in output).
+        #[arg(long, conflicts_with = "uri_file")]
+        uri: Option<String>,
+        /// Read the `leshiy://` URI from a 0600 file instead of argv.
+        #[arg(long, conflicts_with = "uri")]
+        uri_file: Option<String>,
+        /// Optional path to a server config file (for `server` / `report` checks).
+        #[arg(long)]
+        config: Option<String>,
+        /// Path to the helper control socket [default: /run/leshiy/helper.sock].
+        #[arg(long)]
+        socket: Option<String>,
+        /// Emit machine-readable JSON diagnostic report (all secrets redacted).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Benchmark tunnel handshake latency, RTT/jitter, upload/download goodput, and overhead.
+    Speedtest {
+        /// The `leshiy://` server URI to benchmark.
+        #[arg(long, conflicts_with = "uri_file")]
+        uri: Option<String>,
+        /// Read the `leshiy://` URI from a 0600 file instead of argv.
+        #[arg(long, conflicts_with = "uri")]
+        uri_file: Option<String>,
+        /// Payload size in bytes per direction (upload and download) [default: 1048576].
+        #[arg(long, default_value_t = 1_048_576)]
+        bytes: usize,
+        /// Transport to benchmark: auto, quic, tcp, or micropool [default: auto].
+        #[arg(long, default_value = "auto")]
+        transport: SpeedtestTransport,
+        /// Optional TCP echo/sink target `host:port` reachable through the server egress.
+        #[arg(long)]
+        target: Option<String>,
+        /// Number of RTT probe rounds [default: 5].
+        #[arg(long, default_value_t = 5)]
+        rtt_probes: usize,
+        /// Emit structured JSON benchmark results.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `leshiy vpn`.
+#[derive(Subcommand)]
+pub enum VpnCmd {
+    /// Query and display the running `leshiy-helper` VPN status & telemetry.
+    Status {
+        /// Path to the helper's control socket [default: /run/leshiy/helper.sock].
+        #[arg(long)]
+        socket: Option<String>,
+        /// Emit the raw status snapshot as pretty-printed JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the running `leshiy-helper` daemon to stop the active VPN session.
+    Stop {
+        /// Path to the helper's control socket [default: /run/leshiy/helper.sock].
+        #[arg(long)]
+        socket: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -385,7 +501,7 @@ pub enum ServiceCmd {
         /// DNS resolver forced through the tunnel (--tun only) [default: 1.1.1.1].
         #[arg(long)]
         dns: Option<String>,
-        /// TUN MTU (--tun only) [default: 1400].
+        /// TUN MTU (--tun only) [default: 1340].
         #[arg(long)]
         mtu: Option<u16>,
         /// Carry IPv6 through the tunnel (--tun only).
@@ -411,23 +527,125 @@ pub enum ServiceCmd {
     },
 }
 
-/// Connector role for `quickstart`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum Role {
-    /// Standalone server (default): clients connect, server egresses directly.
-    Single,
-    /// Censor-facing entry that forwards to an exit via `--exit-uri`.
-    Entry,
-    /// Clean-egress exit (requires QUIC); its share URI is the connector credential.
-    Exit,
+/// CLI selector for VPS resource sizing profile (Stage 4.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliResourceProfile {
+    /// Conservative profile for 1-2 GB RAM VPS (default: 128 sessions, 128 MiB buffer cap).
+    #[default]
+    Small,
+    /// Balanced profile for 4-8 GB RAM VPS (512 sessions, 512 MiB buffer cap).
+    Standard,
+    /// High-capacity profile for 8+ GB RAM servers (1024 sessions, 1 GiB buffer cap).
+    Performance,
 }
 
-impl Role {
-    pub fn as_flag(self) -> &'static str {
+impl CliResourceProfile {
+    pub const fn to_core(self) -> leshiy_core::ResourceProfile {
         match self {
-            Self::Single => "single",
-            Self::Entry => "entry",
-            Self::Exit => "exit",
+            Self::Small => leshiy_core::ResourceProfile::SmallVps,
+            Self::Standard => leshiy_core::ResourceProfile::StandardVps,
+            Self::Performance => leshiy_core::ResourceProfile::PerformanceVps,
+        }
+    }
+}
+
+/// CLI selector for TUN/helper kill-switch policy (Stage 6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliKillSwitchMode {
+    /// Disable kill-switch enforcement beyond standard tunnel routing.
+    Off,
+    /// Fail-closed while the VPN session is active (default).
+    #[default]
+    Session,
+    /// Force full-tunnel routing and block non-tunnel traffic except server/LAN bypasses.
+    #[value(name = "always-on")]
+    AlwaysOn,
+    /// Force full-tunnel routing and block ALL non-tunnel traffic except the VPN server.
+    Strict,
+}
+
+impl CliKillSwitchMode {
+    pub const fn to_tun(self) -> leshiy_tun::KillSwitchMode {
+        match self {
+            Self::Off => leshiy_tun::KillSwitchMode::Off,
+            Self::Session => leshiy_tun::KillSwitchMode::Session,
+            Self::AlwaysOn => leshiy_tun::KillSwitchMode::AlwaysOn,
+            Self::Strict => leshiy_tun::KillSwitchMode::Strict,
+        }
+    }
+}
+
+/// CLI selector for TUN/helper IPv6 handling policy (Stage 6.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliIpv6Policy {
+    /// Automatically carry IPv6 if a host IPv6 gateway is present, else fail-close IPv6.
+    Auto,
+    /// IPv4-only tunnel with fail-closed IPv6 blackhole (default).
+    #[default]
+    #[value(name = "ipv4-only")]
+    Ipv4Only,
+    /// Dual-stack VPN carrying IPv6 through the tunnel.
+    #[value(name = "dual-stack-vpn")]
+    DualStackVpn,
+    /// Explicitly block all IPv6 traffic via blackhole routes.
+    #[value(name = "block-ipv6")]
+    BlockIpv6,
+}
+
+impl CliIpv6Policy {
+    pub const fn to_tun(self) -> leshiy_tun::Ipv6Policy {
+        match self {
+            Self::Auto => leshiy_tun::Ipv6Policy::Auto,
+            Self::Ipv4Only => leshiy_tun::Ipv6Policy::Ipv4Only,
+            Self::DualStackVpn => leshiy_tun::Ipv6Policy::DualStackVpn,
+            Self::BlockIpv6 => leshiy_tun::Ipv6Policy::BlockIpv6,
+        }
+    }
+}
+
+/// Diagnostic scope for `leshiy doctor`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DoctorScope {
+    #[default]
+    All,
+    Network,
+    Dns,
+    Routes,
+    Server,
+    Performance,
+    Report,
+}
+
+/// Transport selection for `leshiy speedtest`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeedtestTransport {
+    #[default]
+    Auto,
+    Quic,
+    Tcp,
+    #[value(name = "micropool", alias = "micro-pool")]
+    MicroPool,
+}
+
+impl SpeedtestTransport {
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quic => "quic",
+            Self::Tcp => "tcp",
+            Self::MicroPool => "micropool",
+        }
+    }
+
+    pub const fn to_pref(self) -> leshiy_client::settings::TransportPref {
+        use leshiy_client::settings::TransportPref;
+        match self {
+            Self::Auto => TransportPref::Auto,
+            Self::Quic => TransportPref::Quic,
+            Self::Tcp => TransportPref::Tcp,
+            Self::MicroPool => TransportPref::MicroPool,
         }
     }
 }
@@ -497,11 +715,15 @@ pub const DEFAULT_LISTEN_PORT: u16 = 443;
 pub const DEFAULT_USER_LABEL: &str = "self";
 pub const DEFAULT_CLIENT_LABEL: &str = "client";
 pub const DEFAULT_ROLE: &str = "single";
-pub const DEFAULT_IMAGE: &str = concat!("ghcr.io/bigunmd/leshiy:v", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_IMAGE: &str =
+    concat!("ghcr.io/nize-666/leshiy-aegis:v", env!("CARGO_PKG_VERSION"));
+/// Explicit upstream compatibility image, used ONLY when `--upstream-leshiy` is passed.
+pub const UPSTREAM_COMPAT_IMAGE: &str =
+    concat!("ghcr.io/bigunmd/leshiy:v", env!("CARGO_PKG_VERSION"));
 
 /// Client-side defaults, `Option` for the same reason as the provisioning ones above.
 pub const DEFAULT_SOCKS: &str = "127.0.0.1:1080";
-pub const DEFAULT_MTU: u16 = 1400;
+pub const DEFAULT_MTU: u16 = leshiy_tun::AEGIS_SAFE_MTU;
 pub const DEFAULT_TUN_NAME: &str = "leshiy0";
 pub const DEFAULT_DNS: &str = "1.1.1.1";
 /// Must match `leshiy_helper::default_socket_path()`.
@@ -690,9 +912,12 @@ pub enum RemoteCmd {
         #[arg(long)]
         quic: Option<u16>,
         /// Container image reference. Defaults to the release matching this CLI
-        /// (`ghcr.io/bigunmd/leshiy:v<CLI version>`), the tag CI publishes.
+        /// (`ghcr.io/nize-666/leshiy-aegis:v<CLI version>`), the tag CI publishes.
         #[arg(long)]
         image: Option<String>,
+        /// Explicitly pull upstream `ghcr.io/bigunmd/leshiy` image for compatibility testing only.
+        #[arg(long, conflicts_with = "image")]
+        upstream_leshiy: bool,
         /// Friendly server label.
         #[arg(long)]
         label: Option<String>,
@@ -747,9 +972,12 @@ pub enum RemoteCmd {
     Upgrade {
         server: Option<String>,
         /// Image reference to upgrade to. Defaults to the release matching this CLI
-        /// (`ghcr.io/bigunmd/leshiy:v<CLI version>`), the tag CI publishes.
+        /// (`ghcr.io/nize-666/leshiy-aegis:v<CLI version>`), the tag CI publishes.
         #[arg(long)]
         image: Option<String>,
+        /// Explicitly pull upstream `ghcr.io/bigunmd/leshiy` image for compatibility testing only.
+        #[arg(long, conflicts_with = "image")]
+        upstream_leshiy: bool,
         /// Resolve the newest published release instead of the tag matching this CLI.
         /// Conflicts with an explicit --image.
         #[arg(long, conflicts_with = "image")]
@@ -858,7 +1086,8 @@ mod tests {
     #[test]
     fn the_documented_defaults_kept_their_values() {
         assert_eq!(DEFAULT_SOCKS, "127.0.0.1:1080");
-        assert_eq!(DEFAULT_MTU, 1400);
+        assert_eq!(DEFAULT_MTU, leshiy_tun::AEGIS_SAFE_MTU);
+        assert_eq!(DEFAULT_MTU, 1340);
         assert_eq!(DEFAULT_TUN_NAME, "leshiy0");
         assert_eq!(DEFAULT_DNS, "1.1.1.1");
         assert_eq!(
@@ -869,6 +1098,10 @@ mod tests {
         assert_eq!(DEFAULT_USER_LABEL, "self");
         assert_eq!(DEFAULT_CLIENT_LABEL, "client");
         assert_eq!(DEFAULT_ROLE, "single");
+        assert_eq!(
+            DEFAULT_IMAGE,
+            concat!("ghcr.io/nize-666/leshiy-aegis:v", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]
@@ -1276,7 +1509,11 @@ mod tests {
             "server",
             "--config",
             "/etc/leshiy/entry.toml",
+            "--role",
+            "entry",
             "--strict-entry",
+            "--resource-profile",
+            "standard",
             "--dns-domain",
             "t.example.com",
             "--dns-listen-udp",
@@ -1285,23 +1522,31 @@ mod tests {
             "0.0.0.0:5354",
             "--dns-psk",
             psk,
+            "--metrics-listen",
+            "127.0.0.1:9100",
         ])
         .expect("server AEGIS flags should parse");
         match cli.cmd {
             Cmd::Server {
                 config,
+                role,
                 strict_entry,
+                resource_profile,
                 dns_domain,
                 dns_listen_udp,
                 dns_listen_tcp,
                 dns_psk,
+                metrics_listen,
             } => {
                 assert_eq!(config, "/etc/leshiy/entry.toml");
+                assert_eq!(role, Some(ServerRole::Entry));
                 assert!(strict_entry);
+                assert_eq!(resource_profile, Some(CliResourceProfile::Standard));
                 assert_eq!(dns_domain.as_deref(), Some("t.example.com"));
                 assert_eq!(dns_listen_udp.as_deref(), Some("0.0.0.0:5353"));
                 assert_eq!(dns_listen_tcp.as_deref(), Some("0.0.0.0:5354"));
                 assert_eq!(dns_psk.as_deref(), Some(psk));
+                assert_eq!(metrics_listen.as_deref(), Some("127.0.0.1:9100"));
             }
             _ => panic!("expected Server"),
         }
@@ -1311,18 +1556,24 @@ mod tests {
         match plain.cmd {
             Cmd::Server {
                 config,
+                role,
                 strict_entry,
+                resource_profile,
                 dns_domain,
                 dns_listen_udp,
                 dns_listen_tcp,
                 dns_psk,
+                metrics_listen,
             } => {
                 assert_eq!(config, "leshiy-server.toml");
+                assert!(role.is_none());
                 assert!(!strict_entry);
+                assert!(resource_profile.is_none());
                 assert!(dns_domain.is_none());
                 assert!(dns_listen_udp.is_none());
                 assert!(dns_listen_tcp.is_none());
                 assert!(dns_psk.is_none());
+                assert!(metrics_listen.is_none());
             }
             _ => panic!("expected Server"),
         }
@@ -1409,6 +1660,184 @@ mod tests {
         match vpn.cmd {
             Cmd::Vpn { suppress_aaaa, .. } => assert!(suppress_aaaa),
             _ => panic!("expected Vpn"),
+        }
+    }
+
+    #[test]
+    fn upgrade_and_update_default_to_aegis_repo_and_support_upstream_opt_in() {
+        let upg = Cli::try_parse_from(["leshiy", "upgrade"]).expect("upgrade default");
+        match upg.cmd {
+            Cmd::Upgrade {
+                repo,
+                upstream_leshiy,
+                ..
+            } => {
+                assert_eq!(repo, "nIzE-666/leshiy-aegis");
+                assert!(!upstream_leshiy);
+            }
+            _ => panic!("expected Upgrade"),
+        }
+
+        let upd = Cli::try_parse_from(["leshiy", "update"]).expect("update default");
+        match upd.cmd {
+            Cmd::Update {
+                repo,
+                upstream_leshiy,
+                ..
+            } => {
+                assert_eq!(repo, "nIzE-666/leshiy-aegis");
+                assert!(!upstream_leshiy);
+            }
+            _ => panic!("expected Update"),
+        }
+
+        let compat = Cli::try_parse_from(["leshiy", "update", "--upstream-leshiy"])
+            .expect("update --upstream-leshiy");
+        match compat.cmd {
+            Cmd::Update {
+                upstream_leshiy, ..
+            } => assert!(upstream_leshiy),
+            _ => panic!("expected Update"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "leshiy",
+                "update",
+                "--repo",
+                "custom/fork",
+                "--upstream-leshiy",
+            ])
+            .is_err(),
+            "--repo and --upstream-leshiy must conflict"
+        );
+
+        assert_eq!(BUILD_SOURCE, "Leshiy-AEGIS (nIzE-666/leshiy-aegis)");
+        assert!(VERSION_INFO.contains("Leshiy-AEGIS (nIzE-666/leshiy-aegis)"));
+    }
+
+    #[test]
+    fn vpn_parses_kill_switch_ipv6_policy_and_status_subcommand() {
+        let cli = Cli::try_parse_from([
+            "leshiy",
+            "vpn",
+            "--uri",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--kill-switch",
+            "strict",
+            "--ipv6-policy",
+            "block-ipv6",
+            "--suppress-aaaa",
+        ])
+        .expect("vpn policy flags");
+        match cli.cmd {
+            Cmd::Vpn {
+                cmd,
+                kill_switch,
+                ipv6_policy,
+                suppress_aaaa,
+                ..
+            } => {
+                assert!(cmd.is_none());
+                assert_eq!(kill_switch, Some(CliKillSwitchMode::Strict));
+                assert_eq!(ipv6_policy, Some(CliIpv6Policy::BlockIpv6));
+                assert!(suppress_aaaa);
+            }
+            _ => panic!("expected Vpn"),
+        }
+
+        let st = Cli::try_parse_from([
+            "leshiy",
+            "vpn",
+            "status",
+            "--socket",
+            "/tmp/h.sock",
+            "--json",
+        ])
+        .expect("vpn status subcommand");
+        match st.cmd {
+            Cmd::Vpn {
+                cmd: Some(VpnCmd::Status { socket, json }),
+                ..
+            } => {
+                assert_eq!(socket.as_deref(), Some("/tmp/h.sock"));
+                assert!(json);
+            }
+            _ => panic!("expected Vpn::Status"),
+        }
+    }
+
+    #[test]
+    fn doctor_and_speedtest_and_standby_role_parse_cleanly() {
+        let doc = Cli::try_parse_from([
+            "leshiy",
+            "doctor",
+            "report",
+            "--uri",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--json",
+        ])
+        .expect("doctor report");
+        match doc.cmd {
+            Cmd::Doctor {
+                scope, uri, json, ..
+            } => {
+                assert_eq!(scope, Some(DoctorScope::Report));
+                assert!(uri.is_some());
+                assert!(json);
+            }
+            _ => panic!("expected Doctor"),
+        }
+
+        let sp = Cli::try_parse_from([
+            "leshiy",
+            "speedtest",
+            "--uri",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--bytes",
+            "65536",
+            "--transport",
+            "micropool",
+            "--json",
+        ])
+        .expect("speedtest");
+        match sp.cmd {
+            Cmd::Speedtest {
+                bytes,
+                transport,
+                json,
+                ..
+            } => {
+                assert_eq!(bytes, 65536);
+                assert_eq!(transport, SpeedtestTransport::MicroPool);
+                assert!(json);
+            }
+            _ => panic!("expected Speedtest"),
+        }
+
+        let standby = Cli::try_parse_from([
+            "leshiy",
+            "server-init",
+            "--host",
+            "1.2.3.4:443",
+            "--dest",
+            "www.microsoft.com:443",
+            "--role",
+            "standby",
+            "--resource-profile",
+            "performance",
+        ])
+        .expect("server-init standby");
+        match standby.cmd {
+            Cmd::ServerInit {
+                role,
+                resource_profile,
+                ..
+            } => {
+                assert_eq!(role, Some(ServerRole::Standby));
+                assert_eq!(resource_profile, Some(CliResourceProfile::Performance));
+            }
+            _ => panic!("expected ServerInit"),
         }
     }
 }

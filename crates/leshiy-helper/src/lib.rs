@@ -28,10 +28,11 @@ pub use client::HelperClient;
 pub use elevate::validate_elevation_target;
 pub use error::HelperError;
 pub use install::{default_endpoint, default_socket_path, is_installed};
-pub use proto::{Event, Request, Response, StartParams, Status};
+pub use proto::{Event, HelperPhase, Request, Response, StartParams, Status, StatusTelemetry};
 pub use runner::{EngineRunner, VpnRunner};
 pub use server::{Auth, ServeMode, serve_control};
 pub use transport::Endpoint;
 
-// Re-exported so callers speak the same state/stats vocabulary as the supervisor.
+// Re-exported so callers speak the same state/stats/policy vocabulary as the supervisor and TUN.
 pub use leshiy_client::{Rates, State};
+pub use leshiy_tun::{Ipv6Policy, KillSwitchMode};

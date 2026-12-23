@@ -68,6 +68,8 @@ pub struct ClientPlan {
     pub tun_name: String,
     pub dns: String,
     pub ipv6: bool,
+    pub kill_switch: leshiy_tun::KillSwitchMode,
+    pub ipv6_policy: leshiy_tun::Ipv6Policy,
     pub suppress_aaaa: bool,
     pub socket: String,
 }
@@ -96,6 +98,8 @@ pub struct ClientFlags {
     pub tun_name: Option<String>,
     pub dns: Option<String>,
     pub ipv6: bool,
+    pub kill_switch: Option<cli::CliKillSwitchMode>,
+    pub ipv6_policy: Option<cli::CliIpv6Policy>,
     pub suppress_aaaa: bool,
     pub socket: Option<String>,
 }
@@ -233,6 +237,17 @@ pub fn plan_from_flags(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> {
         );
     }
     let (uri, source) = resolve_uri_from_flags(&flags)?;
+    let kill_switch = flags
+        .kill_switch
+        .map(|k| k.to_tun())
+        .unwrap_or(leshiy_tun::KillSwitchMode::Session);
+    let ipv6_policy = flags.ipv6_policy.map(|p| p.to_tun()).unwrap_or_else(|| {
+        if flags.ipv6 {
+            leshiy_tun::Ipv6Policy::DualStackVpn
+        } else {
+            leshiy_tun::Ipv6Policy::Ipv4Only
+        }
+    });
     Ok(ClientPlan {
         uri,
         source,
@@ -245,7 +260,9 @@ pub fn plan_from_flags(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> {
             .tun_name
             .unwrap_or_else(|| cli::DEFAULT_TUN_NAME.to_string()),
         dns: flags.dns.unwrap_or_else(|| cli::DEFAULT_DNS.to_string()),
-        ipv6: flags.ipv6,
+        ipv6: flags.ipv6 || ipv6_policy == leshiy_tun::Ipv6Policy::DualStackVpn,
+        kill_switch,
+        ipv6_policy,
         suppress_aaaa: flags.suppress_aaaa,
         socket: flags
             .socket
@@ -314,6 +331,18 @@ pub fn plan_interactively(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> 
         )
     };
 
+    let kill_switch = flags
+        .kill_switch
+        .map(|k| k.to_tun())
+        .unwrap_or(leshiy_tun::KillSwitchMode::Session);
+    let ipv6_policy = flags.ipv6_policy.map(|p| p.to_tun()).unwrap_or_else(|| {
+        if ipv6 {
+            leshiy_tun::Ipv6Policy::DualStackVpn
+        } else {
+            leshiy_tun::Ipv6Policy::Ipv4Only
+        }
+    });
+
     let plan = ClientPlan {
         uri,
         source,
@@ -324,7 +353,9 @@ pub fn plan_interactively(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> 
         mtu,
         tun_name,
         dns,
-        ipv6,
+        ipv6: ipv6 || ipv6_policy == leshiy_tun::Ipv6Policy::DualStackVpn,
+        kill_switch,
+        ipv6_policy,
         suppress_aaaa: flags.suppress_aaaa,
         socket,
     };
@@ -684,8 +715,22 @@ fn build_command(plan: &ClientPlan, mode: Mode, uri_file: Option<&str>) -> wizar
         }
         c.flag("--ipv6", plan.ipv6);
         c.flag("--suppress-aaaa", plan.suppress_aaaa);
-        if mode == Mode::Vpn && plan.socket != cli::DEFAULT_HELPER_SOCKET {
-            c.opt("--socket", Some(plan.socket.as_str()));
+        if mode == Mode::Vpn {
+            if plan.kill_switch != leshiy_tun::KillSwitchMode::Session {
+                c.opt(
+                    "--kill-switch",
+                    Some(crate::vpn::kill_switch_label(plan.kill_switch)),
+                );
+            }
+            if plan.ipv6_policy != leshiy_tun::Ipv6Policy::Ipv4Only {
+                c.opt(
+                    "--ipv6-policy",
+                    Some(crate::vpn::ipv6_policy_label(plan.ipv6_policy)),
+                );
+            }
+            if plan.socket != cli::DEFAULT_HELPER_SOCKET {
+                c.opt("--socket", Some(plan.socket.as_str()));
+            }
         }
     }
     c

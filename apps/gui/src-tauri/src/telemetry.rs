@@ -1,0 +1,543 @@
+//! Unified live connection telemetry snapshots propagated from the privileged VPN helper
+//! (`leshiy_helper::StatusTelemetry`) and the local proxy supervisor to the Tauri webview
+//! (`status-update` event / `get_status` command) and system tray.
+use leshiy_client::{Mode, Rates, SplitMode, SplitPlan, State, SubscriptionCache};
+use leshiy_tun::{Ipv6Policy, KillSwitchMode};
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{build_split_plan, format_transport, sanitize_error_with_uri, GuiSettings};
+
+/// Zeroed rates used at rest (before connect / after disconnect).
+pub fn zero_rates() -> Rates {
+    Rates {
+        up_bps: 0,
+        down_bps: 0,
+        total_up: 0,
+        total_down: 0,
+    }
+}
+
+/// Cross-platform mirror of [`leshiy_helper::HelperPhase`] with identical `kebab-case` wire values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuiPhase {
+    #[default]
+    Disconnected,
+    ValidatingConfig,
+    ResolvingServer,
+    Connecting,
+    ConfiguringInterface,
+    ConfiguringDns,
+    VerifyingConnection,
+    Connected,
+    Degraded,
+    Reconnecting,
+    WaitingForNetwork,
+    Error,
+    RestoringNetwork,
+}
+
+impl GuiPhase {
+    /// Human-readable phase label used in desktop tray tooltips and menu status lines.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            GuiPhase::Disconnected => "Disconnected",
+            GuiPhase::ValidatingConfig => "Validating config",
+            GuiPhase::ResolvingServer => "Resolving server",
+            GuiPhase::Connecting => "Connecting",
+            GuiPhase::ConfiguringInterface => "Configuring interface",
+            GuiPhase::ConfiguringDns => "Configuring DNS",
+            GuiPhase::VerifyingConnection => "Verifying connection",
+            GuiPhase::Connected => "Connected",
+            GuiPhase::Degraded => "Degraded",
+            GuiPhase::Reconnecting => "Reconnecting",
+            GuiPhase::WaitingForNetwork => "Waiting for network",
+            GuiPhase::Error => "Error",
+            GuiPhase::RestoringNetwork => "Restoring network",
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl From<leshiy_helper::HelperPhase> for GuiPhase {
+    fn from(p: leshiy_helper::HelperPhase) -> Self {
+        match p {
+            leshiy_helper::HelperPhase::Disconnected => GuiPhase::Disconnected,
+            leshiy_helper::HelperPhase::ValidatingConfig => GuiPhase::ValidatingConfig,
+            leshiy_helper::HelperPhase::ResolvingServer => GuiPhase::ResolvingServer,
+            leshiy_helper::HelperPhase::Connecting => GuiPhase::Connecting,
+            leshiy_helper::HelperPhase::ConfiguringInterface => GuiPhase::ConfiguringInterface,
+            leshiy_helper::HelperPhase::ConfiguringDns => GuiPhase::ConfiguringDns,
+            leshiy_helper::HelperPhase::VerifyingConnection => GuiPhase::VerifyingConnection,
+            leshiy_helper::HelperPhase::Connected => GuiPhase::Connected,
+            leshiy_helper::HelperPhase::Degraded => GuiPhase::Degraded,
+            leshiy_helper::HelperPhase::Reconnecting => GuiPhase::Reconnecting,
+            leshiy_helper::HelperPhase::WaitingForNetwork => GuiPhase::WaitingForNetwork,
+            leshiy_helper::HelperPhase::Error => GuiPhase::Error,
+            leshiy_helper::HelperPhase::RestoringNetwork => GuiPhase::RestoringNetwork,
+        }
+    }
+}
+
+/// Cross-platform mirror of [`leshiy_helper::StatusTelemetry`]. Every field maps 1-to-1 to the
+/// helper's wire telemetry so the frontend displays real engine state without fabrication.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiTelemetry {
+    pub phase: GuiPhase,
+    pub tun_ip: Option<String>,
+    pub applied_mtu: Option<u16>,
+    pub dns_servers: Vec<String>,
+    pub ipv6_policy: Ipv6Policy,
+    pub kill_switch: KillSwitchMode,
+    pub suppress_aaaa: bool,
+    pub active_server_ip: Option<String>,
+    pub active_transport: Option<String>,
+    pub rtt_ms: Option<u64>,
+    pub reconnect_count: u32,
+    pub last_reason: Option<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl From<leshiy_helper::StatusTelemetry> for GuiTelemetry {
+    fn from(t: leshiy_helper::StatusTelemetry) -> Self {
+        GuiTelemetry {
+            phase: GuiPhase::from(t.phase),
+            tun_ip: t.tun_ip,
+            applied_mtu: t.applied_mtu,
+            dns_servers: t.dns_servers,
+            ipv6_policy: t.ipv6_policy,
+            kill_switch: t.kill_switch,
+            suppress_aaaa: t.suppress_aaaa,
+            active_server_ip: t.active_server_ip,
+            active_transport: t.active_transport,
+            rtt_ms: t.rtt_ms,
+            reconnect_count: t.reconnect_count,
+            last_reason: t.last_reason.map(|r| sanitize_error_with_uri(&r, None)),
+        }
+    }
+}
+
+/// Truthful summary of how traffic is currently routed, derived from the applied split-tunnel plan
+/// and kill-switch policy (never a hardcoded `"full tunnel"` string).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingModeSummary {
+    #[default]
+    Proxy,
+    Full,
+    SplitExclude,
+    SplitInclude,
+}
+
+/// Derive the active routing mode summary matching `leshiy-tun::RoutePlan` semantics.
+pub fn derive_routing_mode(
+    mode: Mode,
+    split: &SplitPlan,
+    kill_switch: KillSwitchMode,
+) -> RoutingModeSummary {
+    if mode == Mode::Proxy {
+        return RoutingModeSummary::Proxy;
+    }
+    // AlwaysOn and Strict kill-switch modes force full-tunnel routing (see `leshiy-tun`).
+    if matches!(
+        kill_switch,
+        KillSwitchMode::AlwaysOn | KillSwitchMode::Strict
+    ) {
+        return RoutingModeSummary::Full;
+    }
+    let (_inc, exc) = split.effective();
+    match split.base_mode {
+        SplitMode::Include => RoutingModeSummary::SplitInclude,
+        SplitMode::Exclude => {
+            if exc.cidrs.is_empty() && exc.domains.is_empty() {
+                RoutingModeSummary::Full
+            } else {
+                RoutingModeSummary::SplitExclude
+            }
+        }
+    }
+}
+
+pub fn state_to_str(state: State) -> &'static str {
+    match state {
+        State::Disconnected => "Disconnected",
+        State::Connecting => "Connecting",
+        State::Connected => "Connected",
+        State::Reconnecting => "Reconnecting",
+        State::Error => "Error",
+    }
+}
+
+/// Complete live status payload returned by `get_status` and emitted on `status-update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiStatusSnapshot {
+    pub state: String,
+    pub mode: Mode,
+    pub routing_mode: RoutingModeSummary,
+    pub rates: Rates,
+    pub telemetry: GuiTelemetry,
+}
+
+impl GuiStatusSnapshot {
+    /// Clean resting snapshot when disconnected. Leaves `tun_ip`, `applied_mtu`, `dns_servers`,
+    /// `active_server_ip`, and `rtt_ms` empty so the UI never fabricates live interface values.
+    pub fn disconnected(settings: &GuiSettings, cache: &SubscriptionCache) -> Self {
+        let split = build_split_plan(settings, cache);
+        Self {
+            state: "Disconnected".into(),
+            mode: settings.mode,
+            routing_mode: derive_routing_mode(settings.mode, &split, settings.kill_switch_mode),
+            rates: zero_rates(),
+            telemetry: GuiTelemetry {
+                phase: GuiPhase::Disconnected,
+                tun_ip: None,
+                applied_mtu: None,
+                dns_servers: Vec::new(),
+                ipv6_policy: settings.ipv6_policy,
+                kill_switch: settings.kill_switch_mode,
+                suppress_aaaa: settings.suppress_aaaa,
+                active_server_ip: None,
+                active_transport: None,
+                rtt_ms: None,
+                reconnect_count: 0,
+                last_reason: None,
+            },
+        }
+    }
+
+    /// Update snapshot metadata when settings change while disconnected.
+    pub fn sync_idle_settings(&mut self, settings: &GuiSettings, cache: &SubscriptionCache) {
+        if self.state == "Disconnected" {
+            let split = build_split_plan(settings, cache);
+            self.mode = settings.mode;
+            self.routing_mode =
+                derive_routing_mode(settings.mode, &split, settings.kill_switch_mode);
+            self.telemetry.ipv6_policy = settings.ipv6_policy;
+            self.telemetry.kill_switch = settings.kill_switch_mode;
+            self.telemetry.suppress_aaaa = settings.suppress_aaaa;
+        }
+    }
+
+    /// Begin a VPN connection attempt (before the helper delivers its first snapshot).
+    pub fn begin_vpn_connect(&mut self, settings: &GuiSettings, cache: &SubscriptionCache) {
+        let split = build_split_plan(settings, cache);
+        self.state = "Connecting".into();
+        self.mode = Mode::Vpn;
+        self.routing_mode = derive_routing_mode(Mode::Vpn, &split, settings.kill_switch_mode);
+        self.rates = zero_rates();
+        self.telemetry = GuiTelemetry {
+            phase: GuiPhase::Connecting,
+            tun_ip: None,
+            applied_mtu: None,
+            dns_servers: Vec::new(),
+            ipv6_policy: settings.ipv6_policy,
+            kill_switch: settings.kill_switch_mode,
+            suppress_aaaa: settings.suppress_aaaa,
+            active_server_ip: None,
+            active_transport: Some(format_transport(settings.transport).into()),
+            rtt_ms: None,
+            reconnect_count: 0,
+            last_reason: None,
+        };
+    }
+
+    /// Reconcile the coarse `state` string with fine-grained `GuiPhase` telemetry.
+    fn reconcile_state_from_phase(&mut self, incoming_state: Option<State>) {
+        if let Some(s) = incoming_state {
+            self.state = state_to_str(s).into();
+        }
+        match self.telemetry.phase {
+            GuiPhase::Error => {
+                // `EngineRunner` resets coarse `State` back to `Disconnected` on startup failure
+                // while preserving `HelperPhase::Error` + `last_reason`. Keep UI state as `Error`
+                // so the failure reason stays visible until retry or explicit disconnect.
+                if self.state == "Disconnected" || self.state == "Connecting" {
+                    self.state = "Error".into();
+                }
+            }
+            GuiPhase::RestoringNetwork => {
+                self.state = "Disconnecting".into();
+            }
+            GuiPhase::Reconnecting | GuiPhase::WaitingForNetwork => {
+                if self.state != "Disconnecting" {
+                    self.state = "Reconnecting".into();
+                }
+            }
+            GuiPhase::ValidatingConfig
+            | GuiPhase::ResolvingServer
+            | GuiPhase::Connecting
+            | GuiPhase::ConfiguringInterface
+            | GuiPhase::ConfiguringDns
+            | GuiPhase::VerifyingConnection => {
+                if self.state == "Disconnected" {
+                    self.state = "Connecting".into();
+                }
+            }
+            GuiPhase::Connected | GuiPhase::Degraded => {
+                self.state = "Connected".into();
+            }
+            GuiPhase::Disconnected => {
+                if incoming_state == Some(State::Disconnected) {
+                    self.state = "Disconnected".into();
+                }
+            }
+        }
+    }
+
+    /// Merge a full [`leshiy_helper::Status`] snapshot from the privileged VPN helper.
+    #[cfg(not(target_os = "android"))]
+    pub fn apply_helper_status(&mut self, status: leshiy_helper::Status) {
+        self.rates = status.rates;
+        self.telemetry = GuiTelemetry::from(status.telemetry);
+        self.reconcile_state_from_phase(Some(status.state));
+    }
+
+    /// Merge a streamed [`leshiy_helper::Event`] frame from the privileged VPN helper.
+    #[cfg(not(target_os = "android"))]
+    pub fn apply_helper_event(&mut self, ev: leshiy_helper::Event) {
+        if let Some(rates) = ev.rates {
+            self.rates = rates;
+        }
+        if let Some(telemetry) = ev.telemetry {
+            self.telemetry = GuiTelemetry::from(telemetry);
+        }
+        self.reconcile_state_from_phase(ev.state);
+    }
+
+    /// Update snapshot from the local SOCKS proxy supervisor state transition.
+    pub fn apply_proxy_state(&mut self, state: State, settings: &GuiSettings) {
+        self.mode = Mode::Proxy;
+        self.routing_mode = RoutingModeSummary::Proxy;
+        self.state = state_to_str(state).into();
+        self.telemetry.tun_ip = None;
+        self.telemetry.applied_mtu = None;
+        self.telemetry.dns_servers.clear();
+        self.telemetry.ipv6_policy = settings.ipv6_policy;
+        self.telemetry.kill_switch = settings.kill_switch_mode;
+        self.telemetry.suppress_aaaa = settings.suppress_aaaa;
+        match state {
+            State::Disconnected => {
+                self.rates = zero_rates();
+                self.telemetry.phase = GuiPhase::Disconnected;
+                self.telemetry.active_transport = None;
+                self.telemetry.rtt_ms = None;
+                self.telemetry.last_reason = None;
+            }
+            State::Connecting => {
+                self.telemetry.phase = GuiPhase::Connecting;
+                self.telemetry.active_transport = Some(format_transport(settings.transport).into());
+                self.telemetry.last_reason = None;
+            }
+            State::Connected => {
+                self.telemetry.phase = GuiPhase::Connected;
+                self.telemetry.active_transport = Some(format_transport(settings.transport).into());
+                self.telemetry.last_reason = None;
+            }
+            State::Reconnecting => {
+                self.telemetry.phase = GuiPhase::Reconnecting;
+                self.telemetry.reconnect_count = self.telemetry.reconnect_count.saturating_add(1);
+            }
+            State::Error => {
+                self.telemetry.phase = GuiPhase::Error;
+                self.telemetry.rtt_ms = None;
+            }
+        }
+    }
+
+    pub fn apply_rates(&mut self, rates: Rates) {
+        self.rates = rates;
+    }
+
+    pub fn set_disconnecting(&mut self) {
+        self.state = "Disconnecting".into();
+        self.telemetry.phase = GuiPhase::RestoringNetwork;
+    }
+
+    pub fn set_error(&mut self, reason: String) {
+        let sanitized = sanitize_error_with_uri(&reason, None);
+        self.state = "Error".into();
+        self.rates = zero_rates();
+        self.telemetry.phase = GuiPhase::Error;
+        self.telemetry.tun_ip = None;
+        self.telemetry.rtt_ms = None;
+        self.telemetry.last_reason = Some(sanitized);
+    }
+
+    pub fn set_rtt_ms(&mut self, rtt_ms: u64) {
+        if self.state == "Connected" {
+            self.telemetry.rtt_ms = Some(rtt_ms);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leshiy_client::{SplitTunnel, TransportPref};
+
+    #[test]
+    fn disconnected_snapshot_never_fabricates_tun_ip_or_mtu() {
+        let settings = GuiSettings {
+            mode: Mode::Vpn,
+            ..GuiSettings::default()
+        };
+        let snap = GuiStatusSnapshot::disconnected(&settings, &SubscriptionCache::default());
+        assert_eq!(snap.state, "Disconnected");
+        assert_eq!(snap.telemetry.phase, GuiPhase::Disconnected);
+        assert_eq!(snap.telemetry.tun_ip, None);
+        assert_eq!(snap.telemetry.applied_mtu, None);
+        assert!(snap.telemetry.dns_servers.is_empty());
+        assert_eq!(snap.telemetry.rtt_ms, None);
+    }
+
+    #[test]
+    fn derive_routing_mode_tracks_split_and_kill_switch_overrides() {
+        let empty = SplitPlan::default();
+        assert_eq!(
+            derive_routing_mode(Mode::Proxy, &empty, KillSwitchMode::Session),
+            RoutingModeSummary::Proxy
+        );
+        assert_eq!(
+            derive_routing_mode(Mode::Vpn, &empty, KillSwitchMode::Session),
+            RoutingModeSummary::Full
+        );
+
+        let exclude_rules =
+            SplitTunnel::parse_lines(SplitMode::Exclude, "192.168.0.0/16\n").unwrap();
+        let exclude_plan = SplitPlan::from_manual(&exclude_rules);
+        assert_eq!(
+            derive_routing_mode(Mode::Vpn, &exclude_plan, KillSwitchMode::Session),
+            RoutingModeSummary::SplitExclude
+        );
+        // Strict / AlwaysOn kill-switch overrides split exclude into full tunnel.
+        assert_eq!(
+            derive_routing_mode(Mode::Vpn, &exclude_plan, KillSwitchMode::Strict),
+            RoutingModeSummary::Full
+        );
+        assert_eq!(
+            derive_routing_mode(Mode::Vpn, &exclude_plan, KillSwitchMode::AlwaysOn),
+            RoutingModeSummary::Full
+        );
+
+        let include_rules = SplitTunnel::parse_lines(SplitMode::Include, "10.0.0.0/8\n").unwrap();
+        let include_plan = SplitPlan::from_manual(&include_rules);
+        assert_eq!(
+            derive_routing_mode(Mode::Vpn, &include_plan, KillSwitchMode::Session),
+            RoutingModeSummary::SplitInclude
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn apply_helper_event_propagates_full_telemetry_and_redacts_uri() {
+        let settings = GuiSettings {
+            mode: Mode::Vpn,
+            transport: TransportPref::Tcp,
+            ..GuiSettings::default()
+        };
+        let mut snap = GuiStatusSnapshot::disconnected(&settings, &SubscriptionCache::default());
+        snap.begin_vpn_connect(&settings, &SubscriptionCache::default());
+
+        // Intermediate ConfiguringInterface event
+        snap.apply_helper_event(leshiy_helper::Event {
+            state: None,
+            rates: None,
+            telemetry: Some(leshiy_helper::StatusTelemetry {
+                phase: leshiy_helper::HelperPhase::ConfiguringInterface,
+                tun_ip: None,
+                applied_mtu: Some(1340),
+                dns_servers: vec!["1.1.1.1".into()],
+                ipv6_policy: Ipv6Policy::BlockIpv6,
+                kill_switch: KillSwitchMode::Strict,
+                suppress_aaaa: true,
+                active_server_ip: Some("203.0.113.9".into()),
+                active_transport: Some("tcp".into()),
+                rtt_ms: Some(38),
+                reconnect_count: 0,
+                last_reason: None,
+            }),
+        });
+        assert_eq!(snap.state, "Connecting");
+        assert_eq!(snap.telemetry.phase, GuiPhase::ConfiguringInterface);
+        assert_eq!(snap.telemetry.tun_ip, None);
+        assert_eq!(snap.telemetry.applied_mtu, Some(1340));
+        assert_eq!(snap.telemetry.rtt_ms, Some(38));
+
+        // Connected status with real TUN IP
+        snap.apply_helper_status(leshiy_helper::Status {
+            state: State::Connected,
+            rates: Rates {
+                up_bps: 100,
+                down_bps: 200,
+                total_up: 300,
+                total_down: 400,
+            },
+            telemetry: leshiy_helper::StatusTelemetry {
+                phase: leshiy_helper::HelperPhase::Connected,
+                tun_ip: Some("10.71.0.5".into()),
+                applied_mtu: Some(1340),
+                dns_servers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+                ipv6_policy: Ipv6Policy::BlockIpv6,
+                kill_switch: KillSwitchMode::Strict,
+                suppress_aaaa: true,
+                active_server_ip: Some("203.0.113.9".into()),
+                active_transport: Some("tcp".into()),
+                rtt_ms: Some(41),
+                reconnect_count: 2,
+                last_reason: None,
+            },
+        });
+        assert_eq!(snap.state, "Connected");
+        assert_eq!(snap.telemetry.phase, GuiPhase::Connected);
+        assert_eq!(snap.telemetry.tun_ip.as_deref(), Some("10.71.0.5"));
+        assert_eq!(snap.telemetry.dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(snap.telemetry.reconnect_count, 2);
+
+        // Degraded event keeps Connected state while showing Degraded phase and redacted reason.
+        snap.apply_helper_event(leshiy_helper::Event {
+            state: None,
+            rates: None,
+            telemetry: Some(leshiy_helper::StatusTelemetry {
+                phase: leshiy_helper::HelperPhase::Degraded,
+                tun_ip: Some("10.71.0.5".into()),
+                applied_mtu: Some(1340),
+                dns_servers: vec!["1.1.1.1".into()],
+                ipv6_policy: Ipv6Policy::BlockIpv6,
+                kill_switch: KillSwitchMode::Strict,
+                suppress_aaaa: true,
+                active_server_ip: Some("203.0.113.9".into()),
+                active_transport: Some("tcp".into()),
+                rtt_ms: Some(250),
+                reconnect_count: 3,
+                last_reason: Some(
+                    "probe slow for leshiy://secretkey@203.0.113.9:443?sid=aabbccdd".into(),
+                ),
+            }),
+        });
+        assert_eq!(snap.state, "Connected");
+        assert_eq!(snap.telemetry.phase, GuiPhase::Degraded);
+        let reason = snap.telemetry.last_reason.as_deref().unwrap();
+        assert!(!reason.contains("secretkey"));
+        assert!(!reason.contains("aabbccdd"));
+        assert!(reason.contains("203.0.113.9:443"));
+
+        // Failure event: helper sends State::Disconnected + HelperPhase::Error -> UI sees Error.
+        snap.apply_helper_event(leshiy_helper::Event {
+            state: Some(State::Disconnected),
+            rates: None,
+            telemetry: Some(leshiy_helper::StatusTelemetry {
+                phase: leshiy_helper::HelperPhase::Error,
+                tun_ip: None,
+                last_reason: Some("dial timed out".into()),
+                ..leshiy_helper::StatusTelemetry::default()
+            }),
+        });
+        assert_eq!(snap.state, "Error");
+        assert_eq!(snap.telemetry.phase, GuiPhase::Error);
+        assert_eq!(snap.telemetry.tun_ip, None);
+        assert_eq!(
+            snap.telemetry.last_reason.as_deref(),
+            Some("dial timed out")
+        );
+    }
+}

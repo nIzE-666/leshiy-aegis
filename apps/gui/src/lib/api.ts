@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppInfo, Profile, Rates, Settings, SplitMode, SplitTunnel, SubscriptionCache, TunnelState } from "./types";
+import type {
+  AppInfo,
+  GuiStatusSnapshot,
+  Profile,
+  Rates,
+  Settings,
+  SettingsApplyStatus,
+  SplitMode,
+  SplitTunnel,
+  SubscriptionCache,
+  TunnelState,
+} from "./types";
 
 export const api = {
   listProfiles: () => invoke<Profile[]>("list_profiles"),
@@ -11,8 +22,13 @@ export const api = {
   setActive: (id: string) => invoke<void>("set_active", { id }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
+  reconnect: () => invoke<void>("reconnect"),
+  getStatus: () => invoke<GuiStatusSnapshot>("get_status"),
   getSettings: () => invoke<Settings>("get_settings"),
-  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  setSettings: (settings: Settings) => invoke<SettingsApplyStatus>("set_settings", { settings }),
+  getSettingsApplyStatus: () => invoke<SettingsApplyStatus>("get_settings_apply_status"),
+  getStartupWarnings: () => invoke<string[]>("get_startup_warnings"),
+  dismissStartupWarnings: () => invoke<void>("dismiss_startup_warnings"),
   readClipboard: () => invoke<string>("read_clipboard"),
   measureLatency: () => invoke<number>("measure_latency"),
   listApps: () => invoke<AppInfo[]>("list_apps"),
@@ -34,7 +50,15 @@ export const api = {
   // while offline instead of spinning failing dials (battery).
   setOnline: (online: boolean) => invoke<void>("set_online", { online }),
 };
+
 export const onState = (cb: (s: TunnelState) => void): Promise<UnlistenFn> =>
   listen<TunnelState>("tunnel:state", (e) => cb(e.payload));
+
 export const onStats = (cb: (r: Rates) => void): Promise<UnlistenFn> =>
   listen<Rates>("tunnel:stats", (e) => cb(e.payload));
+
+export const onStatusUpdate = (cb: (s: GuiStatusSnapshot) => void): Promise<UnlistenFn> =>
+  listen<GuiStatusSnapshot>("status-update", (e) => cb(e.payload));
+
+export const onSettingsApplyStatus = (cb: (s: SettingsApplyStatus) => void): Promise<UnlistenFn> =>
+  listen<SettingsApplyStatus>("settings:apply-status", (e) => cb(e.payload));

@@ -2,6 +2,7 @@
 //! `leshiy_core::transport::{FrameRead, FrameWrite}` so `leshiy_core::mux::Mux`
 //! runs transparently over Tier-4 emergency DNS transport.
 
+use crate::auth::DnsCredentialStore;
 use crate::codec::{
     DNS_HEADER_LEN, DnsMessage, EDNS0_DEFAULT_UDP_PAYLOAD_SIZE, LEGACY_UDP_PAYLOAD_SIZE,
     RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RecordType, ResourceRecord, decode_qname,
@@ -1535,6 +1536,7 @@ async fn run_client_driver(
 // ============================================================================
 
 struct ServerSession {
+    device_id: Option<[u8; 8]>,
     crypto: DnsSessionCrypto,
     reliable: ReliableEndpoint,
     inbound_tx: mpsc::Sender<leshiy_core::Result<Frame>>,
@@ -1547,11 +1549,13 @@ struct ServerInner {
     config: DnsServerConfig,
     sessions: Mutex<HashMap<u32, Arc<Mutex<ServerSession>>>>,
     accept_tx: mpsc::Sender<DnsTunnelStream>,
+    credential_store: std::sync::RwLock<Option<Arc<dyn DnsCredentialStore>>>,
 }
 
 /// Authoritative DNS server terminating both UDP/53 and RFC 7766 TCP/53 tunnel sessions
 /// (and optionally serving Ed25519-signed Fountain Bootstrap manifests).
 pub struct DnsTunnelServer {
+    inner: Arc<ServerInner>,
     udp_local_addr: Option<SocketAddr>,
     tcp_local_addr: Option<SocketAddr>,
     accept_rx: mpsc::Receiver<DnsTunnelStream>,
@@ -1586,6 +1590,7 @@ impl DnsTunnelServer {
             config,
             sessions: Mutex::new(HashMap::new()),
             accept_tx,
+            credential_store: std::sync::RwLock::new(None),
         });
 
         let mut tasks = Vec::new();
@@ -1676,7 +1681,7 @@ impl DnsTunnelServer {
             })));
         }
 
-        // Periodic reaper evicting idle/closed sessions so server memory stays bounded.
+        // Periodic reaper evicting idle/closed/revoked sessions so server memory stays bounded.
         {
             let inner_reap = Arc::clone(&inner);
             let mut shut = shutdown_rx.clone();
@@ -1691,13 +1696,27 @@ impl DnsTunnelServer {
                         }
                         _ = interval.tick() => {
                             let timeout = inner_reap.config.session_timeout;
+                            let cred_store = inner_reap
+                                .credential_store
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
                             let snapshot: Vec<(u32, Arc<Mutex<ServerSession>>)> = {
                                 let guard = inner_reap.sessions.lock().await;
                                 guard.iter().map(|(&id, s)| (id, Arc::clone(s))).collect()
                             };
                             let mut expired = Vec::new();
                             for (id, sess) in snapshot {
-                                let s = sess.lock().await;
+                                let mut s = sess.lock().await;
+                                let revoked = s.device_id.is_some_and(|dev_id| {
+                                    cred_store.as_ref().is_some_and(|st| {
+                                        st.is_revoked(&dev_id) || st.resolve_key(&dev_id).is_none()
+                                    })
+                                });
+                                if revoked {
+                                    s.closed = true;
+                                    let _ = s.inbound_tx.try_send(Err(leshiy_core::Error::Closed));
+                                }
                                 if s.closed || s.last_seen.elapsed() > timeout {
                                     expired.push(id);
                                 }
@@ -1715,12 +1734,30 @@ impl DnsTunnelServer {
         }
 
         Ok(Self {
+            inner,
             udp_local_addr,
             tcp_local_addr,
             accept_rx,
             shutdown_tx,
             _tasks: tasks,
         })
+    }
+
+    /// Attach a per-device [`DnsCredentialStore`] for multi-user authentication and instant
+    /// per-device revocation (takes effect immediately on the bound server listeners).
+    pub fn with_credential_store(self, store: Arc<dyn DnsCredentialStore>) -> Self {
+        self.set_credential_store(Some(store));
+        self
+    }
+
+    /// Replace or clear the active per-device [`DnsCredentialStore`] on a running server.
+    pub fn set_credential_store(&self, store: Option<Arc<dyn DnsCredentialStore>>) {
+        let mut guard = self
+            .inner
+            .credential_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = store;
     }
 
     pub fn udp_local_addr(&self) -> Option<SocketAddr> {
@@ -1794,6 +1831,12 @@ async fn handle_dns_wire_query(inner: &ServerInner, raw: &[u8], is_tcp: bool) ->
         }
     };
 
+    let cred_store = inner
+        .credential_store
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
     // 3. Look up existing session or authenticate a brand-new session BEFORE storing it.
     let existing = {
         let map = inner.sessions.lock().await;
@@ -1804,20 +1847,55 @@ async fn handle_dns_wire_query(inner: &ServerInner, raw: &[u8], is_tcp: bool) ->
         (sess, None)
     } else {
         // Authenticate packet BEFORE mutating session table (prevents unauthenticated session flood).
-        let mut provisional_crypto =
-            DnsSessionCrypto::new(&inner.config.psk, session_id, CryptoRole::Server).ok()?;
-        let opened = match provisional_crypto.open(&wire_pkt) {
-            Ok(v) => v,
-            Err(_) => {
-                let resp = DnsMessage::new_response(
-                    &query,
-                    RCODE_REFUSED,
-                    Vec::new(),
-                    false,
-                    query.edns0_payload_size(),
-                );
-                return resp.encode().ok();
+        struct AuthSession {
+            device_id: Option<[u8; 8]>,
+            crypto: DnsSessionCrypto,
+            opened: (PacketHeader, Vec<u8>),
+        }
+
+        let auth_res = if let Some(store) = cred_store.as_ref() {
+            let mut matched = None;
+            for (dev_id, psk) in store.active_device_keys() {
+                if store.is_revoked(&dev_id) || store.resolve_key(&dev_id).is_none() {
+                    continue;
+                }
+                if let Ok(mut provisional) =
+                    DnsSessionCrypto::new(&psk, session_id, CryptoRole::Server)
+                    && let Ok(opened) = provisional.open(&wire_pkt)
+                {
+                    matched = Some(AuthSession {
+                        device_id: Some(dev_id),
+                        crypto: provisional,
+                        opened,
+                    });
+                    break;
+                }
             }
+            matched
+        } else {
+            let mut provisional =
+                DnsSessionCrypto::new(&inner.config.psk, session_id, CryptoRole::Server).ok()?;
+            provisional.open(&wire_pkt).ok().map(|opened| AuthSession {
+                device_id: None,
+                crypto: provisional,
+                opened,
+            })
+        };
+
+        let Some(AuthSession {
+            device_id,
+            crypto: provisional_crypto,
+            opened,
+        }) = auth_res
+        else {
+            let resp = DnsMessage::new_response(
+                &query,
+                RCODE_REFUSED,
+                Vec::new(),
+                false,
+                query.edns0_payload_size(),
+            );
+            return resp.encode().ok();
         };
 
         let mut map = inner.sessions.lock().await;
@@ -1840,6 +1918,7 @@ async fn handle_dns_wire_query(inner: &ServerInner, raw: &[u8], is_tcp: bool) ->
             let (outbound_tx, outbound_rx) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
             let wake = Arc::new(Notify::new());
             let sess = Arc::new(Mutex::new(ServerSession {
+                device_id,
                 crypto: provisional_crypto,
                 reliable: ReliableEndpoint::new(
                     inner.config.max_downlink_segment.max(64),
@@ -1876,6 +1955,26 @@ async fn handle_dns_wire_query(inner: &ServerInner, raw: &[u8], is_tcp: bool) ->
 
     // 4. Process request under per-session lock and build encrypted TXT response.
     let mut sess = session_arc.lock().await;
+
+    // Enforce instant per-device revocation / suspension / expiry on existing sessions.
+    if let Some(dev_id) = sess.device_id
+        && let Some(store) = cred_store.as_ref()
+        && (store.is_revoked(&dev_id) || store.resolve_key(&dev_id).is_none())
+    {
+        sess.closed = true;
+        let _ = sess.inbound_tx.try_send(Err(leshiy_core::Error::Closed));
+        drop(sess);
+        inner.sessions.lock().await.remove(&session_id);
+        let resp = DnsMessage::new_response(
+            &query,
+            RCODE_REFUSED,
+            Vec::new(),
+            false,
+            query.edns0_payload_size(),
+        );
+        return resp.encode().ok();
+    }
+
     let (hdr, pt) = match decrypted_first {
         Some(already) => already,
         None => match sess.crypto.open(&wire_pkt) {
@@ -2562,5 +2661,165 @@ mod tests {
 
         let res = DnsTunnelClient::connect(cfg).await;
         assert!(res.is_err(), "wrong PSK must fail authentication");
+    }
+
+    #[tokio::test]
+    async fn e2e_per_device_credentials_and_instant_revocation() {
+        use crate::auth::{DnsDeviceCredential, InMemoryDnsCredentials, derive_device_psk};
+
+        let domain = "dev.leshiy.test";
+        let master = [0x99u8; 32];
+        let dev_a = [0x01u8; 8];
+        let dev_b = [0x02u8; 8];
+        let dev_suspended = [0x03u8; 8];
+        let dev_expired = [0x04u8; 8];
+
+        let psk_a = derive_device_psk(&master, &dev_a);
+        let psk_b = derive_device_psk(&master, &dev_b);
+        let psk_susp = derive_device_psk(&master, &dev_suspended);
+        let psk_exp = derive_device_psk(&master, &dev_expired);
+
+        let creds = Arc::new(InMemoryDnsCredentials::new());
+        creds.add_device(DnsDeviceCredential {
+            device_id: dev_a,
+            label: "Device A".into(),
+            psk: psk_a,
+            revoked: false,
+            expires_at_unix: None,
+        });
+        creds.add_device(DnsDeviceCredential {
+            device_id: dev_b,
+            label: "Device B".into(),
+            psk: psk_b,
+            revoked: false,
+            expires_at_unix: None,
+        });
+        creds.add_device(DnsDeviceCredential {
+            device_id: dev_suspended,
+            label: "Suspended Device".into(),
+            psk: psk_susp,
+            revoked: false,
+            expires_at_unix: None,
+        });
+        creds.set_suspended(&dev_suspended, true);
+        creds.add_device(DnsDeviceCredential {
+            device_id: dev_expired,
+            label: "Expired Device".into(),
+            psk: psk_exp,
+            revoked: false,
+            expires_at_unix: Some(1),
+        });
+
+        let mut server = DnsTunnelServer::bind(DnsServerConfig::new(
+            domain,
+            b"legacy-unused-psk".to_vec(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+        ))
+        .await
+        .unwrap()
+        .with_credential_store(creds.clone());
+        let udp_addr = server.udp_local_addr().unwrap();
+
+        // Suspended and expired devices must be rejected on connect.
+        for bad_psk in [psk_susp, psk_exp] {
+            let mut bad_cfg =
+                DnsClientConfig::new(domain, bad_psk.to_vec(), DnsTransportMode::Udp(udp_addr));
+            bad_cfg.connect_timeout = Duration::from_millis(200);
+            bad_cfg.query_timeout = Duration::from_millis(80);
+            bad_cfg.auto_tcp_on_truncation = false;
+            assert!(
+                DnsTunnelClient::connect(bad_cfg).await.is_err(),
+                "suspended/expired device must be rejected"
+            );
+        }
+
+        // Device A and Device B both authenticate with their own independent per-device PSKs.
+        let mut cfg_a =
+            DnsClientConfig::new(domain, psk_a.to_vec(), DnsTransportMode::Udp(udp_addr));
+        cfg_a.auto_tcp_on_truncation = false;
+        let stream_a = DnsTunnelClient::connect(cfg_a)
+            .await
+            .expect("device A connects");
+        let srv_a = server.accept().await.expect("server accepts device A");
+
+        let mut cfg_b =
+            DnsClientConfig::new(domain, psk_b.to_vec(), DnsTransportMode::Udp(udp_addr));
+        cfg_b.auto_tcp_on_truncation = false;
+        let stream_b = DnsTunnelClient::connect(cfg_b)
+            .await
+            .expect("device B connects");
+        let srv_b = server.accept().await.expect("server accepts device B");
+
+        let (_ca_r, mut ca_w) = stream_a.split();
+        let (mut sa_r, _sa_w) = srv_a.split();
+        let (mut cb_r, mut cb_w) = stream_b.split();
+        let (mut sb_r, mut sb_w) = srv_b.split();
+
+        let f_a1 = Frame {
+            stream_id: 1,
+            ftype: 3,
+            payload: Bytes::from_static(b"hello-from-a"),
+        };
+        ca_w.write_frame(&f_a1).await.unwrap();
+        let got_a1 = tokio::time::timeout(Duration::from_secs(3), sa_r.read_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_a1, f_a1);
+
+        // Revoke Device A immediately mid-session!
+        assert!(creds.revoke_device(&dev_a));
+
+        // Next traffic from Device A triggers immediate server-side session termination.
+        let f_a2 = Frame {
+            stream_id: 1,
+            ftype: 3,
+            payload: Bytes::from_static(b"after-revoke"),
+        };
+        let _ = ca_w.write_frame(&f_a2).await;
+        let srv_a_next = tokio::time::timeout(Duration::from_secs(3), sa_r.read_frame())
+            .await
+            .expect("revoked session must terminate promptly");
+        assert!(
+            srv_a_next.is_err(),
+            "revoked device A session must be closed immediately"
+        );
+
+        // Reconnect attempt by revoked Device A is rejected.
+        let mut retry_a =
+            DnsClientConfig::new(domain, psk_a.to_vec(), DnsTransportMode::Udp(udp_addr));
+        retry_a.connect_timeout = Duration::from_millis(200);
+        retry_a.query_timeout = Duration::from_millis(80);
+        retry_a.auto_tcp_on_truncation = false;
+        assert!(
+            DnsTunnelClient::connect(retry_a).await.is_err(),
+            "revoked device A must not reconnect"
+        );
+
+        // Meanwhile Device B remains completely unaffected and keeps exchanging frames!
+        let f_b1 = Frame {
+            stream_id: 2,
+            ftype: 3,
+            payload: Bytes::from_static(b"device-b-still-alive"),
+        };
+        cb_w.write_frame(&f_b1).await.unwrap();
+        let got_b1 = tokio::time::timeout(Duration::from_secs(3), sb_r.read_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_b1, f_b1);
+
+        let f_b2 = Frame {
+            stream_id: 2,
+            ftype: 3,
+            payload: Bytes::from_static(b"server-reply-to-b"),
+        };
+        sb_w.write_frame(&f_b2).await.unwrap();
+        let got_b2 = tokio::time::timeout(Duration::from_secs(3), cb_r.read_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_b2, f_b2);
     }
 }

@@ -22,9 +22,16 @@ type SheetId = null | "config" | "settings" | "language" | "split" | "perapp";
 
 export default function App() {
   const { t } = useTranslation();
-  const { state, rates } = useTunnel();
+  const { state, rates, telemetry, routingMode } = useTunnel();
   const profiles = useProfiles();
-  const { settings, update } = useSettings();
+  const {
+    settings,
+    update,
+    applyStatus,
+    justAppliedImmediate,
+    startupWarnings,
+    dismissWarnings,
+  } = useSettings();
   // The close-request handler is registered once but must read the *current*
   // preference, so mirror settings into a ref the closure can read.
   const settingsRef = useRef(settings);
@@ -37,6 +44,7 @@ export default function App() {
   const [helperInstalled, setHelperInstalled] = useState(false);
   const [platform, setPlatform] = useState("");
   const [scanning, setScanning] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const close = (o: boolean) => { if (!o) setSheet(null); };
 
   useEffect(() => { void api.helperInstalled().then(setHelperInstalled).catch(() => setHelperInstalled(false)); }, []);
@@ -111,15 +119,27 @@ export default function App() {
   // to remove. (`platform === ""` only before it loads.)
   const onDemand = platform !== "";
 
-  const startConnect = () => { void api.connect(); };
+  const startConnect = () => { void api.connect().catch(() => {}); };
 
   const onToggle = () => {
     // Mid-teardown: ignore clicks so the route/DNS restore completes uninterrupted.
     if (state === "Disconnecting") return;
-    if (isActiveState(state)) { void api.disconnect(); return; }
+    if (isActiveState(state)) { void api.disconnect().catch(() => {}); return; }
     // Linux only: if the daemon isn't installed yet, show the install dialog first.
     if (needsHelper(settings.mode) && !onDemand && !helperInstalled) { setInstallError(null); setInstallOpen(true); return; }
     startConnect();
+  };
+
+  const onReconnect = async () => {
+    if (reconnecting || state === "Disconnecting") return;
+    setReconnecting(true);
+    try {
+      await api.reconnect();
+    } catch {
+      /* backend publishes sanitized Error telemetry directly */
+    } finally {
+      setReconnecting(false);
+    }
   };
 
   const onInstall = async () => {
@@ -138,7 +158,7 @@ export default function App() {
 
   const onModeChange = (m: typeof settings.mode) => {
     // Flipping the pill is always free; if leaving VPN while connected, disconnect first.
-    if (isVpn(settings.mode) && !isVpn(m) && isActiveState(state)) void api.disconnect();
+    if (isVpn(settings.mode) && !isVpn(m) && isActiveState(state)) void api.disconnect().catch(() => {});
     void update({ mode: m });
   };
 
@@ -147,9 +167,7 @@ export default function App() {
   };
 
   // Camera QR scan (Android). Owned here, not in ConfigSheet, so we can CLOSE the config sheet
-  // first — otherwise the Radix sheet's focus-trap neutralizes the cancel overlay. The
-  // barcode-scanner renders the camera behind a transparent webview, so `body.qr-scanning` hides
-  // the app and the body-portaled `.qr-overlay` (the Cancel button) shows over the live camera.
+  // first — otherwise the Radix sheet's focus-trap neutralizes the cancel overlay.
   const onScanCamera = async () => {
     setSheet(null);
     const bc = await import("@tauri-apps/plugin-barcode-scanner");
@@ -170,17 +188,11 @@ export default function App() {
     }
   };
   const cancelScan = async () => {
-    // Restore the UI IMMEDIATELY — do not wait on scan()'s promise (it may never resolve on
-    // cancel, which would leave #root hidden over a transparent webview = a stuck white screen).
     document.body.classList.remove("qr-scanning");
     setScanning(false);
     try { const bc = await import("@tauri-apps/plugin-barcode-scanner"); await bc.cancel(); } catch { /* ignore */ }
   };
 
-  // During a camera scan, render ONLY the cancel overlay (the camera shows behind the transparent
-  // webview). The rest of the app — including any Radix sheet — is unmounted, which avoids the
-  // sheet's focus-trap neutralizing the cancel button and the close-animation getting stuck
-  // (the "invisible drawer" bug).
   if (scanning) {
     return (
       <div className="qr-overlay">
@@ -198,28 +210,84 @@ export default function App() {
     <>
       <Atmosphere />
       <ConnectScreen
-        state={state} rates={rates} active={profiles.active} mode={settings.mode} vpnDns={settings.vpn_dns} vpnMtu={settings.vpn_mtu}
-        onToggle={onToggle} onModeChange={onModeChange}
-        onOpenConfigs={() => setSheet("config")} onOpenSettings={() => setSheet("settings")} onOpenLanguage={() => setSheet("language")}
+        state={state}
+        rates={rates}
+        telemetry={telemetry}
+        routingMode={routingMode}
+        active={profiles.active}
+        mode={settings.mode}
+        applyStatus={applyStatus}
+        reconnecting={reconnecting}
+        startupWarnings={startupWarnings}
+        onToggle={onToggle}
+        onReconnect={() => { void onReconnect(); }}
+        onDismissWarnings={() => { void dismissWarnings(); }}
+        onModeChange={onModeChange}
+        onOpenConfigs={() => setSheet("config")}
+        onOpenSettings={() => setSheet("settings")}
+        onOpenLanguage={() => setSheet("language")}
       />
-      <ConfigSheet open={sheet === "config"} onOpenChange={close}
-        profiles={profiles.profiles} activeId={profiles.activeId} canScanCamera={platform === "android"} onScanCamera={onScanCamera}
-        onImport={profiles.importProfile} onSelect={profiles.select} onRemove={profiles.remove} onRename={profiles.rename} />
-      <SettingsSheet open={sheet === "settings"} onOpenChange={close} settings={settings} onChange={update}
-        helperInstalled={helperInstalled && !onDemand} onRemoveHelper={onRemoveHelper}
+      <ConfigSheet
+        open={sheet === "config"}
+        onOpenChange={close}
+        profiles={profiles.profiles}
+        activeId={profiles.activeId}
+        canScanCamera={platform === "android"}
+        onScanCamera={onScanCamera}
+        onImport={profiles.importProfile}
+        onSelect={profiles.select}
+        onRemove={profiles.remove}
+        onRename={profiles.rename}
+      />
+      <SettingsSheet
+        open={sheet === "settings"}
+        onOpenChange={close}
+        settings={settings}
+        onChange={update}
+        helperInstalled={helperInstalled && !onDemand}
+        onRemoveHelper={onRemoveHelper}
+        applyStatus={applyStatus}
+        justAppliedImmediate={justAppliedImmediate}
+        isConnected={isActiveState(state)}
+        reconnecting={reconnecting}
+        onReconnect={() => { void onReconnect(); }}
         isAndroid={platform === "android"}
         onOpenSplit={() => setSheet("split")}
         onOpenPerApp={() => setSheet("perapp")}
-        onLanguageChange={(lng) => { setLanguage(lng); void update({ language: lng }); }} />
-      <SplitTunnelSheet open={sheet === "split"} onOpenChange={close} value={settings.split_tunnel} subscriptions={settings.rule_subscriptions} onChange={update} />
-      <PerAppSheet open={sheet === "perapp"} onOpenChange={close} value={settings.per_app} onChange={update} />
-      <LanguageMenu open={sheet === "language"} onOpenChange={close}
-        onSelect={(lng) => { setLanguage(lng); void update({ language: lng }); }} />
-      <InstallHelperDialog open={installOpen} onOpenChange={setInstallOpen}
-        installing={installing} error={installError}
-        onNotNow={() => setInstallOpen(false)} onInstall={onInstall} />
-      <CloseWindowDialog open={closeOpen} onOpenChange={setCloseOpen}
-        onQuit={onCloseQuit} onMinimize={onCloseMinimize} />
+        onLanguageChange={(lng) => { setLanguage(lng); void update({ language: lng }); }}
+      />
+      <SplitTunnelSheet
+        open={sheet === "split"}
+        onOpenChange={close}
+        value={settings.split_tunnel}
+        subscriptions={settings.rule_subscriptions}
+        onChange={update}
+      />
+      <PerAppSheet
+        open={sheet === "perapp"}
+        onOpenChange={close}
+        value={settings.per_app}
+        onChange={update}
+      />
+      <LanguageMenu
+        open={sheet === "language"}
+        onOpenChange={close}
+        onSelect={(lng) => { setLanguage(lng); void update({ language: lng }); }}
+      />
+      <InstallHelperDialog
+        open={installOpen}
+        onOpenChange={setInstallOpen}
+        installing={installing}
+        error={installError}
+        onNotNow={() => setInstallOpen(false)}
+        onInstall={onInstall}
+      />
+      <CloseWindowDialog
+        open={closeOpen}
+        onOpenChange={setCloseOpen}
+        onQuit={onCloseQuit}
+        onMinimize={onCloseMinimize}
+      />
     </>
   );
 }
