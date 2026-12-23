@@ -1378,12 +1378,16 @@ async fn connect_udp_multi_association_routing_and_close_between_bursts() {
     drop(assoc_b);
     drop(assoc_c);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while telemetry.datagram_snapshot().active_associations != 0 {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("all associations must deregister after drop");
+    .expect("all associations and UDP tasks must drain to 0 after drop without endpoint shutdown");
 
     let snap = telemetry.datagram_snapshot();
     assert_eq!(snap.decode_error, 0);
@@ -1444,7 +1448,11 @@ async fn connect_udp_after_tcp_connect_and_reopen_same_target() {
     // Close and reopen the SAME target with a fresh stream ID.
     drop(udp1);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while telemetry.datagram_snapshot().active_associations != 0 {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2975,4 +2983,172 @@ async fn quic_server_enforces_shared_session_and_egress_semaphores_and_releases_
 
     srv.abort();
     let _ = srv.await;
+}
+
+#[tokio::test]
+async fn connect_udp_dns_like_burst_after_tcp_connect_drains_tasks_without_endpoint_shutdown() {
+    let sid = [107; 8];
+    let tcp_echo = spawn_echo().await;
+    let (udp_dns_a, receipts_a) = spawn_prefixed_udp_responder(b"DNSA:").await;
+    let (udp_dns_b, receipts_b) = spawn_prefixed_udp_responder(b"DNSB:").await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // 1. Open an HTTP/3 TCP CONNECT stream first on the same QuicConn so StreamId 0 is TCP.
+    let (mut tcp_send, mut tcp_recv) = leshiy_quic::client::open_connect(&conn, &tcp_echo)
+        .await
+        .expect("open HTTP/3 TCP CONNECT stream before UDP burst");
+    tcp_send
+        .send_data(Bytes::from_static(b"tcp-before-dns-burst"))
+        .await
+        .unwrap();
+    let mut tcp_chunk = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tcp_chunk.copy_to_bytes(tcp_chunk.remaining()).as_ref(),
+        b"tcp-before-dns-burst"
+    );
+
+    // 2. Immediately open 2 concurrent CONNECT-UDP associations on the same QuicConn.
+    let assoc_a = conn
+        .open_datagram(&udp_dns_a)
+        .await
+        .expect("open DNS association A");
+    let assoc_b = conn
+        .open_datagram(&udp_dns_b)
+        .await
+        .expect("open DNS association B");
+
+    let live = telemetry.datagram_snapshot();
+    assert_eq!(live.active_associations, 2);
+    assert_eq!(live.active_udp_tasks, 2);
+    assert_eq!(live.active_demux_tasks, 1);
+
+    // 3. Drive 20 rapid small bidirectional DNS-like UDP packets (10 per association), interleaved.
+    const PER_ASSOC: usize = 10;
+    let make_dns_query = |assoc_tag: u8, seq: u8| -> Vec<u8> {
+        // Minimal DNS header (12 bytes: txid, RD flag, QDCOUNT=1) + QNAME label + QTYPE/QCLASS.
+        // seq=0 intentionally begins with 0x00 to exercise leading-zero payload framing too.
+        vec![
+            seq, assoc_tag, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x04, b't', b'e', b's', b't', 0x00, 0x00, 0x01,
+            0x00, 0x01,
+        ]
+    };
+
+    let mut expected_a = Vec::with_capacity(PER_ASSOC);
+    let mut expected_b = Vec::with_capacity(PER_ASSOC);
+    for seq in 0..(PER_ASSOC as u8) {
+        let qa = make_dns_query(0x0A, seq);
+        let qb = make_dns_query(0x0B, seq);
+        let mut ra = b"DNSA:".to_vec();
+        ra.extend_from_slice(&qa);
+        expected_a.push(ra);
+        let mut rb = b"DNSB:".to_vec();
+        rb.extend_from_slice(&qb);
+        expected_b.push(rb);
+
+        assoc_a.send(Bytes::from(qa)).await.unwrap();
+        assoc_b.send(Bytes::from(qb)).await.unwrap();
+    }
+
+    let recv_a = async {
+        let mut out = Vec::with_capacity(PER_ASSOC);
+        for _ in 0..PER_ASSOC {
+            let pkt = tokio::time::timeout(Duration::from_secs(3), assoc_a.recv())
+                .await
+                .expect("DNS burst reply A timed out")
+                .expect("association A unexpectedly closed");
+            out.push(pkt.to_vec());
+        }
+        out
+    };
+    let recv_b = async {
+        let mut out = Vec::with_capacity(PER_ASSOC);
+        for _ in 0..PER_ASSOC {
+            let pkt = tokio::time::timeout(Duration::from_secs(3), assoc_b.recv())
+                .await
+                .expect("DNS burst reply B timed out")
+                .expect("association B unexpectedly closed");
+            out.push(pkt.to_vec());
+        }
+        out
+    };
+    let (mut got_a, mut got_b) = tokio::join!(recv_a, recv_b);
+    got_a.sort();
+    expected_a.sort();
+    got_b.sort();
+    expected_b.sort();
+    assert_eq!(
+        got_a, expected_a,
+        "association A must receive all 10 DNS-like replies intact"
+    );
+    assert_eq!(
+        got_b, expected_b,
+        "association B must receive all 10 DNS-like replies intact"
+    );
+    assert_eq!(receipts_a.lock().unwrap().len(), PER_ASSOC);
+    assert_eq!(receipts_b.lock().unwrap().len(), PER_ASSOC);
+
+    // Confirm the TCP CONNECT stream on the same QuicConn is still healthy after the burst.
+    tcp_send
+        .send_data(Bytes::from_static(b"tcp-after-dns-burst"))
+        .await
+        .unwrap();
+    let mut tcp_chunk2 = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tcp_chunk2.copy_to_bytes(tcp_chunk2.remaining()).as_ref(),
+        b"tcp-after-dns-burst"
+    );
+
+    // 4. Close BOTH UDP associations WITHOUT shutting down the server endpoint or QuicConn first!
+    drop(assoc_a);
+    drop(assoc_b);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active_associations and active_udp_tasks must reach 0 without endpoint shutdown");
+
+    let snap_alive = telemetry.datagram_snapshot();
+    assert_eq!(snap_alive.active_associations, 0);
+    assert_eq!(snap_alive.active_udp_tasks, 0);
+    assert_eq!(
+        snap_alive.active_demux_tasks, 1,
+        "QUIC connection and server endpoint must still be live when UDP gauges hit 0"
+    );
+    assert_eq!(snap_alive.decode_error, 0);
+    assert_eq!(snap_alive.unknown_stream, 0);
+    assert_eq!(snap_alive.queue_full, 0);
+    assert_eq!(snap_alive.queue_closed, 0);
+    assert_eq!(snap_alive.too_large, 0);
+
+    // Clean teardown at the very end.
+    drop(tcp_send);
+    drop(tcp_recv);
+    drop(conn);
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
 }
