@@ -95,7 +95,8 @@ pub(crate) fn client_hello_version() -> Hello {
             | leshiy_core::version::CAP_QOS_VIP
             | leshiy_core::version::CAP_SESSION_RESUME
             | leshiy_core::version::CAP_MICRO_POOL
-            | leshiy_core::version::CAP_HALF_CLOSE,
+            | leshiy_core::version::CAP_HALF_CLOSE
+            | leshiy_core::version::CAP_EXTENDED_WINDOW,
         idle_tolerance: CLIENT_IDLE_TOLERANCE,
     }
 }

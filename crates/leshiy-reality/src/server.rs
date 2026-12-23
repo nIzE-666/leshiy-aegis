@@ -106,7 +106,7 @@ use leshiy_core::continuity::{
 };
 use leshiy_core::frame::{Frame, FrameType, base_type};
 use leshiy_core::handshake::PROTOCOL_MAJOR;
-use leshiy_core::mux::{Mux, MuxOptions, Role};
+use leshiy_core::mux::{Mux, Role};
 use leshiy_core::transport::{FrameRead, FrameWrite};
 use leshiy_core::version::Hello;
 use leshiy_tls::record::{read_client_hello_message, read_record};
@@ -232,7 +232,8 @@ pub(crate) fn server_hello() -> Hello {
             | leshiy_core::version::CAP_QOS_VIP
             | leshiy_core::version::CAP_SESSION_RESUME
             | leshiy_core::version::CAP_MICRO_POOL
-            | leshiy_core::version::CAP_HALF_CLOSE,
+            | leshiy_core::version::CAP_HALF_CLOSE
+            | leshiy_core::version::CAP_EXTENDED_WINDOW,
         // A server never suspends, so it asks for nothing beyond the default; advertising the cap
         // is what lets it *honour* a sleeping client's request (ADR-0031).
         idle_tolerance: leshiy_core::version::DEFAULT_IDLE_TOLERANCE,
@@ -574,6 +575,7 @@ where
                     let mut cont_cfg =
                         ContinuityConfig::new(token.session_id, resume_key, Role::Server);
                     cont_cfg.migrate_timeout = sessions.limits().orphan_ttl;
+                    cont_cfg.ring_capacity = sessions.limits().ring_bytes_per_session();
                     let (cont_r, mut cont_w, controller) =
                         ContinuityTransport::new(tr, tw, cont_cfg).into_parts();
 
@@ -621,7 +623,7 @@ where
                         cont_w,
                         server_hello(),
                         Role::Server,
-                        MuxOptions::aegis_default(),
+                        sessions.limits().mux_options(),
                     )
                     .await;
                     let res = match mux_res {
@@ -789,7 +791,7 @@ where
                     tw,
                     server_hello(),
                     Role::Server,
-                    MuxOptions::aegis_default(),
+                    sessions.limits().mux_options(),
                 )
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;

@@ -53,6 +53,12 @@ pub const CAP_MICRO_POOL: u64 = 1 << 8;
 /// both peers advertise it; against legacy peers the mux preserves full-close `FrameType::Close`.
 pub const CAP_HALF_CLOSE: u64 = 1 << 9;
 
+/// Capability bit: extended L2 per-stream flow-control window (>256 KiB) with aligned inbound
+/// channel slot budgets and chunked outbound `WindowUpdate` compatibility. Only enabled when both
+/// peers advertise it; against legacy peers the mux automatically falls back to the 256 KiB
+/// initial window and caps each outbound `WindowUpdate` frame at 256 KiB.
+pub const CAP_EXTENDED_WINDOW: u64 = 1 << 10;
+
 /// Seconds of peer silence tolerated when [`CAP_IDLE_TOLERANCE`] is not negotiated — the historic
 /// symmetric behaviour, and what an always-awake peer asks for.
 pub const DEFAULT_IDLE_TOLERANCE: u32 = 45;
@@ -275,6 +281,7 @@ mod tests {
             ("CAP_SESSION_RESUME", CAP_SESSION_RESUME),
             ("CAP_MICRO_POOL", CAP_MICRO_POOL),
             ("CAP_HALF_CLOSE", CAP_HALF_CLOSE),
+            ("CAP_EXTENDED_WINDOW", CAP_EXTENDED_WINDOW),
         ];
         for (i, (a_name, a)) in caps.iter().enumerate() {
             assert_eq!(a.count_ones(), 1, "{a_name} must be a single bit");
@@ -292,6 +299,7 @@ mod tests {
             CAP_SESSION_RESUME,
             CAP_MICRO_POOL,
             CAP_HALF_CLOSE,
+            CAP_EXTENDED_WINDOW,
         ] {
             let with = Hello::new(1, 1, cap);
             let without = Hello::new(1, 1, 0);

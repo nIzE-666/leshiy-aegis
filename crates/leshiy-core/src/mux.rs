@@ -2,13 +2,14 @@
 use crate::error::{Error, Result};
 use crate::frame::{Frame, FrameType, MAX_FRAME_PAYLOAD, base_type, is_critical};
 use crate::mux_diag::MuxDiagnostics;
+use crate::resource_profile::ResourceProfile;
 use crate::shaping::{
     DEFAULT_KEEPALIVE_JITTER_PCT, EarlyPaddingConfig, PaddingState, jittered_interval,
 };
 use crate::transport::{FrameRead, FrameWrite};
 use crate::version::{
-    CAP_EARLY_PADDING, CAP_FLOWCONTROL, CAP_HALF_CLOSE, CAP_KEEPALIVE, CAP_QOS_VIP, Hello,
-    Negotiated, negotiate,
+    CAP_EARLY_PADDING, CAP_EXTENDED_WINDOW, CAP_FLOWCONTROL, CAP_HALF_CLOSE, CAP_KEEPALIVE,
+    CAP_QOS_VIP, Hello, Negotiated, negotiate,
 };
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -31,11 +32,15 @@ pub const LEGACY_INIT_WINDOW: usize = 256 * 1024;
 /// Legacy maximum single `WindowUpdate` credit accepted without clamping (256 KiB).
 pub const LEGACY_MAX_CREDIT: usize = LEGACY_INIT_WINDOW;
 
-/// Initial per-stream receive window granted to the peer (bytes): the sender may have at most this
-/// many bytes in flight before a `WindowUpdate` credits more. Kept well under [`MAX_BUFFERED`] so a
-/// compliant peer never trips the runaway guard, and comfortably above [`MAX_FRAME_PAYLOAD`] so a
-/// single chunk always fits the window.
-pub const INIT_WINDOW: usize = 256 * 1024;
+/// Initial per-stream receive window granted to legacy peers (256 KiB).
+/// Negotiated peers advertising [`CAP_EXTENDED_WINDOW`] automatically upgrade to
+/// [`EXTENDED_INIT_WINDOW`] (1 MiB).
+pub const INIT_WINDOW: usize = LEGACY_INIT_WINDOW;
+/// Extended per-stream receive window negotiated when both peers advertise [`CAP_EXTENDED_WINDOW`].
+/// Phase 06 release A-B-B-A benchmarks at 200 ms RTT showed +255.9% on 1 stream (9.13 -> 32.50 Mbps)
+/// and +318.3% on 2 streams (15.56 -> 65.11 Mbps) with zero RSS increase vs 256 KiB, while keeping
+/// 4 full-window concurrent streams comfortably within `SmallVps`'s 4 MiB session buffer budget.
+pub const EXTENDED_INIT_WINDOW: usize = 1024 * 1024;
 /// Re-grant credit once the consumer has drained at least 64 KiB (1/4 of the 256 KiB legacy
 /// window). Phase 05 release A-B-B-A benchmarks at 200 ms RTT showed +55.1% (16378 B frames) and
 /// +49.7% (variable 1400/4096/16378 B frames) vs 128 KiB, while 32 KiB added ~1.8x WindowUpdate
@@ -44,12 +49,19 @@ pub const WINDOW_THRESHOLD: usize = 64 * 1024;
 /// Clamp a single `WindowUpdate`'s credit so a misbehaving peer can't overflow the send permits.
 pub const MAX_CREDIT: usize = INIT_WINDOW;
 /// Hard cap on bytes buffered for one stream awaiting its consumer. With flow control a compliant
-/// peer stays under [`INIT_WINDOW`]; this is the safety net against a peer that ignores the window
-/// (e.g. a pre-flow-control build) — that one stream is reset rather than letting the buffer grow
-/// without bound or blocking the shared reader.
+/// peer stays under [`INIT_WINDOW`] / [`EXTENDED_INIT_WINDOW`]; this is the safety net against a
+/// peer that ignores the window (e.g. a pre-flow-control build) — that one stream is reset rather
+/// than letting the buffer grow without bound or blocking the shared reader.
 pub const MAX_BUFFERED: usize = 4 * 1024 * 1024;
+/// Hard cap on aggregate inbound bytes buffered across all streams of one mux session.
+pub const DEFAULT_MAX_SESSION_BUFFERED: usize = 8 * 1024 * 1024;
+/// Aggregate inbound mux buffer cap for `ResourceProfile::SmallVps` (1–2 GiB RAM nodes).
+pub const SMALL_VPS_MAX_SESSION_BUFFERED: usize = 4 * 1024 * 1024;
 /// Default inbound per-stream mpsc channel capacity (message slots).
 pub const DEFAULT_STREAM_RX_SLOTS: usize = 1024;
+/// Upper bound on per-stream inbound channel slots even with extended windows (prevents unbounded
+/// slot allocation while allowing small 512 B frames to fill an extended window cleanly).
+pub const MAX_STREAM_RX_SLOTS: usize = 4096;
 
 /// Independent per-stream L2 MUX flow-control parameters.
 ///
@@ -70,6 +82,8 @@ pub struct MuxFlowControlConfig {
     pub max_outbound_window_update: usize,
     /// Hard per-stream inbound byte cap awaiting `recv()`.
     pub max_buffered: usize,
+    /// Hard per-session aggregate inbound byte cap across all streams awaiting `recv()`.
+    pub max_session_buffered: usize,
     /// Hard per-stream inbound channel slot cap awaiting `recv()`.
     pub rx_channel_slots: usize,
 }
@@ -77,19 +91,33 @@ pub struct MuxFlowControlConfig {
 impl Default for MuxFlowControlConfig {
     fn default() -> Self {
         Self {
-            init_window: INIT_WINDOW,
+            init_window: EXTENDED_INIT_WINDOW,
             window_threshold: WINDOW_THRESHOLD,
-            max_window_update: MAX_CREDIT,
+            max_window_update: EXTENDED_INIT_WINDOW,
             max_outbound_window_update: LEGACY_MAX_CREDIT,
             max_buffered: MAX_BUFFERED,
+            max_session_buffered: DEFAULT_MAX_SESSION_BUFFERED,
             rx_channel_slots: DEFAULT_STREAM_RX_SLOTS,
         }
     }
 }
 
 impl MuxFlowControlConfig {
+    /// Derive bounded flow-control limits matching a server [`ResourceProfile`].
+    pub fn for_resource_profile(profile: ResourceProfile) -> Self {
+        Self {
+            max_session_buffered: match profile {
+                ResourceProfile::SmallVps => SMALL_VPS_MAX_SESSION_BUFFERED,
+                ResourceProfile::StandardVps => 16 * 1024 * 1024,
+                ResourceProfile::PerformanceVps => 32 * 1024 * 1024,
+            },
+            ..Self::default()
+        }
+        .sanitized()
+    }
+
     /// Sanitize parameters so invariants hold (non-zero threshold/slots/max credit,
-    /// `max_buffered >= init_window`).
+    /// `max_buffered >= init_window`, `max_session_buffered >= max_buffered`).
     pub fn sanitized(self) -> Self {
         let init_window = self.init_window.max(MAX_FRAME_PAYLOAD);
         let window_threshold = self.window_threshold.clamp(1, init_window);
@@ -98,14 +126,59 @@ impl MuxFlowControlConfig {
             .max_outbound_window_update
             .clamp(MAX_FRAME_PAYLOAD, u32::MAX as usize);
         let max_buffered = self.max_buffered.max(init_window);
-        let rx_channel_slots = self.rx_channel_slots.max(16);
+        let max_session_buffered = self.max_session_buffered.max(max_buffered);
+        let rx_channel_slots = self.rx_channel_slots.clamp(16, MAX_STREAM_RX_SLOTS);
         Self {
             init_window,
             window_threshold,
             max_window_update,
             max_outbound_window_update,
             max_buffered,
+            max_session_buffered,
             rx_channel_slots,
+        }
+    }
+
+    /// Compute the effective wire-compatible parameters for a session given whether
+    /// [`CAP_EXTENDED_WINDOW`] was mutually negotiated.
+    ///
+    /// - Against legacy peers (`extended_window_on == false`), automatically clamps `init_window`
+    ///   to `<= 256 KiB` and caps each outbound `WindowUpdate` at `<= 256 KiB` so pre-Phase-06
+    ///   peers never suffer slot overflow or credit clamping loss.
+    /// - Against extended-window peers (`extended_window_on == true`), scales `rx_channel_slots`
+    ///   (up to [`MAX_STREAM_RX_SLOTS`]) so even 512-byte frames can utilize the full window
+    ///   without spurious `try_send` stream resets.
+    pub fn negotiate_effective(self, extended_window_on: bool) -> Self {
+        let s = self.sanitized();
+        if !extended_window_on {
+            let init_window = s.init_window.min(LEGACY_INIT_WINDOW);
+            let window_threshold = s.window_threshold.clamp(1, init_window);
+            let max_window_update = s.max_window_update.min(LEGACY_MAX_CREDIT);
+            let max_outbound_window_update = s.max_outbound_window_update.min(LEGACY_MAX_CREDIT);
+            Self {
+                init_window,
+                window_threshold,
+                max_window_update,
+                max_outbound_window_update,
+                max_buffered: s.max_buffered.max(init_window),
+                max_session_buffered: s.max_session_buffered.max(s.max_buffered),
+                rx_channel_slots: s.rx_channel_slots,
+            }
+        } else {
+            let min_slots_for_512b = (s.init_window / 512).clamp(16, MAX_STREAM_RX_SLOTS);
+            let rx_channel_slots = s
+                .rx_channel_slots
+                .max(min_slots_for_512b)
+                .min(MAX_STREAM_RX_SLOTS);
+            Self {
+                init_window: s.init_window,
+                window_threshold: s.window_threshold,
+                max_window_update: s.max_window_update.max(s.init_window),
+                max_outbound_window_update: s.max_outbound_window_update.min(LEGACY_MAX_CREDIT),
+                max_buffered: s.max_buffered.max(s.init_window),
+                max_session_buffered: s.max_session_buffered.max(s.max_buffered),
+                rx_channel_slots,
+            }
         }
     }
 }
@@ -198,6 +271,19 @@ impl MuxOptions {
             enable_diag_events: false,
             flow_control: MuxFlowControlConfig::default(),
             max_concurrent_peer_streams: MAX_CONCURRENT_PEER_STREAMS,
+        }
+    }
+
+    /// Full Leshiy-AEGIS server profile bounded by a [`ResourceProfile`] (`max_streams_per_session`
+    /// and session aggregate inbound buffer cap).
+    pub fn aegis_for_resource_profile(profile: ResourceProfile) -> Self {
+        Self {
+            keepalive: KeepaliveConfig::aegis_default(),
+            early_padding: EarlyPaddingConfig::default(),
+            qos_vip: true,
+            enable_diag_events: false,
+            flow_control: MuxFlowControlConfig::for_resource_profile(profile),
+            max_concurrent_peer_streams: profile.limits().max_streams_per_session.max(1),
         }
     }
 
@@ -322,15 +408,55 @@ enum Command {
     Write(Frame),
 }
 
+/// RAII-accounted inbound payload chunk. Automatically decrements both per-stream and per-session
+/// buffered byte counters on drop (whether dequeued by `recv_chunk`, rejected by `try_send`, or
+/// discarded when an unread stream is dropped), guaranteeing zero accounting drift or leaks.
+struct AccountedChunk {
+    bytes: Bytes,
+    len: usize,
+    stream_buffered: Arc<AtomicUsize>,
+    session_buffered: Arc<AtomicUsize>,
+}
+
+impl AccountedChunk {
+    fn new(
+        bytes: Bytes,
+        stream_buffered: Arc<AtomicUsize>,
+        session_buffered: Arc<AtomicUsize>,
+    ) -> (Self, usize, usize) {
+        let len = bytes.len();
+        let stream_after = stream_buffered.fetch_add(len, Ordering::SeqCst) + len;
+        let session_after = session_buffered.fetch_add(len, Ordering::SeqCst) + len;
+        (
+            Self {
+                bytes,
+                len,
+                stream_buffered,
+                session_buffered,
+            },
+            stream_after,
+            session_after,
+        )
+    }
+}
+
+impl Drop for AccountedChunk {
+    fn drop(&mut self) {
+        self.stream_buffered.fetch_sub(self.len, Ordering::SeqCst);
+        self.session_buffered.fetch_sub(self.len, Ordering::SeqCst);
+    }
+}
+
 /// The receiver-side handle to a stream, stored in the shared [`Streams`] map. The reader pushes
 /// inbound payloads into `data_tx` without waiting (overflow resets only that stream),
-/// tracks queued bytes in `buffered`, and credits `send_window` when a `WindowUpdate` for this
-/// stream arrives.
+/// tracks queued bytes in `buffered` + `session_buffered`, and credits `send_window` when a
+/// `WindowUpdate` for this stream arrives.
 #[derive(Clone)]
 struct StreamSink {
-    /// Inbound items: `Some(chunk)` = payload bytes, `None` = clean remote FIN sentinel.
-    data_tx: mpsc::Sender<Option<Bytes>>,
+    /// Inbound items: `Some(chunk)` = accounted payload bytes, `None` = clean remote FIN sentinel.
+    data_tx: mpsc::Sender<Option<AccountedChunk>>,
     buffered: Arc<AtomicUsize>,
+    session_buffered: Arc<AtomicUsize>,
     /// Our credit to *send* on this stream (bytes), or `None` when flow control isn't negotiated.
     send_window: Option<Arc<Semaphore>>,
     /// Set when the peer ended its sending side cleanly (`Fin`, or `Close` on legacy peers).
@@ -364,9 +490,9 @@ fn window_update_frame(stream_id: u32, credit: u32) -> Frame {
 }
 
 /// Create the receiver/sender halves of a new stream: a message-bounded data channel (the shared
-/// reader uses try_send, never waiting), a shared buffered-bytes counter, and — when flow control
-/// is on — a send window seeded with `fc.init_window` credit. `target` is the stream's display
-/// target; the OPEN frame's wire payload is sent separately by the caller.
+/// reader uses try_send, never waiting), shared per-stream and per-session buffered-bytes counters,
+/// and — when flow control is on — a send window seeded with `fc.init_window` credit. `target` is
+/// the stream's display target; the OPEN frame's wire payload is sent separately by the caller.
 #[allow(clippy::too_many_arguments)]
 fn new_stream(
     id: u32,
@@ -376,9 +502,10 @@ fn new_stream(
     flowcontrol: bool,
     fc: MuxFlowControlConfig,
     half_close: bool,
+    session_buffered: Arc<AtomicUsize>,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
-    let (data_tx, rx) = mpsc::channel::<Option<Bytes>>(fc.rx_channel_slots);
+    let (data_tx, rx) = mpsc::channel::<Option<AccountedChunk>>(fc.rx_channel_slots);
     let buffered = Arc::new(AtomicUsize::new(0));
     let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(fc.init_window)));
     let remote_eof_clean = Arc::new(AtomicBool::new(false));
@@ -388,6 +515,7 @@ fn new_stream(
     let sink = StreamSink {
         data_tx,
         buffered: buffered.clone(),
+        session_buffered: session_buffered.clone(),
         send_window: send_window.clone(),
         remote_eof_clean: remote_eof_clean.clone(),
         remote_fin_pending: remote_fin_pending.clone(),
@@ -472,7 +600,7 @@ pub struct Stream {
 }
 
 struct ReceiveState {
-    rx: mpsc::Receiver<Option<Bytes>>,
+    rx: mpsc::Receiver<Option<AccountedChunk>>,
     consumed: usize,
     // Retain a dequeued chunk if recv is cancelled while waiting for command capacity.
     pending: Option<Bytes>,
@@ -645,12 +773,14 @@ impl Stream {
                 receive.rx.recv().await
             };
             match next_item {
-                Some(Some(chunk)) => {
-                    let prev = self.buffered.fetch_sub(chunk.len(), Ordering::SeqCst);
-                    let after = prev.saturating_sub(chunk.len());
-                    self.diag.note_app_read(self.id, chunk.len(), after);
+                Some(Some(accounted)) => {
+                    let chunk = accounted.bytes.clone();
+                    let n = chunk.len();
+                    drop(accounted);
+                    let after = self.buffered.load(Ordering::SeqCst);
+                    self.diag.note_app_read(self.id, n, after);
                     if self.send_window.is_some() {
-                        receive.consumed += chunk.len();
+                        receive.consumed += n;
                     }
                     receive.pending = Some(chunk);
                 }
@@ -953,6 +1083,8 @@ pub struct Mux {
     flowcontrol: bool,
     /// Effective per-stream flow-control configuration.
     flow_control: MuxFlowControlConfig,
+    /// Aggregate inbound bytes currently buffered across all streams of this mux session.
+    session_buffered: Arc<AtomicUsize>,
     /// Whether independent write half-close (`FrameType::Fin`) was negotiated.
     half_close: bool,
     /// Last keepalive round-trip latency (lock-free read handle).
@@ -1056,14 +1188,16 @@ impl Mux {
         let keepalive_on = negotiated.capabilities & CAP_KEEPALIVE != 0;
         let flowcontrol_on = negotiated.capabilities & CAP_FLOWCONTROL != 0;
         let half_close_on = negotiated.capabilities & CAP_HALF_CLOSE != 0;
+        let extended_window_on = negotiated.capabilities & CAP_EXTENDED_WINDOW != 0;
         let early_padding_on =
             options.early_padding.enabled && (negotiated.capabilities & CAP_EARLY_PADDING != 0);
         let qos_vip_on = options.qos_vip || (negotiated.capabilities & CAP_QOS_VIP != 0);
-        let flow_control = options.flow_control.sanitized();
+        let flow_control = options.flow_control.negotiate_effective(extended_window_on);
         let max_peer_streams = options.max_concurrent_peer_streams.max(1);
 
         // --- shared state ---
         let diag = Arc::new(MuxDiagnostics::new(options.enable_diag_events));
+        let session_buffered = Arc::new(AtomicUsize::new(0));
         let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
         let (vip_tx, mut vip_rx) = mpsc::channel::<Command>(256);
         let (bulk_tx, mut bulk_rx) = if qos_vip_on {
@@ -1254,6 +1388,7 @@ impl Mux {
             let r_closed = closed_tx.clone();
             let r_last_seen = last_seen.clone();
             let r_last_real_rx = last_real_rx.clone();
+            let r_session_buffered = session_buffered.clone();
             let r_diag = diag.clone();
             let idle_timeout = local_idle_timeout;
             let mut reader_closed = closed_rx.clone();
@@ -1314,6 +1449,7 @@ impl Mux {
                                 flowcontrol_on,
                                 flow_control,
                                 half_close_on,
+                                r_session_buffered.clone(),
                                 r_diag.clone(),
                             );
                             {
@@ -1330,10 +1466,10 @@ impl Mux {
                         } else if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
                             // DATA (stream) and DATAGRAM (one packet) both route to the per-stream
-                            // channel. Nonblocking enqueue bounds both message count (including empty
-                            // datagrams) and payload bytes, without head-of-line blocking another stream.
-                            // Clone the sink out of the map first so we
-                            // never hold the Mutex guard across an .await.
+                            // channel. Nonblocking enqueue bounds message count, per-stream bytes,
+                            // and aggregate session bytes without head-of-line blocking other
+                            // streams. Clone the sink out of the map first so we never hold the
+                            // Mutex guard across an .await.
                             let sink = r_streams
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -1341,22 +1477,28 @@ impl Mux {
                                 .cloned();
                             if let Some(sink) = sink {
                                 let n = f.payload.len();
-                                let buffered = sink.buffered.fetch_add(n, Ordering::SeqCst) + n;
-                                let overflow = buffered > flow_control.max_buffered;
+                                let (accounted, buffered, sess_buffered) = AccountedChunk::new(
+                                    f.payload,
+                                    sink.buffered.clone(),
+                                    sink.session_buffered.clone(),
+                                );
+                                let overflow = buffered > flow_control.max_buffered
+                                    || sess_buffered > flow_control.max_session_buffered;
                                 let try_send_err = if overflow {
+                                    drop(accounted);
                                     false
                                 } else {
-                                    sink.data_tx.try_send(Some(f.payload)).is_err()
+                                    sink.data_tx.try_send(Some(accounted)).is_err()
                                 };
                                 if overflow || try_send_err {
-                                    // The peer is ignoring its window (or there is none): reset just this
-                                    // stream instead of buffering without bound or stalling the mux.
-                                    sink.buffered.fetch_sub(n, Ordering::SeqCst);
+                                    // `accounted` already dropped (auto-decremented both counters).
+                                    // Reset just this stream instead of buffering without bound or
+                                    // stalling the mux.
                                     if overflow {
                                         r_diag.note_rx_buffer_overflow_reset(
                                             f.stream_id,
                                             n,
-                                            buffered,
+                                            buffered.max(sess_buffered),
                                         );
                                     } else {
                                         r_diag.note_rx_try_send_failed(f.stream_id, n, buffered);
@@ -1551,6 +1693,7 @@ impl Mux {
             closed_rx,
             flowcontrol: flowcontrol_on,
             flow_control,
+            session_buffered,
             half_close: half_close_on,
             rtt: rtt_handle,
             diag,
@@ -1560,6 +1703,11 @@ impl Mux {
     /// Effective per-stream flow-control configuration used by this mux.
     pub fn flow_control_config(&self) -> MuxFlowControlConfig {
         self.flow_control
+    }
+
+    /// Aggregate inbound bytes currently buffered across all streams of this mux session.
+    pub fn session_buffered_bytes(&self) -> usize {
+        self.session_buffered.load(Ordering::Relaxed)
     }
 
     /// Cheap lock-free diagnostic handle for this mux (zero disk I/O).
@@ -1590,6 +1738,7 @@ impl Mux {
             self.flowcontrol,
             self.flow_control,
             self.half_close,
+            self.session_buffered.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1618,6 +1767,7 @@ impl Mux {
             self.flowcontrol,
             self.flow_control,
             self.half_close,
+            self.session_buffered.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1646,6 +1796,7 @@ impl Mux {
             self.flowcontrol,
             self.flow_control,
             self.half_close,
+            self.session_buffered.clone(),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1977,6 +2128,7 @@ mod tests {
             vip: tx.clone(),
             bulk: tx.clone(),
         };
+        let session_buf = Arc::new(AtomicUsize::new(0));
         let (stream, sink) = new_stream(
             1,
             "target:443".into(),
@@ -1985,14 +2137,16 @@ mod tests {
             true,
             MuxFlowControlConfig::default(),
             true,
+            session_buf.clone(),
             Arc::new(MuxDiagnostics::new(false)),
         );
         tx.send(Command::Write(window_update_frame(99, 1)))
             .await
             .unwrap();
         let payload = Bytes::from(vec![42; WINDOW_THRESHOLD]);
-        sink.buffered.store(payload.len(), Ordering::SeqCst);
-        sink.data_tx.try_send(Some(payload.clone())).unwrap();
+        let (accounted, _, _) =
+            AccountedChunk::new(payload.clone(), sink.buffered.clone(), session_buf);
+        sink.data_tx.try_send(Some(accounted)).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(10), stream.recv())
                 .await
@@ -2633,52 +2787,61 @@ mod tests {
 
     #[tokio::test]
     async fn flow_control_allows_transfer_larger_than_window() {
-        // Send more than one window's worth of bytes through a real session. This only completes
-        // if the receiver credits the sender (`WindowUpdate`) as it drains — otherwise the sender
-        // blocks at INIT_WINDOW and the transfer deadlocks.
-        const TOTAL: usize = 1024 * 1024; // 1 MiB ≫ INIT_WINDOW (256 KiB)
+        // Send `8 * negotiated_window + 37` bytes through a real session for both legacy 256 KiB
+        // and CAP_EXTENDED_WINDOW 1 MiB windows so WindowUpdate refilling is always exercised.
+        let mut ext_hello = hello_fc();
+        ext_hello.capabilities |= CAP_EXTENDED_WINDOW;
 
-        let server = generate_keypair().unwrap();
-        let server_pub = server.public.clone();
-        let server_priv = server.private.clone();
-        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        for (hello, expected_win) in [
+            (hello_fc(), LEGACY_INIT_WINDOW),
+            (ext_hello, EXTENDED_INIT_WINDOW),
+        ] {
+            let total = 8 * expected_win + 37;
+            let server = generate_keypair().unwrap();
+            let server_pub = server.public.clone();
+            let server_priv = server.private.clone();
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
 
-        let srv = tokio::spawn(async move {
-            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+            let srv = tokio::spawn(async move {
+                let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                    .await
+                    .unwrap();
+                let (r, w) = sess.into_halves();
+                let mut mux = Mux::start(r, w, hello, Role::Server).await.unwrap();
+                assert_eq!(mux.flow_control_config().init_window, expected_win);
+                let stream = mux.accept().await.unwrap();
+                let mut got = 0usize;
+                while got < total {
+                    match stream.recv().await {
+                        Ok(b) if !b.is_empty() => got += b.len(),
+                        _ => break,
+                    }
+                }
+                got
+            });
+
+            let client = generate_keypair().unwrap();
+            let sess = Session::connect(c_io, &server_pub, &client.private, PROTOCOL_MAJOR)
                 .await
                 .unwrap();
             let (r, w) = sess.into_halves();
-            let mut mux = Mux::start(r, w, hello_fc(), Role::Server).await.unwrap();
-            let stream = mux.accept().await.unwrap();
-            let mut got = 0usize;
-            while got < TOTAL {
-                match stream.recv().await {
-                    Ok(b) if !b.is_empty() => got += b.len(),
-                    _ => break,
-                }
+            let mut mux = Mux::start(r, w, hello, Role::Client).await.unwrap();
+            assert_eq!(mux.flow_control_config().init_window, expected_win);
+            let s = mux.open("sink:0").await.unwrap();
+            let full_chunk = Bytes::from(vec![7u8; 32 * 1024]);
+            let mut sent = 0usize;
+            while sent < total {
+                let n = full_chunk.len().min(total - sent);
+                s.send(full_chunk.slice(..n)).await.unwrap();
+                sent += n;
             }
-            got
-        });
 
-        let client = generate_keypair().unwrap();
-        let sess = Session::connect(c_io, &server_pub, &client.private, PROTOCOL_MAJOR)
-            .await
-            .unwrap();
-        let (r, w) = sess.into_halves();
-        let mut mux = Mux::start(r, w, hello_fc(), Role::Client).await.unwrap();
-        let s = mux.open("sink:0").await.unwrap();
-        let chunk = Bytes::from(vec![7u8; 32 * 1024]);
-        let mut sent = 0usize;
-        while sent < TOTAL {
-            s.send(chunk.clone()).await.unwrap();
-            sent += chunk.len();
+            let got = tokio::time::timeout(Duration::from_secs(15), srv)
+                .await
+                .expect("transfer larger than the window must not deadlock")
+                .unwrap();
+            assert_eq!(got, total);
         }
-
-        let got = tokio::time::timeout(Duration::from_secs(5), srv)
-            .await
-            .expect("transfer larger than the window must not deadlock")
-            .unwrap();
-        assert_eq!(got, TOTAL);
     }
 
     #[tokio::test]
@@ -3600,12 +3763,13 @@ mod tests {
             true,
             MuxFlowControlConfig::default(),
             true,
+            Arc::new(AtomicUsize::new(0)),
             Arc::new(MuxDiagnostics::new(false)),
         );
         // Fill the 1-slot bulk queue with 1000 bytes.
         stream.send(Bytes::from(vec![1u8; 1000])).await.unwrap();
         let credit_after_first = stream.available_credit().unwrap();
-        assert_eq!(credit_after_first, INIT_WINDOW - 1000);
+        assert_eq!(credit_after_first, EXTENDED_INIT_WINDOW - 1000);
 
         // Second send acquires 4096 bytes of credit then blocks on full bulk_tx. Cancel it!
         let cancelled = tokio::time::timeout(

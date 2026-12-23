@@ -139,6 +139,32 @@ impl RegistryLimits {
             self.orphan_ttl,
         )
     }
+
+    /// Infer the matching [`ResourceProfile`] tier from these [`RegistryLimits`], conservatively
+    /// defaulting to [`ResourceProfile::SmallVps`] when the buffer budget is at or below 128 MiB.
+    pub const fn inferred_resource_profile(&self) -> ResourceProfile {
+        if self.max_total_buffer_bytes >= 1024 * 1024 * 1024 {
+            ResourceProfile::PerformanceVps
+        } else if self.max_total_buffer_bytes >= 512 * 1024 * 1024 {
+            ResourceProfile::StandardVps
+        } else {
+            ResourceProfile::SmallVps
+        }
+    }
+
+    /// Continuity [`leshiy_core::continuity::RetransmitRing`] capacity per logical session derived
+    /// from the matching [`ResourceProfile`].
+    pub const fn ring_bytes_per_session(&self) -> usize {
+        self.inferred_resource_profile()
+            .limits()
+            .max_ring_bytes_per_session
+    }
+
+    /// Build [`leshiy_core::mux::MuxOptions`] enforcing this profile's `max_streams_per_session`
+    /// (`128` on `SmallVps`) and aggregate session inbound buffer cap (`4 MiB` on `SmallVps`).
+    pub fn mux_options(&self) -> leshiy_core::mux::MuxOptions {
+        leshiy_core::mux::MuxOptions::aegis_for_resource_profile(self.inferred_resource_profile())
+    }
 }
 
 impl Default for RegistryLimits {
