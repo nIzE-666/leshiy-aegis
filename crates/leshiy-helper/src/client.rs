@@ -219,15 +219,12 @@ mod tests {
     use std::sync::Arc;
 
     async fn spawn() -> (Endpoint, Arc<FakeRunner>) {
+        // A counter, not a timestamp: macOS's microsecond clock lets parallel tests collide.
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!("leshiy-hc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join(format!(
-            "c-{}.sock",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sock = dir.join(format!("c-{seq}.sock"));
         let runner = Arc::new(FakeRunner::new());
         let r2 = runner.clone();
         let ep = Endpoint::Socket(sock.clone());
