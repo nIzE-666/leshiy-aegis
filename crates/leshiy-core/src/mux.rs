@@ -581,6 +581,9 @@ struct StreamSink {
     local_fin_sent: Arc<AtomicBool>,
     /// True once our reader observed `FrameType::Fin` from the peer for this stream.
     remote_fin_received: Arc<AtomicBool>,
+    /// Set when the peer closed/reset the stream or the session terminated, so any still-open
+    /// write half (`send` / `shutdown_write`) observes `Error::Closed` even without flow control.
+    remote_reset: Arc<AtomicBool>,
 }
 
 impl StreamSink {
@@ -593,6 +596,7 @@ impl StreamSink {
     }
 
     fn close(&self) {
+        self.remote_reset.store(true, Ordering::Release);
         self.close_send_window();
         self.rx.close_transport();
     }
@@ -603,16 +607,19 @@ impl StreamSink {
     }
 
     fn close_peer_close(&self, half_close_on: bool) {
+        self.remote_reset.store(true, Ordering::Release);
         self.close_send_window();
         self.rx.close_peer_close(half_close_on);
     }
 
     fn close_abort(&self) {
+        self.remote_reset.store(true, Ordering::Release);
         self.close_send_window();
         self.rx.close_abort();
     }
 
     fn evict_for_session_cap(&self) {
+        self.remote_reset.store(true, Ordering::Release);
         self.close_send_window();
         self.rx.evict_and_abort();
     }
@@ -641,6 +648,7 @@ fn new_stream(
     fc: MuxFlowControlConfig,
     half_close: bool,
     session_buffered: Arc<AtomicUsize>,
+    streams: Option<Streams>,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
     let rx = Arc::new(RxBuffer::new(fc.rx_channel_slots));
@@ -648,13 +656,15 @@ fn new_stream(
     let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(fc.init_window)));
     let local_fin_sent = Arc::new(AtomicBool::new(false));
     let remote_fin_received = Arc::new(AtomicBool::new(false));
+    let remote_reset = Arc::new(AtomicBool::new(false));
     let sink = StreamSink {
         rx: rx.clone(),
         buffered: buffered.clone(),
         session_buffered: session_buffered.clone(),
         send_window: send_window.clone(),
-        local_fin_sent: local_fin_sent.clone(),
+        local_fin_sent,
         remote_fin_received: remote_fin_received.clone(),
+        remote_reset: remote_reset.clone(),
     };
     let is_vip = kind != StreamKind::Tcp || is_dns_target(&target);
     let stream = Stream {
@@ -671,6 +681,7 @@ fn new_stream(
             close_sent: false,
         }),
         aborted: AtomicBool::new(false),
+        terminal_close_enqueued: AtomicBool::new(false),
         receive: tokio::sync::Mutex::new(ReceiveState {
             consumed: 0,
             pending: None,
@@ -679,8 +690,9 @@ fn new_stream(
         rx,
         buffered,
         send_window,
-        local_fin_sent,
         remote_fin_received,
+        remote_reset,
+        streams,
         diag,
     };
     (stream, sink)
@@ -715,8 +727,13 @@ pub struct Stream {
     /// of `receive`, so upload and download remain full-duplex concurrent and the shared stream map
     /// mutex is never held across I/O).
     send_gate: tokio::sync::Mutex<SendState>,
-    /// Set immediately by urgent [`Stream::reset`] so abort never waits on `send_gate`.
+    /// Set immediately by urgent [`Stream::reset`] to forbid further DATA sends without waiting on
+    /// `send_gate` (separated from [`Self::terminal_close_enqueued`] for cancel safety).
     aborted: AtomicBool,
+    /// Set atomically ONLY after reserving a writer slot and immediately before enqueuing the
+    /// single terminal `CLOSE` frame (or after clean dual-FIN completion), ensuring cancelled
+    /// `reset()` futures can be retried cleanly without ever losing or duplicating `CLOSE`.
+    terminal_close_enqueued: AtomicBool,
     receive: tokio::sync::Mutex<ReceiveState>,
     rx: Arc<RxBuffer>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
@@ -725,8 +742,9 @@ pub struct Stream {
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
     send_window: Option<Arc<Semaphore>>,
-    local_fin_sent: Arc<AtomicBool>,
     remote_fin_received: Arc<AtomicBool>,
+    remote_reset: Arc<AtomicBool>,
+    streams: Option<Streams>,
     diag: Arc<MuxDiagnostics>,
 }
 
@@ -785,12 +803,17 @@ impl Stream {
     /// [`MAX_FRAME_PAYLOAD`] so the sealed frame fits ONE TLS 1.3 record on the
     /// REALITY transport (the most size-restrictive path); larger frames are
     /// writable but unreadable there, deadlocking the stream.
+    #[inline]
+    fn write_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire) || self.remote_reset.load(Ordering::Acquire)
+    }
+
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        if self.aborted.load(Ordering::Acquire) {
+        if self.write_aborted() {
             return Err(Error::Closed);
         }
         let state = self.send_gate.lock().await;
-        if state.closing || self.aborted.load(Ordering::Acquire) {
+        if state.closing || self.write_aborted() {
             return Err(Error::Closed);
         }
         let tx = self.ordered_tx();
@@ -800,7 +823,7 @@ impl Stream {
                 // of `data`, not a fresh copy.
                 let mut data = data;
                 while !data.is_empty() {
-                    if self.aborted.load(Ordering::Acquire) {
+                    if self.write_aborted() {
                         return Err(Error::Closed);
                     }
                     let n = data.len().min(MAX_FRAME_PAYLOAD);
@@ -808,7 +831,7 @@ impl Stream {
                     let credit_permit = self.acquire_credit_permit(n).await?;
                     let wait_start = Instant::now();
                     let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
-                    if self.aborted.load(Ordering::Acquire) {
+                    if self.write_aborted() {
                         // Drop `slot` and `credit_permit` (refunding permits).
                         return Err(Error::Closed);
                     }
@@ -838,7 +861,7 @@ impl Stream {
                 let n = data.len();
                 let credit_permit = self.acquire_credit_permit(n).await?;
                 let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
-                if self.aborted.load(Ordering::Acquire) {
+                if self.write_aborted() {
                     return Err(Error::Closed);
                 }
                 slot.send(Command::Write(Frame {
@@ -885,7 +908,13 @@ impl Stream {
     /// Receive the next payload chunk, explicitly distinguishing clean remote EOF (`Ok(None)`)
     /// from abnormal stream reset or underlying transport loss (`Err(Error::Closed)`).
     pub async fn recv_chunk(&self) -> Result<Option<Bytes>> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         let mut receive = self.receive.lock().await;
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
         if receive.eof_seen {
             return Ok(None);
         }
@@ -897,9 +926,11 @@ impl Stream {
                 notified.as_mut().enable();
                 let next = {
                     let mut q = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(chunk) = q.items.pop_front() {
+                    if self.aborted.load(Ordering::Acquire) {
+                        RxPop::Reset
+                    } else if let Some(chunk) = q.items.pop_front() {
                         RxPop::Chunk(chunk)
-                    } else if self.aborted.load(Ordering::Acquire) || (q.closed && !q.clean_eof) {
+                    } else if q.closed && !q.clean_eof {
                         RxPop::Reset
                     } else if q.remote_fin || (q.closed && q.clean_eof) {
                         RxPop::CleanEof
@@ -966,16 +997,21 @@ impl Stream {
         if !self.supports_half_close() {
             return Ok(());
         }
+        if self.write_aborted() {
+            return Err(Error::Closed);
+        }
         let mut state = self.send_gate.lock().await;
         state.closing = true;
-        if state.fin_sent || state.close_sent || self.aborted.load(Ordering::Acquire) {
+        if self.write_aborted() {
+            return Err(Error::Closed);
+        }
+        if state.fin_sent || state.close_sent {
             return Ok(());
         }
         let tx = self.ordered_tx();
         let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
-        if self.aborted.load(Ordering::Acquire) {
-            state.fin_sent = true;
-            return Ok(());
+        if self.write_aborted() {
+            return Err(Error::Closed);
         }
         self.diag.note_fin_queued(self.id);
         slot.send(Command::Write(Frame {
@@ -992,25 +1028,40 @@ impl Stream {
     /// Rejects any subsequent [`Self::send`] calls, emits at most one `CLOSE` frame (double close
     /// is idempotent), and enqueues `CLOSE` into [`Self::ordered_tx`] so regular TCP close can
     /// never overtake queued bulk `DATA`. If both directions have already completed half-close
-    /// (`FIN` sent and received), returns `Ok(())` without sending a redundant `CLOSE`. For urgent
-    /// aborts (revocation, quota exhaustion, cancellation, or fatal errors), use [`Self::reset`].
+    /// (`FIN` sent and received), returns `Ok(())` without sending a redundant `CLOSE`. If a prior
+    /// [`Self::reset`] was cancelled before its `CLOSE` frame could be enqueued, completes that
+    /// pending VIP `CLOSE` delivery. For urgent aborts (revocation, quota exhaustion, cancellation,
+    /// or fatal errors), use [`Self::reset`].
     pub async fn close(&self) -> Result<()> {
         let mut state = self.send_gate.lock().await;
         state.closing = true;
-        if state.close_sent || self.aborted.load(Ordering::Acquire) {
+        if self.aborted.load(Ordering::Acquire) {
+            drop(state);
+            if self.terminal_close_enqueued.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            return self.reset().await;
+        }
+        if state.close_sent || self.terminal_close_enqueued.load(Ordering::Acquire) {
             return Ok(());
         }
-        if state.fin_sent
-            && self.local_fin_sent.load(Ordering::Acquire)
-            && self.remote_fin_received.load(Ordering::Acquire)
-        {
+        if state.fin_sent && self.remote_fin_received.load(Ordering::Acquire) {
             state.close_sent = true;
+            self.terminal_close_enqueued.store(true, Ordering::Release);
             return Ok(());
         }
         let tx = self.ordered_tx();
         let queued_approx = tx.max_capacity().saturating_sub(tx.capacity());
         let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
         if self.aborted.load(Ordering::Acquire) {
+            drop(slot);
+            drop(state);
+            if self.terminal_close_enqueued.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            return self.reset().await;
+        }
+        if self.terminal_close_enqueued.swap(true, Ordering::AcqRel) {
             state.close_sent = true;
             return Ok(());
         }
@@ -1027,14 +1078,41 @@ impl Stream {
     /// Urgently abort/reset the stream via the VIP control queue without waiting behind congested
     /// bulk data or blocked send credit.
     ///
+    /// Cancel-safe: immediately forbids further `DATA` sends and closes local waiters, then
+    /// reserves a VIP slot BEFORE marking the terminal `CLOSE` frame enqueued (never holding a
+    /// mutex across `.await`). If cancelled while VIP is full, a subsequent `reset()` or `close()`
+    /// still delivers exactly one terminal `CLOSE` frame. If the session is already closed,
+    /// performs local cleanup and returns `Err(Error::Closed)`.
+    ///
     /// Use for revocation, quota exhaustion, explicit reset, cancellation, or transport errors.
     pub async fn reset(&self) -> Result<()> {
-        let already = self.aborted.swap(true, Ordering::AcqRel);
+        let first_abort = !self.aborted.swap(true, Ordering::AcqRel);
         if let Some(sem) = &self.send_window {
             sem.close();
         }
-        self.diag.note_cancel_or_abort(self.id);
-        if already {
+        self.rx.close_abort();
+        if first_abort {
+            self.diag.note_cancel_or_abort(self.id);
+        }
+        if self.terminal_close_enqueued.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let permit = match self.tx.vip.reserve().await {
+            Ok(p) => p,
+            Err(_) => {
+                if let Some(streams) = &self.streams
+                    && let Some(sink) = streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.id)
+                {
+                    sink.close_abort();
+                    self.diag.note_stream_removed(self.id);
+                }
+                return Err(Error::Closed);
+            }
+        };
+        if self.terminal_close_enqueued.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         let queued_approx = self
@@ -1043,15 +1121,12 @@ impl Stream {
             .max_capacity()
             .saturating_sub(self.tx.bulk.capacity());
         self.diag.note_close_queued(self.id, queued_approx);
-        self.tx
-            .vip
-            .send(Command::Write(Frame {
-                stream_id: self.id,
-                ftype: FrameType::Close as u8,
-                payload: Bytes::new(),
-            }))
-            .await
-            .map_err(|_| Error::Closed)
+        permit.send(Command::Write(Frame {
+            stream_id: self.id,
+            ftype: FrameType::Close as u8,
+            payload: Bytes::new(),
+        }));
+        Ok(())
     }
 }
 
@@ -1241,8 +1316,7 @@ pub struct Mux {
     rtt: RttHandle,
     /// Lightweight diagnostic counters and optional bounded ring event log.
     diag: Arc<MuxDiagnostics>,
-    /// Shared active-stream map handle (for diagnostics/test verification of map cleanup).
-    #[cfg(test)]
+    /// Shared active-stream map handle (passed to streams for closed-session reset cleanup).
     streams: Streams,
 }
 
@@ -1625,6 +1699,7 @@ impl Mux {
                                 flow_control,
                                 half_close_on,
                                 r_session_buffered.clone(),
+                                Some(r_streams.clone()),
                                 r_diag.clone(),
                             );
                             let insert_outcome = {
@@ -1925,7 +2000,6 @@ impl Mux {
             half_close: half_close_on,
             rtt: rtt_handle,
             diag,
-            #[cfg(test)]
             streams,
         })
     }
@@ -1982,6 +2056,7 @@ impl Mux {
             self.flow_control,
             self.half_close,
             self.session_buffered.clone(),
+            Some(self.streams.clone()),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2011,6 +2086,7 @@ impl Mux {
             self.flow_control,
             self.half_close,
             self.session_buffered.clone(),
+            Some(self.streams.clone()),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2040,6 +2116,7 @@ impl Mux {
             self.flow_control,
             self.half_close,
             self.session_buffered.clone(),
+            Some(self.streams.clone()),
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -2381,6 +2458,7 @@ mod tests {
             MuxFlowControlConfig::default(),
             true,
             session_buf.clone(),
+            None,
             Arc::new(MuxDiagnostics::new(false)),
         );
         tx.send(Command::Write(window_update_frame(99, 1)))
@@ -4108,6 +4186,7 @@ mod tests {
             MuxFlowControlConfig::default(),
             true,
             Arc::new(AtomicUsize::new(0)),
+            None,
             Arc::new(MuxDiagnostics::new(false)),
         );
         // Fill the 1-slot bulk queue with 1000 bytes.
@@ -4659,5 +4738,348 @@ mod tests {
                 .any(|f| f.stream_id == 9 && base_type(f.ftype) == FrameType::Close as u8),
             "short 5th stream must NOT be sent CLOSE"
         );
+    }
+
+    #[tokio::test]
+    async fn reset_is_cancel_safe_and_concurrent_retry_delivers_single_close_preserving_sibling() {
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | crate::version::CAP_DATAGRAM;
+        let h = Hello::new(1, 1, caps);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent {
+                frames: VecDeque::from([hello_frame(h)]),
+            },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+
+        let s_target = mux.open("reset-target.test:443").await.unwrap();
+        let s_sibling = mux.open("sibling-keep.test:443").await.unwrap();
+        let s_vip_filler = mux.open_datagram("198.51.100.1:53").await.unwrap();
+        let target_id = s_target.id();
+        let sibling_id = s_sibling.id();
+
+        // Wait until HELLO + all 3 OPEN frames flush so all streams are registered in `streams`.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent.lock().unwrap().len() >= 4
+                    && mux.contains_stream(target_id)
+                    && mux.contains_stream(sibling_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("all 3 OPEN frames must flush");
+
+        // Pause writer on a VIP datagram, then completely fill the 256-slot VIP channel.
+        arm_pause.store(true, Ordering::Release);
+        s_vip_filler.send(Bytes::from_static(b"p")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), paused.notified())
+            .await
+            .expect("writer must pause on filler datagram");
+
+        for _ in 0..256 {
+            s_vip_filler.send(Bytes::from_static(b"f")).await.unwrap();
+        }
+
+        // Poll reset() deterministically once while VIP queue is full -> must return Pending.
+        {
+            let mut reset_fut = Box::pin(s_target.reset());
+            let first_poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(reset_fut.as_mut().poll(cx)))
+                    .await;
+            assert!(
+                first_poll.is_pending(),
+                "reset() must return Pending while VIP channel is full"
+            );
+            // Cancel the future by dropping `reset_fut`!
+        }
+
+        // Even after cancelling reset(), further DATA sends on s_target must already be forbidden.
+        assert!(matches!(
+            s_target.send(Bytes::from_static(b"blocked")).await,
+            Err(Error::Closed)
+        ));
+
+        // Release writer so the 257 filler datagrams drain from VIP.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent.lock().unwrap().len() >= 4 + 257 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("VIP queue must drain after releasing writer");
+
+        // Now call reset() concurrently from 2 tasks after the earlier cancellation.
+        let s_target = Arc::new(s_target);
+        let t1 = {
+            let s = s_target.clone();
+            tokio::spawn(async move { s.reset().await })
+        };
+        let t2 = {
+            let s = s_target.clone();
+            tokio::spawn(async move { s.reset().await })
+        };
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+
+        // Wait until CLOSE for target_id is written to the wire.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent.lock().unwrap().iter().any(|f| {
+                    f.stream_id == target_id && base_type(f.ftype) == FrameType::Close as u8
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("retry after cancelled reset() MUST deliver terminal CLOSE frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let target_closes = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f.stream_id == target_id && base_type(f.ftype) == FrameType::Close as u8)
+            .count();
+        assert_eq!(
+            target_closes, 1,
+            "concurrent dual reset() after cancellation must deliver exactly ONE CLOSE"
+        );
+        assert!(
+            !mux.contains_stream(target_id),
+            "target stream must be removed from streams map"
+        );
+        assert!(
+            matches!(
+                s_target.send(Bytes::from_static(b"late")).await,
+                Err(Error::Closed)
+            ),
+            "target stream send credit must remain closed"
+        );
+
+        // Sibling stream must remain completely intact!
+        assert!(mux.contains_stream(sibling_id));
+        s_sibling
+            .send(Bytes::from_static(b"sibling-alive"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.stream_id == sibling_id && f.payload.as_ref() == b"sibling-alive")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("sibling stream data must flow intact after target reset");
+    }
+
+    #[tokio::test]
+    async fn cancelled_reset_followed_by_close_delivers_single_close_and_closed_session_cleans_up()
+    {
+        // Part 1: Cancel reset() while VIP is full, then call close() -> MUST deliver 1 CLOSE.
+        let (vip_tx, mut vip_rx) = mpsc::channel(1);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel(1);
+        let cmd_tx = CommandTx {
+            vip: vip_tx.clone(),
+            bulk: bulk_tx,
+        };
+        let (stream, _sink) = new_stream(
+            42,
+            "cancel-close.test:443".into(),
+            StreamKind::Tcp,
+            cmd_tx,
+            true,
+            MuxFlowControlConfig::default(),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            Arc::new(MuxDiagnostics::new(false)),
+        );
+        // Fill the 1-slot VIP queue.
+        vip_tx
+            .send(Command::Write(Frame {
+                stream_id: 0,
+                ftype: FrameType::Ping as u8,
+                payload: Bytes::new(),
+            }))
+            .await
+            .unwrap();
+        {
+            let mut reset_fut = Box::pin(stream.reset());
+            let poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(reset_fut.as_mut().poll(cx)))
+                    .await;
+            assert!(poll.is_pending());
+        }
+        // Drain VIP, then call close(): must complete the pending terminal CLOSE via VIP.
+        let _ = vip_rx.recv().await.unwrap();
+        stream.close().await.unwrap();
+        match vip_rx.try_recv() {
+            Ok(Command::Write(f)) => {
+                assert_eq!(f.stream_id, 42);
+                assert_eq!(base_type(f.ftype), FrameType::Close as u8);
+            }
+            other => panic!(
+                "close() after cancelled reset() must enqueue CLOSE on VIP, got {:?}",
+                other.is_ok()
+            ),
+        }
+        assert!(bulk_rx.try_recv().is_err());
+
+        // Part 2: reset() on an already-closed session performs local cleanup and returns Err(Closed).
+        let (vip_tx2, vip_rx2) = mpsc::channel(1);
+        let (bulk_tx2, _bulk_rx2) = mpsc::channel(1);
+        drop(vip_rx2);
+        let streams2: Streams = Arc::new(Mutex::new(HashMap::new()));
+        let (stream2, sink2) = new_stream(
+            43,
+            "dead-session.test:443".into(),
+            StreamKind::Tcp,
+            CommandTx {
+                vip: vip_tx2,
+                bulk: bulk_tx2,
+            },
+            true,
+            MuxFlowControlConfig::default(),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Some(streams2.clone()),
+            Arc::new(MuxDiagnostics::new(false)),
+        );
+        streams2.lock().unwrap().insert(43, sink2);
+        assert!(matches!(stream2.reset().await, Err(Error::Closed)));
+        assert!(
+            !streams2.lock().unwrap().contains_key(&43),
+            "closed-session reset() must still clean up local streams map entry"
+        );
+        assert!(matches!(
+            stream2.send(Bytes::from_static(b"nope")).await,
+            Err(Error::Closed)
+        ));
+        assert!(matches!(stream2.recv_chunk().await, Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn close_after_fin_is_visible_to_still_open_half_with_and_without_flow_control() {
+        for fc_on in [false, true] {
+            let caps = CAP_HALF_CLOSE | if fc_on { CAP_FLOWCONTROL } else { 0 };
+            let h = Hello::new(1, 1, caps);
+
+            // Direction A: Peer sends DATA + FIN, then immediately sends abortive CLOSE while our
+            // write half is still open. Our write half (send & shutdown_write) MUST see Err(Closed)
+            // even when CAP_FLOWCONTROL is disabled!
+            let frames = VecDeque::from([
+                hello_frame(h),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"half-a.test:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"req-before-fin"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Fin as u8,
+                    payload: Bytes::new(),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Close as u8,
+                    payload: Bytes::new(),
+                },
+                // Direction B: Peer opens stream 3, sends partial DATA, then CLOSE without FIN
+                // (while we half-closed our write half). Our still-open read half MUST see Err!
+                Frame {
+                    stream_id: 3,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"half-b.test:443"),
+                },
+                Frame {
+                    stream_id: 3,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from_static(b"partial-no-fin"),
+                },
+                Frame {
+                    stream_id: 3,
+                    ftype: FrameType::Close as u8,
+                    payload: Bytes::new(),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+
+            let s1 = mux.accept().await.unwrap();
+            let s3 = mux.accept().await.unwrap();
+
+            // Wait until reader processes CLOSE for both streams.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.contains_stream(1) || mux.contains_stream(3) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("reader must process CLOSE frames");
+
+            // Direction A: still-open write half MUST observe Err(Closed) regardless of fc_on.
+            assert!(
+                matches!(
+                    s1.send(Bytes::from_static(b"reply-after-close")).await,
+                    Err(Error::Closed)
+                ),
+                "send() on still-open write half must fail after peer FIN+CLOSE (fc_on={fc_on})"
+            );
+            assert!(
+                matches!(s1.shutdown_write().await, Err(Error::Closed)),
+                "shutdown_write() on still-open write half must fail after peer FIN+CLOSE (fc_on={fc_on})"
+            );
+
+            // Direction B: still-open read half MUST observe Err(Closed), NOT Ok(None).
+            let got = s3.recv_chunk().await.unwrap().unwrap();
+            assert_eq!(got.as_ref(), b"partial-no-fin");
+            assert!(
+                matches!(s3.recv_chunk().await, Err(Error::Closed)),
+                "abrupt CLOSE without FIN must fail read half with Err(Closed) (fc_on={fc_on})"
+            );
+        }
     }
 }
