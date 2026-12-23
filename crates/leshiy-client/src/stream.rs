@@ -18,19 +18,26 @@ pub trait ProxyStream: Send + Sync {
     /// Receive the next chunk from the target.
     ///
     /// Contract:
-    /// - `Ok(chunk)` with `!chunk.is_empty()` is payload data.
+    /// - `Ok(chunk)` with `!chunk.is_empty()` is payload data (implementations MUST NOT return
+    ///   empty payload frames as `Ok(Bytes::new())`).
     /// - `Ok(Bytes::new())` is a **clean remote EOF** (peer closed its sending side cleanly).
     /// - `Err(_)` is an **abnormal stream reset or transport error** — callers must NOT silently
     ///   collapse it into a clean EOF.
     async fn recv(&self) -> Result<Bytes>;
     /// Gracefully shut down only the outgoing write half (FIN) while keeping the reverse read
-    /// half open, when [`Self::supports_half_close`] is `true`. Default is a no-op.
+    /// half open, when [`Self::supports_half_close`] is `true`. Must be idempotent when called
+    /// more than once or followed by [`Self::close`]. Default is a no-op.
     async fn shutdown_write(&self) -> Result<()> {
         Ok(())
     }
     /// Close the stream gracefully (FIFO after previously accepted writes, best effort).
     async fn close(&self) -> Result<()>;
-    /// Urgently abort/reset the stream without waiting behind queued writes.
+    /// Urgently abort/reset the stream on both directions without waiting behind queued writes
+    /// and without calling graceful `finish()`.
+    ///
+    /// Concrete transport adapters MUST override this so the remote peer can distinguish an
+    /// abortive reset from clean EOF; the default fallback to [`Self::close`] exists only for
+    /// simple in-memory test fakes.
     async fn reset(&self) -> Result<()> {
         self.close().await
     }
