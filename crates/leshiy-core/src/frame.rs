@@ -48,6 +48,9 @@ pub enum FrameType {
     ResumeAck = 11,
     /// Planned carrier/port/floor rotation hint. Non-critical.
     MigrateHint = 12,
+    /// Per-stream write-side half-close (FIN). Non-critical: only emitted when both peers
+    /// negotiate `CAP_HALF_CLOSE`; an un-upgraded peer ignores unknown non-critical frames.
+    Fin = 13,
 }
 
 pub fn is_critical(ftype: u8) -> bool {
@@ -172,6 +175,7 @@ mod tests {
             (FrameType::Resume, 10u8, b"resume-token-payload".as_slice()),
             (FrameType::ResumeAck, 11u8, b"resume-ack-payload".as_slice()),
             (FrameType::MigrateHint, 12u8, b"port:8443".as_slice()),
+            (FrameType::Fin, 13u8, b"".as_slice()),
         ];
         for (variant, expected_code, payload) in cases {
             let code = variant as u8;

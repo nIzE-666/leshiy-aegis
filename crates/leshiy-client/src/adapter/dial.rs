@@ -402,8 +402,20 @@ impl ProxyStream for FreezeDetectingStream {
         }
     }
 
+    async fn shutdown_write(&self) -> Result<()> {
+        self.inner.shutdown_write().await
+    }
+
     async fn close(&self) -> Result<()> {
         self.inner.close().await
+    }
+
+    async fn reset(&self) -> Result<()> {
+        self.inner.reset().await
+    }
+
+    fn supports_half_close(&self) -> bool {
+        self.inner.supports_half_close()
     }
 }
 

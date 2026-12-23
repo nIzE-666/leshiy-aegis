@@ -7,7 +7,8 @@ use crate::shaping::{
 };
 use crate::transport::{FrameRead, FrameWrite};
 use crate::version::{
-    CAP_EARLY_PADDING, CAP_FLOWCONTROL, CAP_KEEPALIVE, CAP_QOS_VIP, Hello, Negotiated, negotiate,
+    CAP_EARLY_PADDING, CAP_FLOWCONTROL, CAP_HALF_CLOSE, CAP_KEEPALIVE, CAP_QOS_VIP, Hello,
+    Negotiated, negotiate,
 };
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -228,10 +229,20 @@ enum Command {
 /// stream arrives.
 #[derive(Clone)]
 struct StreamSink {
-    data_tx: mpsc::Sender<Bytes>,
+    /// Inbound items: `Some(chunk)` = payload bytes, `None` = clean remote FIN sentinel.
+    data_tx: mpsc::Sender<Option<Bytes>>,
     buffered: Arc<AtomicUsize>,
     /// Our credit to *send* on this stream (bytes), or `None` when flow control isn't negotiated.
     send_window: Option<Arc<Semaphore>>,
+    /// Set when the peer ended its sending side cleanly (`Fin`, or `Close` on legacy peers).
+    remote_eof_clean: Arc<AtomicBool>,
+    /// Set if `Fin` arrived while `data_tx` was completely full so `recv_chunk` yields clean EOF
+    /// right after draining all buffered chunks without losing data.
+    remote_fin_pending: Arc<AtomicBool>,
+    /// True once our writer emitted `FrameType::Fin` for this stream.
+    local_fin_sent: Arc<AtomicBool>,
+    /// True once our reader observed `FrameType::Fin` from the peer for this stream.
+    remote_fin_received: Arc<AtomicBool>,
 }
 
 impl StreamSink {
@@ -263,15 +274,24 @@ fn new_stream(
     kind: StreamKind,
     cmd_tx: CommandTx,
     flowcontrol: bool,
+    half_close: bool,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
-    let (data_tx, rx) = mpsc::channel::<Bytes>(1024);
+    let (data_tx, rx) = mpsc::channel::<Option<Bytes>>(1024);
     let buffered = Arc::new(AtomicUsize::new(0));
     let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(INIT_WINDOW)));
+    let remote_eof_clean = Arc::new(AtomicBool::new(false));
+    let remote_fin_pending = Arc::new(AtomicBool::new(false));
+    let local_fin_sent = Arc::new(AtomicBool::new(false));
+    let remote_fin_received = Arc::new(AtomicBool::new(false));
     let sink = StreamSink {
         data_tx,
         buffered: buffered.clone(),
         send_window: send_window.clone(),
+        remote_eof_clean: remote_eof_clean.clone(),
+        remote_fin_pending: remote_fin_pending.clone(),
+        local_fin_sent: local_fin_sent.clone(),
+        remote_fin_received: remote_fin_received.clone(),
     };
     let is_vip = kind != StreamKind::Tcp || is_dns_target(&target);
     let stream = Stream {
@@ -280,8 +300,10 @@ fn new_stream(
         id,
         tx: cmd_tx,
         is_vip,
+        half_close,
         send_gate: tokio::sync::Mutex::new(SendState {
             closing: false,
+            fin_sent: false,
             close_sent: false,
         }),
         aborted: AtomicBool::new(false),
@@ -289,17 +311,25 @@ fn new_stream(
             rx,
             consumed: 0,
             pending: None,
+            eof_seen: false,
         }),
         buffered,
         send_window,
+        remote_eof_clean,
+        remote_fin_pending,
+        local_fin_sent,
+        remote_fin_received,
         diag,
     };
     (stream, sink)
 }
 
 struct SendState {
-    /// Set as soon as graceful `close()` begins so no new `send()` can enqueue `DATA` after it.
+    /// Set as soon as graceful `shutdown_write()` or `close()` begins so no new `send()` can
+    /// enqueue `DATA` after it.
     closing: bool,
+    /// Set once a `FIN` frame has been committed to the writer queue.
+    fin_sent: bool,
     /// Set once a `CLOSE` frame has actually been committed to the writer queue (idempotent close).
     close_sent: bool,
 }
@@ -315,9 +345,11 @@ pub struct Stream {
     /// Whether payloads on this stream route through the VIP QoS queue (UDP, ICMP, or DNS
     /// `:53`/`:853` TCP).
     is_vip: bool,
-    /// Serializes `send()` and graceful `close()` on this stream (independent of `receive`, so
-    /// upload and download remain full-duplex concurrent and the shared stream map mutex is never
-    /// held across I/O).
+    /// True iff both peers negotiated [`CAP_HALF_CLOSE`].
+    half_close: bool,
+    /// Serializes `send()`, `shutdown_write()`, and graceful `close()` on this stream (independent
+    /// of `receive`, so upload and download remain full-duplex concurrent and the shared stream map
+    /// mutex is never held across I/O).
     send_gate: tokio::sync::Mutex<SendState>,
     /// Set immediately by urgent [`Stream::reset`] so abort never waits on `send_gate`.
     aborted: AtomicBool,
@@ -328,20 +360,30 @@ pub struct Stream {
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
     send_window: Option<Arc<Semaphore>>,
+    remote_eof_clean: Arc<AtomicBool>,
+    remote_fin_pending: Arc<AtomicBool>,
+    local_fin_sent: Arc<AtomicBool>,
+    remote_fin_received: Arc<AtomicBool>,
     diag: Arc<MuxDiagnostics>,
 }
 
 struct ReceiveState {
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Option<Bytes>>,
     consumed: usize,
     // Retain a dequeued chunk if recv is cancelled while waiting for command capacity.
     pending: Option<Bytes>,
+    eof_seen: bool,
 }
 
 impl Stream {
     /// Stream identifier on the wire.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// True if both peers negotiated independent write half-close ([`CAP_HALF_CLOSE`]).
+    pub fn supports_half_close(&self) -> bool {
+        self.half_close && self.kind == StreamKind::Tcp
     }
 
     /// Remaining send credit in bytes when flow control is negotiated, or `None`.
@@ -356,9 +398,9 @@ impl Stream {
 
     /// Single source of truth for this stream's ordered FIFO writer queue.
     ///
-    /// VIP streams (UDP, ICMP, DNS `:53`/`:853` TCP) route both payloads and graceful `CLOSE`
-    /// through `vip`. Regular TCP streams route both `DATA` and graceful `CLOSE` through `bulk`
-    /// so a graceful `CLOSE` can never overtake previously accepted `DATA` frames of the same
+    /// VIP streams (UDP, ICMP, DNS `:53`/`:853` TCP) route both payloads and graceful `FIN`/`CLOSE`
+    /// through `vip`. Regular TCP streams route `DATA` and graceful `FIN`/`CLOSE` through `bulk`
+    /// so a graceful close/FIN can never overtake previously accepted `DATA` frames of the same
     /// stream while `vip` keeps bypassing congested bulk traffic for other streams.
     #[inline]
     fn ordered_tx(&self) -> &mpsc::Sender<Command> {
@@ -373,9 +415,9 @@ impl Stream {
     /// whole datagram in one `Datagram` frame (oversized datagrams are rejected).
     ///
     /// Invariant: once `send` returns `Ok(())`, every accepted byte is already committed to this
-    /// stream's FIFO writer queue ahead of any subsequent graceful [`Self::close`]. If `send` is
-    /// cancelled while waiting for credit or writer queue capacity, any acquired send credit is
-    /// automatically refunded (zero leaked permits).
+    /// stream's FIFO writer queue ahead of any subsequent graceful [`Self::shutdown_write`] or
+    /// [`Self::close`]. If `send` is cancelled while waiting for credit or writer queue capacity,
+    /// any acquired send credit is automatically refunded (zero leaked permits).
     ///
     /// Each plaintext frame = 5-byte header + payload. Cap the payload at
     /// [`MAX_FRAME_PAYLOAD`] so the sealed frame fits ONE TLS 1.3 record on the
@@ -478,18 +520,50 @@ impl Stream {
         Ok(None)
     }
 
-    /// Receive the next payload chunk from the peer.
-    pub async fn recv(&self) -> Result<Bytes> {
+    /// Receive the next payload chunk, explicitly distinguishing clean remote EOF (`Ok(None)`)
+    /// from abnormal stream reset or underlying transport loss (`Err(Error::Closed)`).
+    pub async fn recv_chunk(&self) -> Result<Option<Bytes>> {
         let mut receive = self.receive.lock().await;
+        if receive.eof_seen {
+            return Ok(None);
+        }
         if receive.pending.is_none() {
-            let chunk = receive.rx.recv().await.ok_or(Error::Closed)?;
-            let prev = self.buffered.fetch_sub(chunk.len(), Ordering::SeqCst);
-            let after = prev.saturating_sub(chunk.len());
-            self.diag.note_app_read(self.id, chunk.len(), after);
-            if self.send_window.is_some() {
-                receive.consumed += chunk.len();
+            let next_item = if self.remote_fin_pending.load(Ordering::Acquire) {
+                match receive.rx.try_recv() {
+                    Ok(item) => Some(item),
+                    Err(mpsc::error::TryRecvError::Empty)
+                    | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        receive.eof_seen = true;
+                        return Ok(None);
+                    }
+                }
+            } else {
+                receive.rx.recv().await
+            };
+            match next_item {
+                Some(Some(chunk)) => {
+                    let prev = self.buffered.fetch_sub(chunk.len(), Ordering::SeqCst);
+                    let after = prev.saturating_sub(chunk.len());
+                    self.diag.note_app_read(self.id, chunk.len(), after);
+                    if self.send_window.is_some() {
+                        receive.consumed += chunk.len();
+                    }
+                    receive.pending = Some(chunk);
+                }
+                Some(None) => {
+                    receive.eof_seen = true;
+                    return Ok(None);
+                }
+                None => {
+                    if self.remote_eof_clean.load(Ordering::Acquire)
+                        && !self.aborted.load(Ordering::Acquire)
+                    {
+                        receive.eof_seen = true;
+                        return Ok(None);
+                    }
+                    return Err(Error::Closed);
+                }
             }
-            receive.pending = Some(chunk);
         }
         if receive.consumed >= WINDOW_THRESHOLD {
             let credit = receive.consumed.min(u32::MAX as usize) as u32;
@@ -501,19 +575,65 @@ impl Stream {
             }
             receive.consumed = 0;
         }
-        Ok(receive.pending.take().expect("pending receive chunk"))
+        Ok(Some(receive.pending.take().expect("pending receive chunk")))
+    }
+
+    /// Receive the next payload chunk from the peer. Returns `Err(Error::Closed)` on both clean
+    /// EOF and transport closure for legacy callers; prefer [`Self::recv_chunk`] when EOF and
+    /// transport/reset errors must be distinguished.
+    pub async fn recv(&self) -> Result<Bytes> {
+        self.recv_chunk().await?.ok_or(Error::Closed)
+    }
+
+    /// Gracefully shut down ONLY our outgoing write side of this TCP stream in FIFO order after
+    /// all previously accepted `DATA`, while keeping the reverse read side open for the peer's
+    /// response.
+    ///
+    /// Only emits [`FrameType::Fin`] when both peers negotiated [`CAP_HALF_CLOSE`]; against legacy
+    /// peers this is a safe no-op (never sends an unknown frame on the wire).
+    pub async fn shutdown_write(&self) -> Result<()> {
+        if !self.supports_half_close() {
+            return Ok(());
+        }
+        let mut state = self.send_gate.lock().await;
+        state.closing = true;
+        if state.fin_sent || state.close_sent || self.aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let tx = self.ordered_tx();
+        let slot = tx.reserve().await.map_err(|_| Error::Closed)?;
+        if self.aborted.load(Ordering::Acquire) {
+            state.fin_sent = true;
+            return Ok(());
+        }
+        self.diag.note_fin_queued(self.id);
+        slot.send(Command::Write(Frame {
+            stream_id: self.id,
+            ftype: FrameType::Fin as u8,
+            payload: Bytes::new(),
+        }));
+        state.fin_sent = true;
+        Ok(())
     }
 
     /// Gracefully close the stream in FIFO order after every previously accepted `DATA` frame.
     ///
     /// Rejects any subsequent [`Self::send`] calls, emits at most one `CLOSE` frame (double close
     /// is idempotent), and enqueues `CLOSE` into [`Self::ordered_tx`] so regular TCP close can
-    /// never overtake queued bulk `DATA`. For urgent aborts (revocation, quota exhaustion,
-    /// cancellation, or fatal errors), use [`Self::reset`] instead.
+    /// never overtake queued bulk `DATA`. If both directions have already completed half-close
+    /// (`FIN` sent and received), returns `Ok(())` without sending a redundant `CLOSE`. For urgent
+    /// aborts (revocation, quota exhaustion, cancellation, or fatal errors), use [`Self::reset`].
     pub async fn close(&self) -> Result<()> {
         let mut state = self.send_gate.lock().await;
         state.closing = true;
         if state.close_sent || self.aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if state.fin_sent
+            && self.local_fin_sent.load(Ordering::Acquire)
+            && self.remote_fin_received.load(Ordering::Acquire)
+        {
+            state.close_sent = true;
             return Ok(());
         }
         let tx = self.ordered_tx();
@@ -718,6 +838,8 @@ pub struct Mux {
     /// Whether per-stream flow control was negotiated; controls whether outgoing streams get a
     /// send window.
     flowcontrol: bool,
+    /// Whether independent write half-close (`FrameType::Fin`) was negotiated.
+    half_close: bool,
     /// Last keepalive round-trip latency (lock-free read handle).
     rtt: RttHandle,
     /// Lightweight diagnostic counters and optional bounded ring event log.
@@ -818,6 +940,7 @@ impl Mux {
 
         let keepalive_on = negotiated.capabilities & CAP_KEEPALIVE != 0;
         let flowcontrol_on = negotiated.capabilities & CAP_FLOWCONTROL != 0;
+        let half_close_on = negotiated.capabilities & CAP_HALF_CLOSE != 0;
         let early_padding_on =
             options.early_padding.enabled && (negotiated.capabilities & CAP_EARLY_PADDING != 0);
         let qos_vip_on = options.qos_vip || (negotiated.capabilities & CAP_QOS_VIP != 0);
@@ -905,6 +1028,19 @@ impl Mux {
                                         f.payload.len(),
                                         write_us,
                                     );
+                                } else if bt == FrameType::Fin as u8 {
+                                    w_diag.note_fin_written(f.stream_id);
+                                    let mut map =
+                                        w_streams.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(sink) = map.get(&f.stream_id) {
+                                        sink.local_fin_sent.store(true, Ordering::Release);
+                                        if sink.remote_fin_received.load(Ordering::Acquire)
+                                            && let Some(removed) = map.remove(&f.stream_id)
+                                        {
+                                            removed.close();
+                                            w_diag.note_stream_removed(f.stream_id);
+                                        }
+                                    }
                                 } else if bt == FrameType::Close as u8 {
                                     let bulk_pending = bulk_rx.as_ref().map_or(0, |b| b.len());
                                     w_diag.note_close_written(f.stream_id, bulk_pending);
@@ -1059,6 +1195,7 @@ impl Mux {
                                 kind,
                                 r_cmd_tx.clone(),
                                 flowcontrol_on,
+                                half_close_on,
                                 r_diag.clone(),
                             );
                             {
@@ -1091,7 +1228,7 @@ impl Mux {
                                 let try_send_err = if overflow {
                                     false
                                 } else {
-                                    sink.data_tx.try_send(f.payload).is_err()
+                                    sink.data_tx.try_send(Some(f.payload)).is_err()
                                 };
                                 if overflow || try_send_err {
                                     // The peer is ignoring its window (or there is none): reset just this
@@ -1154,6 +1291,23 @@ impl Mux {
                                     );
                                 }
                             }
+                        } else if bt == FrameType::Fin as u8 {
+                            r_last_real_rx.store(now, Ordering::Relaxed);
+                            r_diag.note_fin_received(f.stream_id);
+                            let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(sink) = map.get(&f.stream_id).cloned() {
+                                sink.remote_eof_clean.store(true, Ordering::Release);
+                                sink.remote_fin_received.store(true, Ordering::Release);
+                                if sink.data_tx.try_send(None).is_err() {
+                                    sink.remote_fin_pending.store(true, Ordering::Release);
+                                }
+                                if sink.local_fin_sent.load(Ordering::Acquire)
+                                    && let Some(removed) = map.remove(&f.stream_id)
+                                {
+                                    removed.close();
+                                    r_diag.note_stream_removed(f.stream_id);
+                                }
+                            }
                         } else if bt == FrameType::Close as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
                             r_diag.note_close_received(f.stream_id);
@@ -1162,6 +1316,12 @@ impl Mux {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&f.stream_id)
                             {
+                                // Legacy peers without CAP_HALF_CLOSE use Close as their normal
+                                // EOF signal; CAP_HALF_CLOSE peers use Fin for clean EOF and Close
+                                // for full abort/reset unless Fin was already received.
+                                if !half_close_on {
+                                    sink.remote_eof_clean.store(true, Ordering::Release);
+                                }
                                 sink.close();
                                 r_diag.note_stream_removed(f.stream_id);
                             }
@@ -1272,6 +1432,7 @@ impl Mux {
             negotiated,
             closed_rx,
             flowcontrol: flowcontrol_on,
+            half_close: half_close_on,
             rtt: rtt_handle,
             diag,
         })
@@ -1303,6 +1464,7 @@ impl Mux {
             StreamKind::Tcp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.half_close,
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1329,6 +1491,7 @@ impl Mux {
             StreamKind::Udp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.half_close,
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1355,6 +1518,7 @@ impl Mux {
             StreamKind::Icmp,
             self.cmd_tx.clone(),
             self.flowcontrol,
+            self.half_close,
             self.diag.clone(),
         );
         self.diag.note_open_queued(id);
@@ -1692,6 +1856,7 @@ mod tests {
             StreamKind::Tcp,
             cmd_tx,
             true,
+            true,
             Arc::new(MuxDiagnostics::new(false)),
         );
         tx.send(Command::Write(window_update_frame(99, 1)))
@@ -1699,7 +1864,7 @@ mod tests {
             .unwrap();
         let payload = Bytes::from(vec![42; WINDOW_THRESHOLD]);
         sink.buffered.store(payload.len(), Ordering::SeqCst);
-        sink.data_tx.try_send(payload.clone()).unwrap();
+        sink.data_tx.try_send(Some(payload.clone())).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(10), stream.recv())
                 .await
@@ -3305,6 +3470,7 @@ mod tests {
             StreamKind::Tcp,
             cmd_tx,
             true,
+            true,
             Arc::new(MuxDiagnostics::new(false)),
         );
         // Fill the 1-slot bulk queue with 1000 bytes.
@@ -3329,5 +3495,143 @@ mod tests {
         let _ = bulk_rx.recv().await.unwrap();
         stream.send(Bytes::from(vec![3u8; 512])).await.unwrap();
         assert_eq!(stream.available_credit().unwrap(), credit_after_first - 512);
+    }
+
+    #[tokio::test]
+    async fn negotiated_half_close_preserves_delayed_large_response_and_distinguishes_reset() {
+        let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE;
+        let h = Hello::new(1, 1, caps);
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+
+        const REQ_LEN: usize = 64 * 1024 + 19;
+        const RESP_LEN: usize = 512 * 1024 + 37;
+        let req_payload: Vec<u8> = (0..REQ_LEN).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let resp_payload: Vec<u8> = (0..RESP_LEN)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        let expected_req = req_payload.clone();
+        let expected_resp = resp_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::start(r, w, h, Role::Server).await.unwrap();
+
+            // Stream 1: client sends request + shutdown_write(), server reads to clean EOF,
+            // waits 40ms (~1-2 RTT), then sends 512 KiB+ response + shutdown_write().
+            let s1 = mux.accept().await.unwrap();
+            assert!(s1.supports_half_close());
+            let mut got_req = Vec::with_capacity(REQ_LEN);
+            while let Some(chunk) = s1.recv_chunk().await.unwrap() {
+                got_req.extend_from_slice(&chunk);
+            }
+            assert_eq!(got_req, expected_req);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            s1.send(Bytes::from(expected_resp)).await.unwrap();
+            s1.shutdown_write().await.unwrap();
+
+            // Stream 2: server abruptly resets without FIN; client recv_chunk MUST return Err!
+            let s2 = mux.accept().await.unwrap();
+            s2.send(Bytes::from_static(b"partial-before-reset"))
+                .await
+                .unwrap();
+            s2.reset().await.unwrap();
+        });
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (r, w) = sess.into_halves();
+        let mut mux = Mux::start(r, w, h, Role::Client).await.unwrap();
+
+        let s1 = mux.open("halfclose.test:443").await.unwrap();
+        assert!(s1.supports_half_close());
+        s1.send(Bytes::from(req_payload)).await.unwrap();
+        s1.shutdown_write().await.unwrap();
+        // No new writes accepted after shutdown_write.
+        assert!(matches!(
+            s1.send(Bytes::from_static(b"after-fin")).await,
+            Err(Error::Closed)
+        ));
+
+        let mut got_resp = Vec::with_capacity(RESP_LEN);
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), s1.recv_chunk())
+            .await
+            .expect("delayed response after client half-close must not stall")
+            .expect("clean remote FIN must return Ok(None), not Err")
+        {
+            got_resp.extend_from_slice(&chunk);
+        }
+        assert_eq!(got_resp, resp_payload);
+        s1.close().await.unwrap();
+
+        let s2 = mux.open("reset.test:443").await.unwrap();
+        let saw_err = loop {
+            match tokio::time::timeout(Duration::from_secs(2), s2.recv_chunk())
+                .await
+                .expect("reset stream must terminate promptly")
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("abrupt reset without FIN must NOT appear as clean EOF"),
+                Err(_) => break true,
+            }
+        };
+        assert!(saw_err);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_without_half_close_never_receives_fin_frames() {
+        let new_hello = Hello::new(1, 1, CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+        let old_hello = Hello::new(1, 1, CAP_QOS_VIP | CAP_FLOWCONTROL);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(old_hello)].into(),
+            },
+            RecordingWriter { sent: sent.clone() },
+            new_hello,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+
+        let s = mux.open("legacy.test:443").await.unwrap();
+        assert!(!s.supports_half_close());
+        s.send(Bytes::from_static(b"payload")).await.unwrap();
+        // Calling shutdown_write against an old peer must be a safe no-op (zero Fin frames).
+        s.shutdown_write().await.unwrap();
+        s.close().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| base_type(f.ftype) == FrameType::Close as u8)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let frames = sent.lock().unwrap();
+        assert!(
+            !frames
+                .iter()
+                .any(|f| base_type(f.ftype) == FrameType::Fin as u8),
+            "must never emit FrameType::Fin to a peer that did not advertise CAP_HALF_CLOSE"
+        );
     }
 }

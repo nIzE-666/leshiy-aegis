@@ -231,7 +231,8 @@ pub(crate) fn server_hello() -> Hello {
             | leshiy_core::version::CAP_EARLY_PADDING
             | leshiy_core::version::CAP_QOS_VIP
             | leshiy_core::version::CAP_SESSION_RESUME
-            | leshiy_core::version::CAP_MICRO_POOL,
+            | leshiy_core::version::CAP_MICRO_POOL
+            | leshiy_core::version::CAP_HALF_CLOSE,
         // A server never suspends, so it asks for nothing beyond the default; advertising the cap
         // is what lets it *honour* a sleeping client's request (ADR-0031).
         idle_tolerance: leshiy_core::version::DEFAULT_IDLE_TOLERANCE,
@@ -277,20 +278,37 @@ async fn serve_mux_streams(
         tokio::spawn(async move {
             let _stream_guard = stream_guard;
             let sink: &dyn MetricsSink = stream_metrics.as_deref().unwrap_or(&NOOP_METRICS);
-            match stream.kind {
+            let clean = match stream.kind {
                 leshiy_core::mux::StreamKind::Udp => {
-                    let _ = relay_datagram(&mut stream, sid, lim, st, eg, sink).await;
+                    relay_datagram(&mut stream, sid, lim, st, eg, sink)
+                        .await
+                        .is_ok()
                 }
                 leshiy_core::mux::StreamKind::Tcp => {
-                    let _ =
-                        relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk, sink)
-                            .await;
+                    match relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk, sink)
+                        .await
+                    {
+                        Ok(RelayTermination::CleanEof) => true,
+                        Ok(
+                            RelayTermination::PolicyDenied
+                            | RelayTermination::DrainTimeout
+                            | RelayTermination::TransportError
+                            | RelayTermination::EgressError,
+                        )
+                        | Err(_) => false,
+                    }
                 }
                 leshiy_core::mux::StreamKind::Icmp => {
-                    let _ = relay_icmp(&mut stream, sid, lim, st, eg, sink).await;
+                    relay_icmp(&mut stream, sid, lim, st, eg, sink)
+                        .await
+                        .is_ok()
                 }
+            };
+            if clean {
+                let _ = stream.close().await;
+            } else {
+                let _ = stream.reset().await;
             }
-            let _ = stream.close().await;
         });
     }
 }
@@ -842,6 +860,61 @@ where
     }
 }
 
+/// Structured reason why a server-side TCP relay ended (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayTermination {
+    /// Both directions (or legacy full-close stream) finished cleanly at EOF.
+    CleanEof,
+    /// User was revoked, expired, or exhausted their quota.
+    PolicyDenied,
+    /// Opposite direction cleanly half-closed, then the remaining direction stalled past the
+    /// idle or total half-close drain ceiling.
+    DrainTimeout,
+    /// Tunnel / mux transport closed abnormally or reset before clean EOF.
+    TransportError,
+    /// Target egress TCP socket failed with an I/O error.
+    EgressError,
+}
+
+const SERVER_HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SERVER_HALF_CLOSE_TOTAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Await `fut`, applying `idle_limit` (per call) and `total_limit` (since `peer_done` flipped)
+/// once the opposite direction has cleanly half-closed.
+async fn await_half_close_step<F, T>(
+    fut: F,
+    peer_done: &tokio::sync::watch::Receiver<Option<std::time::Instant>>,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut peer_done = peer_done.clone();
+    loop {
+        let done = *peer_done.borrow_and_update();
+        if let Some(done_at) = done {
+            let total_rem =
+                (done_at + total_limit).saturating_duration_since(std::time::Instant::now());
+            if total_rem.is_zero() {
+                return Err(());
+            }
+            let budget = idle_limit.min(total_rem);
+            return tokio::time::timeout(budget, &mut fut).await.map_err(|_| ());
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            changed = peer_done.changed() => {
+                if changed.is_err() {
+                    return Ok(fut.await);
+                }
+            }
+        }
+    }
+}
+
 /// Open an egress connection to the stream's target and relay bytes both ways.
 /// Throttles via per-user TokenBuckets (None = unlimited, skips consume entirely).
 /// Reports usage every ~64 KB (atomic-only, ADR-0019 hot-path discipline).
@@ -863,6 +936,7 @@ async fn relay_stream(
         &NOOP_METRICS,
     )
     .await
+    .map(|_| ())
 }
 
 async fn relay_stream_chunked(
@@ -873,7 +947,33 @@ async fn relay_stream_chunked(
     egress: Arc<dyn Egress>,
     max_download_chunk: usize,
     metrics: &dyn MetricsSink,
-) -> crate::Result<()> {
+) -> crate::Result<RelayTermination> {
+    relay_stream_chunked_with_limits(
+        stream,
+        short_id,
+        limits,
+        store,
+        egress,
+        max_download_chunk,
+        metrics,
+        SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+        SERVER_HALF_CLOSE_TOTAL_LIMIT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_stream_chunked_with_limits(
+    stream: &mut leshiy_core::mux::Stream,
+    short_id: [u8; 8],
+    limits: UserLimits,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    max_download_chunk: usize,
+    metrics: &dyn MetricsSink,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> crate::Result<RelayTermination> {
     let download_chunk = max_download_chunk.clamp(1, leshiy_core::frame::MAX_FRAME_PAYLOAD);
     let (mut ur, mut uw) = egress
         .open(&stream.target)
@@ -883,63 +983,138 @@ async fn relay_stream_chunked(
     let mut acc_down: u64 = 0;
     const FLUSH: u64 = 64 * 1024; // report usage every ~64 KB (ADR-0019: atomic-only)
     // M4: re-check authorization on a timer too, so revocation / expiry / data-cap
-    // bounds a *live* session within ~1s instead of waiting for the next 64 KB flush
+    // bounds a *live* session within ~2s instead of waiting for the next 64 KB flush
     // (which a trickle of small streams may never reach).
     let mut revoke_tick = tokio::time::interval(std::time::Duration::from_secs(2));
     revoke_tick.tick().await; // consume the immediate first tick
     let stream = &*stream;
-    let result = {
+    let half_close = stream.supports_half_close();
+
+    let outcome: crate::Result<RelayTermination> = if half_close {
+        let (peer_done_tx, peer_done_rx) =
+            tokio::sync::watch::channel::<Option<std::time::Instant>>(None);
+        let mark_done = || {
+            peer_done_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(std::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+
         let upload = async {
             // client → target = UP
-            while let Ok(b) = stream.recv().await {
-                let blen = b.len() as u64;
+            loop {
+                let chunk = match await_half_close_step(
+                    stream.recv_chunk(),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await
+                {
+                    Ok(Ok(Some(b))) => b,
+                    Ok(Ok(None)) => {
+                        // Clean client FIN: propagate TCP FIN to target egress so HTTP servers
+                        // waiting for request EOF can emit their full response.
+                        let _ = uw.shutdown().await;
+                        mark_done();
+                        return Ok(());
+                    }
+                    Ok(Err(_)) => return Err(RelayTermination::TransportError),
+                    Err(()) => return Err(RelayTermination::DrainTimeout),
+                };
+                let blen = chunk.len() as u64;
                 if let Some(tb) = &limits.up {
                     tb.consume(blen).await;
                 }
-                uw.write_all(&b).await.map_err(crate::RealityError::Io)?;
+                match await_half_close_step(
+                    uw.write_all(&chunk),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Err(RelayTermination::EgressError),
+                    Err(()) => return Err(RelayTermination::DrainTimeout),
+                }
                 metrics.on_bytes_transferred(blen, 0);
                 acc_up += blen;
                 if acc_up >= FLUSH {
                     store.add_usage(&short_id, acc_up, 0);
                     acc_up = 0;
-                    let now = now_secs();
-                    if !store.still_allowed(&short_id, now) {
-                        break;
+                    if !store.still_allowed(&short_id, now_secs()) {
+                        return Err(RelayTermination::PolicyDenied);
                     }
                 }
             }
-            crate::Result::Ok(())
         };
         let download = async {
+            // target → client = DOWN
             loop {
-                // Read at most one frame's worth so each read → one full TLS record
-                // (or a <=2 KiB chunk for micro-pool sessions).
                 let mut b = vec![0u8; download_chunk];
-                let n = ur.read(&mut b).await.map_err(crate::RealityError::Io)?;
+                let n = match await_half_close_step(
+                    ur.read(&mut b),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => return Err(RelayTermination::EgressError),
+                    Err(()) => return Err(RelayTermination::DrainTimeout),
+                };
                 b.truncate(n);
                 if b.is_empty() {
-                    break;
+                    // Clean egress EOF: emit FIFO FIN after all queued DATA while keeping upload
+                    // open if the client is still transmitting.
+                    match await_half_close_step(
+                        stream.shutdown_write(),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            mark_done();
+                            return Ok(());
+                        }
+                        Ok(Err(_)) => return Err(RelayTermination::TransportError),
+                        Err(()) => return Err(RelayTermination::DrainTimeout),
+                    }
                 }
                 let blen = b.len() as u64;
                 if let Some(tb) = &limits.down {
                     tb.consume(blen).await;
-                } // target → client = DOWN
-                stream
-                    .send(b.into())
-                    .await
-                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                }
+                match await_half_close_step(
+                    stream.send(b.into()),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Err(RelayTermination::TransportError),
+                    Err(()) => return Err(RelayTermination::DrainTimeout),
+                }
                 metrics.on_bytes_transferred(0, blen);
                 acc_down += blen;
                 if acc_down >= FLUSH {
                     store.add_usage(&short_id, 0, acc_down);
                     acc_down = 0;
-                    let now = now_secs();
-                    if !store.still_allowed(&short_id, now) {
-                        break;
+                    if !store.still_allowed(&short_id, now_secs()) {
+                        return Err(RelayTermination::PolicyDenied);
                     }
                 }
             }
-            crate::Result::Ok(())
         };
         let revoked = async {
             loop {
@@ -950,14 +1125,91 @@ async fn relay_stream_chunked(
             }
         };
         tokio::select! {
-            result = upload => result,
-            result = download => result,
-            () = revoked => Ok(()),
+            biased;
+            () = revoked => Ok(RelayTermination::PolicyDenied),
+            res = async { tokio::try_join!(upload, download) } => match res {
+                Ok(((), ())) => Ok(RelayTermination::CleanEof),
+                Err(reason) => Ok(reason),
+            },
         }
+    } else {
+        // Legacy peer without CAP_HALF_CLOSE: never emit FIN frames; preserve full-close
+        // semantics while still separating clean EOF, policy denial, egress error, and transport
+        // loss.
+        let upload = async {
+            loop {
+                match stream.recv_chunk().await {
+                    Ok(Some(b)) => {
+                        let blen = b.len() as u64;
+                        if let Some(tb) = &limits.up {
+                            tb.consume(blen).await;
+                        }
+                        if uw.write_all(&b).await.is_err() {
+                            return RelayTermination::EgressError;
+                        }
+                        metrics.on_bytes_transferred(blen, 0);
+                        acc_up += blen;
+                        if acc_up >= FLUSH {
+                            store.add_usage(&short_id, acc_up, 0);
+                            acc_up = 0;
+                            if !store.still_allowed(&short_id, now_secs()) {
+                                return RelayTermination::PolicyDenied;
+                            }
+                        }
+                    }
+                    Ok(None) => return RelayTermination::CleanEof,
+                    Err(_) => return RelayTermination::TransportError,
+                }
+            }
+        };
+        let download = async {
+            loop {
+                let mut b = vec![0u8; download_chunk];
+                let n = match ur.read(&mut b).await {
+                    Ok(n) => n,
+                    Err(_) => return RelayTermination::EgressError,
+                };
+                b.truncate(n);
+                if b.is_empty() {
+                    return RelayTermination::CleanEof;
+                }
+                let blen = b.len() as u64;
+                if let Some(tb) = &limits.down {
+                    tb.consume(blen).await;
+                }
+                if stream.send(b.into()).await.is_err() {
+                    return RelayTermination::TransportError;
+                }
+                metrics.on_bytes_transferred(0, blen);
+                acc_down += blen;
+                if acc_down >= FLUSH {
+                    store.add_usage(&short_id, 0, acc_down);
+                    acc_down = 0;
+                    if !store.still_allowed(&short_id, now_secs()) {
+                        return RelayTermination::PolicyDenied;
+                    }
+                }
+            }
+        };
+        let revoked = async {
+            loop {
+                revoke_tick.tick().await;
+                if !store.still_allowed(&short_id, now_secs()) {
+                    break;
+                }
+            }
+        };
+        let term = tokio::select! {
+            biased;
+            () = revoked => RelayTermination::PolicyDenied,
+            r = upload => r,
+            r = download => r,
+        };
+        Ok(term)
     };
     // Dropping the egress halves terminates both directions, even under backpressure.
-    store.add_usage(&short_id, acc_up, acc_down); // final flush, including error exits
-    result
+    store.add_usage(&short_id, acc_up, acc_down); // final flush, including error/revocation exits
+    outcome
 }
 
 /// Relay UDP datagrams between a mux datagram stream and a UDP egress socket.

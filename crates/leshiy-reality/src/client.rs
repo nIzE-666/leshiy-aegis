@@ -94,7 +94,8 @@ pub(crate) fn client_hello_version() -> Hello {
             | leshiy_core::version::CAP_EARLY_PADDING
             | leshiy_core::version::CAP_QOS_VIP
             | leshiy_core::version::CAP_SESSION_RESUME
-            | leshiy_core::version::CAP_MICRO_POOL,
+            | leshiy_core::version::CAP_MICRO_POOL
+            | leshiy_core::version::CAP_HALF_CLOSE,
         idle_tolerance: CLIENT_IDLE_TOLERANCE,
     }
 }
@@ -619,36 +620,86 @@ pub async fn run_reality_client(
 }
 
 /// Bidirectional copy between a SOCKS5 TCP socket and a mux Stream.
-/// Mirror of v0 `leshiy::client::pipe`.
+/// Mirror of v0 `leshiy::client::pipe`, upgraded for negotiated half-close and error propagation.
 async fn pipe(cli: TcpStream, stream: leshiy_core::mux::Stream) -> crate::Result<()> {
     let (mut r, mut w) = cli.into_split();
-    let download = async {
-        while let Ok(b) = stream.recv().await {
-            w.write_all(&b).await.map_err(crate::RealityError::Io)?;
-        }
-        crate::Result::Ok(())
-    };
-    let upload = async {
-        loop {
-            // Preserve the single-record payload ceiling.
-            let mut b = vec![0u8; leshiy_core::frame::MAX_FRAME_PAYLOAD];
-            let n = r.read(&mut b).await.map_err(crate::RealityError::Io)?;
-            if n == 0 {
-                break;
+    let half_close = stream.supports_half_close();
+    let result: crate::Result<()> = if half_close {
+        let download = async {
+            loop {
+                match stream
+                    .recv_chunk()
+                    .await
+                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?
+                {
+                    Some(b) => w.write_all(&b).await.map_err(crate::RealityError::Io)?,
+                    None => {
+                        let _ = w.shutdown().await;
+                        return crate::Result::Ok(());
+                    }
+                }
             }
-            b.truncate(n);
-            stream
-                .send(b.into())
-                .await
-                .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+        };
+        let upload = async {
+            loop {
+                let mut b = vec![0u8; leshiy_core::frame::MAX_FRAME_PAYLOAD];
+                let n = r.read(&mut b).await.map_err(crate::RealityError::Io)?;
+                if n == 0 {
+                    stream
+                        .shutdown_write()
+                        .await
+                        .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                    return crate::Result::Ok(());
+                }
+                b.truncate(n);
+                stream
+                    .send(b.into())
+                    .await
+                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+            }
+        };
+        tokio::try_join!(download, upload).map(|_| ())
+    } else {
+        let download = async {
+            loop {
+                match stream
+                    .recv_chunk()
+                    .await
+                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?
+                {
+                    Some(b) => w.write_all(&b).await.map_err(crate::RealityError::Io)?,
+                    None => {
+                        let _ = w.shutdown().await;
+                        return crate::Result::Ok(());
+                    }
+                }
+            }
+        };
+        let upload = async {
+            loop {
+                let mut b = vec![0u8; leshiy_core::frame::MAX_FRAME_PAYLOAD];
+                let n = r.read(&mut b).await.map_err(crate::RealityError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                b.truncate(n);
+                stream
+                    .send(b.into())
+                    .await
+                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+            }
+            crate::Result::Ok(())
+        };
+        tokio::select! {
+            result = download => result,
+            result = upload => result,
         }
-        crate::Result::Ok(())
     };
-    let result = tokio::select! {
-        result = download => result,
-        result = upload => result,
-    };
-    let _ = stream.close().await;
+    if result.is_err() {
+        let _ = stream.reset().await;
+    } else {
+        let _ = stream.close().await;
+    }
     result
 }
 

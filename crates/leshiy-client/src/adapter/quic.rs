@@ -36,9 +36,22 @@ impl ProxyStream for QuicProxyStream {
         }
     }
 
+    async fn shutdown_write(&self) -> Result<()> {
+        self.send
+            .lock()
+            .await
+            .finish()
+            .await
+            .map_err(|_| ClientError::ConnectFailed)
+    }
+
     async fn close(&self) -> Result<()> {
         let _ = self.send.lock().await.finish().await;
         Ok(())
+    }
+
+    fn supports_half_close(&self) -> bool {
+        true
     }
 }
 

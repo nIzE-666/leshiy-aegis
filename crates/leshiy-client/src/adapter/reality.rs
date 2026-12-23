@@ -36,10 +36,26 @@ impl ProxyStream for MuxProxyStream {
             .map_err(|_| ClientError::ConnectFailed)
     }
     async fn recv(&self) -> Result<bytes::Bytes> {
-        self.0.recv().await.map_err(|_| ClientError::ConnectFailed)
+        match self.0.recv_chunk().await {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Ok(bytes::Bytes::new()), // clean remote EOF / FIN
+            Err(_) => Err(ClientError::ConnectFailed),
+        }
+    }
+    async fn shutdown_write(&self) -> Result<()> {
+        self.0
+            .shutdown_write()
+            .await
+            .map_err(|_| ClientError::ConnectFailed)
     }
     async fn close(&self) -> Result<()> {
         self.0.close().await.map_err(|_| ClientError::ConnectFailed)
+    }
+    async fn reset(&self) -> Result<()> {
+        self.0.reset().await.map_err(|_| ClientError::ConnectFailed)
+    }
+    fn supports_half_close(&self) -> bool {
+        self.0.supports_half_close()
     }
 }
 
@@ -47,6 +63,13 @@ impl ProxyStream for MuxProxyStream {
 pub struct RealityTunnel {
     pub(crate) conn: RealityConn,
     pub(crate) remote_addr: Option<std::net::SocketAddr>,
+}
+
+impl RealityTunnel {
+    /// Wrap an established [`RealityConn`] as a [`Tunnel`].
+    pub fn from_conn(conn: RealityConn, remote_addr: Option<std::net::SocketAddr>) -> Self {
+        Self { conn, remote_addr }
+    }
 }
 
 #[async_trait]

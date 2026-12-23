@@ -15,11 +15,29 @@ use bytes::Bytes;
 pub trait ProxyStream: Send + Sync {
     /// Send payload bytes toward the target.
     async fn send(&self, data: Bytes) -> Result<()>;
-    /// Receive the next chunk from the target. An empty chunk **or** an `Err`
-    /// is treated by callers as end-of-stream.
+    /// Receive the next chunk from the target.
+    ///
+    /// Contract:
+    /// - `Ok(chunk)` with `!chunk.is_empty()` is payload data.
+    /// - `Ok(Bytes::new())` is a **clean remote EOF** (peer closed its sending side cleanly).
+    /// - `Err(_)` is an **abnormal stream reset or transport error** — callers must NOT silently
+    ///   collapse it into a clean EOF.
     async fn recv(&self) -> Result<Bytes>;
-    /// Close the stream (best effort).
+    /// Gracefully shut down only the outgoing write half (FIN) while keeping the reverse read
+    /// half open, when [`Self::supports_half_close`] is `true`. Default is a no-op.
+    async fn shutdown_write(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Close the stream gracefully (FIFO after previously accepted writes, best effort).
     async fn close(&self) -> Result<()>;
+    /// Urgently abort/reset the stream without waiting behind queued writes.
+    async fn reset(&self) -> Result<()> {
+        self.close().await
+    }
+    /// Whether this stream supports independent write-side half-close (`shutdown_write`).
+    fn supports_half_close(&self) -> bool {
+        false
+    }
 }
 
 /// A bidirectional UDP datagram association to one target inside a tunnel.

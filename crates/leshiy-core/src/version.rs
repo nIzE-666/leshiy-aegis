@@ -49,6 +49,10 @@ pub const CAP_SESSION_RESUME: u64 = 1 << 7;
 /// Capability bit: short (<14 KiB) micro-session carrier rotation layered over Session Continuity.
 pub const CAP_MICRO_POOL: u64 = 1 << 8;
 
+/// Capability bit: independent per-stream write half-close (`FrameType::Fin`). Only emitted when
+/// both peers advertise it; against legacy peers the mux preserves full-close `FrameType::Close`.
+pub const CAP_HALF_CLOSE: u64 = 1 << 9;
+
 /// Seconds of peer silence tolerated when [`CAP_IDLE_TOLERANCE`] is not negotiated — the historic
 /// symmetric behaviour, and what an always-awake peer asks for.
 pub const DEFAULT_IDLE_TOLERANCE: u32 = 45;
@@ -270,6 +274,7 @@ mod tests {
             ("CAP_QOS_VIP", CAP_QOS_VIP),
             ("CAP_SESSION_RESUME", CAP_SESSION_RESUME),
             ("CAP_MICRO_POOL", CAP_MICRO_POOL),
+            ("CAP_HALF_CLOSE", CAP_HALF_CLOSE),
         ];
         for (i, (a_name, a)) in caps.iter().enumerate() {
             assert_eq!(a.count_ones(), 1, "{a_name} must be a single bit");
@@ -286,6 +291,7 @@ mod tests {
             CAP_QOS_VIP,
             CAP_SESSION_RESUME,
             CAP_MICRO_POOL,
+            CAP_HALF_CLOSE,
         ] {
             let with = Hello::new(1, 1, cap);
             let without = Hello::new(1, 1, 0);

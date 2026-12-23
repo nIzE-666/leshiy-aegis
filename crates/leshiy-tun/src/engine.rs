@@ -953,9 +953,21 @@ async fn pump_tcp(
     relay_tcp(flow, stream, &counters).await
 }
 
+/// Maximum silence allowed in the remaining direction after the opposite direction has cleanly
+/// half-closed on the TUN TCP relay.
+const TUN_HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hard total cap for draining a half-closed TUN TCP relay.
+const TUN_HALF_CLOSE_TOTAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Bidirectional copy between a device flow and a tunnel stream, metering bytes:
 /// device→tunnel counts as **up**, tunnel→device as **down**. Generic over the flow so the
 /// counting is unit-testable with an in-memory duplex.
+///
+/// Never silently treats a `ProxyStream::recv` error as clean EOF; propagates the root cause and
+/// triggers urgent `stream.reset()` on failure. When `stream.supports_half_close()` is `true`,
+/// preserves independent FIN in both directions so slow TUN readers finish draining after server
+/// EOF and client write-FINs still receive delayed server responses.
 async fn relay_tcp<F>(
     flow: F,
     stream: Box<dyn ProxyStream>,
@@ -964,11 +976,151 @@ async fn relay_tcp<F>(
 where
     F: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_tcp_with_limits(
+        flow,
+        stream,
+        counters,
+        TUN_HALF_CLOSE_IDLE_TIMEOUT,
+        TUN_HALF_CLOSE_TOTAL_LIMIT,
+    )
+    .await
+}
+
+async fn await_tun_half_close_step<F, T>(
+    fut: F,
+    peer_done: &tokio::sync::watch::Receiver<Option<std::time::Instant>>,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut peer_done = peer_done.clone();
+    loop {
+        let done = *peer_done.borrow_and_update();
+        if let Some(done_at) = done {
+            let total_rem =
+                (done_at + total_limit).saturating_duration_since(std::time::Instant::now());
+            if total_rem.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TUN half-close drain total limit exceeded",
+                ));
+            }
+            let budget = idle_limit.min(total_rem);
+            return tokio::time::timeout(budget, &mut fut).await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TUN half-close drain idle timeout",
+                )
+            });
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            changed = peer_done.changed() => {
+                if changed.is_err() {
+                    return Ok(fut.await);
+                }
+            }
+        }
+    }
+}
+
+async fn relay_tcp_with_limits<F>(
+    flow: F,
+    stream: Box<dyn ProxyStream>,
+    counters: &ByteCounters,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> std::io::Result<()>
+where
+    F: AsyncRead + AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut reader, mut writer) = tokio::io::split(flow);
-    // Bound each direction to one chunk; never cancel/retry a partial send merely
-    // because the other direction became ready. EOF still terminates the relay.
-    let result = {
+    let half_close = stream.supports_half_close();
+    let result: std::io::Result<()> = if half_close {
+        let (peer_done_tx, peer_done_rx) =
+            tokio::sync::watch::channel::<Option<std::time::Instant>>(None);
+        let mark_done = || {
+            peer_done_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(std::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+
+        let upload = async {
+            let mut buf = vec![0u8; 16384];
+            loop {
+                let n = await_tun_half_close_step(
+                    reader.read(&mut buf),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await??;
+                if n == 0 {
+                    await_tun_half_close_step(
+                        stream.shutdown_write(),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await?
+                    .map_err(to_io)?;
+                    mark_done();
+                    return Ok(());
+                }
+                counters.add_up(n as u64);
+                await_tun_half_close_step(
+                    stream.send(bytes::Bytes::copy_from_slice(&buf[..n])),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await?
+                .map_err(to_io)?;
+            }
+        };
+        let download = async {
+            loop {
+                match await_tun_half_close_step(
+                    stream.recv(),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await?
+                .map_err(to_io)?
+                {
+                    b if !b.is_empty() => {
+                        counters.add_down(b.len() as u64);
+                        await_tun_half_close_step(
+                            writer.write_all(&b),
+                            &peer_done_rx,
+                            idle_limit,
+                            total_limit,
+                        )
+                        .await??;
+                    }
+                    _ => {
+                        let _ = writer.shutdown().await;
+                        mark_done();
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        tokio::try_join!(upload, download).map(|_| ())
+    } else {
+        // Legacy stream without independent half-close: still propagate `stream.recv()` errors
+        // (never treat Err as clean EOF) and flush clean remote EOF to the TUN TCP writer.
         let upload = async {
             let mut buf = vec![0u8; 16384];
             loop {
@@ -985,12 +1137,15 @@ where
         };
         let download = async {
             loop {
-                match stream.recv().await {
-                    Ok(b) if !b.is_empty() => {
+                match stream.recv().await.map_err(to_io)? {
+                    b if !b.is_empty() => {
                         counters.add_down(b.len() as u64);
                         writer.write_all(&b).await?;
                     }
-                    _ => return Ok(()),
+                    _ => {
+                        let _ = writer.shutdown().await;
+                        return Ok(());
+                    }
                 }
             }
         };
@@ -999,7 +1154,12 @@ where
             result = download => result,
         }
     };
-    let _ = stream.close().await;
+
+    if result.is_err() {
+        let _ = stream.reset().await;
+    } else {
+        let _ = stream.close().await;
+    }
     result
 }
 
@@ -1343,6 +1503,101 @@ mod tests {
         });
         relay_tcp(far, stream, &counters).await.unwrap();
         assert_eq!(counters.totals(), (0, 6));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_propagates_stream_recv_error_not_silent_eof() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct RecvErrStream {
+            reset_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for RecvErrStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                Err(leshiy_client::error::ClientError::ConnectFailed)
+            }
+            async fn close(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+        let counters = ByteCounters::new();
+        let (_near, far) = tokio::io::duplex(64);
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(RecvErrStream {
+            reset_called: reset_called.clone(),
+        });
+        let err = relay_tcp(far, stream, &counters)
+            .await
+            .expect_err("TUN relay_tcp must NOT treat ProxyStream::recv Err as clean EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(reset_called.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_half_close_preserves_slow_tun_tail_and_delivers_eof() {
+        struct SlowServerStream {
+            chunks: Mutex<std::collections::VecDeque<bytes::Bytes>>,
+        }
+        #[async_trait]
+        impl ProxyStream for SlowServerStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                Ok(self.chunks.lock().unwrap().pop_front().unwrap_or_default())
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        // Tiny duplex simulates an artificially slow TUN reader while the server emits its
+        // final blocks and immediately signals FIN.
+        let (mut near, far) = tokio::io::duplex(1024);
+        let expected: Vec<u8> = (0..65_536usize)
+            .map(|i| ((i * 7 + 5) & 0xff) as u8)
+            .collect();
+        let mut q = std::collections::VecDeque::new();
+        for c in expected.chunks(8192) {
+            q.push_back(bytes::Bytes::copy_from_slice(c));
+        }
+        let stream = Box::new(SlowServerStream {
+            chunks: Mutex::new(q),
+        });
+        let counters = ByteCounters::new();
+
+        let reader_task = tokio::spawn(async move {
+            near.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = near.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&tmp[..n]);
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            got
+        });
+
+        relay_tcp(far, stream, &counters).await.unwrap();
+        let got = reader_task.await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(counters.totals(), (0, expected.len() as u64));
     }
 
     #[test]
