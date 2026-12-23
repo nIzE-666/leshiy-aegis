@@ -51,6 +51,7 @@ use leshiy_tspu_lab::diag_harness::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -2854,33 +2855,506 @@ fn assert_clean_binary_stderr(label: &str, role: &str, stderr: &str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CrossBinaryIdentity {
+    path: std::path::PathBuf,
+    canonical_path: std::path::PathBuf,
+    sha256_hex: String,
+    sha256_prefix: String,
+    version: String,
+}
+
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open binary {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * KIB];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read binary {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn capture_binary_version(
+    env_name: &str,
+    canonical_path: &std::path::Path,
+) -> Result<String, String> {
+    let out = std::process::Command::new(canonical_path)
+        .arg("--version")
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to execute {env_name} --version ({}): {e}",
+                canonical_path.display()
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "{env_name} --version exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout_ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_ver = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stdout_ver.is_empty() {
+        Ok(stdout_ver)
+    } else if !stderr_ver.is_empty() {
+        Ok(stderr_ver)
+    } else {
+        Err(format!("{env_name} --version produced empty output"))
+    }
+}
+
+fn resolve_distinct_cross_binaries(
+    old_bin: Option<&str>,
+    new_bin: Option<&str>,
+) -> Result<(CrossBinaryIdentity, CrossBinaryIdentity), String> {
+    let parse_existing_file = |env_name: &str,
+                               raw_opt: Option<&str>|
+     -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        let raw = raw_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "{env_name} is missing or empty; set both LESHIY_OLD_BIN and LESHIY_NEW_BIN to distinct binaries"
+                    )
+                })?;
+        let path = std::path::PathBuf::from(raw);
+        if !path.is_file() {
+            return Err(format!("{env_name} does not exist or is not a file: {raw}"));
+        }
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|e| format!("failed to canonicalize {env_name} ({raw}): {e}"))?;
+        Ok((path, canonical))
+    };
+
+    let (old_path, old_canonical) = parse_existing_file("LESHIY_OLD_BIN", old_bin)?;
+    let (new_path, new_canonical) = parse_existing_file("LESHIY_NEW_BIN", new_bin)?;
+
+    if old_canonical == new_canonical {
+        return Err(format!(
+            "LESHIY_OLD_BIN and LESHIY_NEW_BIN point to the identical canonical path: {}",
+            old_canonical.display()
+        ));
+    }
+
+    let old_sha256 = sha256_file_hex(&old_canonical)?;
+    let new_sha256 = sha256_file_hex(&new_canonical)?;
+    if old_sha256 == new_sha256 {
+        return Err(format!(
+            "LESHIY_OLD_BIN ({}) and LESHIY_NEW_BIN ({}) have identical SHA-256 ({}); cross-binary test requires distinct OLD and NEW binaries",
+            old_canonical.display(),
+            new_canonical.display(),
+            &old_sha256[..16]
+        ));
+    }
+
+    let old_version = capture_binary_version("LESHIY_OLD_BIN", &old_canonical)?;
+    let new_version = capture_binary_version("LESHIY_NEW_BIN", &new_canonical)?;
+
+    Ok((
+        CrossBinaryIdentity {
+            path: old_path,
+            canonical_path: old_canonical,
+            sha256_prefix: old_sha256[..16].to_string(),
+            sha256_hex: old_sha256,
+            version: old_version,
+        },
+        CrossBinaryIdentity {
+            path: new_path,
+            canonical_path: new_canonical,
+            sha256_prefix: new_sha256[..16].to_string(),
+            sha256_hex: new_sha256,
+            version: new_version,
+        },
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CloseGetObservation {
+    expected_bytes: usize,
+    received_bytes: u64,
+    lost_bytes: u64,
+    dup_bytes: u64,
+    prefix_pattern_ok: bool,
+    exact_pattern_ok: bool,
+    eof_clean: bool,
+    mbps: f64,
+    error: Option<String>,
+}
+
+async fn observe_http_get_close_io<R>(
+    app: &mut R,
+    expected_body: usize,
+    seed: u64,
+    started_at: Instant,
+) -> CloseGetObservation
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut tmp = vec![0u8; 32 * KIB];
+    let mut carry = Vec::new();
+    let hend = loop {
+        if let Some(pos) = carry.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match tokio::time::timeout(Duration::from_secs(30), app.read(&mut tmp)).await {
+            Ok(Ok(0)) => {
+                return CloseGetObservation {
+                    expected_bytes: expected_body,
+                    received_bytes: 0,
+                    lost_bytes: expected_body as u64,
+                    dup_bytes: 0,
+                    prefix_pattern_ok: true,
+                    exact_pattern_ok: false,
+                    eof_clean: false,
+                    mbps: 0.0,
+                    error: Some("unexpected EOF before HTTP response headers".into()),
+                };
+            }
+            Ok(Ok(n)) => carry.extend_from_slice(&tmp[..n]),
+            Ok(Err(e)) => {
+                return CloseGetObservation {
+                    expected_bytes: expected_body,
+                    received_bytes: 0,
+                    lost_bytes: expected_body as u64,
+                    dup_bytes: 0,
+                    prefix_pattern_ok: true,
+                    exact_pattern_ok: false,
+                    eof_clean: false,
+                    mbps: 0.0,
+                    error: Some(format!("HTTP header read error: {e}")),
+                };
+            }
+            Err(_) => {
+                return CloseGetObservation {
+                    expected_bytes: expected_body,
+                    received_bytes: 0,
+                    lost_bytes: expected_body as u64,
+                    dup_bytes: 0,
+                    prefix_pattern_ok: true,
+                    exact_pattern_ok: false,
+                    eof_clean: false,
+                    mbps: 0.0,
+                    error: Some("HTTP header read timed out".into()),
+                };
+            }
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&carry[..hend]).into_owned();
+    if !header_str.starts_with("HTTP/1.1 200 OK") {
+        return CloseGetObservation {
+            expected_bytes: expected_body,
+            received_bytes: 0,
+            lost_bytes: expected_body as u64,
+            dup_bytes: 0,
+            prefix_pattern_ok: false,
+            exact_pattern_ok: false,
+            eof_clean: false,
+            mbps: 0.0,
+            error: Some(format!("unexpected HTTP status: {header_str}")),
+        };
+    }
+
+    let rem = carry.split_off(hend);
+    let mut ver = DeterministicPattern::new(seed).verifier();
+    let mut remaining = expected_body;
+    let mut extra_after_body = 0u64;
+    if !rem.is_empty() {
+        let take = rem.len().min(remaining);
+        ver.feed(&rem[..take]);
+        remaining -= take;
+        extra_after_body += (rem.len() - take) as u64;
+    }
+
+    let mut read_err: Option<String> = None;
+    let mut eof_clean = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), app.read(&mut tmp)).await {
+            Ok(Ok(0)) => {
+                eof_clean = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    ver.feed(&tmp[..take]);
+                    remaining -= take;
+                    extra_after_body += (n - take) as u64;
+                } else {
+                    extra_after_body += n as u64;
+                }
+            }
+            Ok(Err(e)) => {
+                read_err = Some(format!("HTTP body read error: {e}"));
+                break;
+            }
+            Err(_) => {
+                read_err = Some("HTTP body read timed out".into());
+                break;
+            }
+        }
+    }
+
+    let dur = started_at.elapsed();
+    let received = ver.bytes_verified();
+    let lost = (expected_body as u64).saturating_sub(received);
+    let dup = received
+        .saturating_sub(expected_body as u64)
+        .saturating_add(extra_after_body);
+    let prefix_pattern_ok = ver.first_mismatch().is_none();
+    let exact_pattern_ok = ver.finish(expected_body as u64).is_ok() && dup == 0;
+    let error = read_err.or_else(|| {
+        if let Some((off, exp, got)) = ver.first_mismatch() {
+            Some(format!(
+                "pattern mismatch at offset {off}: expected 0x{exp:02x}, got 0x{got:02x}"
+            ))
+        } else if lost > 0 {
+            Some(format!(
+                "truncated Connection: close body: received {received}/{expected_body} bytes (lost {lost})"
+            ))
+        } else if dup > 0 {
+            Some(format!("unexpected {dup} extra bytes after body"))
+        } else {
+            None
+        }
+    });
+    let mbps = if dur.as_secs_f64() > 0.0 {
+        (received as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0)
+    } else {
+        0.0
+    };
+    CloseGetObservation {
+        expected_bytes: expected_body,
+        received_bytes: received,
+        lost_bytes: lost,
+        dup_bytes: dup,
+        prefix_pattern_ok,
+        exact_pattern_ok,
+        eof_clean,
+        mbps,
+        error,
+    }
+}
+
+async fn observe_socks_http_get_close(
+    socks_addr: &str,
+    http: &ControlledHttpServer,
+    req_id: &str,
+    body_len: usize,
+    seed: u64,
+) -> CloseGetObservation {
+    let mut s = match socks5_connect_stream(socks_addr, http.local_addr()).await {
+        Ok(s) => s,
+        Err(e) => {
+            return CloseGetObservation {
+                expected_bytes: body_len,
+                received_bytes: 0,
+                lost_bytes: body_len as u64,
+                dup_bytes: 0,
+                prefix_pattern_ok: true,
+                exact_pattern_ok: false,
+                eof_clean: false,
+                mbps: 0.0,
+                error: Some(e),
+            };
+        }
+    };
+    let t0 = Instant::now();
+    let req = format!(
+        "GET /bytes?n={body_len}&mode=close&seed={seed} HTTP/1.1\r\nHost: localhost\r\nX-Req-Id: {req_id}\r\nConnection: close\r\n\r\n"
+    );
+    if let Err(e) = s.write_all(req.as_bytes()).await {
+        return CloseGetObservation {
+            expected_bytes: body_len,
+            received_bytes: 0,
+            lost_bytes: body_len as u64,
+            dup_bytes: 0,
+            prefix_pattern_ok: true,
+            exact_pattern_ok: false,
+            eof_clean: false,
+            mbps: 0.0,
+            error: Some(format!("request write failed: {e}")),
+        };
+    }
+    observe_http_get_close_io(&mut s, body_len, seed, t0).await
+}
+
+#[tokio::test]
+async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
+    let dir =
+        std::env::temp_dir().join(format!("leshiy-phase10-m15-id-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Missing or empty env vars MUST fail explicitly (never silently skip/pass).
+    assert!(resolve_distinct_cross_binaries(None, None).is_err());
+    assert!(resolve_distinct_cross_binaries(Some(""), Some("/nonexistent")).is_err());
+    assert!(resolve_distinct_cross_binaries(Some("/nonexistent/a"), None).is_err());
+
+    let bin_a = dir.join("leshiy-old");
+    let bin_a_copy = dir.join("leshiy-old-copy");
+    let bin_b = dir.join("leshiy-new");
+    std::fs::write(&bin_a, "#!/bin/sh\necho 'leshiy 1.9.0 (commit 1632a9c0)'\n").unwrap();
+    std::fs::write(
+        &bin_a_copy,
+        "#!/bin/sh\necho 'leshiy 1.9.0 (commit 1632a9c0)'\n",
+    )
+    .unwrap();
+    std::fs::write(&bin_b, "#!/bin/sh\necho 'leshiy 2.0.0 (commit f5fb2db)'\n").unwrap();
+
+    // 2. Identical canonical path MUST be rejected.
+    let same_path_err = resolve_distinct_cross_binaries(
+        Some(bin_a.to_str().unwrap()),
+        Some(bin_a.to_str().unwrap()),
+    )
+    .expect_err("identical canonical path must be rejected");
+    assert!(
+        same_path_err.contains("identical canonical path"),
+        "unexpected error: {same_path_err}"
+    );
+
+    // 3. Distinct paths with identical bytes (same SHA-256) MUST be rejected.
+    let same_hash_err = resolve_distinct_cross_binaries(
+        Some(bin_a.to_str().unwrap()),
+        Some(bin_a_copy.to_str().unwrap()),
+    )
+    .expect_err("identical SHA-256 binaries must be rejected");
+    assert!(
+        same_hash_err.contains("identical SHA-256"),
+        "unexpected error: {same_hash_err}"
+    );
+
+    // 4. Distinct executable binaries capture --version + SHA-256 prefix cleanly on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for p in [&bin_a, &bin_b] {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+        let (old_id, new_id) = resolve_distinct_cross_binaries(
+            Some(bin_a.to_str().unwrap()),
+            Some(bin_b.to_str().unwrap()),
+        )
+        .expect("distinct executable binaries should verify cleanly");
+        assert_eq!(old_id.version, "leshiy 1.9.0 (commit 1632a9c0)");
+        assert_eq!(new_id.version, "leshiy 2.0.0 (commit f5fb2db)");
+        assert_eq!(old_id.sha256_hex.len(), 64);
+        assert_eq!(new_id.sha256_hex.len(), 64);
+        assert_eq!(old_id.sha256_prefix.len(), 16);
+        assert_eq!(new_id.sha256_prefix.len(), 16);
+        assert_ne!(old_id.sha256_hex, new_id.sha256_hex);
+    }
+
+    // 5. Connection: close observer distinguishes complete delivery, clean truncation baseline,
+    //    and corrupted bytes.
+    let seed = 0x5150u64;
+    let body = DeterministicPattern::new(seed).generate(0, 8192);
+    let mut full_resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n".to_vec();
+    full_resp.extend_from_slice(&body);
+    let full_obs =
+        observe_http_get_close_io(&mut full_resp.as_slice(), 8192, seed, Instant::now()).await;
+    assert!(full_obs.exact_pattern_ok && full_obs.eof_clean && full_obs.error.is_none());
+    assert_eq!(
+        (
+            full_obs.received_bytes,
+            full_obs.lost_bytes,
+            full_obs.dup_bytes
+        ),
+        (8192, 0, 0)
+    );
+
+    let mut trunc_resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n".to_vec();
+    trunc_resp.extend_from_slice(&body[..6144]);
+    let trunc_obs =
+        observe_http_get_close_io(&mut trunc_resp.as_slice(), 8192, seed, Instant::now()).await;
+    assert!(trunc_obs.prefix_pattern_ok);
+    assert!(!trunc_obs.exact_pattern_ok);
+    assert_eq!(
+        (
+            trunc_obs.received_bytes,
+            trunc_obs.lost_bytes,
+            trunc_obs.dup_bytes
+        ),
+        (6144, 2048, 0)
+    );
+    assert!(
+        trunc_obs
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("truncated"))
+    );
+
+    let mut bad_resp = full_resp.clone();
+    let last = bad_resp.len() - 1;
+    bad_resp[last] ^= 0xFF;
+    let bad_obs =
+        observe_http_get_close_io(&mut bad_resp.as_slice(), 8192, seed, Instant::now()).await;
+    assert!(!bad_obs.prefix_pattern_ok);
+    assert!(!bad_obs.exact_pattern_ok);
+    assert!(
+        bad_obs
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("pattern mismatch"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Real cross-binary (`OLD` `1632a9c0` <-> `NEW`) 4-combination compatibility test harness (M15).
 ///
 /// Set `LESHIY_OLD_BIN` (binary built at `1632a9c0`) and `LESHIY_NEW_BIN` (binary built at HEAD)
-/// to execute all four real-binary pairs (`old/old`, `old/new`, `new/old`, `new/new`), wire-level
-/// capability & effective window verification, half-close verification, and clean rollback on the
-/// same server config. When either env var is unset, skips cleanly with an explicit notice.
+/// to execute all four real-binary pairs (`old/old`, `old/new`, `new/old`, `new/new`), verify
+/// distinct binary identities (`--version` + SHA-256), wire-level capability & effective window
+/// negotiation, `Connection: close` across all 4 pairs, half-close verification, and clean
+/// rollback on the same server config.
+///
+/// Explicitly `#[ignore]`d so default CI accurately reports it as `ignored` rather than silently
+/// passing as `ok`.
 #[tokio::test]
+#[ignore = "requires LESHIY_OLD_BIN and LESHIY_NEW_BIN"]
 async fn phase10_cross_binary_old_new_4way_compatibility() {
-    let old_bin = std::env::var("LESHIY_OLD_BIN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let new_bin = std::env::var("LESHIY_NEW_BIN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let (Some(old_bin), Some(new_bin)) = (old_bin, new_bin) else {
-        println!(
-            "[Phase 10 cross-binary SKIPPED] Set LESHIY_OLD_BIN (commit 1632a9c0) and LESHIY_NEW_BIN (HEAD) to execute the real 4-combination cross-binary compatibility harness."
-        );
-        return;
-    };
-    assert!(
-        std::path::Path::new(&old_bin).exists(),
-        "LESHIY_OLD_BIN does not exist: {old_bin}"
+    let old_bin_env = std::env::var("LESHIY_OLD_BIN").ok();
+    let new_bin_env = std::env::var("LESHIY_NEW_BIN").ok();
+    let (old_id, new_id) =
+        resolve_distinct_cross_binaries(old_bin_env.as_deref(), new_bin_env.as_deref())
+            .unwrap_or_else(|e| panic!("cross-binary identity check failed: {e}"));
+    let old_bin = old_id.canonical_path.to_str().unwrap().to_string();
+    let new_bin = new_id.canonical_path.to_str().unwrap().to_string();
+
+    println!(
+        "[Phase 10 cross-binary identity] OLD: version={:?} sha256={} path={}",
+        old_id.version,
+        old_id.sha256_prefix,
+        old_id.path.display()
     );
-    assert!(
-        std::path::Path::new(&new_bin).exists(),
-        "LESHIY_NEW_BIN does not exist: {new_bin}"
+    println!(
+        "[Phase 10 cross-binary identity] NEW: version={:?} sha256={} path={}",
+        new_id.version,
+        new_id.sha256_prefix,
+        new_id.path.display()
     );
 
     let tmp_root = std::env::temp_dir().join(format!("leshiy-phase10-xbin-{}", std::process::id()));
@@ -3030,19 +3504,58 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
         .await;
         get_mbps_by_pair.push((label, get_mbps));
 
-        // 1b. Whenever the server is NEW (old/new and new/new), also verify large 2 MiB
-        //     `Connection: close` download completes with 0 lost tail bytes (proving the Phase 02
-        //     ordered-CLOSE fix protects even legacy clients).
+        // 1b. Run `Connection: close` 2 MiB verification on ALL 4 pairs:
+        //     - `old/new` and `new/new` (srv_is_new == true): MUST complete with 0 lost/dup bytes
+        //       and exact pattern integrity (proving the Phase 02 ordered-CLOSE fix protects both
+        //       legacy and new clients).
+        //     - `old/old` and `new/old` (srv_is_new == false): execute and record baseline
+        //       behavior against OLD server (which predates Phase 02 ordered-CLOSE and may drop
+        //       tail bytes), while still asserting 0 duplicated/corrupted bytes and tunnel health.
+        let close_req_id = format!("xbin-{pair_idx}-get2m-close");
+        let close_obs = observe_socks_http_get_close(
+            &socks_addr,
+            &http,
+            &close_req_id,
+            2 * MIB,
+            0x2000_5000 + (pair_idx as u64) * 10,
+        )
+        .await;
+        println!(
+            "[Phase 10 cross-binary {label}] Connection: close 2MiB@200ms: recv={}/{} lost={} dup={} prefix_ok={} exact_ok={} eof_clean={} mbps={:.2} err={:?}",
+            close_obs.received_bytes,
+            close_obs.expected_bytes,
+            close_obs.lost_bytes,
+            close_obs.dup_bytes,
+            close_obs.prefix_pattern_ok,
+            close_obs.exact_pattern_ok,
+            close_obs.eof_clean,
+            close_obs.mbps,
+            close_obs.error
+        );
+        let close_trace = http.trace_by_req_id(&close_req_id).unwrap_or_else(|| {
+            panic!("{label}: HTTP server did not record Connection: close trace")
+        });
+        assert_eq!(
+            close_trace.status_code, 200,
+            "{label}: Connection: close HTTP status mismatch"
+        );
+        assert_eq!(
+            close_obs.dup_bytes, 0,
+            "{label}: Connection: close must never duplicate bytes"
+        );
+        assert!(
+            close_obs.prefix_pattern_ok,
+            "{label}: Connection: close received bytes must have 0 corruption: {close_obs:?}"
+        );
         if srv_is_new {
-            let _close_mbps = run_socks_http_get_verified(
-                &socks_addr,
-                &http,
-                &format!("xbin-{pair_idx}-get2m-close"),
-                2 * MIB,
-                0x2000_5000 + (pair_idx as u64) * 10,
-                false,
-            )
-            .await;
+            assert!(
+                close_obs.error.is_none()
+                    && close_obs.exact_pattern_ok
+                    && close_obs.eof_clean
+                    && close_obs.lost_bytes == 0,
+                "{label}: NEW server must deliver 100% of 2 MiB Connection: close response cleanly: {close_obs:?}"
+            );
+            assert_eq!(close_trace.sent_body_bytes, (2 * MIB) as u64);
         }
 
         // 2. Keep-alive reuse over one SOCKS5 TCP connection (followed by a small final close).
