@@ -1,16 +1,18 @@
 name: ci
 on:
-  # branches (and NOT tags): a release round pushes v*, android-v* and desktop-v* at the same
-  # tree, and each tag push would otherwise re-run this workflow on code main/master already tested.
-  # Tag pushes are the release workflows' job.
-  #
-  # `branches: ["**"]` is what excludes tags, and it must be spelled this way round: GitHub skips
-  # a workflow for whichever ref type the filters leave undefined, so a lone `tags-ignore` would
-  # disable branch pushes instead — silently turning CI off.
+  # Branch pushes run the fast CI matrix (`build`, `macos`, `scripts`, `audit`).
+  # Release tags (`v*`) trigger ONLY `phase10-release-long-matrix` (fast jobs carry
+  # `if: github.ref_type != 'tag'`); `android-v*` and `desktop-v*` tags stay excluded.
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_long_matrix:
+        description: "Run Phase 10 release 20x L2 @200ms + 64 MiB + stability soak matrix"
+        type: boolean
+        default: true
   schedule:
     # Weekly Monday 04:00 UTC supply-chain audit (cargo-deny) & full regression check.
     - cron: "0 4 * * 1"
@@ -25,6 +27,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     # Safety net: a deadlocked test (e.g. a transport stall) must fail the run, not hang
     # for GitHub's 6-hour default. Generous enough for a cold build + full test suite.
@@ -55,6 +58,7 @@ jobs:
 
   # macOS: no /proc, no systemd, BSD socket semantics.
   macos:
+    if: github.ref_type != 'tag'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -67,6 +71,7 @@ jobs:
 
   # Shell unit tests + per-file syntax checks + ShellCheck linting (no network).
   scripts:
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -99,6 +104,7 @@ jobs:
   # Note: apps/gui/src-tauri is excluded from the root Cargo workspace, so it
   # MUST be audited explicitly alongside the root workspace manifest.
   audit:
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -115,3 +121,178 @@ jobs:
           manifest-path: ./apps/gui/src-tauri/Cargo.toml
           arguments: --all-features --config ./deny.toml
           command: check advisories bans sources
+
+  # Manual (workflow_dispatch) and release-tag (v*) Phase 10 release long-matrix job (P2):
+  # runs the ignored release 20x L2 @200ms (4/8/12/16 MiB GET/POST) + 16/32/64 MiB bidi +
+  # bounded stability loop and records SHA, parameters, per-iteration durations/errors, and
+  # summary JSON/log artifacts (cleanly marking unavailable lab environments as skipped).
+  phase10-release-long-matrix:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_long_matrix != false) ||
+      (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check loopback lab environment availability
+        id: lab_env
+        env:
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, socket
+
+          reasons = []
+          for p in ("/proc/self/status", "/proc/self/fd"):
+              if not os.path.exists(p):
+                  reasons.append(f"missing {p}")
+          for kind, stype in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
+              try:
+                  with socket.socket(socket.AF_INET, stype) as s:
+                      s.bind(("127.0.0.1", 0))
+              except OSError as exc:
+                  reasons.append(f"loopback {kind} bind failed: {exc}")
+
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          if reasons:
+              reason = "; ".join(reasons)
+              summary = {
+                  "status": "skipped",
+                  "git_sha": os.environ.get("GIT_SHA"),
+                  "git_ref": os.environ.get("GIT_REF"),
+                  "event": os.environ.get("EVENT_NAME"),
+                  "skip_reason": reason,
+                  "parameters": {
+                      "test": "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak",
+                      "profile": "release",
+                      "rtt_ms": 200,
+                      "repeats_per_scenario": 20,
+                      "scenarios": [
+                          "L2_GET_4MiB_200ms",
+                          "L2_POST_4MiB_200ms",
+                          "L2_POST_8MiB_200ms",
+                          "L2_GET_12MiB_200ms",
+                          "L2_POST_12MiB_200ms",
+                          "L2_GET_16MiB_200ms",
+                      ],
+                  },
+                  "scenarios": [],
+              }
+              with open("phase10-long-matrix-summary.json", "w", encoding="utf-8") as f:
+                  json.dump(summary, f, indent=2)
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write("available=false\n")
+              print(f"Lab environment unavailable; marking run skipped: {reason}")
+          else:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write("available=true\n")
+              print("Loopback lab environment verified available.")
+          PY
+      - name: Run Phase 10 release long matrix
+        id: run_matrix
+        if: steps.lab_env.outputs.available == 'true'
+        env:
+          PHASE10_GIT_SHA: ${{ github.sha }}
+          PHASE10_SUMMARY_OUT: phase10-long-matrix-summary.json
+          GIT_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -o pipefail
+          rc=0
+          cargo test --release --locked -p leshiy-tspu-lab \
+            --test phase10_regression_matrix \
+            phase10_release_20x_l2_200ms_and_64mib_and_stability_soak \
+            -- --ignored --nocapture 2>&1 | tee phase10-long-matrix.log || rc=$?
+          if [ ! -f phase10-long-matrix-summary.json ]; then
+            python3 - "$rc" <<'PY'
+          import json, os, sys
+
+          rc = int(sys.argv[1])
+          log_lines = []
+          if os.path.exists("phase10-long-matrix.log"):
+              with open("phase10-long-matrix.log", encoding="utf-8", errors="replace") as f:
+                  log_lines = [line.rstrip("\n") for line in f]
+          iter_lines = [l for l in log_lines if "iter=" in l or "SUMMARY [" in l]
+          error_lines = [l for l in log_lines if "panicked" in l or "FAILED" in l or "error:" in l][-25:]
+          summary = {
+              "status": "pass" if rc == 0 else "failed",
+              "exit_code": rc,
+              "git_sha": os.environ.get("PHASE10_GIT_SHA"),
+              "git_ref": os.environ.get("GIT_REF"),
+              "event": os.environ.get("EVENT_NAME"),
+              "parameters": {
+                  "test": "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak",
+                  "profile": "release",
+                  "rtt_ms": 200,
+                  "repeats_per_scenario": 20,
+              },
+              "observed_iteration_lines": iter_lines,
+              "errors": error_lines,
+          }
+          with open("phase10-long-matrix-summary.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, indent=2)
+          PY
+          fi
+          exit "$rc"
+      - name: Write Phase 10 step summary
+        if: always()
+        env:
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_file:
+              raise SystemExit(0)
+          data = {}
+          if os.path.exists("phase10-long-matrix-summary.json"):
+              with open("phase10-long-matrix-summary.json", encoding="utf-8") as f:
+                  data = json.load(f)
+
+          lines = [
+              "## Phase 10 Release Long Matrix Summary",
+              "",
+              f"- **Status:** `{data.get('status', 'unknown')}`",
+              f"- **SHA:** `{data.get('git_sha') or os.environ.get('GIT_SHA')}`",
+              f"- **Ref:** `{os.environ.get('GIT_REF')}` (`{os.environ.get('EVENT_NAME')}`)",
+              f"- **RTT / Repeats:** `{data.get('rtt_ms', 200)} ms` / `{data.get('repeats_per_scenario', 20)}x`",
+          ]
+          if data.get("skip_reason"):
+              lines.append(f"- **Skip reason:** {data['skip_reason']}")
+          scenarios = data.get("scenarios") or []
+          if scenarios:
+              lines += [
+                  "",
+                  "| Scenario | Passed | Lost B | Dup B | Median Mbps | Min..Max Mbps | Probe OK / Failed / Max ms |",
+                  "|---|---:|---:|---:|---:|---:|---:|",
+              ]
+              for sc in scenarios:
+                  p = sc.get("probe") or {}
+                  lines.append(
+                      f"| `{sc['label']}` | {sc['passed']}/{sc['repeats']} | {sc['lost_bytes_total']} | "
+                      f"{sc['dup_bytes_total']} | {sc['median_mbps']:.3f} | {sc['min_mbps']:.3f}..{sc['max_mbps']:.3f} | "
+                      f"{p.get('ok', 0)} / {p.get('failed', 0)} / {p.get('max_rtt_ms')} |"
+                  )
+          if data.get("errors"):
+              lines += ["", "### Errors", "```text", *data["errors"], "```"]
+
+          with open(summary_file, "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+      - name: Upload Phase 10 long-matrix artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase10-release-long-matrix-${{ github.sha }}
+          path: |
+            phase10-long-matrix-summary.json
+            phase10-long-matrix.log
+          if-no-files-found: warn
+          retention-days: 30
