@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -817,11 +817,74 @@ where
     read_strict_http_response_with_timeouts(reader, expected, timeouts, cancel).await
 }
 
+/// Shared progress signal between a concurrent POST body writer (and its tunnel pump) and the
+/// concurrent HTTP response header reader. Keeps waiting for response headers while upload bytes
+/// are actively making forward progress within `idle_timeout`, while still enforcing
+/// `overall_deadline` and applying the normal `idle_timeout` once uploading finishes or stalls.
+pub(crate) struct UploadProgressSignal {
+    started_at: Instant,
+    last_write_us: AtomicU64,
+    finished_at_us: AtomicU64,
+    upload_finished: AtomicBool,
+}
+
+impl UploadProgressSignal {
+    pub(crate) fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_write_us: AtomicU64::new(0),
+            finished_at_us: AtomicU64::new(0),
+            upload_finished: AtomicBool::new(false),
+        }
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn record_write(&self) {
+        let now = self.elapsed_us();
+        self.last_write_us.fetch_max(now, Ordering::Release);
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        let now = self.elapsed_us();
+        self.last_write_us.fetch_max(now, Ordering::Release);
+        self.finished_at_us.fetch_max(now, Ordering::Release);
+        self.upload_finished.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn remaining_idle_budget(&self, idle_timeout: Duration) -> Duration {
+        let now = self.elapsed_us();
+        let last_write = self.last_write_us.load(Ordering::Acquire);
+        let ref_us = if self.upload_finished.load(Ordering::Acquire) {
+            self.finished_at_us.load(Ordering::Acquire).max(last_write)
+        } else {
+            last_write
+        };
+        let elapsed = Duration::from_micros(now.saturating_sub(ref_us));
+        idle_timeout.saturating_sub(elapsed)
+    }
+}
+
 pub(crate) async fn read_strict_http_response_with_timeouts<R>(
     reader: &mut R,
     expected: ExpectedBodyLen,
     timeouts: TransferTimeouts,
     cancel: &mut watch::Receiver<bool>,
+) -> ParsedHttpResponse
+where
+    R: AsyncRead + Unpin,
+{
+    read_strict_http_response_with_progress(reader, expected, timeouts, cancel, None).await
+}
+
+pub(crate) async fn read_strict_http_response_with_progress<R>(
+    reader: &mut R,
+    expected: ExpectedBodyLen,
+    timeouts: TransferTimeouts,
+    cancel: &mut watch::Receiver<bool>,
+    upload_progress: Option<Arc<UploadProgressSignal>>,
 ) -> ParsedHttpResponse
 where
     R: AsyncRead + Unpin,
@@ -881,7 +944,7 @@ where
                     },
                 );
             }
-            let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+            let Some((base_step_timeout, mut hit_deadline)) = timeouts.step_budget(deadline) else {
                 return ParsedHttpResponse::with_outcome(
                     0,
                     HashMap::new(),
@@ -892,6 +955,28 @@ where
                         phase: "response_headers_deadline".into(),
                     },
                 );
+            };
+            let step_timeout = if buf.is_empty()
+                && let Some(progress) = upload_progress.as_deref()
+            {
+                let rem_deadline = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let rem_idle = progress.remaining_idle_budget(timeouts.idle_timeout);
+                if rem_idle.is_zero() {
+                    return ParsedHttpResponse::with_outcome(
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        0,
+                        DirectionOutcome::Timeout {
+                            phase: "response_headers".into(),
+                        },
+                    );
+                }
+                hit_deadline = rem_deadline <= rem_idle;
+                rem_idle.min(rem_deadline)
+            } else {
+                base_step_timeout
             };
             let read_cap = tmp.len().min(MAX_HTTP_HEADER_BYTES - buf.len());
             let step = tokio::select! {
@@ -935,11 +1020,26 @@ where
                     );
                 }
                 Err(_) => {
-                    let phase = if hit_deadline {
-                        "response_headers_deadline"
-                    } else {
-                        "response_headers"
-                    };
+                    if hit_deadline || tokio::time::Instant::now() >= deadline {
+                        return ParsedHttpResponse::with_outcome(
+                            0,
+                            HashMap::new(),
+                            HashMap::new(),
+                            None,
+                            0,
+                            DirectionOutcome::Timeout {
+                                phase: "response_headers_deadline".into(),
+                            },
+                        );
+                    }
+                    if buf.is_empty()
+                        && let Some(progress) = upload_progress.as_deref()
+                        && !progress
+                            .remaining_idle_budget(timeouts.idle_timeout)
+                            .is_zero()
+                    {
+                        continue;
+                    }
                     return ParsedHttpResponse::with_outcome(
                         0,
                         HashMap::new(),
@@ -947,7 +1047,7 @@ where
                         None,
                         0,
                         DirectionOutcome::Timeout {
-                            phase: phase.into(),
+                            phase: "response_headers".into(),
                         },
                     );
                 }
@@ -1753,6 +1853,10 @@ struct BridgeState {
     recv_err: std::sync::Mutex<Option<String>>,
     send_err: std::sync::Mutex<Option<String>>,
     write_waker: std::sync::Mutex<Option<std::task::Waker>>,
+    flush_waker: std::sync::Mutex<Option<std::task::Waker>>,
+    written_to_duplex: AtomicU64,
+    sent_to_stream: AtomicU64,
+    upload_progress: std::sync::Mutex<Option<Arc<UploadProgressSignal>>>,
     send_err_tx: watch::Sender<Option<String>>,
     closing_tx: watch::Sender<bool>,
 }
@@ -1766,12 +1870,60 @@ impl BridgeState {
                 recv_err: std::sync::Mutex::new(None),
                 send_err: std::sync::Mutex::new(None),
                 write_waker: std::sync::Mutex::new(None),
+                flush_waker: std::sync::Mutex::new(None),
+                written_to_duplex: AtomicU64::new(0),
+                sent_to_stream: AtomicU64::new(0),
+                upload_progress: std::sync::Mutex::new(None),
                 send_err_tx,
                 closing_tx,
             },
             send_err_rx,
             closing_rx,
         )
+    }
+
+    fn attach_upload_progress(&self, progress: Arc<UploadProgressSignal>) {
+        *self
+            .upload_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(progress);
+    }
+
+    fn record_duplex_written(&self, n: u64) {
+        self.written_to_duplex.fetch_add(n, Ordering::SeqCst);
+    }
+
+    fn record_stream_sent(&self, n: u64) {
+        self.sent_to_stream.fetch_add(n, Ordering::SeqCst);
+        if let Some(progress) = self
+            .upload_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            progress.record_write();
+        }
+        self.wake_flush();
+    }
+
+    fn is_send_flushed(&self) -> bool {
+        self.sent_to_stream.load(Ordering::SeqCst) >= self.written_to_duplex.load(Ordering::SeqCst)
+    }
+
+    fn register_flush_waker(&self, waker: &std::task::Waker) {
+        let mut g = self.flush_waker.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(waker.clone());
+    }
+
+    fn wake_flush(&self) {
+        if let Some(w) = self
+            .flush_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            w.wake();
+        }
     }
 
     fn set_recv_err(&self, err: String) {
@@ -1804,6 +1956,7 @@ impl BridgeState {
         {
             w.wake();
         }
+        self.wake_flush();
         let _ = self.send_err_tx.send(Some(clean));
     }
 
@@ -1891,7 +2044,10 @@ impl AsyncWrite for BridgeIo {
                     std::task::Poll::Ready(Err(e))
                 }
             }
-            other => other,
+            std::task::Poll::Ready(Ok(n)) => {
+                self.state.record_duplex_written(n as u64);
+                std::task::Poll::Ready(Ok(n))
+            }
         }
     }
 
@@ -1905,7 +2061,25 @@ impl AsyncWrite for BridgeIo {
                 msg,
             )));
         }
-        std::pin::Pin::new(&mut self.duplex).poll_flush(cx)
+        match std::pin::Pin::new(&mut self.duplex).poll_flush(cx) {
+            std::task::Poll::Ready(Ok(())) => {}
+            other => return other,
+        }
+        if self.state.is_send_flushed() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        self.state.register_flush_waker(cx.waker());
+        if let Some(msg) = self.state.get_send_err() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                msg,
+            )));
+        }
+        if self.state.is_send_flushed() {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            std::task::Poll::Pending
+        }
     }
 
     fn poll_shutdown(
@@ -2013,6 +2187,7 @@ impl TunneledIo {
                                 state_up.set_send_err(e.to_string());
                                 break;
                             }
+                            state_up.record_stream_sent(n as u64);
                         }
                         Err(e) => {
                             state_up.set_send_err(e.to_string());
@@ -2659,6 +2834,7 @@ struct HttpPostResult {
     confirmed_bytes: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_slice_with_budget<W>(
     writer: &mut W,
     data: &[u8],
@@ -2667,6 +2843,7 @@ async fn write_slice_with_budget<W>(
     cancel: &mut watch::Receiver<bool>,
     phase: &str,
     counter: Option<&AtomicU64>,
+    progress: Option<&UploadProgressSignal>,
 ) -> std::result::Result<(), DirectionOutcome>
 where
     W: AsyncWrite + Unpin,
@@ -2696,6 +2873,9 @@ where
                 off += n;
                 if let Some(c) = counter {
                     c.fetch_add(n as u64, Ordering::SeqCst);
+                }
+                if let Some(p) = progress {
+                    p.record_write();
                 }
             }
             Ok(Err(e)) => {
@@ -2731,6 +2911,16 @@ async fn execute_http_post_upload(
     cancel: &mut watch::Receiver<bool>,
 ) -> HttpPostResult {
     let timeouts = TransferTimeouts::for_transfer(bytes, io_timeout);
+    execute_http_post_upload_with_timeouts(conn, host, bytes, timeouts, cancel).await
+}
+
+async fn execute_http_post_upload_with_timeouts(
+    conn: SpeedtestStream,
+    host: &str,
+    bytes: usize,
+    timeouts: TransferTimeouts,
+    cancel: &mut watch::Receiver<bool>,
+) -> HttpPostResult {
     let deadline = tokio::time::Instant::now() + timeouts.overall_deadline;
     let header = format!(
         "POST /__up HTTP/1.1\r\nHost: {host}\r\nContent-Length: {bytes}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
@@ -2741,6 +2931,11 @@ async fn execute_http_post_upload(
     let mut write_cancel = cancel.clone();
     let mut send_err_rx = teardown.send_err_rx.clone();
 
+    let upload_progress = Arc::new(UploadProgressSignal::new());
+    teardown
+        .state
+        .attach_upload_progress(Arc::clone(&upload_progress));
+
     let written_body = AtomicU64::new(0);
     let stage_cell = std::sync::Mutex::new("send_headers");
     let t0 = Instant::now();
@@ -2749,74 +2944,101 @@ async fn execute_http_post_upload(
     let mut response_done: Option<(ParsedHttpResponse, Duration)> = None;
 
     {
+        let write_progress = Arc::clone(&upload_progress);
         let write_fut = async {
-            write_slice_with_budget(
-                &mut writer,
-                header.as_bytes(),
-                timeouts,
-                deadline,
-                &mut write_cancel,
-                "send_headers",
-                None,
-            )
-            .await?;
-
-            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "send_body";
-            let payload = vec![0x42u8; CHUNK_SIZE];
-            let mut remaining = bytes;
-            while remaining > 0 {
-                let n = remaining.min(CHUNK_SIZE);
+            let res: std::result::Result<Duration, DirectionOutcome> = async {
                 write_slice_with_budget(
                     &mut writer,
-                    &payload[..n],
+                    header.as_bytes(),
                     timeouts,
                     deadline,
                     &mut write_cancel,
-                    "send_body",
-                    Some(&written_body),
+                    "send_headers",
+                    None,
+                    Some(write_progress.as_ref()),
                 )
                 .await?;
-                remaining -= n;
-            }
 
-            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "flush";
-            if let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) {
-                let step = tokio::select! {
-                    biased;
-                    _ = write_cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
-                    r = tokio::time::timeout(step_timeout, writer.flush()) => r,
-                };
-                match step {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        return Err(DirectionOutcome::IoError {
-                            reason: sanitize_error_text(&e.to_string()),
+                *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "send_body";
+                let payload = vec![0x42u8; CHUNK_SIZE];
+                let mut remaining = bytes;
+                while remaining > 0 {
+                    let n = remaining.min(CHUNK_SIZE);
+                    write_slice_with_budget(
+                        &mut writer,
+                        &payload[..n],
+                        timeouts,
+                        deadline,
+                        &mut write_cancel,
+                        "send_body",
+                        Some(&written_body),
+                        Some(write_progress.as_ref()),
+                    )
+                    .await?;
+                    remaining -= n;
+                }
+
+                *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "flush";
+                loop {
+                    if timeouts.step_budget(deadline).is_none() {
+                        return Err(DirectionOutcome::Timeout {
+                            phase: "flush_deadline".into(),
                         });
                     }
-                    Err(_) => {
+                    let rem_deadline =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let rem_idle = write_progress.remaining_idle_budget(timeouts.idle_timeout);
+                    if rem_idle.is_zero() {
                         return Err(DirectionOutcome::Timeout {
-                            phase: if hit_deadline {
-                                "flush_deadline".into()
-                            } else {
-                                "flush".into()
-                            },
+                            phase: "flush".into(),
                         });
+                    }
+                    let hit_deadline = rem_deadline <= rem_idle;
+                    let step_timeout = rem_idle.min(rem_deadline);
+                    let step = tokio::select! {
+                        biased;
+                        _ = write_cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
+                        r = tokio::time::timeout(step_timeout, writer.flush()) => r,
+                    };
+                    match step {
+                        Ok(Ok(())) => break,
+                        Ok(Err(e)) => {
+                            return Err(DirectionOutcome::IoError {
+                                reason: sanitize_error_text(&e.to_string()),
+                            });
+                        }
+                        Err(_) => {
+                            if hit_deadline || tokio::time::Instant::now() >= deadline {
+                                return Err(DirectionOutcome::Timeout {
+                                    phase: "flush_deadline".into(),
+                                });
+                            }
+                            if !write_progress
+                                .remaining_idle_budget(timeouts.idle_timeout)
+                                .is_zero()
+                            {
+                                continue;
+                            }
+                            return Err(DirectionOutcome::Timeout {
+                                phase: "flush".into(),
+                            });
+                        }
                     }
                 }
-            } else {
-                return Err(DirectionOutcome::Timeout {
-                    phase: "flush_deadline".into(),
-                });
-            }
 
-            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "response_headers";
-            Ok::<Duration, DirectionOutcome>(t0.elapsed())
+                *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "response_headers";
+                Ok::<Duration, DirectionOutcome>(t0.elapsed())
+            }
+            .await;
+            write_progress.mark_finished();
+            res
         };
-        let read_fut = read_strict_http_response_with_timeouts(
+        let read_fut = read_strict_http_response_with_progress(
             &mut reader,
             ExpectedBodyLen::AnyComplete,
             timeouts,
             &mut read_cancel,
+            Some(Arc::clone(&upload_progress)),
         );
         tokio::pin!(write_fut);
         tokio::pin!(read_fut);
@@ -6161,5 +6383,520 @@ mod tests {
             }
             other => panic!("expected CliV2, got {other:?}"),
         }
+    }
+
+    /// Loopback TCP proxy stream that paces large sends (>= 4 KiB) by `pace_per_send` and
+    /// optionally stalls permanently after `stall_after_bytes` sent bytes.
+    struct PacedLoopbackProxyStream {
+        reader: tokio::sync::Mutex<tokio::net::tcp::OwnedReadHalf>,
+        writer: tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>,
+        pace_per_send: Duration,
+        stall_after_bytes: Option<usize>,
+        sent_bytes: AtomicUsize,
+    }
+
+    impl ProxyStream for PacedLoopbackProxyStream {
+        fn send<'life0, 'async_trait>(
+            &'life0 self,
+            data: Bytes,
+        ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let prev = self.sent_bytes.fetch_add(data.len(), Ordering::SeqCst);
+                if let Some(limit) = self.stall_after_bytes
+                    && prev >= limit
+                {
+                    std::future::pending::<()>().await;
+                }
+                if data.len() >= 4096 && !self.pace_per_send.is_zero() {
+                    tokio::time::sleep(self.pace_per_send).await;
+                }
+                self.writer
+                    .lock()
+                    .await
+                    .write_all(&data)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)
+            })
+        }
+
+        fn recv<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = self
+                    .reader
+                    .lock()
+                    .await
+                    .read(&mut buf)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)?;
+                buf.truncate(n);
+                Ok(Bytes::from(buf))
+            })
+        }
+
+        fn shutdown_write<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.writer
+                    .lock()
+                    .await
+                    .shutdown()
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)
+            })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let _ = self.writer.lock().await.shutdown().await;
+                Ok(())
+            })
+        }
+
+        fn supports_half_close(&self) -> bool {
+            true
+        }
+    }
+
+    struct PacedLoopbackTunnel {
+        pace_per_send: Duration,
+        stall_after_bytes: Option<usize>,
+    }
+
+    impl Tunnel for PacedLoopbackTunnel {
+        fn open<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            target: &'life1 str,
+        ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let pace = self.pace_per_send;
+            let stall_after = self.stall_after_bytes;
+            Box::pin(async move {
+                let sock = tokio::net::TcpStream::connect(target)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)?;
+                let _ = sock.set_nodelay(true);
+                let (r, w) = sock.into_split();
+                Ok(Box::new(PacedLoopbackProxyStream {
+                    reader: tokio::sync::Mutex::new(r),
+                    writer: tokio::sync::Mutex::new(w),
+                    pace_per_send: pace,
+                    stall_after_bytes: stall_after,
+                    sent_bytes: AtomicUsize::new(0),
+                }) as Box<dyn ProxyStream>)
+            })
+        }
+
+        fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { std::future::pending().await })
+        }
+
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(TransportKind::Tcp)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SlowPostServerBehavior {
+        ConfirmAfterFullBody,
+        StallAfterFullBody,
+        Early413,
+    }
+
+    async fn handle_slow_post_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        expected_body: usize,
+        behavior: SlowPostServerBehavior,
+    ) {
+        let mut req = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let hend = loop {
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            req.extend_from_slice(&tmp[..n]);
+        };
+        if matches!(behavior, SlowPostServerBehavior::Early413) {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let mut got = req.len().saturating_sub(hend);
+        let mut drain = vec![0u8; 32 * 1024];
+        while got < expected_body {
+            let n = stream.read(&mut drain).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            got += n;
+        }
+        match behavior {
+            SlowPostServerBehavior::ConfirmAfterFullBody => {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {got}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            }
+            SlowPostServerBehavior::StallAfterFullBody => {
+                // Keep socket open without sending headers so client must hit header idle timeout.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            SlowPostServerBehavior::Early413 => unreachable!(),
+        }
+    }
+
+    /// Medium #8: Slow healthy POST streaming chunks steadily for ~450ms (~3x idle_timeout=150ms)
+    /// MUST succeed over BOTH plain HTTP and TLS when the server only sends headers after the
+    /// final byte, while stalled upload, stalled server after body finish, overall deadline, and
+    /// early 413 still behave cleanly.
+    #[tokio::test]
+    async fn slow_healthy_post_exceeding_header_idle_timeout_succeeds_over_http_and_tls() {
+        const PAYLOAD_BYTES: usize = 256 * 1024; // 16 chunks * 30ms = ~480ms (~3x 150ms)
+        let timeouts = TransferTimeouts {
+            idle_timeout: Duration::from_millis(150),
+            overall_deadline: Duration::from_secs(5),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. Plain HTTP slow healthy POST (~480ms > 3x 150ms idle_timeout) -> MUST succeed!
+        let http_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_l.local_addr().unwrap().port();
+        let http_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = http_l.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(handle_slow_post_stream(
+                    sock,
+                    PAYLOAD_BYTES,
+                    SlowPostServerBehavior::ConfirmAfterFullBody,
+                ));
+            }
+        });
+        let paced_tunnel = PacedLoopbackTunnel {
+            pace_per_send: Duration::from_millis(30),
+            stall_after_bytes: None,
+        };
+        let conn = SpeedtestStream::open(
+            &paced_tunnel,
+            "127.0.0.1",
+            http_port,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let res_http = execute_http_post_upload_with_timeouts(
+            conn,
+            "127.0.0.1",
+            PAYLOAD_BYTES,
+            timeouts,
+            &mut cancel,
+        )
+        .await;
+        http_srv.abort();
+        assert_eq!(
+            res_http.outcome,
+            DirectionOutcome::Ok,
+            "slow healthy plain-HTTP POST (~480ms) must not be killed by 150ms header idle timeout"
+        );
+        assert_eq!(res_http.confirmed_bytes, Some(PAYLOAD_BYTES as u64));
+        assert_eq!(
+            res_http.mbps_source,
+            Some(UploadMbpsSource::ServerConfirmed)
+        );
+        assert!(
+            res_http.duration_ms.unwrap() >= 300.0,
+            "expected slow upload duration >= 300ms, got {:?}",
+            res_http.duration_ms
+        );
+
+        // 2. TLS slow healthy POST (~480ms > 3x 150ms idle_timeout) -> MUST succeed!
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let https_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https_l.local_addr().unwrap().port();
+        let https_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = https_l.accept().await {
+                let _ = sock.set_nodelay(true);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(sock).await {
+                        handle_slow_post_stream(
+                            tls,
+                            PAYLOAD_BYTES,
+                            SlowPostServerBehavior::ConfirmAfterFullBody,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        let conn_tls = SpeedtestStream::open(
+            &paced_tunnel,
+            "localhost",
+            https_port,
+            true,
+            Some(client_tls),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let res_tls = execute_http_post_upload_with_timeouts(
+            conn_tls,
+            "localhost",
+            PAYLOAD_BYTES,
+            timeouts,
+            &mut cancel,
+        )
+        .await;
+        https_srv.abort();
+        assert_eq!(
+            res_tls.outcome,
+            DirectionOutcome::Ok,
+            "slow healthy TLS POST (~480ms) must not be killed by 150ms header idle timeout"
+        );
+        assert_eq!(res_tls.confirmed_bytes, Some(PAYLOAD_BYTES as u64));
+        assert_eq!(res_tls.mbps_source, Some(UploadMbpsSource::ServerConfirmed));
+        assert!(
+            res_tls.duration_ms.unwrap() >= 300.0,
+            "expected slow TLS upload duration >= 300ms, got {:?}",
+            res_tls.duration_ms
+        );
+
+        // 3. Stalled upload mid-body MUST still time out within idle_timeout!
+        let stall_up_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_up_port = stall_up_l.local_addr().unwrap().port();
+        let stall_up_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = stall_up_l.accept().await {
+                tokio::spawn(handle_slow_post_stream(
+                    sock,
+                    PAYLOAD_BYTES,
+                    SlowPostServerBehavior::ConfirmAfterFullBody,
+                ));
+            }
+        });
+        let stalled_tunnel = PacedLoopbackTunnel {
+            pace_per_send: Duration::from_millis(10),
+            stall_after_bytes: Some(32 * 1024),
+        };
+        let conn_stall = SpeedtestStream::open(
+            &stalled_tunnel,
+            "127.0.0.1",
+            stall_up_port,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let t_stall = Instant::now();
+        let res_stall = execute_http_post_upload_with_timeouts(
+            conn_stall,
+            "127.0.0.1",
+            PAYLOAD_BYTES,
+            timeouts,
+            &mut cancel,
+        )
+        .await;
+        stall_up_srv.abort();
+        assert!(
+            matches!(res_stall.outcome, DirectionOutcome::Timeout { .. }),
+            "stalled upload must time out, got {:?}",
+            res_stall.outcome
+        );
+        assert!(
+            t_stall.elapsed() < Duration::from_secs(2),
+            "stalled upload should time out promptly (~150ms), took {:?}",
+            t_stall.elapsed()
+        );
+
+        // 4. Stalled server AFTER slow body finish MUST still time out cleanly after idle_timeout!
+        let stall_srv_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_srv_port = stall_srv_l.local_addr().unwrap().port();
+        let stall_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = stall_srv_l.accept().await {
+                tokio::spawn(handle_slow_post_stream(
+                    sock,
+                    PAYLOAD_BYTES,
+                    SlowPostServerBehavior::StallAfterFullBody,
+                ));
+            }
+        });
+        let conn_srv_stall = SpeedtestStream::open(
+            &paced_tunnel,
+            "127.0.0.1",
+            stall_srv_port,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let t_srv_stall = Instant::now();
+        let res_srv_stall = execute_http_post_upload_with_timeouts(
+            conn_srv_stall,
+            "127.0.0.1",
+            PAYLOAD_BYTES,
+            timeouts,
+            &mut cancel,
+        )
+        .await;
+        stall_srv.abort();
+        assert_eq!(
+            res_srv_stall.outcome,
+            DirectionOutcome::Timeout {
+                phase: "response_headers".into()
+            },
+            "stalled server after body finish must hit response_headers idle timeout"
+        );
+        assert!(
+            t_srv_stall.elapsed() >= Duration::from_millis(450)
+                && t_srv_stall.elapsed() < Duration::from_secs(2),
+            "stalled server should time out ~150ms after ~480ms body finish, took {:?}",
+            t_srv_stall.elapsed()
+        );
+
+        // 5. Overall deadline is STILL enforced even while upload chunks trickle steadily!
+        let deadline_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let deadline_port = deadline_l.local_addr().unwrap().port();
+        let deadline_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = deadline_l.accept().await {
+                tokio::spawn(handle_slow_post_stream(
+                    sock,
+                    PAYLOAD_BYTES,
+                    SlowPostServerBehavior::ConfirmAfterFullBody,
+                ));
+            }
+        });
+        let conn_dl = SpeedtestStream::open(
+            &paced_tunnel,
+            "127.0.0.1",
+            deadline_port,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let tight_deadline = TransferTimeouts {
+            idle_timeout: Duration::from_millis(150),
+            overall_deadline: Duration::from_millis(260),
+        };
+        let res_dl = execute_http_post_upload_with_timeouts(
+            conn_dl,
+            "127.0.0.1",
+            PAYLOAD_BYTES,
+            tight_deadline,
+            &mut cancel,
+        )
+        .await;
+        deadline_srv.abort();
+        assert!(
+            matches!(res_dl.outcome, DirectionOutcome::Timeout { ref phase } if phase.ends_with("_deadline")),
+            "overall_deadline must still terminate slow-drip upload, got {:?}",
+            res_dl.outcome
+        );
+
+        // 6. Early 413 while slow upload is streaming MUST still stop immediately!
+        let e413_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let e413_port = e413_l.local_addr().unwrap().port();
+        let e413_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = e413_l.accept().await {
+                tokio::spawn(handle_slow_post_stream(
+                    sock,
+                    PAYLOAD_BYTES,
+                    SlowPostServerBehavior::Early413,
+                ));
+            }
+        });
+        let conn_413 = SpeedtestStream::open(
+            &paced_tunnel,
+            "127.0.0.1",
+            e413_port,
+            false,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let res_413 = execute_http_post_upload_with_timeouts(
+            conn_413,
+            "127.0.0.1",
+            PAYLOAD_BYTES,
+            timeouts,
+            &mut cancel,
+        )
+        .await;
+        e413_srv.abort();
+        assert_eq!(
+            res_413.outcome,
+            DirectionOutcome::HttpStatus {
+                code: 413,
+                retry_after_secs: None,
+                payload_rejected: true,
+            }
+        );
     }
 }
