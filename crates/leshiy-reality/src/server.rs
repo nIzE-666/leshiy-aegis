@@ -306,9 +306,9 @@ async fn serve_mux_streams(
                 }
             };
             if clean {
-                let _ = stream.close().await;
+                let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.close()).await;
             } else {
-                let _ = stream.reset().await;
+                let _ = tokio::time::timeout(SERVER_STREAM_CLEANUP_TIMEOUT, stream.reset()).await;
             }
         });
     }
@@ -880,12 +880,13 @@ pub(crate) enum RelayTermination {
 
 const SERVER_HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVER_HALF_CLOSE_TOTAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+const SERVER_STREAM_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Await `fut`, applying `idle_limit` (per call) and `total_limit` (since `peer_done` flipped)
 /// once the opposite direction has cleanly half-closed.
 async fn await_half_close_step<F, T>(
     fut: F,
-    peer_done: &tokio::sync::watch::Receiver<Option<std::time::Instant>>,
+    peer_done: &tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
 ) -> std::result::Result<T, ()>
@@ -898,7 +899,7 @@ where
         let done = *peer_done.borrow_and_update();
         if let Some(done_at) = done {
             let total_rem =
-                (done_at + total_limit).saturating_duration_since(std::time::Instant::now());
+                (done_at + total_limit).saturating_duration_since(tokio::time::Instant::now());
             if total_rem.is_zero() {
                 return Err(());
             }
@@ -994,11 +995,11 @@ async fn relay_stream_chunked_with_limits(
 
     let outcome: crate::Result<RelayTermination> = if half_close {
         let (peer_done_tx, peer_done_rx) =
-            tokio::sync::watch::channel::<Option<std::time::Instant>>(None);
+            tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
         let mark_done = || {
             peer_done_tx.send_if_modified(|slot| {
                 if slot.is_none() {
-                    *slot = Some(std::time::Instant::now());
+                    *slot = Some(tokio::time::Instant::now());
                     true
                 } else {
                     false
@@ -1019,11 +1020,22 @@ async fn relay_stream_chunked_with_limits(
                 {
                     Ok(Ok(Some(b))) => b,
                     Ok(Ok(None)) => {
-                        // Clean client FIN: propagate TCP FIN to target egress so HTTP servers
-                        // waiting for request EOF can emit their full response.
-                        let _ = uw.shutdown().await;
+                        // P0.2: record first EOF BEFORE calling `uw.shutdown()` so both
+                        // egress shutdown and the reverse download drain are strictly bounded,
+                        // and propagate egress shutdown errors instead of swallowing them.
                         mark_done();
-                        return Ok(());
+                        match await_half_close_step(
+                            uw.shutdown(),
+                            &peer_done_rx,
+                            idle_limit,
+                            total_limit,
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => return Ok(()),
+                            Ok(Err(_)) => return Err(RelayTermination::EgressError),
+                            Err(()) => return Err(RelayTermination::DrainTimeout),
+                        }
                     }
                     Ok(Err(_)) => return Err(RelayTermination::TransportError),
                     Err(()) => return Err(RelayTermination::DrainTimeout),
@@ -1073,8 +1085,10 @@ async fn relay_stream_chunked_with_limits(
                 };
                 b.truncate(n);
                 if b.is_empty() {
-                    // Clean egress EOF: emit FIFO FIN after all queued DATA while keeping upload
-                    // open if the client is still transmitting.
+                    // P0.2: record first EOF BEFORE `stream.shutdown_write()` so a blocked
+                    // mux writer queue cannot hang indefinitely; emit FIFO FIN after all
+                    // queued DATA while keeping upload open if the client is still transmitting.
+                    mark_done();
                     match await_half_close_step(
                         stream.shutdown_write(),
                         &peer_done_rx,
@@ -1083,10 +1097,7 @@ async fn relay_stream_chunked_with_limits(
                     )
                     .await
                     {
-                        Ok(Ok(())) => {
-                            mark_done();
-                            return Ok(());
-                        }
+                        Ok(Ok(())) => return Ok(()),
                         Ok(Err(_)) => return Err(RelayTermination::TransportError),
                         Err(()) => return Err(RelayTermination::DrainTimeout),
                     }
@@ -2042,5 +2053,392 @@ mod tests {
             "serve_connection must return after the first-read timeout, not hang on a silent peer"
         );
         drop(client_side);
+    }
+
+    #[tokio::test]
+    async fn relay_stream_client_fin_bounds_pending_egress_shutdown_and_propagates_errors() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+        struct PendingRead;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for PendingRead {
+            async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        #[derive(Clone, Copy)]
+        enum EgressShutdownBehavior {
+            PendingForever,
+            BrokenPipe,
+        }
+        struct ShutdownWrite(EgressShutdownBehavior);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for ShutdownWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                match self.0 {
+                    EgressShutdownBehavior::PendingForever => std::future::pending().await,
+                    EgressShutdownBehavior::BrokenPipe => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "egress write shutdown failed",
+                    )),
+                }
+            }
+        }
+        struct StaticEgress(EgressShutdownBehavior);
+        #[async_trait::async_trait]
+        impl Egress for StaticEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                Ok((Box::new(PendingRead), Box::new(ShutdownWrite(self.0))))
+            }
+        }
+
+        // Case 1: client FIN + egress uw.shutdown() pending forever -> bounded DrainTimeout.
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("target:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.shutdown_write().await.unwrap();
+
+            let store = Arc::new(InMemoryUserStore::from_short_ids([[1; 8]]));
+            let egress = Arc::new(StaticEgress(EgressShutdownBehavior::PendingForever));
+            let term = tokio::time::timeout(
+                Duration::from_secs(1),
+                relay_stream_chunked_with_limits(
+                    &mut srv,
+                    [1; 8],
+                    UserLimits {
+                        up: None,
+                        down: None,
+                    },
+                    store,
+                    egress,
+                    leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                    &NOOP_METRICS,
+                    Duration::from_millis(50),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("client FIN with pending uw.shutdown() must not hang")
+            .unwrap();
+            assert_eq!(term, RelayTermination::DrainTimeout);
+        }
+
+        // Case 2: client FIN + egress uw.shutdown() returning BrokenPipe -> EgressError (not CleanEof).
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("target:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.shutdown_write().await.unwrap();
+
+            let store = Arc::new(InMemoryUserStore::from_short_ids([[1; 8]]));
+            let egress = Arc::new(StaticEgress(EgressShutdownBehavior::BrokenPipe));
+            let term = tokio::time::timeout(
+                Duration::from_secs(1),
+                relay_stream_chunked_with_limits(
+                    &mut srv,
+                    [1; 8],
+                    UserLimits {
+                        up: None,
+                        down: None,
+                    },
+                    store,
+                    egress,
+                    leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                    &NOOP_METRICS,
+                    Duration::from_millis(50),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("client FIN with erroring uw.shutdown() must finish")
+            .unwrap();
+            assert_eq!(term, RelayTermination::EgressError);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_stream_egress_eof_bounds_blocked_mux_shutdown_write() {
+        use leshiy_core::{
+            frame::{Frame, FrameType, base_type},
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+        /// Lets HELLO pass, then stalls on the first DATA frame so the 256-slot mux writer
+        /// queue fills and `stream.shutdown_write()` blocks in `tx.reserve().await`.
+        struct BlockingAfterHelloWriter {
+            tx: tokio::sync::mpsc::UnboundedSender<Frame>,
+            stalled: bool,
+        }
+        impl FrameWrite for BlockingAfterHelloWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                if base_type(frame.ftype) == FrameType::Hello as u8 {
+                    return self
+                        .tx
+                        .send(frame.clone())
+                        .map_err(|_| leshiy_core::Error::Closed);
+                }
+                self.stalled = true;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+        struct BurstThenEofRead(usize);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for BurstThenEofRead {
+            async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // Emit 257 tiny 1-byte chunks: 1 blocks in writer, 256 fill the channel so the
+                // next `stream.shutdown_write()` MUST pend in `tx.reserve().await`.
+                if self.0 < 257 {
+                    self.0 += 1;
+                    buf[0] = b'x';
+                    return Ok(1);
+                }
+                Ok(0)
+            }
+        }
+        struct NoopWrite;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for NoopWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct BurstEgress;
+        #[async_trait::async_trait]
+        impl Egress for BurstEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                Ok((Box::new(BurstThenEofRead(0)), Box::new(NoopWrite)))
+            }
+        }
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Flow control off so all 257 1-byte chunks enter the bulk queue immediately without
+        // waiting for WindowUpdate, causing `stream.shutdown_write()` to block on channel capacity.
+        let hello = Hello::new(1, 1, CAP_HALF_CLOSE);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(
+                ChanReader(b_rx),
+                BlockingAfterHelloWriter {
+                    tx: a_tx,
+                    stalled: false,
+                },
+                hello,
+                Role::Server,
+            ),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let _cli = a.open("target:443").await.unwrap();
+        let mut srv = b.accept().await.unwrap();
+
+        let store = Arc::new(InMemoryUserStore::from_short_ids([[1; 8]]));
+        let egress = Arc::new(BurstEgress);
+        let term = tokio::time::timeout(
+            Duration::from_secs(1),
+            relay_stream_chunked_with_limits(
+                &mut srv,
+                [1; 8],
+                UserLimits {
+                    up: None,
+                    down: None,
+                },
+                store,
+                egress,
+                1,
+                &NOOP_METRICS,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("egress EOF with blocked stream.shutdown_write() must not hang")
+        .unwrap();
+        assert_eq!(term, RelayTermination::DrainTimeout);
+    }
+
+    #[tokio::test]
+    async fn relay_stream_normal_bidirectional_idle_before_first_eof_succeeds() {
+        use bytes::Bytes;
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+        struct DuplexRead(tokio::io::ReadHalf<tokio::io::DuplexStream>);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for DuplexRead {
+            async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                use tokio::io::AsyncReadExt;
+                self.0.read(buf).await
+            }
+        }
+        struct DuplexWrite(tokio::io::WriteHalf<tokio::io::DuplexStream>);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for DuplexWrite {
+            async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+                self.0.write_all(buf).await
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                self.0.shutdown().await
+            }
+        }
+        struct EchoEgress;
+        #[async_trait::async_trait]
+        impl Egress for EchoEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                use tokio::io::AsyncReadExt;
+                let (relay_end, mut target_end) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = target_end.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            let _ = target_end.shutdown().await;
+                            break;
+                        }
+                        if target_end.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let (r, w) = tokio::io::split(relay_end);
+                Ok((Box::new(DuplexRead(r)), Box::new(DuplexWrite(w))))
+            }
+        }
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let cli = a.open("target:443").await.unwrap();
+        let mut srv = b.accept().await.unwrap();
+
+        let store = Arc::new(InMemoryUserStore::from_short_ids([[1; 8]]));
+        let egress = Arc::new(EchoEgress);
+        let relay = tokio::spawn(async move {
+            relay_stream_chunked_with_limits(
+                &mut srv,
+                [1; 8],
+                UserLimits {
+                    up: None,
+                    down: None,
+                },
+                store,
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                Duration::from_millis(40),
+                Duration::from_millis(400),
+            )
+            .await
+        });
+
+        cli.send(Bytes::from_static(b"msg1")).await.unwrap();
+        assert_eq!(cli.recv_chunk().await.unwrap().unwrap().as_ref(), b"msg1");
+        // Idle longer than idle_limit (40ms) BEFORE any EOF: must NOT trigger DrainTimeout!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cli.send(Bytes::from_static(b"msg2")).await.unwrap();
+        assert_eq!(cli.recv_chunk().await.unwrap().unwrap().as_ref(), b"msg2");
+        cli.shutdown_write().await.unwrap();
+        assert!(cli.recv_chunk().await.unwrap().is_none());
+
+        let term = relay.await.unwrap().unwrap();
+        assert_eq!(term, RelayTermination::CleanEof);
     }
 }

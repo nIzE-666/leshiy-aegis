@@ -620,22 +620,130 @@ pub async fn run_reality_client(
     serve_socks5(connect_reality(server_addr, cfg).await?, socks_addr).await
 }
 
+/// Maximum silence allowed in the remaining direction after the opposite direction has cleanly
+/// half-closed on the standalone SOCKS5 relay (`pipe`).
+const CLIENT_HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hard total cap for draining a half-closed standalone SOCKS5 relay (`pipe`).
+const CLIENT_HALF_CLOSE_TOTAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Hard ceiling on post-relay `stream.reset()` / `stream.close()` cleanup.
+const CLIENT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn await_client_half_close_step<F, T>(
+    fut: F,
+    peer_done: &tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> crate::Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut peer_done = peer_done.clone();
+    loop {
+        let done = *peer_done.borrow_and_update();
+        if let Some(done_at) = done {
+            let total_rem =
+                (done_at + total_limit).saturating_duration_since(tokio::time::Instant::now());
+            if total_rem.is_zero() {
+                return Err(crate::RealityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SOCKS5 half-close drain total limit exceeded",
+                )));
+            }
+            let budget = idle_limit.min(total_rem);
+            return tokio::time::timeout(budget, &mut fut).await.map_err(|_| {
+                crate::RealityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SOCKS5 half-close drain idle timeout",
+                ))
+            });
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            changed = peer_done.changed() => {
+                if changed.is_err() {
+                    return Ok(fut.await);
+                }
+            }
+        }
+    }
+}
+
 /// Bidirectional copy between a SOCKS5 TCP socket and a mux Stream.
-/// Mirror of v0 `leshiy::client::pipe`, upgraded for negotiated half-close and error propagation.
+/// Mirror of v0 `leshiy::client::pipe`, upgraded for negotiated bounded half-close and error
+/// propagation (P0.2).
 async fn pipe(cli: TcpStream, stream: leshiy_core::mux::Stream) -> crate::Result<()> {
-    let (mut r, mut w) = cli.into_split();
+    let (r, w) = cli.into_split();
+    pipe_halves_with_limits(
+        r,
+        w,
+        stream,
+        CLIENT_HALF_CLOSE_IDLE_TIMEOUT,
+        CLIENT_HALF_CLOSE_TOTAL_LIMIT,
+    )
+    .await
+}
+
+async fn pipe_halves_with_limits<R, W>(
+    mut r: R,
+    mut w: W,
+    stream: leshiy_core::mux::Stream,
+    idle_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> crate::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let half_close = stream.supports_half_close();
     let result: crate::Result<()> = if half_close {
+        let (peer_done_tx, peer_done_rx) =
+            tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+        let mark_done = || {
+            peer_done_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(tokio::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+
         let download = async {
             loop {
-                match stream
-                    .recv_chunk()
-                    .await
-                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?
+                match await_client_half_close_step(
+                    stream.recv_chunk(),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await?
+                .map_err(|e| crate::RealityError::Malformed(e.to_string()))?
                 {
-                    Some(b) => w.write_all(&b).await.map_err(crate::RealityError::Io)?,
+                    Some(b) => {
+                        await_client_half_close_step(
+                            w.write_all(&b),
+                            &peer_done_rx,
+                            idle_limit,
+                            total_limit,
+                        )
+                        .await?
+                        .map_err(crate::RealityError::Io)?;
+                    }
                     None => {
-                        let _ = w.shutdown().await;
+                        mark_done();
+                        await_client_half_close_step(
+                            w.shutdown(),
+                            &peer_done_rx,
+                            idle_limit,
+                            total_limit,
+                        )
+                        .await?
+                        .map_err(crate::RealityError::Io)?;
                         return crate::Result::Ok(());
                     }
                 }
@@ -644,19 +752,35 @@ async fn pipe(cli: TcpStream, stream: leshiy_core::mux::Stream) -> crate::Result
         let upload = async {
             loop {
                 let mut b = vec![0u8; leshiy_core::frame::MAX_FRAME_PAYLOAD];
-                let n = r.read(&mut b).await.map_err(crate::RealityError::Io)?;
+                let n = await_client_half_close_step(
+                    r.read(&mut b),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await?
+                .map_err(crate::RealityError::Io)?;
                 if n == 0 {
-                    stream
-                        .shutdown_write()
-                        .await
-                        .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                    mark_done();
+                    await_client_half_close_step(
+                        stream.shutdown_write(),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await?
+                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
                     return crate::Result::Ok(());
                 }
                 b.truncate(n);
-                stream
-                    .send(b.into())
-                    .await
-                    .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                await_client_half_close_step(
+                    stream.send(b.into()),
+                    &peer_done_rx,
+                    idle_limit,
+                    total_limit,
+                )
+                .await?
+                .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
             }
         };
         tokio::try_join!(download, upload).map(|_| ())
@@ -670,7 +794,15 @@ async fn pipe(cli: TcpStream, stream: leshiy_core::mux::Stream) -> crate::Result
                 {
                     Some(b) => w.write_all(&b).await.map_err(crate::RealityError::Io)?,
                     None => {
-                        let _ = w.shutdown().await;
+                        tokio::time::timeout(idle_limit, w.shutdown())
+                            .await
+                            .map_err(|_| {
+                                crate::RealityError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "SOCKS5 writer shutdown timed out",
+                                ))
+                            })?
+                            .map_err(crate::RealityError::Io)?;
                         return crate::Result::Ok(());
                     }
                 }
@@ -696,10 +828,12 @@ async fn pipe(cli: TcpStream, stream: leshiy_core::mux::Stream) -> crate::Result
             result = upload => result,
         }
     };
+    let cleanup_budget = idle_limit.min(CLIENT_CLEANUP_TIMEOUT);
     if result.is_err() {
-        let _ = stream.reset().await;
+        // Preserve original error in `result` even if cleanup reset fails or times out.
+        let _ = tokio::time::timeout(cleanup_budget, stream.reset()).await;
     } else {
-        let _ = stream.close().await;
+        let _ = tokio::time::timeout(cleanup_budget, stream.close()).await;
     }
     result
 }
@@ -762,5 +896,244 @@ mod tests {
         assert_eq!(payload.short_id, [1, 2, 3, 4, 0, 0, 0, 0]);
         // ephemeral private is reusable (32 bytes) for M1.3
         assert_eq!(ephem_priv.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn pipe_half_close_bounds_stalled_peer_after_first_eof() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let client_stream = a.open("target:443").await.unwrap();
+        let _server_stream = b.accept().await.unwrap(); // stays open and silent forever
+
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (local_peer, srv_tcp) = tokio::join!(TcpStream::connect(addr), async {
+            l.accept().await.unwrap().0
+        });
+        let mut local_peer = local_peer.unwrap();
+        local_peer.write_all(b"req").await.unwrap();
+        local_peer.shutdown().await.unwrap(); // local write FIN
+
+        // Bounded half-close: remote never sends FIN/data, so pipe must time out cleanly.
+        let (r, w) = srv_tcp.into_split();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pipe_halves_with_limits(
+                r,
+                w,
+                client_stream,
+                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("pipe must bound half-close drain after first EOF instead of hanging indefinitely");
+        match res {
+            Err(crate::RealityError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut Io error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipe_half_close_bounds_local_shutdown_and_propagates_broken_pipe() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+        struct PendingRead;
+        impl AsyncRead for PendingRead {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        struct ShutdownWrite {
+            broken_pipe: bool,
+        }
+        impl AsyncWrite for ShutdownWrite {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.broken_pipe {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "socks peer closed",
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        for (broken_pipe, expected_kind) in [
+            (false, std::io::ErrorKind::TimedOut),
+            (true, std::io::ErrorKind::BrokenPipe),
+        ] {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let client_stream = a.open("target:443").await.unwrap();
+            let server_stream = b.accept().await.unwrap();
+            server_stream.shutdown_write().await.unwrap(); // remote FIN first
+
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                pipe_halves_with_limits(
+                    PendingRead,
+                    ShutdownWrite { broken_pipe },
+                    client_stream,
+                    std::time::Duration::from_millis(50),
+                    std::time::Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("remote EOF with pending/erroring local shutdown must not hang");
+            match res {
+                Err(crate::RealityError::Io(e)) => assert_eq!(e.kind(), expected_kind),
+                other => panic!("expected {expected_kind:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pipe_half_close_preserves_delayed_response_and_bidirectional_idle() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let client_stream = a.open("target:443").await.unwrap();
+        let server_stream = b.accept().await.unwrap();
+
+        let (mut local_peer, relay_end) = tokio::io::duplex(2048);
+        let (r, w) = tokio::io::split(relay_end);
+        let expected = vec![0x5Au8; 32 * 1024 + 9];
+        let expected_srv = expected.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            while let Some(c) = server_stream.recv_chunk().await.unwrap() {
+                req.extend_from_slice(&c);
+            }
+            assert_eq!(req, b"hello-1hello-2");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            server_stream.send(expected_srv.into()).await.unwrap();
+            server_stream.shutdown_write().await.unwrap();
+        });
+
+        let cli_task = tokio::spawn(async move {
+            local_peer.write_all(b"hello-1").await.unwrap();
+            // Sleep longer than idle_limit (40ms) BEFORE any EOF: must NOT time out!
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            local_peer.write_all(b"hello-2").await.unwrap();
+            local_peer.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            local_peer.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        pipe_halves_with_limits(
+            r,
+            w,
+            client_stream,
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("pipe must succeed on normal idle + delayed response after local FIN");
+        srv_task.await.unwrap();
+        assert_eq!(cli_task.await.unwrap(), expected);
     }
 }

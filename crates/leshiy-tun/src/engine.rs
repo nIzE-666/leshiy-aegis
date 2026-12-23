@@ -986,9 +986,13 @@ where
     .await
 }
 
+/// Hard ceiling on post-relay `stream.reset()` / `stream.close()` cleanup so a wedged writer
+/// channel cannot pin a TUN flow task after the relay has already terminated.
+const TUN_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn await_tun_half_close_step<F, T>(
     fut: F,
-    peer_done: &tokio::sync::watch::Receiver<Option<std::time::Instant>>,
+    peer_done: &tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
 ) -> std::io::Result<T>
@@ -1001,7 +1005,7 @@ where
         let done = *peer_done.borrow_and_update();
         if let Some(done_at) = done {
             let total_rem =
-                (done_at + total_limit).saturating_duration_since(std::time::Instant::now());
+                (done_at + total_limit).saturating_duration_since(tokio::time::Instant::now());
             if total_rem.is_zero() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -1043,11 +1047,11 @@ where
     let half_close = stream.supports_half_close();
     let result: std::io::Result<()> = if half_close {
         let (peer_done_tx, peer_done_rx) =
-            tokio::sync::watch::channel::<Option<std::time::Instant>>(None);
+            tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
         let mark_done = || {
             peer_done_tx.send_if_modified(|slot| {
                 if slot.is_none() {
-                    *slot = Some(std::time::Instant::now());
+                    *slot = Some(tokio::time::Instant::now());
                     true
                 } else {
                     false
@@ -1066,6 +1070,10 @@ where
                 )
                 .await??;
                 if n == 0 {
+                    // P0.2: record first EOF BEFORE calling `shutdown_write()` so both this
+                    // shutdown and the reverse download direction are strictly bounded by
+                    // `idle_limit` / `total_limit` even if the mux writer queue is wedged.
+                    mark_done();
                     await_tun_half_close_step(
                         stream.shutdown_write(),
                         &peer_done_rx,
@@ -1074,10 +1082,8 @@ where
                     )
                     .await?
                     .map_err(to_io)?;
-                    mark_done();
                     return Ok(());
                 }
-                counters.add_up(n as u64);
                 await_tun_half_close_step(
                     stream.send(bytes::Bytes::copy_from_slice(&buf[..n])),
                     &peer_done_rx,
@@ -1086,6 +1092,7 @@ where
                 )
                 .await?
                 .map_err(to_io)?;
+                counters.add_up(n as u64);
             }
         };
         let download = async {
@@ -1100,18 +1107,47 @@ where
                 .map_err(to_io)?
                 {
                     b if !b.is_empty() => {
-                        counters.add_down(b.len() as u64);
+                        // Account each partial `write()` increment accurately instead of
+                        // blindly crediting the whole chunk before write completion.
+                        let mut written = 0usize;
+                        while written < b.len() {
+                            let n = await_tun_half_close_step(
+                                writer.write(&b[written..]),
+                                &peer_done_rx,
+                                idle_limit,
+                                total_limit,
+                            )
+                            .await??;
+                            if n == 0 {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "failed to write whole buffer to TUN flow",
+                                ));
+                            }
+                            written += n;
+                            counters.add_down(n as u64);
+                        }
+                    }
+                    _ => {
+                        // P0.2 / H1 (`ipstack 1.0.0` boundary):
+                        // - `ipstack 1.0.0`'s `IpStackTcpStream::poll_shutdown` returns
+                        //   `Poll::Pending` until `TcpState::Closed` and does not wake on
+                        //   `write_notify` when inflight segments are ACKed, so an unbounded
+                        //   `writer.shutdown().await` can hang a TUN flow task forever.
+                        // - `ipstack 1.0.0` also closes local TCP directly on peer FIN when no
+                        //   unacked data is queued, causing subsequent writes/shutdowns to fail
+                        //   with `BrokenPipe`.
+                        // Record first EOF BEFORE `writer.shutdown()` so both `writer.shutdown()`
+                        // and the reverse upload direction are strictly bounded, and propagate
+                        // shutdown/BrokenPipe errors instead of swallowing them.
+                        mark_done();
                         await_tun_half_close_step(
-                            writer.write_all(&b),
+                            writer.shutdown(),
                             &peer_done_rx,
                             idle_limit,
                             total_limit,
                         )
                         .await??;
-                    }
-                    _ => {
-                        let _ = writer.shutdown().await;
-                        mark_done();
                         return Ok(());
                     }
                 }
@@ -1119,8 +1155,9 @@ where
         };
         tokio::try_join!(upload, download).map(|_| ())
     } else {
-        // Legacy stream without independent half-close: still propagate `stream.recv()` errors
-        // (never treat Err as clean EOF) and flush clean remote EOF to the TUN TCP writer.
+        // Legacy stream without independent half-close: still propagate `stream.recv()` and
+        // `writer.shutdown()` errors (never treat Err as clean EOF) and bound `writer.shutdown()`
+        // against `ipstack 1.0.0`'s `poll_shutdown` waker stall (H1).
         let upload = async {
             let mut buf = vec![0u8; 16384];
             loop {
@@ -1128,22 +1165,39 @@ where
                 if n == 0 {
                     return Ok(());
                 }
-                counters.add_up(n as u64);
                 stream
                     .send(bytes::Bytes::copy_from_slice(&buf[..n]))
                     .await
                     .map_err(to_io)?;
+                counters.add_up(n as u64);
             }
         };
         let download = async {
             loop {
                 match stream.recv().await.map_err(to_io)? {
                     b if !b.is_empty() => {
-                        counters.add_down(b.len() as u64);
-                        writer.write_all(&b).await?;
+                        let mut written = 0usize;
+                        while written < b.len() {
+                            let n = writer.write(&b[written..]).await?;
+                            if n == 0 {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "failed to write whole buffer to TUN flow",
+                                ));
+                            }
+                            written += n;
+                            counters.add_down(n as u64);
+                        }
                     }
                     _ => {
-                        let _ = writer.shutdown().await;
+                        tokio::time::timeout(idle_limit, writer.shutdown())
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "TUN writer shutdown timed out",
+                                )
+                            })??;
                         return Ok(());
                     }
                 }
@@ -1155,10 +1209,12 @@ where
         }
     };
 
+    let cleanup_budget = idle_limit.min(TUN_CLEANUP_TIMEOUT);
     if result.is_err() {
-        let _ = stream.reset().await;
+        // Preserve original error in `result` even if cleanup reset fails or times out.
+        let _ = tokio::time::timeout(cleanup_budget, stream.reset()).await;
     } else {
-        let _ = stream.close().await;
+        let _ = tokio::time::timeout(cleanup_budget, stream.close()).await;
     }
     result
 }
@@ -1598,6 +1654,442 @@ mod tests {
         let got = reader_task.await.unwrap();
         assert_eq!(got, expected);
         assert_eq!(counters.totals(), (0, expected.len() as u64));
+    }
+
+    struct ShutdownBehaviorFlow {
+        inner: tokio::io::DuplexStream,
+        shutdown_mode: ShutdownMode,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ShutdownMode {
+        PendingForever,
+        BrokenPipe,
+    }
+
+    impl AsyncRead for ShutdownBehaviorFlow {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ShutdownBehaviorFlow {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.shutdown_mode {
+                ShutdownMode::PendingForever => std::task::Poll::Pending,
+                ShutdownMode::BrokenPipe => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "ipstack local TCP already closed",
+                ))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_variant_a_local_eof_with_pending_shutdown_write_times_out_and_resets() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct PendingShutdownWriteStream {
+            reset_called: Arc<AtomicBool>,
+            close_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for PendingShutdownWriteStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                std::future::pending().await
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                std::future::pending().await
+            }
+            async fn close(&self) -> ClientResult<()> {
+                self.close_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Err(leshiy_client::error::ClientError::ConnectFailed)
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        let (mut near, far) = tokio::io::duplex(64);
+        near.write_all(b"req").await.unwrap();
+        near.shutdown().await.unwrap(); // local EOF arrives first while shutdown_write pends
+
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let close_called = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(PendingShutdownWriteStream {
+            reset_called: reset_called.clone(),
+            close_called: close_called.clone(),
+        });
+        let counters = ByteCounters::new();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            relay_tcp_with_limits(
+                far,
+                stream,
+                &counters,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("Variant A: pending shutdown_write after local EOF must not hang");
+
+        let err = res.expect_err("Variant A must return TimedOut error");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(reset_called.load(Ordering::Acquire));
+        assert!(!close_called.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_variant_b_remote_eof_with_pending_or_broken_pipe_local_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct EofStream {
+            half_close: bool,
+            chunk: Mutex<Option<bytes::Bytes>>,
+            reset_called: Arc<AtomicBool>,
+            close_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for EofStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                Ok(self.chunk.lock().unwrap().take().unwrap_or_default())
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                self.close_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn supports_half_close(&self) -> bool {
+                self.half_close
+            }
+        }
+
+        // B1: Pending local poll_shutdown (simulates ipstack 1.0.0 missed waker) in both modes.
+        for half_close in [true, false] {
+            let (_near, far) = tokio::io::duplex(64);
+            let flow = ShutdownBehaviorFlow {
+                inner: far,
+                shutdown_mode: ShutdownMode::PendingForever,
+            };
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let close_called = Arc::new(AtomicBool::new(false));
+            let stream = Box::new(EofStream {
+                half_close,
+                chunk: Mutex::new(Some(bytes::Bytes::from_static(b"tail"))),
+                reset_called: reset_called.clone(),
+                close_called: close_called.clone(),
+            });
+            let counters = ByteCounters::new();
+
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                relay_tcp_with_limits(
+                    flow,
+                    stream,
+                    &counters,
+                    Duration::from_millis(50),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("Variant B1: pending local poll_shutdown must be bounded by timeout");
+
+            let err = res.expect_err("Variant B1 must propagate TimedOut error");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(reset_called.load(Ordering::Acquire));
+            assert!(!close_called.load(Ordering::Acquire));
+        }
+
+        // B2: BrokenPipe from local poll_shutdown must propagate (never swallowed) in both modes.
+        for half_close in [true, false] {
+            let (_near, far) = tokio::io::duplex(64);
+            let flow = ShutdownBehaviorFlow {
+                inner: far,
+                shutdown_mode: ShutdownMode::BrokenPipe,
+            };
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let close_called = Arc::new(AtomicBool::new(false));
+            let stream = Box::new(EofStream {
+                half_close,
+                chunk: Mutex::new(None),
+                reset_called: reset_called.clone(),
+                close_called: close_called.clone(),
+            });
+            let counters = ByteCounters::new();
+
+            let err = relay_tcp_with_limits(
+                flow,
+                stream,
+                &counters,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("Variant B2: BrokenPipe from writer.shutdown() must propagate");
+
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(reset_called.load(Ordering::Acquire));
+            assert!(!close_called.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_variant_c_local_fin_receives_delayed_large_response_over_small_buffer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DelayedReplyStream {
+            sent: Arc<Mutex<Vec<u8>>>,
+            fin_seen: Arc<AtomicBool>,
+            fin_notify: Arc<tokio::sync::Notify>,
+            chunks: Mutex<std::collections::VecDeque<bytes::Bytes>>,
+            reset_called: Arc<AtomicBool>,
+            close_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for DelayedReplyStream {
+            async fn send(&self, data: bytes::Bytes) -> ClientResult<()> {
+                self.sent.lock().unwrap().extend_from_slice(&data);
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                while !self.fin_seen.load(Ordering::Acquire) {
+                    self.fin_notify.notified().await;
+                }
+                if !self.chunks.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(self.chunks.lock().unwrap().pop_front().unwrap_or_default())
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                self.fin_seen.store(true, Ordering::Release);
+                self.fin_notify.notify_waiters();
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                self.close_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        let (mut near, far) = tokio::io::duplex(2048);
+        let expected: Vec<u8> = (0..(64 * 1024 + 17))
+            .map(|i| ((i * 13 + 3) & 0xff) as u8)
+            .collect();
+        let mut q = std::collections::VecDeque::new();
+        for c in expected.chunks(8192) {
+            q.push_back(bytes::Bytes::copy_from_slice(c));
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let close_called = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(DelayedReplyStream {
+            sent: sent.clone(),
+            fin_seen: Arc::new(AtomicBool::new(false)),
+            fin_notify: Arc::new(tokio::sync::Notify::new()),
+            chunks: Mutex::new(q),
+            reset_called: reset_called.clone(),
+            close_called: close_called.clone(),
+        });
+        let counters = ByteCounters::new();
+
+        let peer = tokio::spawn(async move {
+            near.write_all(b"POST /delayed").await.unwrap();
+            near.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            near.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        relay_tcp_with_limits(
+            far,
+            stream,
+            &counters,
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let got = peer.await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(&*sent.lock().unwrap(), b"POST /delayed");
+        assert_eq!(counters.totals(), (13, expected.len() as u64));
+        assert!(close_called.load(Ordering::Acquire));
+        assert!(!reset_called.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_rst_abort_preserves_error_and_accounts_only_written_bytes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct ResetErrorStream {
+            chunk: Mutex<Option<bytes::Bytes>>,
+            reset_called: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ProxyStream for ResetErrorStream {
+            async fn send(&self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                match self.chunk.lock().unwrap().take() {
+                    Some(b) => Ok(b),
+                    None => Err(leshiy_client::error::ClientError::ConnectFailed),
+                }
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn reset(&self) -> ClientResult<()> {
+                self.reset_called.store(true, Ordering::Release);
+                Err(leshiy_client::error::ClientError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "cleanup reset also failed",
+                )))
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        // Case 1: peer drops mid-write on an 8-byte duplex while 27 bytes are written ->
+        // preserves original BrokenPipe (even when reset() fails) and accounts ONLY the 8 bytes
+        // that actually succeeded rather than blindly accounting all 27.
+        let (near, far) = tokio::io::duplex(8);
+        let reset_called = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(ResetErrorStream {
+            chunk: Mutex::new(Some(bytes::Bytes::from_static(
+                b"download larger than socket",
+            ))),
+            reset_called: reset_called.clone(),
+        });
+        let counters = ByteCounters::new();
+        let drop_peer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(near);
+        });
+        let err = relay_tcp_with_limits(
+            far,
+            stream,
+            &counters,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("mid-write peer drop must return BrokenPipe");
+        drop_peer.await.unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(reset_called.load(Ordering::Acquire));
+        assert_eq!(
+            counters.totals().1,
+            8,
+            "must account only the 8 bytes actually written before BrokenPipe"
+        );
+
+        // Case 2: normal bidirectional idle stream before first EOF must NOT time out even when
+        // idle longer than `idle_limit`.
+        struct EchoTwoWay {
+            tx: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>>,
+        }
+        #[async_trait]
+        impl ProxyStream for EchoTwoWay {
+            async fn send(&self, data: bytes::Bytes) -> ClientResult<()> {
+                let _ = self.tx.send(data);
+                Ok(())
+            }
+            async fn recv(&self) -> ClientResult<bytes::Bytes> {
+                Ok(self.rx.lock().await.recv().await.unwrap_or_default())
+            }
+            async fn shutdown_write(&self) -> ClientResult<()> {
+                let _ = self.tx.send(bytes::Bytes::new());
+                Ok(())
+            }
+            async fn close(&self) -> ClientResult<()> {
+                Ok(())
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut near2, far2) = tokio::io::duplex(64);
+        let counters2 = ByteCounters::new();
+        let peer2 = tokio::spawn(async move {
+            near2.write_all(b"ping1").await.unwrap();
+            let mut b1 = [0u8; 5];
+            near2.read_exact(&mut b1).await.unwrap();
+            assert_eq!(&b1, b"ping1");
+            // Idle longer than idle_limit (40ms) BEFORE any EOF!
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            near2.write_all(b"ping2").await.unwrap();
+            let mut b2 = [0u8; 5];
+            near2.read_exact(&mut b2).await.unwrap();
+            assert_eq!(&b2, b"ping2");
+            near2.shutdown().await.unwrap();
+            let mut eof = [0u8; 1];
+            assert_eq!(near2.read(&mut eof).await.unwrap(), 0);
+        });
+        relay_tcp_with_limits(
+            far2,
+            Box::new(EchoTwoWay {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }),
+            &counters2,
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("normal bidirectional idle before first EOF must not time out");
+        peer2.await.unwrap();
+        assert_eq!(counters2.totals(), (10, 10));
     }
 
     #[test]
