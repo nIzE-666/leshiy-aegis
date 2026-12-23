@@ -29,8 +29,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
@@ -38,10 +39,13 @@ const DEFAULT_PUBLIC_HOST: &str = "speed.cloudflare.com";
 const DEFAULT_PUBLIC_PORT: u16 = 443;
 const CHUNK_SIZE: usize = 16 * 1024;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_CLEAN_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_HTTP_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
+const NOTE_2XX_WITHOUT_ATTESTED_BYTES: &str = "2xx without server-attested byte count";
 
 /// Dual timeout budget: per-phase idle timeout prevents stalls while overall transfer deadline
 /// prevents infinite slow-drip transfers without prematurely killing large healthy transfers.
@@ -163,6 +167,19 @@ fn default_series_report_kind() -> String {
     REPORT_KIND_SERIES_MEASUREMENT.to_string()
 }
 
+/// Source / attestation level of recorded `upload_mbps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadMbpsSource {
+    /// Server explicitly attested exact uploaded byte count via `X-Confirmed-Bytes`.
+    ServerConfirmed,
+    /// Server returned HTTP 2xx without an `X-Confirmed-Bytes` attestation header; throughput is
+    /// measured until the final HTTP response arrived, while `confirmed_upload_bytes` stays `None`.
+    HttpResponse,
+    /// Raw TCP echo server echoed back every uploaded byte.
+    EchoConfirmed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeedtestReport {
     pub schema_version: u32,
@@ -181,7 +198,9 @@ pub struct SpeedtestReport {
     pub rtt_avg_ms: f64,
     pub rtt_max_ms: f64,
     pub jitter_ms: f64,
-    /// Server-confirmed upload goodput in Mbps (`None` when upload failed or was not confirmed).
+    /// Upload goodput measured through final server HTTP response (or echo round-trip) in Mbps.
+    /// `None` on failed/invalid upload; check `upload_mbps_source` & `confirmed_upload_bytes` to
+    /// distinguish server-attested uploads from unverified 2xx `http_response` estimates.
     pub upload_mbps: Option<f64>,
     /// Local transport-submission estimate in Mbps (never substituted for server confirmation).
     pub upload_transport_mbps: Option<f64>,
@@ -189,12 +208,62 @@ pub struct SpeedtestReport {
     pub download_mbps: Option<f64>,
     pub upload_duration_ms: Option<f64>,
     pub download_duration_ms: Option<f64>,
+    /// Locally written upload payload bytes accepted by the stream writer (distinct from
+    /// server-attested `confirmed_upload_bytes`).
+    #[serde(default)]
+    pub upload_written_bytes: u64,
+    /// Source of `upload_mbps`: `"server_confirmed"`, `"http_response"`, or `"echo_confirmed"`.
+    #[serde(default)]
+    pub upload_mbps_source: Option<UploadMbpsSource>,
+    /// Explicit attestation note (e.g. `"2xx without server-attested byte count"`).
+    #[serde(default)]
+    pub upload_attestation_note: Option<String>,
+    /// Stage where upload completed or terminated (e.g. `"send_body"`, `"complete"`).
+    #[serde(default)]
+    pub upload_stage: Option<String>,
+    /// Server-attested uploaded byte count (`None` when server did not attest or attestation failed).
     pub confirmed_upload_bytes: Option<u64>,
     pub confirmed_download_bytes: u64,
     pub upload_outcome: DirectionOutcome,
     pub download_outcome: DirectionOutcome,
     pub estimated_wire_bytes: u64,
     pub overhead_percent: f64,
+}
+
+impl SpeedtestReport {
+    /// True ONLY when upload succeeded AND the server explicitly attested (or echoed) every byte.
+    #[allow(dead_code)]
+    pub fn is_upload_server_confirmed(&self) -> bool {
+        self.upload_outcome.is_ok()
+            && self.confirmed_upload_bytes == Some(self.payload_bytes as u64)
+            && self.upload_mbps_source != Some(UploadMbpsSource::HttpResponse)
+    }
+}
+
+/// Compute the median server-confirmed upload goodput (Mbps), strictly excluding failed and
+/// unverified (`http_response` without `X-Confirmed-Bytes`) transfers.
+#[allow(dead_code)]
+pub fn confirmed_upload_median_mbps(reports: &[SpeedtestReport]) -> Option<f64> {
+    let mut vals: Vec<f64> = reports
+        .iter()
+        .filter(|r| r.is_upload_server_confirmed())
+        .filter_map(|r| r.upload_mbps.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    median_f64(&mut vals)
+}
+
+#[allow(dead_code)]
+fn median_f64(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some((vals[mid - 1] + vals[mid]) / 2.0)
+    }
 }
 
 // ============================================================================
@@ -233,6 +302,30 @@ pub struct ConnectionMeasurement {
     pub duration_ms: f64,
     pub mbps: Option<f64>,
     pub outcome: DirectionOutcome,
+    #[serde(default)]
+    pub written_bytes: Option<u64>,
+    #[serde(default)]
+    pub mbps_source: Option<UploadMbpsSource>,
+}
+
+/// Compute the median server-confirmed goodput across per-connection series measurements,
+/// strictly excluding failed and unverified (`http_response`) transfers.
+#[allow(dead_code)]
+pub fn confirmed_connection_median_mbps(
+    conns: &[ConnectionMeasurement],
+    expected_bytes: Option<u64>,
+) -> Option<f64> {
+    let mut vals: Vec<f64> = conns
+        .iter()
+        .filter(|c| {
+            c.outcome.is_ok()
+                && c.confirmed_bytes > 0
+                && expected_bytes.is_none_or(|exp| c.confirmed_bytes == exp)
+                && c.mbps_source != Some(UploadMbpsSource::HttpResponse)
+        })
+        .filter_map(|c| c.mbps.filter(|v| v.is_finite() && *v >= 0.0))
+        .collect();
+    median_f64(&mut vals)
 }
 
 /// One measurement group in [`MeasurementReportV2`].
@@ -602,6 +695,7 @@ pub(crate) fn estimate_protocol_overhead(
 pub(crate) struct ParsedHttpResponse {
     pub status_code: u16,
     pub headers: HashMap<String, String>,
+    pub header_values: HashMap<String, Vec<String>>,
     pub declared_content_length: Option<u64>,
     pub body_bytes: u64,
     pub outcome: DirectionOutcome,
@@ -611,6 +705,7 @@ impl ParsedHttpResponse {
     fn with_outcome(
         status_code: u16,
         headers: HashMap<String, String>,
+        header_values: HashMap<String, Vec<String>>,
         declared_content_length: Option<u64>,
         body_bytes: u64,
         outcome: DirectionOutcome,
@@ -618,10 +713,79 @@ impl ParsedHttpResponse {
         Self {
             status_code,
             headers,
+            header_values,
             declared_content_length,
             body_bytes,
             outcome,
         }
+    }
+
+    pub(crate) fn header_all(&self, lowercase_name: &str) -> &[String] {
+        self.header_values
+            .get(lowercase_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// Strict classification of server `X-Confirmed-Bytes` attestation header(s) on a 2xx POST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfirmedBytesHeader {
+    Missing,
+    Exact(u64),
+    Undercount { confirmed: u64, expected: u64 },
+    Overcount { confirmed: u64, expected: u64 },
+    InvalidSyntax { raw: String },
+    ConflictingDuplicate { values: Vec<u64> },
+}
+
+pub(crate) fn parse_confirmed_upload_bytes(
+    values: &[String],
+    expected: u64,
+) -> ConfirmedBytesHeader {
+    if values.is_empty() {
+        return ConfirmedBytesHeader::Missing;
+    }
+    let mut parsed_vals = Vec::new();
+    for raw_hdr in values {
+        let parts: Vec<&str> = raw_hdr.split(',').map(str::trim).collect();
+        if parts.is_empty() {
+            return ConfirmedBytesHeader::InvalidSyntax {
+                raw: sanitize_error_text(raw_hdr),
+            };
+        }
+        for part in parts {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return ConfirmedBytesHeader::InvalidSyntax {
+                    raw: sanitize_error_text(raw_hdr),
+                };
+            }
+            match part.parse::<u64>() {
+                Ok(n) => parsed_vals.push(n),
+                Err(_) => {
+                    return ConfirmedBytesHeader::InvalidSyntax {
+                        raw: sanitize_error_text(raw_hdr),
+                    };
+                }
+            }
+        }
+    }
+    let first = parsed_vals[0];
+    if parsed_vals.iter().any(|&v| v != first) {
+        return ConfirmedBytesHeader::ConflictingDuplicate {
+            values: parsed_vals,
+        };
+    }
+    match first.cmp(&expected) {
+        std::cmp::Ordering::Equal => ConfirmedBytesHeader::Exact(first),
+        std::cmp::Ordering::Less => ConfirmedBytesHeader::Undercount {
+            confirmed: first,
+            expected,
+        },
+        std::cmp::Ordering::Greater => ConfirmedBytesHeader::Overcount {
+            confirmed: first,
+            expected,
+        },
     }
 }
 
@@ -665,218 +829,232 @@ where
     let deadline = tokio::time::Instant::now() + timeouts.overall_deadline;
     let mut buf = Vec::<u8>::new();
     let mut tmp = vec![0u8; 32 * 1024];
+    let mut interim_count = 0usize;
 
-    // 1. Read response headers up to MAX_HTTP_HEADER_BYTES.
-    let hend = loop {
-        if *cancel.borrow() {
-            return ParsedHttpResponse::with_outcome(
-                0,
-                HashMap::new(),
-                None,
-                0,
-                DirectionOutcome::Cancelled,
-            );
-        }
-        // Check 64 KiB header size limit BEFORE scanning for \r\n\r\n.
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
-            return ParsedHttpResponse::with_outcome(
-                0,
-                HashMap::new(),
-                None,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "HTTP response header exceeded 64 KiB".into(),
-                },
-            );
-        }
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return ParsedHttpResponse::with_outcome(
-                0,
-                HashMap::new(),
-                None,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "HTTP response header exceeded 64 KiB".into(),
-                },
-            );
-        }
-        let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
-            return ParsedHttpResponse::with_outcome(
-                0,
-                HashMap::new(),
-                None,
-                0,
-                DirectionOutcome::Timeout {
-                    phase: "response_headers_deadline".into(),
-                },
-            );
-        };
-        let read_cap = tmp.len().min(MAX_HTTP_HEADER_BYTES - buf.len());
-        let step = tokio::select! {
-            biased;
-            _ = cancel.wait_for(|v| *v) => {
+    // 1 & 2. Loop past any 1xx interim responses (100 Continue, 102, 103, ..., excluding 101)
+    //        until we parse the final response status line and headers.
+    let (
+        hend,
+        status_code,
+        headers,
+        header_values,
+        content_length,
+        saw_transfer_encoding,
+        is_chunked,
+    ) = loop {
+        let hend = loop {
+            if *cancel.borrow() {
                 return ParsedHttpResponse::with_outcome(
                     0,
+                    HashMap::new(),
                     HashMap::new(),
                     None,
                     0,
                     DirectionOutcome::Cancelled,
                 );
             }
-            r = tokio::time::timeout(step_timeout, reader.read(&mut tmp[..read_cap])) => r,
-        };
-        match step {
-            Ok(Ok(0)) => {
+            // Check 64 KiB header size limit BEFORE scanning for \r\n\r\n.
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
                 return ParsedHttpResponse::with_outcome(
                     0,
+                    HashMap::new(),
                     HashMap::new(),
                     None,
                     0,
                     DirectionOutcome::MalformedHttp {
-                        reason: "unexpected EOF before HTTP header terminator".into(),
+                        reason: "HTTP response header exceeded 64 KiB".into(),
                     },
                 );
             }
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Err(e)) => {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
                 return ParsedHttpResponse::with_outcome(
                     0,
                     HashMap::new(),
+                    HashMap::new(),
                     None,
                     0,
-                    DirectionOutcome::IoError {
-                        reason: sanitize_error_text(&e.to_string()),
+                    DirectionOutcome::MalformedHttp {
+                        reason: "HTTP response header exceeded 64 KiB".into(),
                     },
                 );
             }
-            Err(_) => {
-                let phase = if hit_deadline {
-                    "response_headers_deadline"
-                } else {
-                    "response_headers"
-                };
+            let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
                 return ParsedHttpResponse::with_outcome(
                     0,
+                    HashMap::new(),
                     HashMap::new(),
                     None,
                     0,
                     DirectionOutcome::Timeout {
-                        phase: phase.into(),
+                        phase: "response_headers_deadline".into(),
                     },
                 );
+            };
+            let read_cap = tmp.len().min(MAX_HTTP_HEADER_BYTES - buf.len());
+            let step = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|v| *v) => {
+                    return ParsedHttpResponse::with_outcome(
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        0,
+                        DirectionOutcome::Cancelled,
+                    );
+                }
+                r = tokio::time::timeout(step_timeout, reader.read(&mut tmp[..read_cap])) => r,
+            };
+            match step {
+                Ok(Ok(0)) => {
+                    return ParsedHttpResponse::with_outcome(
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        0,
+                        DirectionOutcome::MalformedHttp {
+                            reason: "unexpected EOF before HTTP header terminator".into(),
+                        },
+                    );
+                }
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(e)) => {
+                    return ParsedHttpResponse::with_outcome(
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        0,
+                        DirectionOutcome::IoError {
+                            reason: sanitize_error_text(&e.to_string()),
+                        },
+                    );
+                }
+                Err(_) => {
+                    let phase = if hit_deadline {
+                        "response_headers_deadline"
+                    } else {
+                        "response_headers"
+                    };
+                    return ParsedHttpResponse::with_outcome(
+                        0,
+                        HashMap::new(),
+                        HashMap::new(),
+                        None,
+                        0,
+                        DirectionOutcome::Timeout {
+                            phase: phase.into(),
+                        },
+                    );
+                }
             }
-        }
-    };
+        };
 
-    // 2. Parse status line & headers strictly.
-    let header_bytes = &buf[..hend - 4];
-    let Ok(header_str) = std::str::from_utf8(header_bytes) else {
-        return ParsedHttpResponse::with_outcome(
-            0,
-            HashMap::new(),
-            None,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "non-UTF8 HTTP response headers".into(),
-            },
-        );
-    };
-    let mut lines = header_str.split("\r\n");
-    let Some(status_line) = lines.next() else {
-        return ParsedHttpResponse::with_outcome(
-            0,
-            HashMap::new(),
-            None,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "empty HTTP status line".into(),
-            },
-        );
-    };
-    let mut status_parts = status_line.split_whitespace();
-    let proto = status_parts.next().unwrap_or("");
-    let code_str = status_parts.next().unwrap_or("");
-    let Ok(status_code) = code_str.parse::<u16>() else {
-        return ParsedHttpResponse::with_outcome(
-            0,
-            HashMap::new(),
-            None,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "invalid HTTP status code".into(),
-            },
-        );
-    };
-    if !proto.starts_with("HTTP/1.") {
-        return ParsedHttpResponse::with_outcome(
-            0,
-            HashMap::new(),
-            None,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "unsupported HTTP version".into(),
-            },
-        );
-    }
-
-    let mut headers = HashMap::new();
-    let mut header_count = 0usize;
-    let mut content_length: Option<u64> = None;
-    let mut saw_conflicting_cl = false;
-    let mut saw_transfer_encoding = false;
-    let mut te_tokens: Vec<String> = Vec::new();
-    let mut saw_empty_te_token = false;
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        header_count += 1;
-        if header_count > MAX_HTTP_HEADERS {
+        let header_bytes = &buf[..hend - 4];
+        let Ok(header_str) = std::str::from_utf8(header_bytes) else {
             return ParsedHttpResponse::with_outcome(
-                status_code,
-                headers,
-                content_length,
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                None,
                 0,
                 DirectionOutcome::MalformedHttp {
-                    reason: "too many HTTP response headers".into(),
-                },
-            );
-        }
-        let Some((k, v)) = line.split_once(':') else {
-            return ParsedHttpResponse::with_outcome(
-                status_code,
-                headers,
-                content_length,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "malformed HTTP header line".into(),
+                    reason: "non-UTF8 HTTP response headers".into(),
                 },
             );
         };
-        let kl = k.trim().to_ascii_lowercase();
-        let vt = v.trim().to_string();
-        if kl == "content-length" {
-            let parts: Vec<&str> = vt.split(',').map(str::trim).collect();
-            if parts.is_empty() {
+        let mut lines = header_str.split("\r\n");
+        let Some(status_line) = lines.next() else {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "empty HTTP status line".into(),
+                },
+            );
+        };
+        let mut status_parts = status_line.split_whitespace();
+        let proto = status_parts.next().unwrap_or("");
+        let code_str = status_parts.next().unwrap_or("");
+        let Ok(status_code) = code_str.parse::<u16>() else {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "invalid HTTP status code".into(),
+                },
+            );
+        };
+        if !proto.starts_with("HTTP/1.") {
+            return ParsedHttpResponse::with_outcome(
+                0,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "unsupported HTTP version".into(),
+                },
+            );
+        }
+
+        let mut headers = HashMap::new();
+        let mut header_values: HashMap<String, Vec<String>> = HashMap::new();
+        let mut header_count = 0usize;
+        let mut content_length: Option<u64> = None;
+        let mut saw_conflicting_cl = false;
+        let mut saw_transfer_encoding = false;
+        let mut te_tokens: Vec<String> = Vec::new();
+        let mut saw_empty_te_token = false;
+
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     content_length,
                     0,
                     DirectionOutcome::MalformedHttp {
-                        reason: "invalid Content-Length header".into(),
+                        reason: "too many HTTP response headers".into(),
                     },
                 );
             }
-            for part in parts {
-                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            let Some((k, v)) = line.split_once(':') else {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    header_values,
+                    content_length,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "malformed HTTP header line".into(),
+                    },
+                );
+            };
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_string();
+            if kl == "content-length" {
+                let parts: Vec<&str> = vt.split(',').map(str::trim).collect();
+                if parts.is_empty() {
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         0,
                         DirectionOutcome::MalformedHttp {
@@ -884,19 +1062,12 @@ where
                         },
                     );
                 }
-                match part.parse::<u64>() {
-                    Ok(cl) => {
-                        if let Some(prev) = content_length
-                            && prev != cl
-                        {
-                            saw_conflicting_cl = true;
-                        }
-                        content_length = Some(cl);
-                    }
-                    Err(_) => {
+                for part in parts {
+                    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
                         return ParsedHttpResponse::with_outcome(
                             status_code,
                             headers,
+                            header_values,
                             content_length,
                             0,
                             DirectionOutcome::MalformedHttp {
@@ -904,85 +1075,146 @@ where
                             },
                         );
                     }
+                    match part.parse::<u64>() {
+                        Ok(cl) => {
+                            if let Some(prev) = content_length
+                                && prev != cl
+                            {
+                                saw_conflicting_cl = true;
+                            }
+                            content_length = Some(cl);
+                        }
+                        Err(_) => {
+                            return ParsedHttpResponse::with_outcome(
+                                status_code,
+                                headers,
+                                header_values,
+                                content_length,
+                                0,
+                                DirectionOutcome::MalformedHttp {
+                                    reason: "invalid Content-Length header".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+            } else if kl == "transfer-encoding" {
+                saw_transfer_encoding = true;
+                for raw_tok in vt.split(',') {
+                    let tok = raw_tok.trim().to_ascii_lowercase();
+                    if tok.is_empty() {
+                        saw_empty_te_token = true;
+                    } else {
+                        te_tokens.push(tok);
+                    }
                 }
             }
-        } else if kl == "transfer-encoding" {
-            saw_transfer_encoding = true;
-            for raw_tok in vt.split(',') {
-                let tok = raw_tok.trim().to_ascii_lowercase();
-                if tok.is_empty() {
-                    saw_empty_te_token = true;
-                } else {
-                    te_tokens.push(tok);
-                }
+            header_values
+                .entry(kl.clone())
+                .or_default()
+                .push(vt.clone());
+            headers.insert(kl, vt);
+        }
+
+        // RFC 9110 §15.2: consume 1xx interim responses (100 Continue, 102, 103, ..., except 101)
+        // cleanly and continue reading for the final response on the same stream.
+        if (100..=199).contains(&status_code) && status_code != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    header_values,
+                    None,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "too many 1xx interim HTTP responses".into(),
+                    },
+                );
             }
+            buf.drain(..hend);
+            continue;
         }
-        headers.insert(kl, vt);
-    }
 
-    if saw_conflicting_cl {
-        return ParsedHttpResponse::with_outcome(
+        if saw_conflicting_cl {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                header_values,
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "conflicting Content-Length headers".into(),
+                },
+            );
+        }
+
+        // RFC 9112 §6.3 smuggling guard: NEVER accept both Transfer-Encoding and Content-Length.
+        if saw_transfer_encoding && content_length.is_some() {
+            return ParsedHttpResponse::with_outcome(
+                status_code,
+                headers,
+                header_values,
+                content_length,
+                0,
+                DirectionOutcome::MalformedHttp {
+                    reason: "conflicting Transfer-Encoding and Content-Length headers".into(),
+                },
+            );
+        }
+
+        let is_chunked = if saw_transfer_encoding {
+            if saw_empty_te_token || te_tokens.is_empty() {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    header_values,
+                    content_length,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "invalid Transfer-Encoding header".into(),
+                    },
+                );
+            }
+            let chunked_count = te_tokens.iter().filter(|t| t.as_str() == "chunked").count();
+            if chunked_count > 1 {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    header_values,
+                    content_length,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "duplicate chunked Transfer-Encoding".into(),
+                    },
+                );
+            }
+            if te_tokens.last().map(String::as_str) != Some("chunked") {
+                return ParsedHttpResponse::with_outcome(
+                    status_code,
+                    headers,
+                    header_values,
+                    content_length,
+                    0,
+                    DirectionOutcome::MalformedHttp {
+                        reason: "Transfer-Encoding must end with chunked".into(),
+                    },
+                );
+            }
+            true
+        } else {
+            false
+        };
+
+        break (
+            hend,
             status_code,
             headers,
+            header_values,
             content_length,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "conflicting Content-Length headers".into(),
-            },
+            saw_transfer_encoding,
+            is_chunked,
         );
-    }
-
-    // RFC 9112 §6.3 smuggling guard: NEVER accept both Transfer-Encoding and Content-Length.
-    if saw_transfer_encoding && content_length.is_some() {
-        return ParsedHttpResponse::with_outcome(
-            status_code,
-            headers,
-            content_length,
-            0,
-            DirectionOutcome::MalformedHttp {
-                reason: "conflicting Transfer-Encoding and Content-Length headers".into(),
-            },
-        );
-    }
-
-    let is_chunked = if saw_transfer_encoding {
-        if saw_empty_te_token || te_tokens.is_empty() {
-            return ParsedHttpResponse::with_outcome(
-                status_code,
-                headers,
-                content_length,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "invalid Transfer-Encoding header".into(),
-                },
-            );
-        }
-        let chunked_count = te_tokens.iter().filter(|t| t.as_str() == "chunked").count();
-        if chunked_count > 1 {
-            return ParsedHttpResponse::with_outcome(
-                status_code,
-                headers,
-                content_length,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "duplicate chunked Transfer-Encoding".into(),
-                },
-            );
-        }
-        if te_tokens.last().map(String::as_str) != Some("chunked") {
-            return ParsedHttpResponse::with_outcome(
-                status_code,
-                headers,
-                content_length,
-                0,
-                DirectionOutcome::MalformedHttp {
-                    reason: "Transfer-Encoding must end with chunked".into(),
-                },
-            );
-        }
-        true
-    } else {
-        false
     };
 
     // 3. Reject non-2xx responses with explicit structured status (301, 403, 413, 429, 5xx, ...).
@@ -993,6 +1225,7 @@ where
         return ParsedHttpResponse::with_outcome(
             status_code,
             headers,
+            header_values,
             content_length,
             0,
             DirectionOutcome::HttpStatus {
@@ -1012,6 +1245,7 @@ where
             return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
+                header_values,
                 content_length,
                 initial_body.len() as u64,
                 DirectionOutcome::MalformedHttp {
@@ -1023,6 +1257,7 @@ where
             return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
+                header_values,
                 content_length,
                 initial_body.len() as u64,
                 DirectionOutcome::ExcessBody {
@@ -1031,7 +1266,15 @@ where
                 },
             );
         }
-        return finalize_body_length(status_code, headers, content_length, 0, expected, false);
+        return finalize_body_length(
+            status_code,
+            headers,
+            header_values,
+            content_length,
+            0,
+            expected,
+            false,
+        );
     }
 
     // 4. Decode body according to Transfer-Encoding: chunked, Content-Length, or close-delimited.
@@ -1048,6 +1291,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::MalformedHttp {
@@ -1059,6 +1303,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::MalformedHttp {
@@ -1083,6 +1328,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::MalformedHttp {
@@ -1098,6 +1344,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::ExcessBody {
@@ -1111,6 +1358,7 @@ where
                 return finalize_body_length(
                     status_code,
                     headers,
+                    header_values,
                     content_length,
                     decoded_bytes,
                     expected,
@@ -1121,6 +1369,7 @@ where
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     content_length,
                     decoded_bytes,
                     DirectionOutcome::MalformedHttp {
@@ -1132,6 +1381,7 @@ where
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     content_length,
                     decoded_bytes,
                     DirectionOutcome::Timeout {
@@ -1145,6 +1395,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::Cancelled,
@@ -1161,6 +1412,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::TruncatedBody {
@@ -1174,6 +1426,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::IoError {
@@ -1190,6 +1443,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         content_length,
                         decoded_bytes,
                         DirectionOutcome::Timeout {
@@ -1207,6 +1461,7 @@ where
             return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
+                header_values,
                 Some(cl),
                 received,
                 DirectionOutcome::ContentLengthMismatch {
@@ -1220,6 +1475,7 @@ where
             return ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
+                header_values,
                 Some(cl),
                 received,
                 DirectionOutcome::ExcessBody {
@@ -1233,6 +1489,7 @@ where
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     Some(cl),
                     received,
                     DirectionOutcome::Timeout {
@@ -1246,6 +1503,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         Some(cl),
                         received,
                         DirectionOutcome::Cancelled,
@@ -1258,6 +1516,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         Some(cl),
                         received,
                         DirectionOutcome::TruncatedBody {
@@ -1272,6 +1531,7 @@ where
                         return ParsedHttpResponse::with_outcome(
                             status_code,
                             headers,
+                            header_values,
                             Some(cl),
                             received,
                             DirectionOutcome::ExcessBody {
@@ -1285,6 +1545,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         Some(cl),
                         received,
                         DirectionOutcome::IoError {
@@ -1301,6 +1562,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         Some(cl),
                         received,
                         DirectionOutcome::Timeout {
@@ -1310,7 +1572,15 @@ where
                 }
             }
         }
-        finalize_body_length(status_code, headers, Some(cl), received, expected, false)
+        finalize_body_length(
+            status_code,
+            headers,
+            header_values,
+            Some(cl),
+            received,
+            expected,
+            false,
+        )
     } else {
         // Close-delimited response (no Content-Length and no Transfer-Encoding: chunked).
         let mut received = initial_body.len() as u64;
@@ -1321,6 +1591,7 @@ where
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     None,
                     received,
                     DirectionOutcome::ExcessBody {
@@ -1333,6 +1604,7 @@ where
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     None,
                     received,
                     DirectionOutcome::Timeout {
@@ -1346,6 +1618,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         None,
                         received,
                         DirectionOutcome::Cancelled,
@@ -1358,6 +1631,7 @@ where
                     return finalize_body_length(
                         status_code,
                         headers,
+                        header_values,
                         None,
                         received,
                         expected,
@@ -1369,6 +1643,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         None,
                         received,
                         DirectionOutcome::IoError {
@@ -1385,6 +1660,7 @@ where
                     return ParsedHttpResponse::with_outcome(
                         status_code,
                         headers,
+                        header_values,
                         None,
                         received,
                         DirectionOutcome::Timeout {
@@ -1400,6 +1676,7 @@ where
 fn finalize_body_length(
     status_code: u16,
     headers: HashMap<String, String>,
+    header_values: HashMap<String, Vec<String>>,
     declared_content_length: Option<u64>,
     received: u64,
     expected: ExpectedBodyLen,
@@ -1413,6 +1690,7 @@ fn finalize_body_length(
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     declared_content_length,
                     received,
                     DirectionOutcome::CloseWithoutLength {
@@ -1425,6 +1703,7 @@ fn finalize_body_length(
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     declared_content_length,
                     received,
                     DirectionOutcome::TruncatedBody {
@@ -1437,6 +1716,7 @@ fn finalize_body_length(
                 return ParsedHttpResponse::with_outcome(
                     status_code,
                     headers,
+                    header_values,
                     declared_content_length,
                     received,
                     DirectionOutcome::ExcessBody {
@@ -1448,6 +1728,7 @@ fn finalize_body_length(
             ParsedHttpResponse::with_outcome(
                 status_code,
                 headers,
+                header_values,
                 declared_content_length,
                 received,
                 DirectionOutcome::Ok,
@@ -1456,6 +1737,7 @@ fn finalize_body_length(
         ExpectedBodyLen::AnyComplete => ParsedHttpResponse::with_outcome(
             status_code,
             headers,
+            header_values,
             declared_content_length,
             received,
             DirectionOutcome::Ok,
@@ -1467,18 +1749,253 @@ fn finalize_body_length(
 // AsyncRead/AsyncWrite Bridge Over ProxyStream (Enables Real TLS Verification)
 // ============================================================================
 
-struct TunneledIo {
+struct BridgeState {
+    recv_err: std::sync::Mutex<Option<String>>,
+    send_err: std::sync::Mutex<Option<String>>,
+    write_waker: std::sync::Mutex<Option<std::task::Waker>>,
+    send_err_tx: watch::Sender<Option<String>>,
+    closing_tx: watch::Sender<bool>,
+}
+
+impl BridgeState {
+    fn new() -> (Self, watch::Receiver<Option<String>>, watch::Receiver<bool>) {
+        let (send_err_tx, send_err_rx) = watch::channel(None);
+        let (closing_tx, closing_rx) = watch::channel(false);
+        (
+            Self {
+                recv_err: std::sync::Mutex::new(None),
+                send_err: std::sync::Mutex::new(None),
+                write_waker: std::sync::Mutex::new(None),
+                send_err_tx,
+                closing_tx,
+            },
+            send_err_rx,
+            closing_rx,
+        )
+    }
+
+    fn set_recv_err(&self, err: String) {
+        let mut g = self.recv_err.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(sanitize_error_text(&err));
+        }
+    }
+
+    fn get_recv_err(&self) -> Option<String> {
+        self.recv_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_send_err(&self, err: String) {
+        let clean = sanitize_error_text(&err);
+        {
+            let mut g = self.send_err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(clean.clone());
+            }
+        }
+        if let Some(w) = self
+            .write_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            w.wake();
+        }
+        let _ = self.send_err_tx.send(Some(clean));
+    }
+
+    fn register_write_waker(&self, waker: &std::task::Waker) {
+        let mut g = self.write_waker.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(waker.clone());
+    }
+
+    fn get_send_err(&self) -> Option<String> {
+        self.send_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn signal_closing(&self) {
+        let _ = self.closing_tx.send(true);
+    }
+}
+
+/// `DuplexStream` wrapper that propagates background `ProxyStream` send/recv errors as real
+/// `std::io::Error`s instead of collapsing abnormal stream resets into clean EOF.
+struct BridgeIo {
     duplex: tokio::io::DuplexStream,
-    pump_task: tokio::task::JoinHandle<()>,
+    state: Arc<BridgeState>,
+}
+
+impl AsyncRead for BridgeIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut self.duplex).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                // Deliver any already-buffered bytes first; only once the duplex drains to EOF
+                // do we surface a recorded `ProxyStream::recv` transport error!
+                if buf.filled().len() == before
+                    && let Some(msg) = self.state.get_recv_err()
+                {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        msg,
+                    )));
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for BridgeIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(msg) = self.state.get_send_err() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                msg,
+            )));
+        }
+        match std::pin::Pin::new(&mut self.duplex).poll_write(cx, buf) {
+            std::task::Poll::Pending => {
+                self.state.register_write_waker(cx.waker());
+                // Re-check after registering waker to avoid lost wakeup if set_send_err raced.
+                if let Some(msg) = self.state.get_send_err() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        msg,
+                    )));
+                }
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                if let Some(msg) = self.state.get_send_err() {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        msg,
+                    )))
+                } else {
+                    std::task::Poll::Ready(Err(e))
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.state.get_send_err() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                msg,
+            )));
+        }
+        std::pin::Pin::new(&mut self.duplex).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.state.get_send_err() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                msg,
+            )));
+        }
+        std::pin::Pin::new(&mut self.duplex).poll_shutdown(cx)
+    }
+}
+
+/// Ensures the background bridge task is ALWAYS aborted on early error, panic, or drop.
+struct PumpTaskGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PumpTaskGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn finish_clean(mut self, state: &BridgeState) {
+        state.signal_closing();
+        if let Some(mut handle) = self.handle.take()
+            && tokio::time::timeout(BRIDGE_CLEAN_CLOSE_GRACE, &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    async fn abort_and_await(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for PumpTaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct BridgeTeardown {
+    pump_guard: PumpTaskGuard,
+    state: Arc<BridgeState>,
+    send_err_rx: watch::Receiver<Option<String>>,
     stream: Arc<Box<dyn ProxyStream>>,
+}
+
+impl BridgeTeardown {
+    async fn finish(self, clean: bool) {
+        if clean {
+            self.pump_guard.finish_clean(&self.state).await;
+            let _ = self.stream.close().await;
+        } else {
+            self.pump_guard.abort_and_await().await;
+            let _ = self.stream.reset().await;
+        }
+    }
+}
+
+struct TunneledIo {
+    io: BridgeIo,
+    teardown: BridgeTeardown,
 }
 
 impl TunneledIo {
     fn new(stream: Box<dyn ProxyStream>) -> Self {
         let stream = Arc::new(stream);
         let (local, remote) = tokio::io::duplex(64 * 1024);
+        let (state, send_err_rx, mut closing_rx) = BridgeState::new();
+        let state = Arc::new(state);
         let s_up = Arc::clone(&stream);
         let s_down = Arc::clone(&stream);
+        let state_up = Arc::clone(&state);
+        let state_down = Arc::clone(&state);
         let (mut rr, mut rw) = tokio::io::split(remote);
         let pump_task = tokio::spawn(async move {
             let up = async {
@@ -1486,53 +2003,79 @@ impl TunneledIo {
                 loop {
                     match rr.read(&mut buf).await {
                         Ok(0) => {
-                            let _ = s_up.shutdown_write().await;
+                            if let Err(e) = s_up.shutdown_write().await {
+                                state_up.set_send_err(e.to_string());
+                            }
                             break;
                         }
                         Ok(n) => {
-                            if s_up.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            if let Err(e) = s_up.send(Bytes::copy_from_slice(&buf[..n])).await {
+                                state_up.set_send_err(e.to_string());
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            state_up.set_send_err(e.to_string());
+                            break;
+                        }
                     }
                 }
+                drop(rr);
             };
             let down = async {
                 loop {
-                    match s_down.recv().await {
+                    let step = tokio::select! {
+                        biased;
+                        _ = closing_rx.wait_for(|v| *v) => break,
+                        r = s_down.recv() => r,
+                    };
+                    match step {
                         Ok(b) if !b.is_empty() => {
                             if rw.write_all(&b).await.is_err() {
                                 break;
                             }
                         }
-                        _ => {
+                        Ok(_) => {
+                            // Genuine clean remote EOF (empty Bytes).
+                            let _ = rw.shutdown().await;
+                            break;
+                        }
+                        Err(e) => {
+                            // Abnormal stream reset / error: record BEFORE shutting down rw so
+                            // BridgeIo::poll_read wakes immediately and returns Err (NOT EOF!).
+                            state_down.set_recv_err(e.to_string());
                             let _ = rw.shutdown().await;
                             break;
                         }
                     }
                 }
+                drop(rw);
             };
             let _ = tokio::join!(up, down);
         });
         Self {
-            duplex: local,
-            pump_task,
-            stream,
+            io: BridgeIo {
+                duplex: local,
+                state: Arc::clone(&state),
+            },
+            teardown: BridgeTeardown {
+                pump_guard: PumpTaskGuard::new(pump_task),
+                state,
+                send_err_rx,
+                stream,
+            },
         }
     }
 
     async fn close_clean(mut self) {
-        let _ = self.duplex.shutdown().await;
-        self.pump_task.abort();
-        let _ = self.pump_task.await;
-        let _ = self.stream.close().await;
+        let _ = self.io.shutdown().await;
+        drop(self.io);
+        self.teardown.finish(true).await;
     }
 
     async fn abort_and_reset(self) {
-        self.pump_task.abort();
-        let _ = self.pump_task.await;
-        let _ = self.stream.reset().await;
+        drop(self.io);
+        self.teardown.finish(false).await;
     }
 }
 
@@ -1550,12 +2093,67 @@ fn default_tls_client_config() -> Arc<rustls::ClientConfig> {
     )
 }
 
+enum SplitSpeedtestReader {
+    Plain(tokio::io::ReadHalf<BridgeIo>),
+    Tls(tokio::io::ReadHalf<tokio_rustls::client::TlsStream<BridgeIo>>),
+}
+
+impl AsyncRead for SplitSpeedtestReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Tls(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+enum SplitSpeedtestWriter {
+    Plain(tokio::io::WriteHalf<BridgeIo>),
+    Tls(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<BridgeIo>>),
+}
+
+impl AsyncWrite for SplitSpeedtestWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Tls(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Tls(w) => std::pin::Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Tls(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
 enum SpeedtestStream {
     Plain(TunneledIo),
     Tls {
-        tls: Box<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>>,
-        pump_task: tokio::task::JoinHandle<()>,
-        stream: Arc<Box<dyn ProxyStream>>,
+        tls: Box<tokio_rustls::client::TlsStream<BridgeIo>>,
+        teardown: BridgeTeardown,
     },
 }
 
@@ -1568,6 +2166,16 @@ impl SpeedtestStream {
         tls_cfg: Option<Arc<rustls::ClientConfig>>,
         io_timeout: Duration,
     ) -> std::result::Result<Self, DirectionOutcome> {
+        // Validate TLS ServerName BEFORE opening a tunnel stream or spawning a bridge task!
+        let server_name = if use_tls {
+            Some(ServerName::try_from(host.to_string()).map_err(|_| {
+                DirectionOutcome::TlsError {
+                    reason: "invalid TLS server name".into(),
+                }
+            })?)
+        } else {
+            None
+        };
         let target_addr = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{port}")
         } else {
@@ -1582,41 +2190,49 @@ impl SpeedtestStream {
                 reason: sanitize_error_text(&e.to_string()),
             })?;
         let tun_io = TunneledIo::new(raw_stream);
-        if !use_tls {
+        let Some(server_name) = server_name else {
             return Ok(Self::Plain(tun_io));
-        }
-        let server_name =
-            ServerName::try_from(host.to_string()).map_err(|_| DirectionOutcome::TlsError {
-                reason: "invalid TLS server name".into(),
-            })?;
+        };
         let cfg = tls_cfg.unwrap_or_else(default_tls_client_config);
         let connector = TlsConnector::from(cfg);
-        let TunneledIo {
-            duplex,
-            pump_task,
-            stream,
-        } = tun_io;
-        match tokio::time::timeout(io_timeout, connector.connect(server_name, duplex)).await {
+        let TunneledIo { io, teardown } = tun_io;
+        match tokio::time::timeout(io_timeout, connector.connect(server_name, io)).await {
             Ok(Ok(tls)) => Ok(Self::Tls {
                 tls: Box::new(tls),
-                pump_task,
-                stream,
+                teardown,
             }),
             Ok(Err(e)) => {
-                pump_task.abort();
-                let _ = pump_task.await;
-                let _ = stream.reset().await;
+                teardown.finish(false).await;
                 Err(DirectionOutcome::TlsError {
                     reason: sanitize_error_text(&e.to_string()),
                 })
             }
             Err(_) => {
-                pump_task.abort();
-                let _ = pump_task.await;
-                let _ = stream.reset().await;
+                teardown.finish(false).await;
                 Err(DirectionOutcome::Timeout {
                     phase: "tls_handshake".into(),
                 })
+            }
+        }
+    }
+
+    fn into_split(self) -> (SplitSpeedtestReader, SplitSpeedtestWriter, BridgeTeardown) {
+        match self {
+            Self::Plain(TunneledIo { io, teardown }) => {
+                let (r, w) = tokio::io::split(io);
+                (
+                    SplitSpeedtestReader::Plain(r),
+                    SplitSpeedtestWriter::Plain(w),
+                    teardown,
+                )
+            }
+            Self::Tls { tls, teardown } => {
+                let (r, w) = tokio::io::split(*tls);
+                (
+                    SplitSpeedtestReader::Tls(r),
+                    SplitSpeedtestWriter::Tls(w),
+                    teardown,
+                )
             }
         }
     }
@@ -1635,7 +2251,7 @@ impl SpeedtestStream {
             _ = cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
             r = tokio::time::timeout(io_timeout, async {
                 match self {
-                    Self::Plain(t) => t.duplex.write_all(data).await,
+                    Self::Plain(t) => t.io.write_all(data).await,
                     Self::Tls { tls, .. } => tls.write_all(data).await,
                 }
             }) => r,
@@ -1661,7 +2277,7 @@ impl SpeedtestStream {
             _ = cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
             r = tokio::time::timeout(io_timeout, async {
                 match self {
-                    Self::Plain(t) => t.duplex.flush().await,
+                    Self::Plain(t) => t.io.flush().await,
                     Self::Tls { tls, .. } => tls.flush().await,
                 }
             }) => r,
@@ -1685,7 +2301,7 @@ impl SpeedtestStream {
     ) -> ParsedHttpResponse {
         match self {
             Self::Plain(t) => {
-                read_strict_http_response(&mut t.duplex, expected, io_timeout, cancel).await
+                read_strict_http_response(&mut t.io, expected, io_timeout, cancel).await
             }
             Self::Tls { tls, .. } => {
                 read_strict_http_response(tls.as_mut(), expected, io_timeout, cancel).await
@@ -1702,21 +2318,12 @@ impl SpeedtestStream {
                     t.abort_and_reset().await;
                 }
             }
-            Self::Tls {
-                mut tls,
-                pump_task,
-                stream,
-            } => {
+            Self::Tls { mut tls, teardown } => {
                 if clean {
                     let _ = tls.shutdown().await;
                 }
-                pump_task.abort();
-                let _ = pump_task.await;
-                if clean {
-                    let _ = stream.close().await;
-                } else {
-                    let _ = stream.reset().await;
-                }
+                drop(tls);
+                teardown.finish(clean).await;
             }
         }
     }
@@ -1834,6 +2441,9 @@ pub(crate) async fn benchmark_over_echo_with_options(
         }
     }
 
+    let written_up = Arc::new(AtomicU64::new(0));
+    let written_up_sender = Arc::clone(&written_up);
+
     let mut sender = tokio::spawn(async move {
         let payload = vec![0x5au8; CHUNK_SIZE];
         let mut remaining = bytes;
@@ -1843,6 +2453,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 .await
                 .map_err(|_| EchoTaskErr::Timeout("echo_send_idle"))?
                 .map_err(|e| EchoTaskErr::Io(sanitize_error_text(&e.to_string())))?;
+            written_up_sender.fetch_add(n as u64, Ordering::SeqCst);
             remaining -= n;
         }
         Ok::<Duration, EchoTaskErr>(t0.elapsed())
@@ -1988,6 +2599,18 @@ pub(crate) async fn benchmark_over_echo_with_options(
         RunStatus::CompletedWithErrors
     };
 
+    let upload_written_bytes = written_up.load(Ordering::SeqCst);
+    let upload_mbps_source = upload_mbps.map(|_| UploadMbpsSource::EchoConfirmed);
+    let upload_stage = if upload_outcome.is_ok() {
+        Some("complete".to_string())
+    } else if matches!(abort_outcome, Some(DirectionOutcome::Cancelled)) {
+        Some("cancelled".to_string())
+    } else if matches!(abort_outcome, Some(DirectionOutcome::Timeout { .. })) {
+        Some("echo_transfer_deadline".to_string())
+    } else {
+        Some("echo_transfer".to_string())
+    };
+
     Ok(SpeedtestReport {
         schema_version: 2,
         report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
@@ -2007,6 +2630,10 @@ pub(crate) async fn benchmark_over_echo_with_options(
         download_mbps,
         upload_duration_ms,
         download_duration_ms,
+        upload_written_bytes,
+        upload_mbps_source,
+        upload_attestation_note: None,
+        upload_stage,
         confirmed_upload_bytes: confirmed_up,
         confirmed_download_bytes: confirmed_down,
         upload_outcome,
@@ -2019,6 +2646,441 @@ pub(crate) async fn benchmark_over_echo_with_options(
 // ============================================================================
 // Strict HTTP/HTTPS Benchmark (Verified TLS, Status, Length & POST Confirm)
 // ============================================================================
+
+struct HttpPostResult {
+    outcome: DirectionOutcome,
+    mbps: Option<f64>,
+    transport_mbps: Option<f64>,
+    duration_ms: Option<f64>,
+    written_bytes: u64,
+    mbps_source: Option<UploadMbpsSource>,
+    attestation_note: Option<String>,
+    stage: Option<String>,
+    confirmed_bytes: Option<u64>,
+}
+
+async fn write_slice_with_budget<W>(
+    writer: &mut W,
+    data: &[u8],
+    timeouts: TransferTimeouts,
+    deadline: tokio::time::Instant,
+    cancel: &mut watch::Receiver<bool>,
+    phase: &str,
+    counter: Option<&AtomicU64>,
+) -> std::result::Result<(), DirectionOutcome>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut off = 0usize;
+    while off < data.len() {
+        if *cancel.borrow() {
+            return Err(DirectionOutcome::Cancelled);
+        }
+        let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) else {
+            return Err(DirectionOutcome::Timeout {
+                phase: format!("{phase}_deadline"),
+            });
+        };
+        let step = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
+            r = tokio::time::timeout(step_timeout, writer.write(&data[off..])) => r,
+        };
+        match step {
+            Ok(Ok(0)) => {
+                return Err(DirectionOutcome::IoError {
+                    reason: "unexpected zero-byte write on upload stream".into(),
+                });
+            }
+            Ok(Ok(n)) => {
+                off += n;
+                if let Some(c) = counter {
+                    c.fetch_add(n as u64, Ordering::SeqCst);
+                }
+            }
+            Ok(Err(e)) => {
+                return Err(DirectionOutcome::IoError {
+                    reason: sanitize_error_text(&e.to_string()),
+                });
+            }
+            Err(_) => {
+                let p = if hit_deadline {
+                    format!("{phase}_deadline")
+                } else {
+                    phase.to_string()
+                };
+                return Err(DirectionOutcome::Timeout { phase: p });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream a POST `/__up` upload while CONCURRENTLY reading the server's HTTP response.
+///
+/// - Handles `1xx` interim responses transparently while streaming.
+/// - On any early terminal refusal (`413`, `429`, `4xx/5xx`), immediately stops sending the body
+///   and preserves exact HTTP status code, stage, and actually written bytes.
+/// - Strictly parses `X-Confirmed-Bytes` without ever fabricating `confirmed_upload_bytes` on a
+///   2xx response lacking server attestation.
+async fn execute_http_post_upload(
+    conn: SpeedtestStream,
+    host: &str,
+    bytes: usize,
+    io_timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+) -> HttpPostResult {
+    let timeouts = TransferTimeouts::for_transfer(bytes, io_timeout);
+    let deadline = tokio::time::Instant::now() + timeouts.overall_deadline;
+    let header = format!(
+        "POST /__up HTTP/1.1\r\nHost: {host}\r\nContent-Length: {bytes}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+    );
+
+    let (mut reader, mut writer, teardown) = conn.into_split();
+    let mut read_cancel = cancel.clone();
+    let mut write_cancel = cancel.clone();
+    let mut send_err_rx = teardown.send_err_rx.clone();
+
+    let written_body = AtomicU64::new(0);
+    let stage_cell = std::sync::Mutex::new("send_headers");
+    let t0 = Instant::now();
+
+    let mut write_done: Option<std::result::Result<Duration, DirectionOutcome>> = None;
+    let mut response_done: Option<(ParsedHttpResponse, Duration)> = None;
+
+    {
+        let write_fut = async {
+            write_slice_with_budget(
+                &mut writer,
+                header.as_bytes(),
+                timeouts,
+                deadline,
+                &mut write_cancel,
+                "send_headers",
+                None,
+            )
+            .await?;
+
+            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "send_body";
+            let payload = vec![0x42u8; CHUNK_SIZE];
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let n = remaining.min(CHUNK_SIZE);
+                write_slice_with_budget(
+                    &mut writer,
+                    &payload[..n],
+                    timeouts,
+                    deadline,
+                    &mut write_cancel,
+                    "send_body",
+                    Some(&written_body),
+                )
+                .await?;
+                remaining -= n;
+            }
+
+            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "flush";
+            if let Some((step_timeout, hit_deadline)) = timeouts.step_budget(deadline) {
+                let step = tokio::select! {
+                    biased;
+                    _ = write_cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
+                    r = tokio::time::timeout(step_timeout, writer.flush()) => r,
+                };
+                match step {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return Err(DirectionOutcome::IoError {
+                            reason: sanitize_error_text(&e.to_string()),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(DirectionOutcome::Timeout {
+                            phase: if hit_deadline {
+                                "flush_deadline".into()
+                            } else {
+                                "flush".into()
+                            },
+                        });
+                    }
+                }
+            } else {
+                return Err(DirectionOutcome::Timeout {
+                    phase: "flush_deadline".into(),
+                });
+            }
+
+            *stage_cell.lock().unwrap_or_else(|e| e.into_inner()) = "response_headers";
+            Ok::<Duration, DirectionOutcome>(t0.elapsed())
+        };
+        let read_fut = read_strict_http_response_with_timeouts(
+            &mut reader,
+            ExpectedBodyLen::AnyComplete,
+            timeouts,
+            &mut read_cancel,
+        );
+        tokio::pin!(write_fut);
+        tokio::pin!(read_fut);
+
+        while write_done.is_none() || response_done.is_none() {
+            tokio::select! {
+                biased;
+                resp = &mut read_fut, if response_done.is_none() => {
+                    let resp_elapsed = t0.elapsed();
+                    let is_ok = resp.outcome.is_ok();
+                    response_done = Some((resp, resp_elapsed));
+                    if !is_ok || write_done.is_some() {
+                        // Early terminal refusal (413/429/4xx/5xx), transport error, or cancel:
+                        // STOP sending the remaining POST body immediately!
+                        break;
+                    }
+                }
+                wres = &mut write_fut, if write_done.is_none() => {
+                    let failed = wres.is_err();
+                    let cancelled = matches!(wres, Err(DirectionOutcome::Cancelled));
+                    write_done = Some(wres);
+                    if failed {
+                        // If the server sent an early HTTP refusal (e.g. 413/429) and closed the
+                        // socket right away, give `read_fut` a brief bounded drain window so we
+                        // preserve the exact HTTP status instead of masking it as BrokenPipe!
+                        if response_done.is_none() && !cancelled {
+                            let drain_grace = timeouts.idle_timeout.min(Duration::from_millis(500));
+                            if let Ok(resp) = tokio::time::timeout(drain_grace, &mut read_fut).await {
+                                response_done = Some((resp, t0.elapsed()));
+                            }
+                        }
+                        break;
+                    }
+                    if response_done.is_some() {
+                        break;
+                    }
+                }
+                Ok(err_ref) = send_err_rx.wait_for(|e| e.is_some()), if write_done.is_some() && response_done.is_none() => {
+                    let msg = err_ref
+                        .clone()
+                        .unwrap_or_else(|| "tunnel send failed".into());
+                    drop(err_ref);
+                    write_done = Some(Err(DirectionOutcome::IoError { reason: msg }));
+                    let drain_grace = timeouts.idle_timeout.min(Duration::from_millis(500));
+                    if let Ok(resp) = tokio::time::timeout(drain_grace, &mut read_fut).await {
+                        response_done = Some((resp, t0.elapsed()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let written_bytes = written_body.load(Ordering::SeqCst);
+    let stage_at_stop = *stage_cell.lock().unwrap_or_else(|e| e.into_inner());
+    let transport_mbps = match &write_done {
+        Some(Ok(elapsed)) if written_bytes == bytes as u64 => {
+            Some(compute_mbps(written_bytes, *elapsed))
+        }
+        _ => None,
+    };
+
+    let result = match (write_done, response_done) {
+        // Explicit HTTP status (e.g. early 413/429/4xx/5xx) ALWAYS takes precedence over a
+        // concurrent write EPIPE/ECONNRESET caused by the server closing after rejecting!
+        (_, Some((resp, _))) if matches!(resp.outcome, DirectionOutcome::HttpStatus { .. }) => {
+            HttpPostResult {
+                outcome: resp.outcome,
+                mbps: None,
+                transport_mbps,
+                duration_ms: None,
+                written_bytes,
+                mbps_source: None,
+                attestation_note: None,
+                stage: Some(stage_at_stop.to_string()),
+                confirmed_bytes: None,
+            }
+        }
+        // Clean complete body write + 2xx HTTP response: strictly classify X-Confirmed-Bytes!
+        (Some(Ok(_)), Some((resp, resp_elapsed))) if resp.outcome.is_ok() => {
+            match parse_confirmed_upload_bytes(resp.header_all("x-confirmed-bytes"), bytes as u64) {
+                ConfirmedBytesHeader::Exact(confirmed) => HttpPostResult {
+                    outcome: DirectionOutcome::Ok,
+                    mbps: Some(compute_mbps(confirmed, resp_elapsed)),
+                    transport_mbps,
+                    duration_ms: Some(resp_elapsed.as_secs_f64() * 1000.0),
+                    written_bytes,
+                    mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+                    attestation_note: None,
+                    stage: Some("complete".into()),
+                    confirmed_bytes: Some(confirmed),
+                },
+                ConfirmedBytesHeader::Missing => HttpPostResult {
+                    outcome: DirectionOutcome::Ok,
+                    mbps: Some(compute_mbps(bytes as u64, resp_elapsed)),
+                    transport_mbps,
+                    duration_ms: Some(resp_elapsed.as_secs_f64() * 1000.0),
+                    written_bytes,
+                    mbps_source: Some(UploadMbpsSource::HttpResponse),
+                    attestation_note: Some(NOTE_2XX_WITHOUT_ATTESTED_BYTES.into()),
+                    stage: Some("complete".into()),
+                    confirmed_bytes: None,
+                },
+                ConfirmedBytesHeader::Undercount {
+                    confirmed,
+                    expected,
+                } => HttpPostResult {
+                    outcome: DirectionOutcome::TruncatedBody {
+                        received: confirmed,
+                        expected,
+                    },
+                    mbps: None,
+                    transport_mbps,
+                    duration_ms: None,
+                    written_bytes,
+                    mbps_source: None,
+                    attestation_note: Some(format!(
+                        "server X-Confirmed-Bytes undercount ({confirmed}/{expected})"
+                    )),
+                    stage: Some("verify_confirmed_bytes".into()),
+                    confirmed_bytes: Some(confirmed),
+                },
+                ConfirmedBytesHeader::Overcount {
+                    confirmed,
+                    expected,
+                } => HttpPostResult {
+                    outcome: DirectionOutcome::ExcessBody {
+                        received: confirmed,
+                        expected,
+                    },
+                    mbps: None,
+                    transport_mbps,
+                    duration_ms: None,
+                    written_bytes,
+                    mbps_source: None,
+                    attestation_note: Some(format!(
+                        "server X-Confirmed-Bytes overcount ({confirmed}/{expected})"
+                    )),
+                    stage: Some("verify_confirmed_bytes".into()),
+                    confirmed_bytes: None,
+                },
+                ConfirmedBytesHeader::InvalidSyntax { .. } => HttpPostResult {
+                    outcome: DirectionOutcome::MalformedHttp {
+                        reason: "invalid X-Confirmed-Bytes header".into(),
+                    },
+                    mbps: None,
+                    transport_mbps,
+                    duration_ms: None,
+                    written_bytes,
+                    mbps_source: None,
+                    attestation_note: None,
+                    stage: Some("verify_confirmed_bytes".into()),
+                    confirmed_bytes: None,
+                },
+                ConfirmedBytesHeader::ConflictingDuplicate { .. } => HttpPostResult {
+                    outcome: DirectionOutcome::MalformedHttp {
+                        reason: "conflicting X-Confirmed-Bytes headers".into(),
+                    },
+                    mbps: None,
+                    transport_mbps,
+                    duration_ms: None,
+                    written_bytes,
+                    mbps_source: None,
+                    attestation_note: None,
+                    stage: Some("verify_confirmed_bytes".into()),
+                    confirmed_bytes: None,
+                },
+            }
+        }
+        // Writer failed (mid-body TCP reset, tunnel send error, timeout, cancel) without any HTTP
+        // status refusal from server: preserve exact write error (NEVER guess an HTTP code!).
+        (Some(Err(write_err)), Some((resp, _))) => {
+            let outcome = if resp.outcome.is_ok() {
+                match parse_confirmed_upload_bytes(
+                    resp.header_all("x-confirmed-bytes"),
+                    bytes as u64,
+                ) {
+                    ConfirmedBytesHeader::Undercount {
+                        confirmed,
+                        expected,
+                    } => DirectionOutcome::TruncatedBody {
+                        received: confirmed,
+                        expected,
+                    },
+                    ConfirmedBytesHeader::Overcount {
+                        confirmed,
+                        expected,
+                    } => DirectionOutcome::ExcessBody {
+                        received: confirmed,
+                        expected,
+                    },
+                    ConfirmedBytesHeader::InvalidSyntax { .. } => DirectionOutcome::MalformedHttp {
+                        reason: "invalid X-Confirmed-Bytes header".into(),
+                    },
+                    ConfirmedBytesHeader::ConflictingDuplicate { .. } => {
+                        DirectionOutcome::MalformedHttp {
+                            reason: "conflicting X-Confirmed-Bytes headers".into(),
+                        }
+                    }
+                    _ => write_err,
+                }
+            } else {
+                write_err
+            };
+            HttpPostResult {
+                outcome,
+                mbps: None,
+                transport_mbps: None,
+                duration_ms: None,
+                written_bytes,
+                mbps_source: None,
+                attestation_note: None,
+                stage: Some(stage_at_stop.to_string()),
+                confirmed_bytes: None,
+            }
+        }
+        (Some(Err(write_err)), None) => HttpPostResult {
+            outcome: write_err,
+            mbps: None,
+            transport_mbps: None,
+            duration_ms: None,
+            written_bytes,
+            mbps_source: None,
+            attestation_note: None,
+            stage: Some(stage_at_stop.to_string()),
+            confirmed_bytes: None,
+        },
+        // Reader terminated with error/cancel/timeout (either after write succeeded or while
+        // streaming body, e.g. mid-body TCP reset seen by recv first).
+        (_, Some((resp, _))) => HttpPostResult {
+            outcome: resp.outcome,
+            mbps: None,
+            transport_mbps,
+            duration_ms: None,
+            written_bytes,
+            mbps_source: None,
+            attestation_note: None,
+            stage: Some(stage_at_stop.to_string()),
+            confirmed_bytes: None,
+        },
+        (Some(Ok(_)), None) | (None, None) => HttpPostResult {
+            outcome: DirectionOutcome::IoError {
+                reason: "upload terminated without HTTP response".into(),
+            },
+            mbps: None,
+            transport_mbps,
+            duration_ms: None,
+            written_bytes,
+            mbps_source: None,
+            attestation_note: None,
+            stage: Some(stage_at_stop.to_string()),
+            confirmed_bytes: None,
+        },
+    };
+
+    let clean = result.outcome.is_ok();
+    if clean {
+        let _ = writer.shutdown().await;
+    }
+    drop(writer);
+    drop(reader);
+    teardown.finish(clean).await;
+    result
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn benchmark_over_http_endpoint(
@@ -2087,6 +3149,8 @@ pub(crate) async fn benchmark_over_http_endpoint(
             estimate_protocol_overhead(bytes, overhead_transport);
         let status = if matches!(fatal, DirectionOutcome::Cancelled) {
             RunStatus::Cancelled
+        } else if matches!(fatal, DirectionOutcome::HttpStatus { code: 429, .. }) {
+            RunStatus::Stopped
         } else {
             RunStatus::CompletedWithErrors
         };
@@ -2109,6 +3173,10 @@ pub(crate) async fn benchmark_over_http_endpoint(
             download_mbps: None,
             upload_duration_ms: None,
             download_duration_ms: None,
+            upload_written_bytes: 0,
+            upload_mbps_source: None,
+            upload_attestation_note: None,
+            upload_stage: Some("rtt_probe".into()),
             confirmed_upload_bytes: None,
             confirmed_download_bytes: 0,
             upload_outcome: fatal.clone(),
@@ -2163,84 +3231,33 @@ pub(crate) async fn benchmark_over_http_endpoint(
         DirectionOutcome::HttpStatus { code: 429, .. }
     );
 
-    // 3. Upload via POST `/__up` — await and verify server response!
-    let (
-        upload_outcome,
-        upload_mbps,
-        upload_transport_mbps,
-        upload_duration_ms,
-        confirmed_upload_bytes,
-    ) = if rate_limited {
-        (download_outcome.clone(), None, None, None, None)
+    // 3. Upload via POST `/__up` — stream body concurrently while reading HTTP response!
+    let post = if rate_limited {
+        HttpPostResult {
+            outcome: download_outcome.clone(),
+            mbps: None,
+            transport_mbps: None,
+            duration_ms: None,
+            written_bytes: 0,
+            mbps_source: None,
+            attestation_note: None,
+            stage: Some("skipped_rate_limited".into()),
+            confirmed_bytes: None,
+        }
     } else {
         match SpeedtestStream::open(tunnel, host, port, use_tls, tls_cfg, io_timeout).await {
-            Err(outcome) => (outcome, None, None, None, None),
-            Ok(mut conn) => {
-                let header = format!(
-                    "POST /__up HTTP/1.1\r\nHost: {host}\r\nContent-Length: {bytes}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
-                );
-                let payload = vec![0x42u8; CHUNK_SIZE];
-                let t0 = Instant::now();
-                let mut send_err: Option<DirectionOutcome> = conn
-                    .write_all_bounded(header.as_bytes(), io_timeout, cancel)
-                    .await
-                    .err();
-                let mut remaining = bytes;
-                while send_err.is_none() && remaining > 0 {
-                    let n = remaining.min(CHUNK_SIZE);
-                    if let Err(outcome) = conn
-                        .write_all_bounded(&payload[..n], io_timeout, cancel)
-                        .await
-                    {
-                        send_err = Some(outcome);
-                        break;
-                    }
-                    remaining -= n;
-                }
-                if send_err.is_none() {
-                    send_err = conn.flush_bounded(io_timeout, cancel).await.err();
-                }
-                let transport_elapsed = t0.elapsed();
-                if let Some(outcome) = send_err {
-                    conn.finish(false).await;
-                    (outcome, None, None, None, None)
-                } else {
-                    let transport_mbps = Some(compute_mbps(bytes as u64, transport_elapsed));
-                    let resp = conn
-                        .read_http(ExpectedBodyLen::AnyComplete, io_timeout, cancel)
-                        .await;
-                    let confirmed_elapsed = t0.elapsed();
-                    let ok = resp.outcome.is_ok();
-                    conn.finish(ok).await;
-                    if !ok {
-                        (resp.outcome, None, transport_mbps, None, None)
-                    } else if let Some(confirmed_hdr) = resp
-                        .headers
-                        .get("x-confirmed-bytes")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        && confirmed_hdr != bytes as u64
-                    {
-                        (
-                            DirectionOutcome::TruncatedBody {
-                                received: confirmed_hdr,
-                                expected: bytes as u64,
-                            },
-                            None,
-                            transport_mbps,
-                            None,
-                            Some(confirmed_hdr),
-                        )
-                    } else {
-                        (
-                            DirectionOutcome::Ok,
-                            Some(compute_mbps(bytes as u64, confirmed_elapsed)),
-                            transport_mbps,
-                            Some(confirmed_elapsed.as_secs_f64() * 1000.0),
-                            Some(bytes as u64),
-                        )
-                    }
-                }
-            }
+            Err(outcome) => HttpPostResult {
+                outcome,
+                mbps: None,
+                transport_mbps: None,
+                duration_ms: None,
+                written_bytes: 0,
+                mbps_source: None,
+                attestation_note: None,
+                stage: Some("open".into()),
+                confirmed_bytes: None,
+            },
+            Ok(conn) => execute_http_post_upload(conn, host, bytes, io_timeout, cancel).await,
         }
     };
 
@@ -2249,10 +3266,13 @@ pub(crate) async fn benchmark_over_http_endpoint(
         estimate_protocol_overhead(bytes, overhead_transport);
 
     let status = if matches!(download_outcome, DirectionOutcome::Cancelled)
-        || matches!(upload_outcome, DirectionOutcome::Cancelled)
+        || matches!(post.outcome, DirectionOutcome::Cancelled)
     {
         RunStatus::Cancelled
-    } else if download_outcome.is_ok() && upload_outcome.is_ok() {
+    } else if rate_limited || matches!(post.outcome, DirectionOutcome::HttpStatus { code: 429, .. })
+    {
+        RunStatus::Stopped
+    } else if download_outcome.is_ok() && post.outcome.is_ok() {
         RunStatus::Complete
     } else {
         RunStatus::CompletedWithErrors
@@ -2272,14 +3292,18 @@ pub(crate) async fn benchmark_over_http_endpoint(
         rtt_avg_ms,
         rtt_max_ms,
         jitter_ms,
-        upload_mbps,
-        upload_transport_mbps,
+        upload_mbps: post.mbps,
+        upload_transport_mbps: post.transport_mbps,
         download_mbps,
-        upload_duration_ms,
+        upload_duration_ms: post.duration_ms,
         download_duration_ms,
-        confirmed_upload_bytes,
+        upload_written_bytes: post.written_bytes,
+        upload_mbps_source: post.mbps_source,
+        upload_attestation_note: post.attestation_note,
+        upload_stage: post.stage,
+        confirmed_upload_bytes: post.confirmed_bytes,
         confirmed_download_bytes,
-        upload_outcome,
+        upload_outcome: post.outcome,
         download_outcome,
         estimated_wire_bytes,
         overhead_percent,
@@ -2391,7 +3415,17 @@ pub fn render_table(report: &SpeedtestReport) -> String {
     );
     match (report.upload_mbps, report.upload_duration_ms) {
         (Some(mbps), Some(ms)) => {
-            let _ = writeln!(out, "  upload:     {mbps:.2} Mbps ({ms:.2} ms, confirmed)");
+            let label = match report.upload_mbps_source {
+                Some(UploadMbpsSource::HttpResponse) => report
+                    .upload_attestation_note
+                    .as_deref()
+                    .unwrap_or(NOTE_2XX_WITHOUT_ATTESTED_BYTES),
+                Some(UploadMbpsSource::EchoConfirmed) => "echo_confirmed",
+                Some(UploadMbpsSource::ServerConfirmed) => "server_confirmed",
+                None if report.confirmed_upload_bytes.is_some() => "confirmed",
+                None => "unconfirmed",
+            };
+            let _ = writeln!(out, "  upload:     {mbps:.2} Mbps ({ms:.2} ms, {label})");
         }
         _ => {
             let _ = writeln!(out, "  upload:     N/A ({:?})", report.upload_outcome);
@@ -3299,6 +4333,8 @@ mod tests {
                 duration_ms: 100.0,
                 mbps: Some(40.0),
                 outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::ServerConfirmed),
             }],
         };
         let g_fail = MeasurementGroupV2 {
@@ -3314,6 +4350,8 @@ mod tests {
                     retry_after_secs: None,
                     payload_rejected: true,
                 },
+                written_bytes: Some(65_536),
+                mbps_source: None,
             }],
             ..g_ok.clone()
         };
@@ -3689,6 +4727,10 @@ mod tests {
             download_mbps: Some(100.0),
             upload_duration_ms: Some(167.7),
             download_duration_ms: Some(83.8),
+            upload_written_bytes: 1_048_576,
+            upload_mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+            upload_attestation_note: None,
+            upload_stage: Some("complete".into()),
             confirmed_upload_bytes: Some(1_048_576),
             confirmed_download_bytes: 1_048_576,
             upload_outcome: DirectionOutcome::Ok,
@@ -3745,6 +4787,8 @@ mod tests {
                     duration_ms: 100.0,
                     mbps: Some(80.0),
                     outcome: DirectionOutcome::Ok,
+                    written_bytes: Some(1_048_576),
+                    mbps_source: Some(UploadMbpsSource::ServerConfirmed),
                 }],
             }],
         };
@@ -3802,6 +4846,8 @@ mod tests {
             duration_ms: 10.0,
             mbps: Some(10.0),
             outcome: DirectionOutcome::Ok,
+            written_bytes: Some(1024),
+            mbps_source: Some(UploadMbpsSource::ServerConfirmed),
         };
         let empty_conns = MeasurementGroupV2 {
             name: "empty".into(),
@@ -3862,5 +4908,1258 @@ mod tests {
             RunStatus::CompletedWithErrors,
             "connections.len() != planned_connections must NOT be Complete"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Post8MibMode {
+        Exact,
+        Undercount,
+        Overcount,
+        NonNumeric,
+        ConflictingDuplicates,
+        MissingHeader,
+        Interim100ThenExact,
+        Early413NoDrain,
+        Early413ImmediateClose,
+        Early429NoDrain,
+        MidBodyTcpReset,
+    }
+
+    /// Spawn a deterministic loopback HTTP server for 8 MiB POST matrix tests.
+    async fn spawn_8mib_post_server(mode: Post8MibMode) -> (u16, tokio::task::JoinHandle<()>) {
+        const EIGHT_MIB: usize = 8 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    // Read request headers up to \r\n\r\n.
+                    let mut req = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let hend = loop {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&req[..hend]);
+                    if head.starts_with("GET /__down?bytes=1 ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                            )
+                            .await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    if head.starts_with("GET /__down?bytes=") {
+                        let req_bytes: usize = head
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.strip_prefix("/__down?bytes="))
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(EIGHT_MIB);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {req_bytes}\r\nConnection: close\r\n\r\n"
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let chunk = vec![0x33u8; 64 * 1024];
+                        let mut rem = req_bytes;
+                        while rem > 0 {
+                            let n = rem.min(chunk.len());
+                            if sock.write_all(&chunk[..n]).await.is_err() {
+                                return;
+                            }
+                            rem -= n;
+                        }
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    if !head.starts_with("POST /__up ") {
+                        return;
+                    }
+
+                    let mut already_read = req.len().saturating_sub(hend);
+                    let mut drain_buf = vec![0u8; 64 * 1024];
+
+                    match mode {
+                        Post8MibMode::Early413NoDrain => {
+                            // Reply immediately without draining the 8 MiB body, keeping the
+                            // socket briefly alive so a non-concurrent client deadlocks!
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                        Post8MibMode::Early413ImmediateClose => {
+                            // Reply immediately and shut down socket right away (tests write EPIPE
+                            // vs concurrent 413 response race!).
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = sock.flush().await;
+                            let _ = sock.shutdown().await;
+                            drop(sock);
+                            return;
+                        }
+                        Post8MibMode::Early429NoDrain => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                        Post8MibMode::MidBodyTcpReset => {
+                            let target = 256 * 1024;
+                            while already_read < target {
+                                let n = sock.read(&mut drain_buf).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                already_read += n;
+                            }
+                            // Force an immediate TCP RST via SO_LINGER=0 without any HTTP response!
+                            let sref = socket2::SockRef::from(&sock);
+                            let _ = sref.set_linger(Some(Duration::ZERO));
+                            drop(sock);
+                            return;
+                        }
+                        Post8MibMode::Interim100ThenExact => {
+                            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                            let _ = sock.flush().await;
+                        }
+                        _ => {}
+                    }
+
+                    while already_read < EIGHT_MIB {
+                        let n = sock.read(&mut drain_buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        already_read += n;
+                    }
+
+                    let resp = match mode {
+                        Post8MibMode::Exact | Post8MibMode::Interim100ThenExact => format!(
+                            "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {already_read}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        Post8MibMode::Undercount => format!(
+                            "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            EIGHT_MIB / 2
+                        ),
+                        Post8MibMode::Overcount => format!(
+                            "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            EIGHT_MIB + 65_536
+                        ),
+                        Post8MibMode::NonNumeric => "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: not-a-number\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        Post8MibMode::ConflictingDuplicates => format!(
+                            "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {}\r\nX-Confirmed-Bytes: {EIGHT_MIB}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            EIGHT_MIB / 2
+                        ),
+                        Post8MibMode::MissingHeader => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        _ => unreachable!(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn post_8mib_x_confirmed_bytes_matrix_and_missing_header() {
+        const EIGHT_MIB: usize = 8 * 1024 * 1024;
+        let tunnel = DirectLoopbackTunnel {
+            kind: Some(TransportKind::Tcp),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. Exact X-Confirmed-Bytes == 8 MiB
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Exact).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::Complete);
+        assert_eq!(r.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(r.confirmed_upload_bytes, Some(EIGHT_MIB as u64));
+        assert_eq!(r.upload_written_bytes, EIGHT_MIB as u64);
+        assert_eq!(
+            r.upload_mbps_source,
+            Some(UploadMbpsSource::ServerConfirmed)
+        );
+        assert_eq!(r.upload_stage.as_deref(), Some("complete"));
+        assert!(r.is_upload_server_confirmed());
+        assert!(r.upload_mbps.is_some());
+
+        // 2. 200 OK WITHOUT X-Confirmed-Bytes -> confirmed_upload_bytes MUST be None,
+        //    source = "http_response", note explicitly states lack of server attestation!
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::MissingHeader).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::Complete);
+        assert_eq!(r.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(
+            r.confirmed_upload_bytes, None,
+            "200 OK without X-Confirmed-Bytes MUST NOT fabricate confirmed_upload_bytes"
+        );
+        assert_eq!(r.upload_written_bytes, EIGHT_MIB as u64);
+        assert_eq!(r.upload_mbps_source, Some(UploadMbpsSource::HttpResponse));
+        assert_eq!(
+            r.upload_attestation_note.as_deref(),
+            Some("2xx without server-attested byte count")
+        );
+        assert!(!r.is_upload_server_confirmed());
+        assert!(r.upload_mbps.is_some());
+        let tbl = render_table(&r);
+        assert!(tbl.contains("2xx without server-attested byte count"));
+        assert!(!tbl.contains(", confirmed)"));
+
+        // 3. Undercount (< 8 MiB)
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Undercount).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::CompletedWithErrors);
+        assert_eq!(
+            r.upload_outcome,
+            DirectionOutcome::TruncatedBody {
+                received: (EIGHT_MIB / 2) as u64,
+                expected: EIGHT_MIB as u64,
+            }
+        );
+        assert!(r.upload_mbps.is_none());
+
+        // 4. Overcount (> 8 MiB) -> MUST be ExcessBody, NOT TruncatedBody!
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Overcount).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::CompletedWithErrors);
+        assert_eq!(
+            r.upload_outcome,
+            DirectionOutcome::ExcessBody {
+                received: (EIGHT_MIB + 65_536) as u64,
+                expected: EIGHT_MIB as u64,
+            }
+        );
+        assert!(r.upload_mbps.is_none());
+        assert_eq!(r.confirmed_upload_bytes, None);
+
+        // 5. Non-numeric X-Confirmed-Bytes -> MalformedHttp, confirmed_upload_bytes == None!
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::NonNumeric).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::CompletedWithErrors);
+        assert!(
+            matches!(r.upload_outcome, DirectionOutcome::MalformedHttp { .. }),
+            "non-numeric X-Confirmed-Bytes must be MalformedHttp, got {:?}",
+            r.upload_outcome
+        );
+        assert!(r.upload_mbps.is_none());
+        assert_eq!(r.confirmed_upload_bytes, None);
+
+        // 6. Conflicting duplicate X-Confirmed-Bytes headers -> MalformedHttp!
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::ConflictingDuplicates).await;
+        let r = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r.status, RunStatus::CompletedWithErrors);
+        assert!(
+            matches!(r.upload_outcome, DirectionOutcome::MalformedHttp { .. }),
+            "conflicting X-Confirmed-Bytes headers must be MalformedHttp, got {:?}",
+            r.upload_outcome
+        );
+        assert!(r.upload_mbps.is_none());
+        assert_eq!(r.confirmed_upload_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn post_8mib_early_413_429_and_100_continue_concurrent_reading() {
+        const EIGHT_MIB: usize = 8 * 1024 * 1024;
+        let tunnel = DirectLoopbackTunnel {
+            kind: Some(TransportKind::Tcp),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. Early 413 without draining 8 MiB body
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Early413NoDrain).await;
+        let r413 = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_millis(400),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(
+            r413.upload_outcome,
+            DirectionOutcome::HttpStatus {
+                code: 413,
+                retry_after_secs: None,
+                payload_rejected: true,
+            },
+            "early 413 must be read concurrently while streaming 8 MiB"
+        );
+        assert!(r413.upload_mbps.is_none());
+        assert_eq!(r413.confirmed_upload_bytes, None);
+        assert!(
+            r413.upload_written_bytes < EIGHT_MIB as u64,
+            "early 413 must stop sending before finishing 8 MiB (wrote {})",
+            r413.upload_written_bytes
+        );
+        assert!(r413.upload_stage.is_some());
+
+        // 1b. Early 413 followed immediately by server close (write EPIPE race) MUST still
+        //     preserve HTTP 413 instead of collapsing into IoError!
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Early413ImmediateClose).await;
+        let r413_close = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(2),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(
+            r413_close.upload_outcome,
+            DirectionOutcome::HttpStatus {
+                code: 413,
+                retry_after_secs: None,
+                payload_rejected: true,
+            },
+            "early 413 + immediate close must preserve HTTP 413, got {:?}",
+            r413_close.upload_outcome
+        );
+        assert!(r413_close.upload_mbps.is_none());
+        assert_eq!(r413_close.confirmed_upload_bytes, None);
+
+        // 2. Early 429 without draining 8 MiB body -> stops series (Stopped)
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Early429NoDrain).await;
+        let r429 = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_millis(400),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r429.status, RunStatus::Stopped);
+        assert_eq!(
+            r429.upload_outcome,
+            DirectionOutcome::HttpStatus {
+                code: 429,
+                retry_after_secs: Some(7),
+                payload_rejected: false,
+            }
+        );
+        assert!(r429.upload_mbps.is_none());
+        assert_eq!(r429.confirmed_upload_bytes, None);
+
+        // 3. 100 Continue interim response followed by 200 OK + exact X-Confirmed-Bytes
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::Interim100ThenExact).await;
+        let r100 = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(5),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(r100.status, RunStatus::Complete);
+        assert_eq!(r100.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(r100.confirmed_upload_bytes, Some(EIGHT_MIB as u64));
+    }
+
+    #[tokio::test]
+    async fn duplex_bridge_propagates_errors_sends_fin_and_cleans_up_invalid_sni() {
+        // 1. ProxyStream::recv returning Err MUST propagate as IoError (NOT clean EOF!).
+        struct RecvErrStream;
+        impl ProxyStream for RecvErrStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Err(ClientError::ConnectFailed) })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        struct SingleStreamTunnel {
+            factory: Box<dyn Fn() -> Box<dyn ProxyStream> + Send + Sync>,
+        }
+        impl Tunnel for SingleStreamTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let s = (self.factory)();
+                Box::pin(async move { Ok(s) })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+        }
+
+        let err_tunnel = SingleStreamTunnel {
+            factory: Box::new(|| Box::new(RecvErrStream)),
+        };
+        let mut s = SpeedtestStream::open(
+            &err_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let resp = s
+            .read_http(
+                ExpectedBodyLen::AnyComplete,
+                Duration::from_secs(1),
+                &mut cancel,
+            )
+            .await;
+        s.finish(false).await;
+        assert!(
+            matches!(resp.outcome, DirectionOutcome::IoError { .. }),
+            "ProxyStream::recv Err must propagate as IoError instead of clean EOF, got {:?}",
+            resp.outcome
+        );
+
+        // 1b. ProxyStream::send returning Err while duplex write buffer is full and recv() is
+        //     pending MUST wake the writer and propagate IoError immediately (not timeout!).
+        struct SendErrStream;
+        impl ProxyStream for SendErrStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Err(ClientError::ConnectFailed)
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        let send_err_tunnel = SingleStreamTunnel {
+            factory: Box::new(|| Box::new(SendErrStream)),
+        };
+        let mut s_send = SpeedtestStream::open(
+            &send_err_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let big_payload = vec![0x77u8; 256 * 1024];
+        let write_outcome = s_send
+            .write_all_bounded(&big_payload, Duration::from_secs(1), &mut cancel)
+            .await;
+        s_send.finish(false).await;
+        assert!(
+            matches!(write_outcome, Err(DirectionOutcome::IoError { .. })),
+            "ProxyStream::send Err must wake full duplex writer with IoError, got {write_outcome:?}"
+        );
+
+        // 2. Clean close MUST give bridge grace time to call shutdown_write() (FIN).
+        struct FinTrackingStream {
+            shutdown_called: Arc<AtomicBool>,
+        }
+        impl ProxyStream for FinTrackingStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn shutdown_write<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    self.shutdown_called.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+        let fin_called = Arc::new(AtomicBool::new(false));
+        let fin_called_c = Arc::clone(&fin_called);
+        let fin_tunnel = SingleStreamTunnel {
+            factory: Box::new(move || {
+                Box::new(FinTrackingStream {
+                    shutdown_called: Arc::clone(&fin_called_c),
+                })
+            }),
+        };
+        let s2 = SpeedtestStream::open(
+            &fin_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        s2.finish(true).await;
+        assert!(
+            fin_called.load(Ordering::SeqCst),
+            "clean close must give bridge task bounded grace time to send FIN (shutdown_write)"
+        );
+
+        // 3. Invalid TLS ServerName MUST NOT leak spawned bridge task / ProxyStream!
+        struct DropTrackingStream {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropTrackingStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl ProxyStream for DropTrackingStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        let opened = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let opened_c = Arc::clone(&opened);
+        let dropped_c = Arc::clone(&dropped);
+        let sni_tunnel = SingleStreamTunnel {
+            factory: Box::new(move || {
+                opened_c.store(true, Ordering::SeqCst);
+                Box::new(DropTrackingStream {
+                    dropped: Arc::clone(&dropped_c),
+                })
+            }),
+        };
+        let bad_sni = SpeedtestStream::open(
+            &sni_tunnel,
+            "invalid host name with spaces",
+            443,
+            true,
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(bad_sni, Err(DirectionOutcome::TlsError { .. })));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !opened.load(Ordering::SeqCst) || dropped.load(Ordering::SeqCst),
+            "invalid TLS ServerName must never leak an opened ProxyStream / background bridge task!"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_8mib_mid_body_tcp_reset_and_4063232_byte_failure() {
+        const EIGHT_MIB: usize = 8 * 1024 * 1024;
+        const CUT_OFFSET: usize = 4_063_232; // 4 MiB - 128 KiB
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. Real loopback mid-body TCP RST (SO_LINGER=0) without any HTTP response:
+        //    MUST report IoError (NEVER guess 413/429!), empty upload_mbps & confirmed_upload_bytes.
+        let tunnel = DirectLoopbackTunnel {
+            kind: Some(TransportKind::Tcp),
+        };
+        let (port, task) = spawn_8mib_post_server(Post8MibMode::MidBodyTcpReset).await;
+        let rst_report = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(3),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(rst_report.status, RunStatus::CompletedWithErrors);
+        assert!(
+            matches!(rst_report.upload_outcome, DirectionOutcome::IoError { .. }),
+            "mid-body TCP reset without HTTP response must report IoError (never guess HTTP status), got {:?}",
+            rst_report.upload_outcome
+        );
+        assert!(rst_report.upload_mbps.is_none());
+        assert_eq!(rst_report.confirmed_upload_bytes, None);
+        assert!(rst_report.upload_written_bytes > 0);
+
+        // 2. Deterministic failure right after 4_063_232 POST body bytes:
+        //    ProxyStream accepts HTTP headers + exactly 4_063_232 body bytes, then errors on
+        //    send() and recv() with NO HTTP response.
+        struct FailAfter4063232Stream {
+            kind: StreamPhase,
+            header_done: std::sync::Mutex<(bool, Vec<u8>)>,
+            body_accepted: AtomicUsize,
+            failed: AtomicBool,
+            fail_notify: Arc<tokio::sync::Notify>,
+            resp_sent: AtomicBool,
+        }
+        #[derive(Clone, Copy)]
+        enum StreamPhase {
+            Rtt,
+            Download(usize),
+            PostFailAt4063232,
+        }
+        impl ProxyStream for FailAfter4063232Stream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if !matches!(self.kind, StreamPhase::PostFailAt4063232) {
+                        return Ok(());
+                    }
+                    if self.failed.load(Ordering::SeqCst) {
+                        return Err(ClientError::ConnectFailed);
+                    }
+                    let mut body_chunk_len = 0usize;
+                    {
+                        let mut g = self.header_done.lock().unwrap();
+                        if g.0 {
+                            body_chunk_len = data.len();
+                        } else {
+                            g.1.extend_from_slice(&data);
+                            if let Some(pos) = g.1.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hend = pos + 4;
+                                body_chunk_len = g.1.len().saturating_sub(hend);
+                                g.0 = true;
+                                g.1.clear();
+                            }
+                        }
+                    }
+                    if body_chunk_len > 0 {
+                        let prev = self
+                            .body_accepted
+                            .fetch_add(body_chunk_len, Ordering::SeqCst);
+                        if prev + body_chunk_len > CUT_OFFSET {
+                            self.failed.store(true, Ordering::SeqCst);
+                            self.fail_notify.notify_waiters();
+                            return Err(ClientError::ConnectFailed);
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    match self.kind {
+                        StreamPhase::Rtt => {
+                            if self.resp_sent.swap(true, Ordering::SeqCst) {
+                                Ok(Bytes::new())
+                            } else {
+                                Ok(Bytes::from_static(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                                ))
+                            }
+                        }
+                        StreamPhase::Download(n) => {
+                            if self.resp_sent.swap(true, Ordering::SeqCst) {
+                                Ok(Bytes::new())
+                            } else {
+                                let mut out = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+                                )
+                                .into_bytes();
+                                out.resize(out.len() + n, 0x22);
+                                Ok(Bytes::from(out))
+                            }
+                        }
+                        StreamPhase::PostFailAt4063232 => {
+                            if !self.failed.load(Ordering::SeqCst) {
+                                self.fail_notify.notified().await;
+                            }
+                            Err(ClientError::ConnectFailed)
+                        }
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        struct Cut4063232Tunnel {
+            calls: AtomicUsize,
+            bytes: usize,
+        }
+        impl Tunnel for Cut4063232Tunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let phase = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => StreamPhase::Rtt,
+                    1 => StreamPhase::Download(self.bytes),
+                    _ => StreamPhase::PostFailAt4063232,
+                };
+                Box::pin(async move {
+                    Ok(Box::new(FailAfter4063232Stream {
+                        kind: phase,
+                        header_done: std::sync::Mutex::new((false, Vec::new())),
+                        body_accepted: AtomicUsize::new(0),
+                        failed: AtomicBool::new(false),
+                        fail_notify: Arc::new(tokio::sync::Notify::new()),
+                        resp_sent: AtomicBool::new(false),
+                    }) as Box<dyn ProxyStream>)
+                })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        let cut_tunnel = Cut4063232Tunnel {
+            calls: AtomicUsize::new(0),
+            bytes: EIGHT_MIB,
+        };
+        let cut_report = benchmark_over_http_endpoint(
+            &cut_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            EIGHT_MIB,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(3),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cut_report.status, RunStatus::CompletedWithErrors);
+        assert_eq!(cut_report.download_outcome, DirectionOutcome::Ok);
+        assert!(
+            matches!(cut_report.upload_outcome, DirectionOutcome::IoError { .. }),
+            "failure right after 4_063_232 bytes must report IoError (never guess HTTP status), got {:?}",
+            cut_report.upload_outcome
+        );
+        assert!(cut_report.upload_mbps.is_none());
+        assert_eq!(cut_report.confirmed_upload_bytes, None);
+        assert!(
+            cut_report.upload_written_bytes >= CUT_OFFSET as u64
+                && cut_report.upload_written_bytes < EIGHT_MIB as u64,
+            "expected upload_written_bytes in [{CUT_OFFSET}, {EIGHT_MIB}), got {}",
+            cut_report.upload_written_bytes
+        );
+        assert_eq!(cut_report.upload_stage.as_deref(), Some("send_body"));
+    }
+
+    #[tokio::test]
+    async fn get_429_stops_series_without_issuing_post() {
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let hits = Arc::clone(&post_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("GET /__down?bytes=1 ") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                            )
+                            .await;
+                    } else if head.starts_with("GET /__down?bytes=") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 15\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if head.starts_with("POST /__up ") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let tunnel = DirectLoopbackTunnel {
+            kind: Some(TransportKind::Tcp),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+        let report = benchmark_over_http_endpoint(
+            &tunnel,
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            65_536,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_secs(2),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        srv.abort();
+
+        assert_eq!(report.status, RunStatus::Stopped);
+        assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            report.download_outcome,
+            DirectionOutcome::HttpStatus {
+                code: 429,
+                retry_after_secs: Some(15),
+                payload_rejected: false,
+            }
+        );
+        assert_eq!(report.upload_stage.as_deref(), Some("skipped_rate_limited"));
+        assert_eq!(report.upload_written_bytes, 0);
+        assert!(report.upload_mbps.is_none());
+    }
+
+    #[test]
+    fn confirmed_upload_median_excludes_failed_and_unverified_and_reads_legacy_json() {
+        let mk = |mbps: Option<f64>,
+                  confirmed: Option<u64>,
+                  src: Option<UploadMbpsSource>,
+                  outcome: DirectionOutcome| SpeedtestReport {
+            schema_version: 2,
+            report_kind: REPORT_KIND_CLI_SPEEDTEST.into(),
+            status: if outcome.is_ok() {
+                RunStatus::Complete
+            } else {
+                RunStatus::CompletedWithErrors
+            },
+            target_uri_redacted: "leshiy://test#<redacted>".into(),
+            requested_transport: "tcp".into(),
+            transport: "tcp".into(),
+            transport_source: "requested".into(),
+            payload_bytes: 8_388_608,
+            handshake_ms: 1.0,
+            rtt_min_ms: 1.0,
+            rtt_avg_ms: 1.0,
+            rtt_max_ms: 1.0,
+            jitter_ms: 0.0,
+            upload_mbps: mbps,
+            upload_transport_mbps: Some(200.0),
+            download_mbps: Some(100.0),
+            upload_duration_ms: mbps.map(|_| 100.0),
+            download_duration_ms: Some(100.0),
+            upload_written_bytes: 8_388_608,
+            upload_mbps_source: src,
+            upload_attestation_note: None,
+            upload_stage: Some("complete".into()),
+            confirmed_upload_bytes: confirmed,
+            confirmed_download_bytes: 8_388_608,
+            upload_outcome: outcome,
+            download_outcome: DirectionOutcome::Ok,
+            estimated_wire_bytes: 8_400_000,
+            overhead_percent: 0.5,
+        };
+
+        let samples = vec![
+            // Verified server-confirmed: 40, 60, 80 -> median MUST be 60.0!
+            mk(
+                Some(40.0),
+                Some(8_388_608),
+                Some(UploadMbpsSource::ServerConfirmed),
+                DirectionOutcome::Ok,
+            ),
+            mk(
+                Some(80.0),
+                Some(8_388_608),
+                Some(UploadMbpsSource::ServerConfirmed),
+                DirectionOutcome::Ok,
+            ),
+            mk(
+                Some(60.0),
+                Some(8_388_608),
+                Some(UploadMbpsSource::EchoConfirmed),
+                DirectionOutcome::Ok,
+            ),
+            // Unverified 2xx without X-Confirmed-Bytes (must be EXCLUDED!)
+            mk(
+                Some(999.0),
+                None,
+                Some(UploadMbpsSource::HttpResponse),
+                DirectionOutcome::Ok,
+            ),
+            // Failed 413 (must be EXCLUDED!)
+            mk(
+                None,
+                None,
+                None,
+                DirectionOutcome::HttpStatus {
+                    code: 413,
+                    retry_after_secs: None,
+                    payload_rejected: true,
+                },
+            ),
+            // Undercount (must be EXCLUDED!)
+            mk(
+                Some(500.0),
+                Some(4_000_000),
+                Some(UploadMbpsSource::ServerConfirmed),
+                DirectionOutcome::TruncatedBody {
+                    received: 4_000_000,
+                    expected: 8_388_608,
+                },
+            ),
+        ];
+        assert_eq!(confirmed_upload_median_mbps(&samples), Some(60.0));
+        // Only unverified & failed reports -> None!
+        assert_eq!(confirmed_upload_median_mbps(&samples[3..]), None);
+
+        // Connection-level median helper also excludes failed and unverified http_response entries.
+        let conns = vec![
+            ConnectionMeasurement {
+                conn_index: 0,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(30.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+            },
+            ConnectionMeasurement {
+                conn_index: 1,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(50.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+            },
+            ConnectionMeasurement {
+                conn_index: 2,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(900.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::HttpResponse),
+            },
+        ];
+        assert_eq!(
+            confirmed_connection_median_mbps(&conns, Some(1024)),
+            Some(40.0)
+        );
+
+        // Backward-compatible reading of old CLI SpeedtestReport JSON lacking all new fields!
+        let old_cli_json = r#"{
+            "schema_version": 2,
+            "status": "complete",
+            "target_uri_redacted": "leshiy://old#<redacted>",
+            "requested_transport": "auto",
+            "transport": "tcp",
+            "transport_source": "negotiated",
+            "payload_bytes": 1024,
+            "handshake_ms": 5.0,
+            "rtt_min_ms": 1.0,
+            "rtt_avg_ms": 2.0,
+            "rtt_max_ms": 3.0,
+            "jitter_ms": 0.5,
+            "upload_mbps": 25.0,
+            "upload_transport_mbps": 50.0,
+            "download_mbps": 60.0,
+            "upload_duration_ms": 10.0,
+            "download_duration_ms": 5.0,
+            "confirmed_upload_bytes": 1024,
+            "confirmed_download_bytes": 1024,
+            "upload_outcome": {"kind": "ok"},
+            "download_outcome": {"kind": "ok"},
+            "estimated_wire_bytes": 1100,
+            "overhead_percent": 7.4
+        }"#;
+        let parsed = parse_measurement_report(old_cli_json).expect("legacy CLI v2 JSON must parse");
+        match parsed {
+            ParsedMeasurementReport::CliV2(r) => {
+                assert_eq!(r.report_kind, REPORT_KIND_CLI_SPEEDTEST);
+                assert_eq!(r.upload_written_bytes, 0);
+                assert_eq!(r.upload_mbps_source, None);
+                assert_eq!(r.confirmed_upload_bytes, Some(1024));
+            }
+            other => panic!("expected CliV2, got {other:?}"),
+        }
     }
 }
