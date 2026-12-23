@@ -399,6 +399,27 @@ async fn run_session_with_reconnect(
             break;
         };
         leshiy_tun::sys::set_tun_fd(pending.into_raw());
+        let actual_transport = if transport_pref == TransportPref::Auto {
+            tunnel
+                .transport_kind()
+                .map(|k| k.as_str().to_string())
+                .or_else(|| Some(format_transport(transport_pref).into()))
+        } else {
+            Some(format_transport(transport_pref).into())
+        };
+        let requested_transport = Some(format_transport(transport_pref).into());
+        let backup_state = Some(
+            if transport_pref == TransportPref::Auto {
+                if actual_transport.as_deref() == Some("tcp") {
+                    "active"
+                } else {
+                    "ready"
+                }
+            } else {
+                "manual"
+            }
+            .into(),
+        );
         update_android_snapshot(&app, |snap| {
             snap.state = "Connected".into();
             snap.rtt_source = Some("tunnel".into());
@@ -410,13 +431,18 @@ async fn run_session_with_reconnect(
                 ipv6_policy: cfg.ipv6_policy,
                 kill_switch: cfg.kill_switch,
                 suppress_aaaa: cfg.suppress_aaaa_when_v4_only,
-                active_server_ip: None,
-                active_transport: Some(format_transport(transport_pref).into()),
+                active_server_ip: tunnel.remote_addr().map(|a| a.ip().to_string()),
+                active_transport: actual_transport.clone(),
                 rtt_ms: Some(dial_rtt),
                 reconnect_count,
                 last_reason: None,
                 active_server_label: None,
                 decision_log_tail: Vec::new(),
+                requested_transport: requested_transport.clone(),
+                transport_decision_reason: None,
+                backup_state: backup_state.clone(),
+                udp_mark_kind: None,
+                udp_mark_expires_in_secs: None,
             };
         });
 

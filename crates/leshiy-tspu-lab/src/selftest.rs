@@ -10,9 +10,9 @@ use crate::rules::{CensorRule, TspuStatsSnapshot};
 use bytes::{Buf, Bytes};
 use ed25519_dalek::SigningKey;
 use leshiy_client::{
-    AegisTier, ClientError, DecisionLog, FailoverCandidate, FailoverPool, HandshakePacer,
-    NetworkProfileCache, RealTransport, ReconnectParams, ReconnectingTunnel, SelectorMode,
-    Transport, TransportPref, Tunnel, UsageProfile,
+    AegisTier, ClientError, DecisionLog, DialBudget, FailoverCandidate, FailoverPool,
+    HandshakePacer, NetworkProfileCache, RealTransport, ReconnectParams, ReconnectingTunnel,
+    SelectorMode, Transport, TransportPref, Tunnel, UsageProfile,
 };
 use leshiy_core::ResourceProfile;
 use leshiy_core::continuity::{
@@ -1395,7 +1395,8 @@ async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapsh
     let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10)));
     let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
 
-    // Network A (mobile): UDP blackholed -> marks udp_dead & falls back to L2 TCP.
+    // Network A (mobile): UDP blackholed -> single staggered L2 win sets short udp_uncertain
+    // (NOT 10-min udp_dead) and falls back cleanly to L2 TCP.
     cache.set_network(Some("selftest-mobile-a"));
     let mob_tun = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1404,8 +1405,10 @@ async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapsh
     .await
     .map_err(|_| "mobile Auto dial timed out".to_string())?
     .map_err(|e| format!("mobile Auto dial failed: {e}"))?;
-    if !cache.is_udp_dead(&tcp_addr_str) {
-        return Err("Network A did not mark udp_dead".into());
+    if !cache.is_udp_uncertain(&tcp_addr_str) || cache.is_udp_dead(&tcp_addr_str) {
+        return Err(
+            "Network A single staggered win should mark udp_uncertain (not 10-min udp_dead)".into(),
+        );
     }
     tunnel_echo_check(
         mob_tun.as_ref(),
@@ -1416,13 +1419,31 @@ async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapsh
     .await?;
     drop(mob_tun);
 
+    // Confirmed L1 timeout on Network A (stagger_delay > 3s QUIC_AUTO_TIMEOUT) marks 10-min udp_dead.
+    let confirmed_transport = transport.clone().with_dial_budget(DialBudget {
+        total: Duration::from_secs(8),
+        stagger_delay: Duration::from_secs(4),
+        max_concurrent: 2,
+    });
+    let confirmed_mob = tokio::time::timeout(
+        Duration::from_secs(10),
+        confirmed_transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .map_err(|_| "mobile confirmed timeout dial timed out".to_string())?
+    .map_err(|e| format!("mobile confirmed timeout dial failed: {e}"))?;
+    if !cache.is_udp_dead(&tcp_addr_str) {
+        return Err("Network A did not mark udp_dead after confirmed L1 timeout".into());
+    }
+    drop(confirmed_mob);
+
     // Switch to Network B (Wi-Fi) with open UDP -> must connect on L1 QUICv2 (0 TCP conns!).
     udp_proxy.set_rule(CensorRule::Passthrough);
     udp_proxy.stats().reset();
     tcp_proxy.stats().reset();
     cache.on_network_changed(Some("selftest-wifi-b"));
-    if cache.is_udp_dead(&tcp_addr_str) {
-        return Err("Network B was poisoned by Network A udp_dead".into());
+    if cache.is_udp_dead(&tcp_addr_str) || cache.is_udp_uncertain(&tcp_addr_str) {
+        return Err("Network B was poisoned by Network A UDP mark".into());
     }
 
     let wifi_tun = tokio::time::timeout(
@@ -1462,7 +1483,7 @@ async fn scenario_network_isolation_control() -> Result<(String, TspuStatsSnapsh
     }
     Ok((
         format!(
-            "NetA udp_dead, NetB L1 QUIC ({} UDP, 0 TCP)",
+            "NetA udp_uncertain/dead, NetB L1 QUIC ({} UDP, 0 TCP)",
             wifi_udp_snap.total_udp_packets
         ),
         wifi_udp_snap,

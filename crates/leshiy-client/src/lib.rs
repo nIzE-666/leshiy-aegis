@@ -40,7 +40,7 @@ pub use blockcheck::{
     is_never_auto_tunnel,
 };
 pub use connection_manager::{
-    AttemptRecord, CancelToken, ConnectionManager, DEFAULT_DIAL_BUDGET_TOTAL,
+    AttemptRecord, CancelToken, CandidateStatus, ConnectionManager, DEFAULT_DIAL_BUDGET_TOTAL,
     DEFAULT_DIAL_MAX_CONCURRENT, DEFAULT_DIAL_STAGGER_DELAY, DialBudget, RaceError, RaceOutcome,
     TransportCandidate,
 };
@@ -59,8 +59,11 @@ pub use ladder::{
     AegisTier, CUT_16KB_TTL, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES,
     DEFAULT_FREEZE_STALL_TIMEOUT, DEFAULT_MAX_CONCURRENT_DIALS, DEFAULT_MIN_HELLO_SPACING,
     DEFAULT_NETWORK_SCOPE, FREEZE_COOLDOWN_TTL, FreezeCooldownGuard, HandshakePacer,
-    HandshakePermit, NetworkProfileCache, PQ_DROPPED_TTL, RouteHealth, SNI_RST_TTL,
-    SilentFreezeDetector, UDP_DEAD_TTL,
+    HandshakePermit, MAX_TRANSPORT_HISTORY_ENTRIES, MIN_PASSIVE_GOODPUT_BYTES, NetworkProfileCache,
+    PQ_DROPPED_TTL, RouteHealth, SNI_RST_TTL, SilentFreezeDetector,
+    TRANSPORT_HISTORY_HYSTERESIS_RATIO, TRANSPORT_HISTORY_MAX_SAMPLES, TRANSPORT_HISTORY_MIN_OBS,
+    TRANSPORT_HISTORY_TTL, TransportHistoryEntry, TransportHistorySummary, UDP_DEAD_TTL,
+    UDP_UNCERTAIN_TTL,
 };
 pub use listener::{
     SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED, SOCKS5_REP_COMMAND_NOT_SUPPORTED,

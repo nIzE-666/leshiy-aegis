@@ -177,6 +177,22 @@ pub(crate) fn render_vpn_status(status: &Status) -> String {
     if let Some(ref tr) = t.active_transport {
         let _ = writeln!(out, "{}", crate::ui::field("transport", tr));
     }
+    if let Some(req) = t.requested_transport.as_deref() {
+        let _ = writeln!(out, "{}", crate::ui::field("requested_transport", req));
+    }
+    if let Some(backup) = t.backup_state.as_deref() {
+        let _ = writeln!(out, "{}", crate::ui::field("backup_state", backup));
+    }
+    if let Some(reason) = t.transport_decision_reason.as_deref() {
+        let _ = writeln!(out, "{}", crate::ui::field("transport_reason", reason));
+    }
+    if let Some(kind) = t.udp_mark_kind.as_deref() {
+        let mark_str = match t.udp_mark_expires_in_secs {
+            Some(secs) => format!("{kind} ({secs}s remaining)"),
+            None => kind.to_string(),
+        };
+        let _ = writeln!(out, "{}", crate::ui::field("udp_mark", &mark_str));
+    }
     if let Some(rtt) = t.rtt_ms {
         let _ = writeln!(out, "{}", crate::ui::field("rtt", &format!("{rtt} ms")));
     }
@@ -578,6 +594,11 @@ mod tests {
                     "failover: Primary -> Frankfurt-Entry (primary timed out)".into(),
                     "transport: selected tcp (rtt=38ms)".into(),
                 ],
+                requested_transport: Some("auto".into()),
+                transport_decision_reason: Some("L2 won staggered race (L1 cancelled)".into()),
+                backup_state: Some("active".into()),
+                udp_mark_kind: Some("uncertain".into()),
+                udp_mark_expires_in_secs: Some(38),
             },
         };
         let rendered = render_vpn_status(&status);
@@ -594,6 +615,14 @@ mod tests {
             "server_label",
             "Frankfurt-Entry",
             "203.0.113.7",
+            "requested_transport",
+            "auto",
+            "backup_state",
+            "active",
+            "transport_reason",
+            "L2 won staggered race",
+            "udp_mark",
+            "uncertain (38s remaining)",
             "38 ms",
             "recovered after roam",
             "recent_decisions:",

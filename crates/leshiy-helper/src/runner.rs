@@ -499,10 +499,183 @@ impl Drop for ClearActiveRuntimeOnDrop {
     }
 }
 
+struct TransportTelemetrySnapshot {
+    requested_transport: Option<String>,
+    transport_decision_reason: Option<String>,
+    backup_state: Option<String>,
+    udp_mark_kind: Option<String>,
+    udp_mark_expires_in_secs: Option<u64>,
+}
+
+fn active_route_key(
+    cache: &NetworkProfileCache,
+    active_uri: Option<&str>,
+    fallback_id: Option<&str>,
+) -> Option<String> {
+    if let Some(uri) = active_uri
+        && let Ok(parsed) = RealityUri::parse(uri.trim())
+    {
+        return Some(cache.scoped_route_key(&parsed.server_addr));
+    }
+    fallback_id.map(|id| cache.scoped_route_key(id))
+}
+
+fn is_transport_decision_reason_code(code: &str) -> bool {
+    matches!(
+        code,
+        "udp_marked_dead"
+            | "udp_marked_uncertain"
+            | "udp_failure_non_blackhole"
+            | "transport_selected"
+            | "staggered_fallback"
+            | "immediate_fallback"
+            | "fatal_transport_failure"
+            | "dial_budget_exhausted"
+            | "all_transports_failed"
+    )
+}
+
+fn latest_transport_decision_reason(
+    pool: &FailoverPool,
+    pref: TransportPref,
+    actual_kind: Option<TransportKind>,
+    has_pinned_quic: bool,
+) -> Option<String> {
+    if pref != TransportPref::Auto {
+        return Some(format!(
+            "Ручной выбор транспорта: {}",
+            transport_label(pref)
+        ));
+    }
+    if let Some(ev) = pool
+        .decision_log_snapshot(20)
+        .into_iter()
+        .find(|ev| is_transport_decision_reason_code(&ev.reason_code))
+    {
+        return Some(ev.summary);
+    }
+    match actual_kind {
+        Some(TransportKind::Udp) => Some("Авто: активен основной UDP-транспорт".into()),
+        Some(TransportKind::Tcp) if has_pinned_quic => {
+            Some("Авто: активен резервный TCP/REALITY".into())
+        }
+        Some(TransportKind::Tcp) => Some("Авто: активен TCP/REALITY".into()),
+        None => None,
+    }
+}
+
+fn compute_backup_state(
+    pref: TransportPref,
+    active_uri: Option<&str>,
+    actual_kind: Option<TransportKind>,
+    udp_mark_kind: Option<&str>,
+) -> String {
+    if pref != TransportPref::Auto {
+        return "manual".to_string();
+    }
+    let parsed = active_uri.and_then(|u| RealityUri::parse(u.trim()).ok());
+    let has_pinned_quic = parsed
+        .as_ref()
+        .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
+    let has_dns = parsed.as_ref().is_some_and(|u| u.dns.is_some());
+
+    match actual_kind {
+        Some(TransportKind::Udp) => {
+            if has_pinned_quic || parsed.is_none() {
+                "ready".to_string()
+            } else if has_dns {
+                "active".to_string()
+            } else {
+                "ready".to_string()
+            }
+        }
+        Some(TransportKind::Tcp) => {
+            if has_pinned_quic || udp_mark_kind.is_some() {
+                "active".to_string()
+            } else if has_dns {
+                "ready".to_string()
+            } else {
+                "unavailable".to_string()
+            }
+        }
+        None => {
+            if udp_mark_kind.is_some() {
+                "active".to_string()
+            } else if has_pinned_quic || has_dns {
+                "ready".to_string()
+            } else {
+                "unavailable".to_string()
+            }
+        }
+    }
+}
+
+fn collect_transport_telemetry(
+    pool: Option<&FailoverPool>,
+    cache: &NetworkProfileCache,
+    pref: TransportPref,
+    active_uri: Option<&str>,
+    fallback_server_id: Option<&str>,
+    actual_kind: Option<TransportKind>,
+) -> TransportTelemetrySnapshot {
+    let route_key = active_route_key(cache, active_uri, fallback_server_id);
+    let (udp_mark_kind, udp_mark_expires_in_secs) = route_key
+        .as_deref()
+        .and_then(|rk| cache.udp_mark_remaining(rk))
+        .map(|(kind, rem)| {
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            (Some(kind.to_string()), Some(secs))
+        })
+        .unwrap_or((None, None));
+    let has_pinned_quic = active_uri
+        .and_then(|u| RealityUri::parse(u.trim()).ok())
+        .is_some_and(|u| u.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some()));
+    let backup_state = Some(compute_backup_state(
+        pref,
+        active_uri,
+        actual_kind,
+        udp_mark_kind.as_deref(),
+    ));
+    let transport_decision_reason = match pool {
+        Some(p) => latest_transport_decision_reason(p, pref, actual_kind, has_pinned_quic),
+        None if pref != TransportPref::Auto => Some(format!(
+            "Ручной выбор транспорта: {}",
+            transport_label(pref)
+        )),
+        None => None,
+    };
+    TransportTelemetrySnapshot {
+        requested_transport: Some(transport_label(pref).to_string()),
+        transport_decision_reason,
+        backup_state,
+        udp_mark_kind,
+        udp_mark_expires_in_secs,
+    }
+}
+
+fn apply_transport_telemetry(t: &mut StatusTelemetry, snap: TransportTelemetrySnapshot) {
+    t.requested_transport = snap.requested_transport;
+    t.transport_decision_reason = snap.transport_decision_reason;
+    t.backup_state = snap.backup_state;
+    t.udp_mark_kind = snap.udp_mark_kind;
+    t.udp_mark_expires_in_secs = snap.udp_mark_expires_in_secs;
+}
+
+fn clear_transient_transport_telemetry(t: &mut StatusTelemetry, clear_requested: bool) {
+    if clear_requested {
+        t.requested_transport = None;
+    }
+    t.transport_decision_reason = None;
+    t.backup_state = None;
+    t.udp_mark_kind = None;
+    t.udp_mark_expires_in_secs = None;
+}
+
 /// 1 Hz live telemetry sampler: reads `tunnel.rtt_micros()`, `tunnel.remote_addr()`,
-/// `pool.active_candidate()` label, and `pool.decision_log_snapshot(10)`, feeds live RTT samples
-/// back into `pool.report_live_rtt(...)`, tracks live reconnect transitions, and publishes
-/// updated [`StatusTelemetry`] snapshots whenever any live metric changes.
+/// `pool.active_candidate()` label, `pool.decision_log_snapshot(10)`, and active per-route
+/// `NetworkProfileCache` UDP marks, feeds live RTT samples back into `pool.report_live_rtt(...)`,
+/// tracks live reconnect transitions, and publishes updated [`StatusTelemetry`] snapshots whenever
+/// any live metric changes.
 async fn sample_live_telemetry(
     runtime: ActiveRuntime,
     state_tx: watch::Sender<State>,
@@ -548,6 +721,15 @@ async fn sample_live_telemetry(
         };
 
         let log_tail = decision_log_summaries(&runtime.pool);
+        let cache = runtime.pool.cache();
+        let transport_snap = collect_transport_telemetry(
+            Some(&runtime.pool),
+            &cache,
+            runtime.pref,
+            active_cand.as_ref().map(|c| c.uri.as_str()),
+            active_server_id.as_deref(),
+            live_transport_kind,
+        );
 
         if cancelled.load(Ordering::SeqCst) {
             break;
@@ -585,6 +767,7 @@ async fn sample_live_telemetry(
             {
                 t.active_transport = Some(kind.as_str().to_string());
             }
+            apply_transport_telemetry(t, transport_snap);
             t.decision_log_tail = log_tail;
         });
     }
@@ -756,6 +939,8 @@ impl EngineRunner {
         let applied_mtu = clamp_tun_mtu(params.mtu);
         let effective_ipv6_policy = params.effective_ipv6_policy();
         let pref = Self::pref(params.transport);
+        let initial_transport_snap =
+            collect_transport_telemetry(None, &cache, pref, Some(&params.uri), None, None);
         telemetry.update(|t| {
             *t = StatusTelemetry {
                 phase: HelperPhase::ValidatingConfig,
@@ -767,6 +952,7 @@ impl EngineRunner {
                 active_transport: Some(transport_label(pref).to_string()),
                 ..StatusTelemetry::default()
             };
+            apply_transport_telemetry(t, initial_transport_snap);
         });
 
         // Validate the client-supplied interface name before it can reach any
@@ -822,12 +1008,21 @@ impl EngineRunner {
             transport_label(pref).to_string()
         };
         let post_dial_tail = decision_log_summaries(&pool);
+        let post_dial_transport_snap = collect_transport_telemetry(
+            Some(&pool),
+            &cache,
+            pref,
+            Some(&active_cand.uri),
+            Some(&active_cand.id),
+            Some(kind),
+        );
         telemetry.update(|t| {
             t.active_server_ip = Some(server_ip.to_string());
             t.active_server_label = Some(active_cand.label.clone());
             t.active_transport = Some(active_transport);
             t.rtt_ms = Some(dial_rtt_ms);
             t.decision_log_tail = post_dial_tail;
+            apply_transport_telemetry(t, post_dial_transport_snap);
         });
 
         tracing::info!(
@@ -959,12 +1154,14 @@ impl EngineRunner {
                             t.active_server_ip = None;
                             t.active_server_label = None;
                             t.rtt_ms = None;
+                            clear_transient_transport_telemetry(t, true);
                         });
                     } else {
                         telemetry.update(|t| {
                             t.phase = HelperPhase::Error;
                             t.last_reason = Some(reason);
                             t.tun_ip = None;
+                            clear_transient_transport_telemetry(t, false);
                         });
                     }
                     state.send_replace(State::Disconnected);
@@ -1020,6 +1217,7 @@ impl EngineRunner {
                         t.phase = HelperPhase::Error;
                         t.last_reason = Some(reason);
                         t.tun_ip = None;
+                        clear_transient_transport_telemetry(t, false);
                     });
                     state.send_replace(State::Disconnected);
                     let _ = start_reply_tx.send(Err(e));
@@ -1039,6 +1237,7 @@ impl EngineRunner {
                     t.active_server_ip = None;
                     t.active_server_label = None;
                     t.rtt_ms = None;
+                    clear_transient_transport_telemetry(t, true);
                 });
                 state.send_replace(State::Disconnected);
                 let _ = start_reply_tx.send(Err(HelperError::Engine("startup cancelled".into())));
@@ -1078,6 +1277,7 @@ impl EngineRunner {
                     t.phase = HelperPhase::Error;
                     t.last_reason = Some(err.to_string());
                     t.tun_ip = None;
+                    clear_transient_transport_telemetry(t, false);
                 });
                 state.send_replace(State::Disconnected);
                 let _ = start_reply_tx.send(Err(err));
@@ -1098,6 +1298,7 @@ impl EngineRunner {
                     t.phase = HelperPhase::Error;
                     t.last_reason = Some(err.to_string());
                     t.tun_ip = None;
+                    clear_transient_transport_telemetry(t, false);
                 });
                 state.send_replace(State::Disconnected);
                 let _ = start_reply_tx.send(Err(err));
@@ -1139,6 +1340,7 @@ impl EngineRunner {
                         t.active_server_label = None;
                         t.rtt_ms = None;
                         t.last_reason = None;
+                        clear_transient_transport_telemetry(t, true);
                     });
                 }
                 Ok(Err(e)) => {
@@ -1147,6 +1349,7 @@ impl EngineRunner {
                         t.phase = HelperPhase::Error;
                         t.tun_ip = None;
                         t.last_reason = Some(e.to_string());
+                        clear_transient_transport_telemetry(t, false);
                     });
                 }
                 Err(join_err) => {
@@ -1155,6 +1358,7 @@ impl EngineRunner {
                         t.phase = HelperPhase::Error;
                         t.tun_ip = None;
                         t.last_reason = Some(format!("tun engine panicked: {join_err}"));
+                        clear_transient_transport_telemetry(t, false);
                     });
                 }
             }
@@ -1256,6 +1460,7 @@ impl VpnRunner for EngineRunner {
             t.active_server_ip = None;
             t.active_server_label = None;
             t.rtt_ms = None;
+            clear_transient_transport_telemetry(t, true);
         });
         self.state_tx.send_replace(State::Disconnected);
     }
@@ -1277,6 +1482,24 @@ impl VpnRunner for EngineRunner {
             tracing::info!(network = %short_id, "network change notified; updating failover pool and kicking reconnect");
             rt.tunnel.notify_network_change(fp);
             let tail = decision_log_summaries(&rt.pool);
+            let active_cand = rt.pool.active_candidate().or_else(|| {
+                rt.tunnel
+                    .active_server_id()
+                    .and_then(|id| rt.pool.candidate_by_id(&id))
+            });
+            let active_server_id = active_cand
+                .as_ref()
+                .map(|c| c.id.clone())
+                .or_else(|| rt.tunnel.active_server_id());
+            let cache = rt.pool.cache();
+            let transport_snap = collect_transport_telemetry(
+                Some(&rt.pool),
+                &cache,
+                rt.pref,
+                active_cand.as_ref().map(|c| c.uri.as_str()),
+                active_server_id.as_deref(),
+                rt.tunnel.transport_kind(),
+            );
             let was_degraded_or_waiting = matches!(
                 self.telemetry().phase,
                 HelperPhase::Degraded | HelperPhase::WaitingForNetwork
@@ -1286,6 +1509,7 @@ impl VpnRunner for EngineRunner {
             }
             self.telemetry_updater().update_if_changed(|t| {
                 t.decision_log_tail = tail;
+                apply_transport_telemetry(t, transport_snap);
                 if matches!(
                     t.phase,
                     HelperPhase::Degraded | HelperPhase::WaitingForNetwork
@@ -1316,12 +1540,14 @@ impl VpnRunner for EngineRunner {
                     t.active_server_label = None;
                     t.rtt_ms = None;
                     t.last_reason = None;
+                    clear_transient_transport_telemetry(t, true);
                 });
             }
             Err(e) => {
                 self.telemetry_updater().update(|t| {
                     t.phase = HelperPhase::Error;
                     t.last_reason = Some(e.to_string());
+                    clear_transient_transport_telemetry(t, false);
                 });
             }
         }
@@ -1411,6 +1637,22 @@ pub mod test_support {
                 last_reason: None,
                 active_server_label: Some("1.2.3.4:443".into()),
                 decision_log_tail: Vec::new(),
+                requested_transport: Some(transport_label(params.transport).to_string()),
+                transport_decision_reason: Some(if params.transport == TransportPref::Auto {
+                    "Авто: активен транспорт".into()
+                } else {
+                    format!(
+                        "Ручной выбор транспорта: {}",
+                        transport_label(params.transport)
+                    )
+                }),
+                backup_state: Some(if params.transport == TransportPref::Auto {
+                    "ready".into()
+                } else {
+                    "manual".into()
+                }),
+                udp_mark_kind: None,
+                udp_mark_expires_in_secs: None,
             });
             self.state_tx.send_replace(State::Connected);
             Ok(())
@@ -2352,6 +2594,201 @@ mod tests {
         assert_eq!(final_t.active_server_ip, None);
         assert_eq!(final_t.active_server_label, None);
         assert_eq!(final_t.rtt_ms, None);
+        assert_eq!(final_t.requested_transport, None);
+        assert_eq!(final_t.transport_decision_reason, None);
+        assert_eq!(final_t.backup_state, None);
+        assert_eq!(final_t.udp_mark_kind, None);
+        assert_eq!(final_t.udp_mark_expires_in_secs, None);
         assert!(runner.active_runtime.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn phase09_backup_state_covers_ready_active_manual_and_unavailable() {
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.1:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x33u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.1:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let tcp_only_uri = test_reality_uri(0x22, "198.51.100.2:443", "b.example.com", 0x02, None);
+
+        // Manual transport preferences always report "manual".
+        for manual in [
+            TransportPref::Quic,
+            TransportPref::Tcp,
+            TransportPref::MicroPool,
+            TransportPref::Dns,
+        ] {
+            assert_eq!(
+                compute_backup_state(manual, Some(&aegis_uri), Some(TransportKind::Tcp), None),
+                "manual"
+            );
+        }
+
+        // Auto on pinned QUIC URI: UDP primary -> "ready", TCP fallback -> "active".
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(TransportKind::Udp),
+                None
+            ),
+            "ready"
+        );
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(TransportKind::Tcp),
+                None
+            ),
+            "active"
+        );
+
+        // Auto on TCP-only URI without UDP mark or DNS fallback -> "unavailable".
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&tcp_only_uri),
+                Some(TransportKind::Tcp),
+                None
+            ),
+            "unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase09_live_sampler_publishes_transport_telemetry_udp_marks_and_clears_on_stop() {
+        let runner =
+            Arc::new(EngineRunner::new().with_telemetry_sample_interval(Duration::from_millis(20)));
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.50:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x44u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.50:443",
+            "quic.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let mut p = params();
+        p.uri = aegis_uri;
+        p.transport = TransportPref::Auto;
+
+        let cache = Arc::clone(&runner.profile_cache);
+        let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
+        let route_key = cache.scoped_route_key("198.51.100.50:443");
+
+        // Record a transport decision and a 45s udp_uncertain mark on the active route.
+        pool.decision_log().lock().unwrap().record(
+            "udp_marked_uncertain",
+            "L1 QUICv2 отменён после победы l2_reality (650 мс); UDP помечен неопределённым на 45 с",
+            Some("l2_reality".into()),
+            Some("l1_quic_v2".into()),
+        );
+        cache.mark_udp_uncertain(&route_key);
+        pool.report_dial_success("198.51.100.50:443", 30.0, TransportKind::Tcp);
+
+        let seed_addr: std::net::SocketAddr = "198.51.100.50:443".parse().unwrap();
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(MockTelemetryTunnel {
+            rtt_us: Arc::new(std::sync::atomic::AtomicU64::new(30_000)),
+            remote: seed_addr,
+            kind: TransportKind::Tcp,
+            drop_signal: Arc::new(tokio::sync::Notify::new()),
+        });
+        let dummy_transport = ScriptedFailoverTransport {
+            routes: Arc::new(Mutex::new(vec![])),
+            dials: Arc::new(Mutex::new(Vec::new())),
+        };
+        let reconnecting = ReconnectingTunnel::spawn_with_failover(
+            dummy_transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "198.51.100.50:443",
+            seed_tunnel,
+            ReconnectParams::default(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let runtime = ActiveRuntime {
+            tunnel: reconnecting,
+            pool: Arc::clone(&pool),
+            pref: TransportPref::Auto,
+        };
+        let mut telemetry_rx = runner.subscribe_telemetry();
+
+        runner
+            .start_prepared_with_runtime(
+                move |_| async move { Ok(((), Some(runtime))) },
+                move |(), cancel, ready_tx| async move {
+                    let mut info = ready_info();
+                    info.server_ip = seed_addr.ip();
+                    let _ = ready_tx.send(info);
+                    cancel.notified().await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let t = runner.telemetry();
+                if t.requested_transport.as_deref() == Some("auto")
+                    && t.active_transport.as_deref() == Some("tcp")
+                    && t.backup_state.as_deref() == Some("active")
+                    && t.udp_mark_kind.as_deref() == Some("uncertain")
+                    && t.udp_mark_expires_in_secs.is_some_and(|s| s > 0 && s <= 45)
+                    && t.transport_decision_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("неопределённым"))
+                {
+                    break;
+                }
+                telemetry_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live sampler must publish all 5 Phase 09 transport telemetry fields");
+
+        // Escalate to confirmed udp_dead -> telemetry must switch to "dead" with ~600s TTL.
+        cache.mark_udp_dead(&route_key);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let t = runner.telemetry();
+                if t.udp_mark_kind.as_deref() == Some("dead")
+                    && t.udp_mark_expires_in_secs
+                        .is_some_and(|s| s > 500 && s <= 600)
+                {
+                    break;
+                }
+                telemetry_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live sampler must reflect udp_dead escalation and TTL");
+
+        // Stop must clear all transient transport telemetry cleanly.
+        runner.stop().await;
+        let stopped = runner.telemetry();
+        assert_eq!(stopped.phase, HelperPhase::Disconnected);
+        assert_eq!(stopped.requested_transport, None);
+        assert_eq!(stopped.transport_decision_reason, None);
+        assert_eq!(stopped.backup_state, None);
+        assert_eq!(stopped.udp_mark_kind, None);
+        assert_eq!(stopped.udp_mark_expires_in_secs, None);
     }
 }

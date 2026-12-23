@@ -18,8 +18,8 @@
 
 use bytes::Bytes;
 use leshiy_client::{
-    AegisTier, ClientError, HandshakePacer, NetworkProfileCache, RealTransport, ReconnectParams,
-    ReconnectingTunnel, Transport, TransportPref, Tunnel,
+    AegisTier, ClientError, DialBudget, HandshakePacer, NetworkProfileCache, RealTransport,
+    ReconnectParams, ReconnectingTunnel, Transport, TransportPref, Tunnel,
 };
 use leshiy_core::handshake::PROTOCOL_MAJOR;
 use leshiy_core::mux::{Mux, Role};
@@ -416,15 +416,25 @@ async fn full_ladder_beats_udp_blackout_via_auto_l2() {
         udp_stats.quicv2_passed, 0,
         "UdpBlackout must drop 100% of QUIC packets"
     );
+    // Phase 09: single staggered L2 win cancels L1 in-flight (CancelledByWinner) ->
+    // records only short 45s udp_uncertain (NOT 10-min udp_dead) so L1 stays eligible.
     assert!(
-        cache.is_udp_dead(&reality_addr_str),
-        "cache must mark route udp_dead after L1 QUIC blackout"
+        cache.is_udp_uncertain(&reality_addr_str),
+        "staggered L2 win while L1 is in-flight must mark short udp_uncertain"
+    );
+    assert!(
+        !cache.is_udp_dead(&reality_addr_str),
+        "staggered L2 win must NOT lock out UDP for 10 minutes before confirmed L1 timeout"
     );
     let parsed = RealityUri::parse(&uri).unwrap();
     assert_eq!(
         cache.recommended_plan(&reality_addr_str, &parsed),
-        vec![AegisTier::L2Reality, AegisTier::L3MicroPool],
-        "subsequent plan must skip L1QuicV2 while udp_dead TTL is active"
+        vec![
+            AegisTier::L1QuicV2,
+            AegisTier::L2Reality,
+            AegisTier::L3MicroPool,
+        ],
+        "udp_uncertain must keep L1QuicV2 eligible for the next connection"
     );
 
     let payload = b"aegis-udp-blackout-auto-l2-reality-echo-ok";
@@ -435,8 +445,33 @@ async fn full_ladder_beats_udp_blackout_via_auto_l2() {
         Duration::from_secs(5),
     )
     .await;
-
     drop(tunnel);
+
+    // Confirmed L1 timeout (stagger_delay > QUIC_AUTO_TIMEOUT = 3s) MUST mark 10-min udp_dead
+    // and skip L1QuicV2 on subsequent recommended_plan calls.
+    let confirmed_transport = transport.with_dial_budget(DialBudget {
+        total: Duration::from_secs(8),
+        stagger_delay: Duration::from_secs(4),
+        max_concurrent: 2,
+    });
+    let confirmed_tunnel = tokio::time::timeout(
+        Duration::from_secs(12),
+        confirmed_transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .expect("confirmed timeout Auto dial timed out")
+    .expect("Auto ladder must fall back to L2 REALITY after confirmed L1 timeout");
+    assert!(
+        cache.is_udp_dead(&reality_addr_str),
+        "cache must mark route udp_dead after confirmed L1 QUIC blackout timeout"
+    );
+    assert_eq!(
+        cache.recommended_plan(&reality_addr_str, &parsed),
+        vec![AegisTier::L2Reality, AegisTier::L3MicroPool],
+        "subsequent plan must skip L1QuicV2 while confirmed udp_dead TTL is active"
+    );
+
+    drop(confirmed_tunnel);
     udp_proxy.shutdown().await;
     quic.shutdown();
     reality.abort();
@@ -1001,6 +1036,7 @@ async fn full_ladder_beats_mobile_whitelist_via_l4_dns_and_tcp53() {
     let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10)));
     let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
 
+    let dial_started = Instant::now();
     let tunnel = tokio::time::timeout(
         Duration::from_secs(15),
         transport.dial(&uri, TransportPref::Auto),
@@ -1008,15 +1044,22 @@ async fn full_ladder_beats_mobile_whitelist_via_l4_dns_and_tcp53() {
     .await
     .expect("Auto descent to Tier-4 DNS timed out")
     .expect("Auto must descend L1 -> L2 -> L3 -> L4 DNS and escalate TC=1 -> TCP/53");
+    let dial_elapsed = dial_started.elapsed();
 
     assert!(
         udp_blackout.stats().snapshot().total_udp_packets > 0,
         "L1 QUIC must have been attempted before descending"
     );
     assert!(
-        cache.is_udp_dead(&dead_tcp_addr),
-        "cache must mark udp_dead during full ladder descent"
+        cache.udp_mark_remaining(&dead_tcp_addr).is_some(),
+        "cache must record a UDP mark (uncertain or dead) during full ladder descent"
     );
+    if dial_elapsed < Duration::from_millis(2500) {
+        assert!(
+            cache.is_udp_uncertain(&dead_tcp_addr) && !cache.is_udp_dead(&dead_tcp_addr),
+            "fast L4 fallback before QUIC_AUTO_TIMEOUT must record short udp_uncertain, not 10-min udp_dead"
+        );
+    }
     assert!(
         tunnel.rtt_micros().is_some(),
         "L4 DnsTunnel must report measured RTT after handshake"
@@ -1559,8 +1602,8 @@ async fn negative_control_network_isolation_prevents_udp_dead_poisoning() {
     let pacer = Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10)));
     let transport = RealTransport::with_cache(Arc::clone(&cache), pacer);
 
-    // Step 1: Network A (Mobile LTE) suffers 100% UDP blackout -> marks udp_dead on Network A
-    // and falls back cleanly to L2 REALITY over TCP.
+    // Step 1a: Network A (Mobile LTE) suffers 100% UDP blackout -> single staggered L2 win
+    // marks short udp_uncertain (NOT 10-min udp_dead) and falls back cleanly to L2 REALITY.
     cache.set_network(Some("mobile-lte-a"));
     let mobile_tunnel = tokio::time::timeout(
         Duration::from_secs(12),
@@ -1571,8 +1614,12 @@ async fn negative_control_network_isolation_prevents_udp_dead_poisoning() {
     .expect("Network A must fall back to L2 REALITY during mobile UDP blackout");
 
     assert!(
-        cache.is_udp_dead(&tcp_proxy_addr_str),
-        "Network A (mobile) must record udp_dead"
+        cache.is_udp_uncertain(&tcp_proxy_addr_str),
+        "Network A (mobile) single staggered win must record udp_uncertain"
+    );
+    assert!(
+        !cache.is_udp_dead(&tcp_proxy_addr_str),
+        "Network A single staggered win must NOT lock out UDP for 10 min before confirmed timeout"
     );
     assert!(
         udp_proxy.stats().snapshot().total_udp_packets > 0,
@@ -1592,6 +1639,26 @@ async fn negative_control_network_isolation_prevents_udp_dead_poisoning() {
     .await;
     drop(mobile_tunnel);
 
+    // Step 1b: Confirmed L1 timeout on Network A (stagger_delay > 3s QUIC_AUTO_TIMEOUT) marks
+    // 10-min udp_dead on Network A.
+    let confirmed_transport = transport.clone().with_dial_budget(DialBudget {
+        total: Duration::from_secs(8),
+        stagger_delay: Duration::from_secs(4),
+        max_concurrent: 2,
+    });
+    let confirmed_mobile = tokio::time::timeout(
+        Duration::from_secs(12),
+        confirmed_transport.dial(&uri, TransportPref::Auto),
+    )
+    .await
+    .expect("Network A confirmed timeout dial timed out")
+    .expect("Network A must fall back to L2 REALITY after confirmed L1 timeout");
+    assert!(
+        cache.is_udp_dead(&tcp_proxy_addr_str),
+        "Network A (mobile) must record udp_dead after confirmed L1 timeout"
+    );
+    drop(confirmed_mobile);
+
     // Step 2: Roam to Network B (Home Wi-Fi) where UDP is open!
     udp_proxy.set_rule(CensorRule::Passthrough);
     udp_proxy.stats().reset();
@@ -1601,6 +1668,10 @@ async fn negative_control_network_isolation_prevents_udp_dead_poisoning() {
     assert!(
         !cache.is_udp_dead(&tcp_proxy_addr_str),
         "Network B (Wi-Fi) MUST NOT be poisoned by Network A's udp_dead entry"
+    );
+    assert!(
+        !cache.is_udp_uncertain(&tcp_proxy_addr_str),
+        "Network B (Wi-Fi) MUST NOT inherit Network A's udp_uncertain entry"
     );
     assert_eq!(
         cache.recommended_plan(&tcp_proxy_addr_str, &parsed)[0],
@@ -1644,6 +1715,10 @@ async fn negative_control_network_isolation_prevents_udp_dead_poisoning() {
     assert!(
         !cache.is_udp_dead(&tcp_proxy_addr_str),
         "Network B must remain clean"
+    );
+    assert!(
+        !cache.is_udp_uncertain(&tcp_proxy_addr_str),
+        "Network B must remain free of udp_uncertain"
     );
 
     udp_proxy.shutdown().await;

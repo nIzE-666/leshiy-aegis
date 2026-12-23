@@ -434,21 +434,25 @@ async fn quic_pref_forwards_rtt_and_dead_udp_caches_udp_dead_in_auto() {
     .unwrap();
     let dns_addr = dns_server.udp_local_addr().unwrap();
     let dns_task = tokio::spawn(async move {
-        let stream = dns_server.accept().await.unwrap();
-        let (r, w) = stream.split();
-        let mut mux = Mux::start(
-            r,
-            w,
-            Hello::new(
-                PROTOCOL_MAJOR,
-                1,
-                CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL,
-            ),
-            Role::Server,
-        )
-        .await
-        .unwrap();
-        let _ = mux.accept().await;
+        while let Ok(stream) = dns_server.accept().await {
+            tokio::spawn(async move {
+                let (r, w) = stream.split();
+                if let Ok(mut mux) = Mux::start(
+                    r,
+                    w,
+                    Hello::new(
+                        PROTOCOL_MAJOR,
+                        1,
+                        CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL,
+                    ),
+                    Role::Server,
+                )
+                .await
+                {
+                    let _ = mux.accept().await;
+                }
+            });
+        }
     });
 
     // Dead QUIC port + dead TCP port + live DNS server.
@@ -489,17 +493,52 @@ async fn quic_pref_forwards_rtt_and_dead_udp_caches_udp_dead_in_auto() {
     let _dns_tunnel = transport2
         .dial(&fallback_uri, TransportPref::Auto)
         .await
-        .expect("Auto must mark udp_dead and reach L4 DNS");
-    assert!(cache.is_udp_dead(&dead_tcp_addr));
+        .expect("Auto must reach L4 DNS via staggered race");
+    // Fast staggered fallback cancels L1 before its 3s UDP timeout: must record short soft
+    // uncertainty (45s), NOT a 10-minute udp_dead ban!
+    assert!(
+        cache.is_udp_uncertain(&dead_tcp_addr),
+        "early fallback win must mark soft udp_uncertain"
+    );
+    assert!(
+        !cache.is_udp_dead(&dead_tcp_addr),
+        "early fallback win (CancelledByWinner) must NOT mark 10-minute udp_dead"
+    );
     let parsed_fb = leshiy_reality::config::RealityUri::parse(&fallback_uri).unwrap();
     assert_eq!(
-        cache.recommended_plan(&dead_tcp_addr, &parsed_fb),
+        cache.recommended_plan(&dead_tcp_addr, &parsed_fb)[0],
+        AegisTier::L1QuicV2,
+        "soft udp_uncertain must keep L1QuicV2 eligible for safe re-probing"
+    );
+
+    // When L1 actually reaches its confirmed 3s UDP timeout (stagger > QUIC_AUTO_TIMEOUT),
+    // cache MUST record confirmed 10-minute udp_dead and skip L1 on subsequent plans.
+    let confirmed_cache = Arc::new(NetworkProfileCache::new());
+    let confirmed_transport = RealTransport::with_cache(
+        Arc::clone(&confirmed_cache),
+        Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(10))),
+    )
+    .with_dial_budget(leshiy_client::DialBudget {
+        total: Duration::from_secs(8),
+        stagger_delay: Duration::from_millis(3500),
+        max_concurrent: 2,
+    });
+    let _dns_tunnel2 = confirmed_transport
+        .dial(&fallback_uri, TransportPref::Auto)
+        .await
+        .expect("confirmed L1 timeout must fall back to L4 DNS");
+    assert!(
+        confirmed_cache.is_udp_dead(&dead_tcp_addr),
+        "confirmed L1 UDP timeout must mark 10-minute udp_dead"
+    );
+    assert_eq!(
+        confirmed_cache.recommended_plan(&dead_tcp_addr, &parsed_fb),
         vec![
             AegisTier::L2Reality,
             AegisTier::L3MicroPool,
             AegisTier::L4DnsEmergency
         ],
-        "subsequent plan must skip L1QuicV2 while udp_dead TTL is active"
+        "subsequent plan must skip L1QuicV2 while confirmed udp_dead TTL is active"
     );
 
     dns_task.abort();

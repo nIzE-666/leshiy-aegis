@@ -27,6 +27,11 @@ const INITIAL_TELEMETRY: StatusTelemetry = {
   last_reason: null,
   active_server_label: null,
   decision_log_tail: [],
+  requested_transport: null,
+  transport_decision_reason: null,
+  backup_state: null,
+  udp_mark_kind: null,
+  udp_mark_expires_in_secs: null,
 };
 
 export function useTunnel() {

@@ -30,6 +30,29 @@ const PHASE_COLOR: Partial<Record<HelperPhase, string>> = {
   "restoring-network": "text-dim",
 };
 
+const BACKUP_STATE_COLOR: Record<string, string> = {
+  ready: "text-wisp-bright",
+  active: "text-warn-bright",
+  manual: "text-dim",
+  unavailable: "text-warn",
+};
+
+const UDP_MARK_COLOR: Record<string, string> = {
+  dead: "text-warn",
+  uncertain: "text-warn-bright",
+};
+
+function normalizeTransportKey(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "l1_quic_v2" || lower === "quic-v2") return "quic";
+  if (lower === "l2_reality" || lower === "reality") return "tcp";
+  if (lower === "l3_micro_pool" || lower === "micro_pool" || lower === "micro-pool") {
+    return "micropool";
+  }
+  if (lower === "l4_dns_emergency") return "dns";
+  return lower;
+}
+
 interface Props {
   state: TunnelState;
   rates: Rates;
@@ -111,11 +134,54 @@ export function StatusReadout({
       : t(`state.${state}`);
   const headerColor = PHASE_COLOR[telemetry.phase] ?? STATE_COLOR[state];
 
-  const transportLabel = telemetry.active_transport
-    ? t(`settings.tr_${telemetry.active_transport}`, {
-        defaultValue: telemetry.active_transport.toUpperCase(),
-      })
-    : "—";
+  const formatTransportLabel = (raw: string | null | undefined): string => {
+    if (!raw) return "—";
+    const key = normalizeTransportKey(raw);
+    return t(`settings.tr_${key}`, { defaultValue: raw.toUpperCase() });
+  };
+
+  const requestedTransport = telemetry.requested_transport?.trim() || null;
+  const activeTransport = telemetry.active_transport?.trim() || null;
+  const transportLabel = formatTransportLabel(activeTransport);
+  const requestedTransportLabel = requestedTransport
+    ? formatTransportLabel(requestedTransport)
+    : null;
+  const busyTransportSummary =
+    requestedTransport &&
+    activeTransport &&
+    normalizeTransportKey(requestedTransport) !== normalizeTransportKey(activeTransport)
+      ? `${requestedTransportLabel} → ${transportLabel}`
+      : activeTransport
+        ? transportLabel
+        : requestedTransportLabel;
+
+  const transportDecisionReason = telemetry.transport_decision_reason?.trim() || null;
+
+  const backupStateRaw = telemetry.backup_state?.trim() || null;
+  const backupStateKey = backupStateRaw ? backupStateRaw.toLowerCase() : null;
+  const backupStateLabel = backupStateRaw
+    ? t(`vpnStatus.backup_${backupStateKey}`, { defaultValue: backupStateRaw })
+    : null;
+  const backupStateColor = backupStateKey
+    ? (BACKUP_STATE_COLOR[backupStateKey] ?? "text-foreground")
+    : "text-foreground";
+
+  const udpMarkKindRaw = telemetry.udp_mark_kind?.trim() || null;
+  const udpMarkKey = udpMarkKindRaw ? udpMarkKindRaw.toLowerCase() : null;
+  const udpMarkKindLabel = udpMarkKindRaw
+    ? t(`vpnStatus.udpMark_${udpMarkKey}`, { defaultValue: udpMarkKindRaw })
+    : null;
+  const udpMarkExpiryLabel =
+    telemetry.udp_mark_expires_in_secs != null
+      ? t("vpnStatus.secondsShort", { secs: telemetry.udp_mark_expires_in_secs })
+      : null;
+  const udpMarkSummary =
+    udpMarkKindLabel && udpMarkExpiryLabel
+      ? `${udpMarkKindLabel} · ${udpMarkExpiryLabel}`
+      : (udpMarkKindLabel ?? udpMarkExpiryLabel);
+  const udpMarkColor = udpMarkKey
+    ? (UDP_MARK_COLOR[udpMarkKey] ?? "text-foreground")
+    : "text-foreground";
 
   const ipv6Label = `${t(`settings.ipv6_${telemetry.ipv6_policy}`)}${
     telemetry.suppress_aaaa ? ` · ${t("vpnStatus.aaaaGuard")}` : ""
@@ -190,7 +256,7 @@ export function StatusReadout({
         speeds
       ) : busy ? (
         <div className="min-h-4 font-mono text-[10.5px] tracking-wide text-dim/80">
-          {telemetry.active_transport ? `${t("vpnStatus.transport")}: ${transportLabel}` : ""}
+          {busyTransportSummary ? `${t("vpnStatus.transport")}: ${busyTransportSummary}` : ""}
         </div>
       ) : (
         <div className="flex min-h-4 gap-[18px] font-mono text-xs tabular-nums text-dim">
@@ -244,8 +310,56 @@ export function StatusReadout({
                 {telemetry.applied_mtu != null ? telemetry.applied_mtu : "—"}
               </dd>
 
-              <dt className="text-dim/70">{t("vpnStatus.transport")}</dt>
-              <dd className="truncate text-right text-foreground">{transportLabel}</dd>
+              {requestedTransportLabel && (
+                <>
+                  <dt className="text-dim/70">{t("vpnStatus.requestedTransport")}</dt>
+                  <dd
+                    className="truncate text-right text-foreground"
+                    title={requestedTransportLabel}
+                  >
+                    {requestedTransportLabel}
+                  </dd>
+                </>
+              )}
+
+              <dt className="text-dim/70">
+                {requestedTransportLabel
+                  ? t("vpnStatus.activeTransport")
+                  : t("vpnStatus.transport")}
+              </dt>
+              <dd className="truncate text-right text-foreground" title={transportLabel}>
+                {transportLabel}
+              </dd>
+
+              {transportDecisionReason && (
+                <>
+                  <dt className="text-dim/70">{t("vpnStatus.transportReason")}</dt>
+                  <dd
+                    className="break-words text-right text-foreground"
+                    title={transportDecisionReason}
+                  >
+                    {transportDecisionReason}
+                  </dd>
+                </>
+              )}
+
+              {backupStateLabel && (
+                <>
+                  <dt className="text-dim/70">{t("vpnStatus.backupState")}</dt>
+                  <dd className={cn("truncate text-right", backupStateColor)} title={backupStateLabel}>
+                    {backupStateLabel}
+                  </dd>
+                </>
+              )}
+
+              {udpMarkSummary && (
+                <>
+                  <dt className="text-dim/70">{t("vpnStatus.udpMark")}</dt>
+                  <dd className={cn("truncate text-right", udpMarkColor)} title={udpMarkSummary}>
+                    {udpMarkSummary}
+                  </dd>
+                </>
+              )}
 
               <dt className="text-dim/70">{t("vpnStatus.rtt")}</dt>
               <dd className="text-right text-foreground">

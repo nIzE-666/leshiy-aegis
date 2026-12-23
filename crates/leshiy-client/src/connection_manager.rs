@@ -14,11 +14,13 @@
 use crate::failure::ConnectionFailure;
 use crate::health::{DecisionEvent, DecisionLog, TransportKind};
 use crate::ladder::AegisTier;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::Instant;
 
 /// Default total wall-clock budget for a staggered transport race (8 seconds).
 pub const DEFAULT_DIAL_BUDGET_TOTAL: Duration = Duration::from_secs(8);
@@ -85,11 +87,56 @@ impl TransportCandidate {
     }
 }
 
+/// Terminal disposition of a single candidate in a [`ConnectionManager::race_transports`] run.
+///
+/// Explicitly distinguishes candidates that never started, lost a race to a faster winner,
+/// exceeded the race deadline, returned an explicit [`ConnectionFailure`], or were stopped by
+/// external cancellation so callers never conflate a cancelled loser with a proven blackout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateStatus {
+    /// Candidate was never spawned before the race ended or aborted.
+    NotStarted,
+    /// Candidate completed successfully after the recorded duration.
+    Succeeded(Duration),
+    /// Candidate was still in-flight and was aborted because another candidate won first.
+    CancelledByWinner,
+    /// Candidate was still in-flight when the race's total dial budget expired.
+    TimedOut,
+    /// Candidate completed with an explicit [`ConnectionFailure`] (including its own timeout).
+    ExplicitError(ConnectionFailure),
+    /// Candidate was in-flight and stopped due to external cancellation or a fatal route abort.
+    CancelledExternally,
+}
+
+impl CandidateStatus {
+    fn to_compat_outcome(self) -> std::result::Result<Duration, ConnectionFailure> {
+        match self {
+            Self::Succeeded(elapsed) => Ok(elapsed),
+            Self::ExplicitError(failure) => Err(failure),
+            Self::TimedOut => Err(ConnectionFailure::Timeout),
+            Self::NotStarted | Self::CancelledByWinner | Self::CancelledExternally => {
+                Err(ConnectionFailure::UserCancelled)
+            }
+        }
+    }
+}
+
 /// Per-candidate outcome recorded during a race.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptRecord {
     pub candidate_name: String,
     pub outcome: std::result::Result<Duration, ConnectionFailure>,
+    pub status: CandidateStatus,
+}
+
+impl AttemptRecord {
+    fn from_status(candidate_name: String, status: CandidateStatus) -> Self {
+        Self {
+            candidate_name,
+            outcome: status.to_compat_outcome(),
+            status,
+        }
+    }
 }
 
 /// Winning result returned by [`ConnectionManager::race_transports`].
@@ -102,6 +149,16 @@ pub struct RaceOutcome<T> {
     pub attempts: Vec<AttemptRecord>,
 }
 
+impl<T> RaceOutcome<T> {
+    /// Look up the final [`CandidateStatus`] recorded for `name` in this race.
+    pub fn status_of(&self, name: &str) -> Option<CandidateStatus> {
+        self.attempts
+            .iter()
+            .find(|a| a.candidate_name == name)
+            .map(|a| a.status)
+    }
+}
+
 /// Error returned when no candidate succeeded within [`DialBudget`] or a fatal/cancel condition
 /// aborted the race.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +166,16 @@ pub struct RaceError {
     pub primary_failure: ConnectionFailure,
     pub attempts: Vec<AttemptRecord>,
     pub elapsed: Duration,
+}
+
+impl RaceError {
+    /// Look up the final [`CandidateStatus`] recorded for `name` in this race.
+    pub fn status_of(&self, name: &str) -> Option<CandidateStatus> {
+        self.attempts
+            .iter()
+            .find(|a| a.candidate_name == name)
+            .map(|a| a.status)
+    }
 }
 
 /// Cloneable, race-free cancellation handle for aborting in-flight dials immediately.
@@ -149,6 +216,21 @@ impl CancelToken {
         let _ = rx.wait_for(|&v| v).await;
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    NotStarted,
+    InFlight,
+    Finished(CandidateStatus),
+}
+
+type InFlightOutcome<T> = (
+    usize,
+    usize,
+    String,
+    Instant,
+    std::result::Result<T, ConnectionFailure>,
+);
 
 /// Unified connection coordinator managing staggered fallback racing and decision telemetry.
 #[derive(Clone, Debug)]
@@ -213,13 +295,88 @@ impl ConnectionManager {
         });
     }
 
+    fn finalize_remaining(
+        &self,
+        ordered: &[(usize, TransportCandidate)],
+        slot_states: &mut [SlotState],
+        attempts: &mut Vec<AttemptRecord>,
+        in_flight_status: CandidateStatus,
+        winner_name: Option<&str>,
+        not_started_reason: &str,
+    ) {
+        for (pos, (_orig_idx, cand)) in ordered.iter().enumerate() {
+            match slot_states[pos] {
+                SlotState::Finished(_) => {}
+                SlotState::InFlight => {
+                    slot_states[pos] = SlotState::Finished(in_flight_status);
+                    attempts.push(AttemptRecord::from_status(
+                        cand.name.clone(),
+                        in_flight_status,
+                    ));
+                    match in_flight_status {
+                        CandidateStatus::CancelledByWinner => {
+                            let winner = winner_name.unwrap_or("другой транспорт");
+                            self.record_decision(
+                                "candidate_cancelled_by_winner",
+                                format!("Транспорт {} отменён из-за победы {winner}", cand.name),
+                                Some(cand.name.clone()),
+                                winner_name.map(ToOwned::to_owned),
+                            );
+                        }
+                        CandidateStatus::TimedOut => {
+                            self.record_decision(
+                                "candidate_timed_out",
+                                format!(
+                                    "Транспорт {} не ответил к общему дедлайну ({} мс)",
+                                    cand.name,
+                                    self.budget.total.as_millis()
+                                ),
+                                Some(cand.name.clone()),
+                                None,
+                            );
+                        }
+                        CandidateStatus::CancelledExternally => {
+                            self.record_decision(
+                                "candidate_cancelled_externally",
+                                format!("Попытка {} остановлена внешней отменой", cand.name),
+                                Some(cand.name.clone()),
+                                None,
+                            );
+                        }
+                        CandidateStatus::NotStarted
+                        | CandidateStatus::Succeeded(_)
+                        | CandidateStatus::ExplicitError(_) => {}
+                    }
+                }
+                SlotState::NotStarted => {
+                    slot_states[pos] = SlotState::Finished(CandidateStatus::NotStarted);
+                    attempts.push(AttemptRecord::from_status(
+                        cand.name.clone(),
+                        CandidateStatus::NotStarted,
+                    ));
+                    self.record_decision(
+                        "candidate_not_started",
+                        format!(
+                            "Транспорт {} не запускался ({not_started_reason})",
+                            cand.name
+                        ),
+                        Some(cand.name.clone()),
+                        winner_name.map(ToOwned::to_owned),
+                    );
+                }
+            }
+        }
+    }
+
     /// Race ordered transport candidates using TrustTunnel-style staggered fallback:
     ///
     /// 1. Starts the highest-priority candidate first.
     /// 2. Launches the next candidate (up to `max_concurrent`, default `2`) as soon as either
     ///    `stagger_delay` elapses OR an active attempt hits an immediate hard failure
     ///    (`AddressUnreachable` / `ServerUnavailable`) or leaves zero in-flight tasks.
-    /// 3. Aborts and drops every losing task as soon as the first verified winner succeeds.
+    /// 3. Aborts and drops every losing task as soon as the first verified winner succeeds,
+    ///    recording in-flight losers as [`CandidateStatus::CancelledByWinner`] and unstarted
+    ///    candidates as [`CandidateStatus::NotStarted`].
     /// 4. Aborts immediately on `UserCancelled`, `AuthenticationFailed`, `CertificateMismatch`,
     ///    or `InvalidConfiguration` — never downgrading to weaker/alternate paths on security errors.
     pub async fn race_transports<T, F, Fut>(
@@ -234,9 +391,24 @@ impl ConnectionManager {
         Fut: Future<Output = std::result::Result<T, ConnectionFailure>> + Send + 'static,
     {
         let race_start = Instant::now();
-        let mut attempts = Vec::new();
+
+        // Preserve original index on priority ties so deterministic ordering is guaranteed.
+        let mut ordered: Vec<(usize, TransportCandidate)> =
+            candidates.into_iter().enumerate().collect();
+        ordered.sort_by_key(|(orig_idx, c)| (c.priority, *orig_idx));
+
+        let mut attempts = Vec::with_capacity(ordered.len());
+        let mut slot_states = vec![SlotState::NotStarted; ordered.len()];
 
         if cancel.is_cancelled() {
+            self.finalize_remaining(
+                &ordered,
+                &mut slot_states,
+                &mut attempts,
+                CandidateStatus::CancelledExternally,
+                None,
+                "отменено до запуска",
+            );
             self.record_decision(
                 "user_cancelled",
                 "Подключение отменено пользователем до запуска транспортов".into(),
@@ -250,7 +422,7 @@ impl ConnectionManager {
             });
         }
 
-        if candidates.is_empty() {
+        if ordered.is_empty() {
             self.record_decision(
                 "invalid_configuration",
                 "Нет доступных транспортных кандидатов для подключения".into(),
@@ -264,41 +436,38 @@ impl ConnectionManager {
             });
         }
 
-        // Preserve original index on priority ties so deterministic ordering is guaranteed.
-        let mut ordered: Vec<(usize, TransportCandidate)> =
-            candidates.into_iter().enumerate().collect();
-        ordered.sort_by_key(|(orig_idx, c)| (c.priority, *orig_idx));
-
         let max_concurrent = self.budget.max_concurrent.max(1);
-        let total_deadline = tokio::time::Instant::now() + self.budget.total;
-        let mut in_flight: JoinSet<(
-            usize,
-            String,
-            Instant,
-            std::result::Result<T, ConnectionFailure>,
-        )> = JoinSet::new();
+        let total_deadline = race_start + self.budget.total;
+        let mut in_flight: JoinSet<InFlightOutcome<T>> = JoinSet::new();
+        let mut in_flight_slots: HashMap<tokio::task::Id, usize> = HashMap::new();
 
         let mut next_pos = 0usize;
-        let mut stagger_deadline: Option<tokio::time::Instant> = None;
+        let mut stagger_deadline: Option<Instant> = None;
         let mut first_failure: Option<ConnectionFailure> = None;
         let mut last_failure: Option<ConnectionFailure> = None;
 
         // Launch highest-priority candidate immediately.
-        let (first_idx, first_cand) = ordered[next_pos].clone();
+        let first_pos = next_pos;
+        let (first_idx, first_cand) = ordered[first_pos].clone();
         next_pos += 1;
-        spawn_candidate(&mut in_flight, first_idx, first_cand, &dial_fn);
+        slot_states[first_pos] = SlotState::InFlight;
+        let handle = spawn_candidate(&mut in_flight, first_pos, first_idx, first_cand, &dial_fn);
+        in_flight_slots.insert(handle.id(), first_pos);
         if next_pos < ordered.len() {
-            stagger_deadline = Some(tokio::time::Instant::now() + self.budget.stagger_delay);
+            stagger_deadline = Some(Instant::now() + self.budget.stagger_delay);
         }
 
         while !in_flight.is_empty() || next_pos < ordered.len() {
             // If all in-flight attempts completed and more candidates remain, launch next right away.
             if in_flight.is_empty() && next_pos < ordered.len() {
-                let (idx, cand) = ordered[next_pos].clone();
+                let pos = next_pos;
+                let (idx, cand) = ordered[pos].clone();
                 next_pos += 1;
-                spawn_candidate(&mut in_flight, idx, cand, &dial_fn);
+                slot_states[pos] = SlotState::InFlight;
+                let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
+                in_flight_slots.insert(handle.id(), pos);
                 stagger_deadline = if next_pos < ordered.len() {
-                    Some(tokio::time::Instant::now() + self.budget.stagger_delay)
+                    Some(Instant::now() + self.budget.stagger_delay)
                 } else {
                     None
                 };
@@ -314,6 +483,14 @@ impl ConnectionManager {
 
                 () = cancel.cancelled() => {
                     in_flight.shutdown().await;
+                    self.finalize_remaining(
+                        &ordered,
+                        &mut slot_states,
+                        &mut attempts,
+                        CandidateStatus::CancelledExternally,
+                        None,
+                        "отменено пользователем",
+                    );
                     self.record_decision(
                         "user_cancelled",
                         "Подключение отменено пользователем; все попытки остановлены".into(),
@@ -330,6 +507,14 @@ impl ConnectionManager {
                 () = tokio::time::sleep_until(total_deadline) => {
                     in_flight.shutdown().await;
                     let failure = ConnectionFailure::Timeout;
+                    self.finalize_remaining(
+                        &ordered,
+                        &mut slot_states,
+                        &mut attempts,
+                        CandidateStatus::TimedOut,
+                        None,
+                        "исчерпан общий бюджет подключения",
+                    );
                     self.record_decision(
                         "dial_budget_exhausted",
                         format!(
@@ -348,14 +533,22 @@ impl ConnectionManager {
 
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                     match joined {
-                        Ok((winner_idx, winner_name, started, Ok(value))) => {
+                        Ok((pos, winner_idx, winner_name, started, Ok(value))) => {
                             let cand_elapsed = started.elapsed();
-                            attempts.push(AttemptRecord {
-                                candidate_name: winner_name.clone(),
-                                outcome: Ok(cand_elapsed),
-                            });
+                            let status = CandidateStatus::Succeeded(cand_elapsed);
+                            slot_states[pos] = SlotState::Finished(status);
+                            attempts.push(AttemptRecord::from_status(winner_name.clone(), status));
                             // Cancel and cleanly drop all losing in-flight tasks.
                             in_flight.shutdown().await;
+                            let not_started_ctx = format!("победил {winner_name}");
+                            self.finalize_remaining(
+                                &ordered,
+                                &mut slot_states,
+                                &mut attempts,
+                                CandidateStatus::CancelledByWinner,
+                                Some(&winner_name),
+                                &not_started_ctx,
+                            );
                             self.record_decision(
                                 "transport_selected",
                                 format!(
@@ -373,16 +566,24 @@ impl ConnectionManager {
                                 attempts,
                             });
                         }
-                        Ok((_idx, name, _started, Err(failure))) => {
-                            attempts.push(AttemptRecord {
-                                candidate_name: name.clone(),
-                                outcome: Err(failure),
-                            });
+                        Ok((pos, _idx, name, _started, Err(failure))) => {
+                            let status = CandidateStatus::ExplicitError(failure);
+                            slot_states[pos] = SlotState::Finished(status);
+                            attempts.push(AttemptRecord::from_status(name.clone(), status));
 
                             // Security / config / user-cancel errors abort immediately — NEVER
                             // fall back across failed auth or certificate validation.
                             if failure.is_fatal_for_route() {
                                 in_flight.shutdown().await;
+                                let fatal_ctx = format!("критическая ошибка {name}: {}", failure.as_str());
+                                self.finalize_remaining(
+                                    &ordered,
+                                    &mut slot_states,
+                                    &mut attempts,
+                                    CandidateStatus::CancelledExternally,
+                                    None,
+                                    &fatal_ctx,
+                                );
                                 self.record_decision(
                                     "fatal_transport_failure",
                                     format!(
@@ -399,6 +600,25 @@ impl ConnectionManager {
                                 });
                             }
 
+                            if failure == ConnectionFailure::Timeout {
+                                self.record_decision(
+                                    "candidate_timed_out",
+                                    format!("Транспорт {name} не ответил к своему дедлайну (timeout)"),
+                                    Some(name.clone()),
+                                    None,
+                                );
+                            } else {
+                                self.record_decision(
+                                    "candidate_error",
+                                    format!(
+                                        "Транспорт {name} завершился явной ошибкой ({})",
+                                        failure.as_str()
+                                    ),
+                                    Some(name.clone()),
+                                    None,
+                                );
+                            }
+
                             if first_failure.is_none() {
                                 first_failure = Some(failure);
                             }
@@ -407,19 +627,22 @@ impl ConnectionManager {
                             // Immediate fallback on hard failure or whenever no attempt remains
                             // in-flight (or stagger delay has already elapsed while slot was full).
                             let stagger_due = stagger_deadline
-                                .is_some_and(|d| tokio::time::Instant::now() >= d);
+                                .is_some_and(|d| Instant::now() >= d);
                             let launch_immediately = next_pos < ordered.len()
                                 && in_flight.len() < max_concurrent
                                 && (failure.is_immediate_hard_failure()
                                     || in_flight.is_empty()
                                     || stagger_due);
                             if launch_immediately {
-                                let (idx, cand) = ordered[next_pos].clone();
+                                let pos = next_pos;
+                                let (idx, cand) = ordered[pos].clone();
                                 let next_name = cand.name.clone();
                                 next_pos += 1;
-                                spawn_candidate(&mut in_flight, idx, cand, &dial_fn);
+                                slot_states[pos] = SlotState::InFlight;
+                                let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
+                                in_flight_slots.insert(handle.id(), pos);
                                 stagger_deadline = if next_pos < ordered.len() {
-                                    Some(tokio::time::Instant::now() + self.budget.stagger_delay)
+                                    Some(Instant::now() + self.budget.stagger_delay)
                                 } else {
                                     None
                                 };
@@ -434,8 +657,20 @@ impl ConnectionManager {
                                 );
                             }
                         }
-                        Err(_join_err) => {
+                        Err(join_err) => {
                             let failure = ConnectionFailure::InternalError;
+                            if let Some(pos) = in_flight_slots.remove(&join_err.id()) {
+                                let name = ordered[pos].1.name.clone();
+                                let status = CandidateStatus::ExplicitError(failure);
+                                slot_states[pos] = SlotState::Finished(status);
+                                attempts.push(AttemptRecord::from_status(name.clone(), status));
+                                self.record_decision(
+                                    "candidate_error",
+                                    format!("Транспорт {name} завершился внутренней ошибкой"),
+                                    Some(name),
+                                    None,
+                                );
+                            }
                             if first_failure.is_none() {
                                 first_failure = Some(failure);
                             }
@@ -445,12 +680,15 @@ impl ConnectionManager {
                 }
 
                 () = tokio::time::sleep_until(stagger_target), if can_stagger_launch => {
-                    let (idx, cand) = ordered[next_pos].clone();
+                    let pos = next_pos;
+                    let (idx, cand) = ordered[pos].clone();
                     let next_name = cand.name.clone();
                     next_pos += 1;
-                    spawn_candidate(&mut in_flight, idx, cand, &dial_fn);
+                    slot_states[pos] = SlotState::InFlight;
+                    let handle = spawn_candidate(&mut in_flight, pos, idx, cand, &dial_fn);
+                    in_flight_slots.insert(handle.id(), pos);
                     stagger_deadline = if next_pos < ordered.len() {
-                        Some(tokio::time::Instant::now() + self.budget.stagger_delay)
+                        Some(Instant::now() + self.budget.stagger_delay)
                     } else {
                         None
                     };
@@ -470,6 +708,14 @@ impl ConnectionManager {
         let primary_failure = first_failure
             .or(last_failure)
             .unwrap_or(ConnectionFailure::ServerUnavailable);
+        self.finalize_remaining(
+            &ordered,
+            &mut slot_states,
+            &mut attempts,
+            CandidateStatus::ExplicitError(primary_failure),
+            None,
+            "все попытки завершились ошибкой",
+        );
         self.record_decision(
             "all_transports_failed",
             format!(
@@ -488,16 +734,13 @@ impl ConnectionManager {
 }
 
 fn spawn_candidate<T, F, Fut>(
-    in_flight: &mut JoinSet<(
-        usize,
-        String,
-        Instant,
-        std::result::Result<T, ConnectionFailure>,
-    )>,
+    in_flight: &mut JoinSet<InFlightOutcome<T>>,
+    pos: usize,
     idx: usize,
     cand: TransportCandidate,
     dial_fn: &F,
-) where
+) -> AbortHandle
+where
     T: Send + 'static,
     F: Fn(TransportCandidate) -> Fut,
     Fut: Future<Output = std::result::Result<T, ConnectionFailure>> + Send + 'static,
@@ -507,8 +750,8 @@ fn spawn_candidate<T, F, Fut>(
     let fut = dial_fn(cand);
     in_flight.spawn(async move {
         let res = fut.await;
-        (idx, name, started, res)
-    });
+        (pos, idx, name, started, res)
+    })
 }
 
 #[cfg(test)]
@@ -768,5 +1011,343 @@ mod tests {
             "max_concurrent=2 violated: peak={}",
             peak.load(Ordering::SeqCst)
         );
+    }
+
+    // ---- Phase 09: Deterministic candidate-status & clock tests ----
+
+    #[tokio::test]
+    async fn deterministic_fast_l1_wins_before_stagger_and_l2_not_started() {
+        let mgr = ConnectionManager::new(DialBudget {
+            total: Duration::from_secs(2),
+            stagger_delay: Duration::from_millis(400),
+            max_concurrent: 2,
+        });
+        let l2_started = Arc::new(AtomicUsize::new(0));
+        let l2_ref = Arc::clone(&l2_started);
+
+        let outcome = mgr
+            .race_transports(candidates_ab(), CancelToken::new(), move |cand| {
+                let l2 = Arc::clone(&l2_ref);
+                async move {
+                    if cand.name == "l1_quic_v2" {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Ok("l1-fast")
+                    } else {
+                        l2.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok("l2-unused")
+                    }
+                }
+            })
+            .await
+            .expect("fast L1 must win before stagger");
+
+        assert_eq!(outcome.value, "l1-fast");
+        assert_eq!(outcome.winner_name, "l1_quic_v2");
+        assert!(outcome.elapsed < Duration::from_millis(300));
+        assert_eq!(l2_started.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            outcome.status_of("l1_quic_v2"),
+            Some(CandidateStatus::Succeeded(_))
+        ));
+        assert_eq!(
+            outcome.status_of("l2_reality"),
+            Some(CandidateStatus::NotStarted)
+        );
+        assert_eq!(outcome.attempts.len(), 2);
+
+        let events = mgr.decision_log().lock().unwrap().recent(10);
+        assert_eq!(events[0].reason_code, "transport_selected");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.reason_code == "candidate_not_started")
+        );
+        assert!(!events.iter().any(|e| e.reason_code == "staggered_fallback"));
+    }
+
+    #[tokio::test]
+    async fn deterministic_slow_working_l1_wins_after_stagger_and_cancels_l2_by_winner() {
+        // Synchronize L1 completion strictly AFTER staggered L2 has started (equivalent to
+        // L1 completing at 750ms > 600ms stagger while L2 is still handshaking).
+        let mgr = ConnectionManager::new(DialBudget {
+            total: Duration::from_secs(3),
+            stagger_delay: Duration::from_millis(50),
+            max_concurrent: 2,
+        });
+        let l2_dropped = Arc::new(AtomicUsize::new(0));
+        let l2_drop_ref = Arc::clone(&l2_dropped);
+        let l2_started = Arc::new(tokio::sync::Notify::new());
+        let l2_started_ref = Arc::clone(&l2_started);
+
+        let outcome = mgr
+            .race_transports(candidates_ab(), CancelToken::new(), move |cand| {
+                let d = Arc::clone(&l2_drop_ref);
+                let l2_sig = Arc::clone(&l2_started_ref);
+                async move {
+                    if cand.name == "l1_quic_v2" {
+                        l2_sig.notified().await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Ok("l1-slow-ok")
+                    } else {
+                        let _guard = DropCounter(d);
+                        l2_sig.notify_one();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok("l2-later")
+                    }
+                }
+            })
+            .await
+            .expect("slow-but-working L1 must beat slower L2 after stagger");
+
+        assert_eq!(outcome.value, "l1-slow-ok");
+        assert_eq!(outcome.winner_name, "l1_quic_v2");
+        assert!(outcome.elapsed >= Duration::from_millis(50));
+        assert_eq!(l2_dropped.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            outcome.status_of("l1_quic_v2"),
+            Some(CandidateStatus::Succeeded(_))
+        ));
+        assert_eq!(
+            outcome.status_of("l2_reality"),
+            Some(CandidateStatus::CancelledByWinner)
+        );
+        assert_eq!(outcome.attempts.len(), 2);
+
+        let events = mgr.decision_log().lock().unwrap().recent(10);
+        assert_eq!(events[0].reason_code, "transport_selected");
+        assert!(events.iter().any(|e| e.reason_code == "staggered_fallback"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.reason_code == "candidate_cancelled_by_winner")
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_early_l2_win_marks_l1_cancelled_by_winner_not_timed_out() {
+        let mgr = ConnectionManager::new(DialBudget {
+            total: Duration::from_secs(3),
+            stagger_delay: Duration::from_millis(50),
+            max_concurrent: 2,
+        });
+        let l1_dropped = Arc::new(AtomicUsize::new(0));
+        let l1_drop_ref = Arc::clone(&l1_dropped);
+
+        let outcome = mgr
+            .race_transports(candidates_ab(), CancelToken::new(), move |cand| {
+                let d = Arc::clone(&l1_drop_ref);
+                async move {
+                    if cand.name == "l1_quic_v2" {
+                        let _guard = DropCounter(d);
+                        std::future::pending::<std::result::Result<&str, ConnectionFailure>>().await
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok("l2-fast-win")
+                    }
+                }
+            })
+            .await
+            .expect("early L2 win must succeed");
+
+        assert_eq!(outcome.value, "l2-fast-win");
+        assert_eq!(outcome.winner_name, "l2_reality");
+        assert!(outcome.elapsed >= Duration::from_millis(50));
+        assert_eq!(l1_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome.status_of("l1_quic_v2"),
+            Some(CandidateStatus::CancelledByWinner)
+        );
+        assert_ne!(
+            outcome.status_of("l1_quic_v2"),
+            Some(CandidateStatus::TimedOut)
+        );
+        assert!(matches!(
+            outcome.status_of("l2_reality"),
+            Some(CandidateStatus::Succeeded(_))
+        ));
+
+        let events = mgr.decision_log().lock().unwrap().recent(10);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.reason_code == "candidate_cancelled_by_winner")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.reason_code == "dial_budget_exhausted")
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_real_l1_timeout_vs_budget_exhaustion() {
+        // Case 1: L1 explicitly times out before stagger -> ConnectionManager records
+        // ExplicitError(Timeout) and launches L2 immediately (no CancelledByWinner!).
+        let mgr_explicit = ConnectionManager::new(DialBudget {
+            total: Duration::from_secs(3),
+            stagger_delay: Duration::from_millis(500),
+            max_concurrent: 2,
+        });
+        let outcome = mgr_explicit
+            .race_transports(candidates_ab(), CancelToken::new(), |cand| async move {
+                if cand.name == "l1_quic_v2" {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(ConnectionFailure::Timeout)
+                } else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("l2-after-l1-timeout")
+                }
+            })
+            .await
+            .expect("L2 should succeed after L1 explicit timeout");
+
+        assert_eq!(outcome.winner_name, "l2_reality");
+        assert_eq!(
+            outcome.status_of("l1_quic_v2"),
+            Some(CandidateStatus::ExplicitError(ConnectionFailure::Timeout))
+        );
+        assert!(matches!(
+            outcome.status_of("l2_reality"),
+            Some(CandidateStatus::Succeeded(_))
+        ));
+        let events_explicit = mgr_explicit.decision_log().lock().unwrap().recent(10);
+        assert!(
+            events_explicit
+                .iter()
+                .any(|e| e.reason_code == "candidate_timed_out")
+        );
+
+        // Case 2: Total dial budget expires while L1 and L2 are in-flight and L4 is unstarted ->
+        // L1 & L2 are TimedOut, L4 is NotStarted, and DecisionLog records dial_budget_exhausted.
+        let mgr_budget = ConnectionManager::new(DialBudget {
+            total: Duration::from_millis(160),
+            stagger_delay: Duration::from_millis(30),
+            max_concurrent: 2,
+        });
+        let three_cands = vec![
+            TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+            TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            TransportCandidate::from_tier(AegisTier::L4DnsEmergency, 2),
+        ];
+        let err = mgr_budget
+            .race_transports(three_cands, CancelToken::new(), |_cand| async move {
+                std::future::pending::<std::result::Result<(), ConnectionFailure>>().await
+            })
+            .await
+            .expect_err("hanging candidates must exhaust dial budget");
+
+        assert_eq!(err.primary_failure, ConnectionFailure::Timeout);
+        assert!(err.elapsed >= Duration::from_millis(150));
+        assert_eq!(err.attempts.len(), 3);
+        assert_eq!(err.status_of("l1_quic_v2"), Some(CandidateStatus::TimedOut));
+        assert_eq!(err.status_of("l2_reality"), Some(CandidateStatus::TimedOut));
+        assert_eq!(
+            err.status_of("l4_dns_emergency"),
+            Some(CandidateStatus::NotStarted)
+        );
+        let events_budget = mgr_budget.decision_log().lock().unwrap().recent(10);
+        assert_eq!(events_budget[0].reason_code, "dial_budget_exhausted");
+        assert!(
+            events_budget
+                .iter()
+                .any(|e| e.reason_code == "candidate_not_started")
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_external_cancel_records_cancelled_externally_and_not_started() {
+        let mgr = ConnectionManager::new(DialBudget {
+            total: Duration::from_secs(5),
+            stagger_delay: Duration::from_millis(30),
+            max_concurrent: 2,
+        });
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let l2_started = Arc::new(tokio::sync::Notify::new());
+        let l2_started_waiter = Arc::clone(&l2_started);
+
+        tokio::spawn(async move {
+            l2_started_waiter.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        let cands = vec![
+            TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+            TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            TransportCandidate::from_tier(AegisTier::L4DnsEmergency, 2),
+        ];
+
+        let err = mgr
+            .race_transports(cands, cancel, move |cand| {
+                let l2_sig = Arc::clone(&l2_started);
+                async move {
+                    if cand.name == "l2_reality" {
+                        l2_sig.notify_one();
+                    }
+                    std::future::pending::<std::result::Result<(), ConnectionFailure>>().await
+                }
+            })
+            .await
+            .expect_err("external cancel must abort race");
+
+        assert_eq!(err.primary_failure, ConnectionFailure::UserCancelled);
+        assert_eq!(err.attempts.len(), 3);
+        assert_eq!(
+            err.status_of("l1_quic_v2"),
+            Some(CandidateStatus::CancelledExternally)
+        );
+        assert_eq!(
+            err.status_of("l2_reality"),
+            Some(CandidateStatus::CancelledExternally)
+        );
+        assert_eq!(
+            err.status_of("l4_dns_emergency"),
+            Some(CandidateStatus::NotStarted)
+        );
+        let events = mgr.decision_log().lock().unwrap().recent(10);
+        assert_eq!(events[0].reason_code, "user_cancelled");
+    }
+
+    #[tokio::test]
+    async fn deterministic_fatal_security_and_config_failures_record_l2_not_started() {
+        let mgr = ConnectionManager::new(DialBudget::default());
+
+        for fatal in [
+            ConnectionFailure::AuthenticationFailed,
+            ConnectionFailure::CertificateMismatch,
+            ConnectionFailure::InvalidConfiguration,
+        ] {
+            let l2_called = Arc::new(AtomicUsize::new(0));
+            let l2_ref = Arc::clone(&l2_called);
+
+            let err = mgr
+                .race_transports(candidates_ab(), CancelToken::new(), move |cand| {
+                    let l2 = Arc::clone(&l2_ref);
+                    async move {
+                        if cand.name == "l1_quic_v2" {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            Err(fatal)
+                        } else {
+                            l2.fetch_add(1, Ordering::SeqCst);
+                            Ok("never")
+                        }
+                    }
+                })
+                .await
+                .expect_err("fatal failure must abort immediately");
+
+            assert_eq!(err.primary_failure, fatal);
+            assert_eq!(l2_called.load(Ordering::SeqCst), 0);
+            assert_eq!(err.attempts.len(), 2);
+            assert_eq!(
+                err.status_of("l1_quic_v2"),
+                Some(CandidateStatus::ExplicitError(fatal))
+            );
+            assert_eq!(
+                err.status_of("l2_reality"),
+                Some(CandidateStatus::NotStarted)
+            );
+        }
     }
 }

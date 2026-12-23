@@ -120,6 +120,21 @@ pub struct StatusTelemetry {
     /// summaries from `DecisionLog`.
     #[serde(default)]
     pub decision_log_tail: Vec<String>,
+    /// User-requested transport mode (`"auto"`, `"quic"`, `"tcp"`, `"micropool"`, `"dns"`).
+    #[serde(default)]
+    pub requested_transport: Option<String>,
+    /// Short human-readable summary explaining why the active transport was selected.
+    #[serde(default)]
+    pub transport_decision_reason: Option<String>,
+    /// Automatic backup readiness state (`"ready"`, `"active"`, `"manual"`, `"unavailable"`).
+    #[serde(default)]
+    pub backup_state: Option<String>,
+    /// Active per-route UDP impairment mark (`"dead"` or `"uncertain"`), if any.
+    #[serde(default)]
+    pub udp_mark_kind: Option<String>,
+    /// Seconds remaining until the active UDP mark expires, if any.
+    #[serde(default)]
+    pub udp_mark_expires_in_secs: Option<u64>,
 }
 
 /// A request from the caller to the helper. One JSON object per line.
@@ -368,6 +383,11 @@ mod tests {
             last_reason: None,
             active_server_label: Some("Tokyo".into()),
             decision_log_tail: vec!["Connected to Tokyo (tcp): RTT 42 ms".into()],
+            requested_transport: Some("auto".into()),
+            transport_decision_reason: Some("L1 QUICv2 отменён после победы l2_reality".into()),
+            backup_state: Some("active".into()),
+            udp_mark_kind: Some("uncertain".into()),
+            udp_mark_expires_in_secs: Some(38),
         };
         let status = Response::Status {
             status: Status {
@@ -399,8 +419,13 @@ mod tests {
         assert_eq!(parsed.telemetry.phase, HelperPhase::Disconnected);
         assert_eq!(parsed.telemetry.active_server_label, None);
         assert!(parsed.telemetry.decision_log_tail.is_empty());
+        assert_eq!(parsed.telemetry.requested_transport, None);
+        assert_eq!(parsed.telemetry.transport_decision_reason, None);
+        assert_eq!(parsed.telemetry.backup_state, None);
+        assert_eq!(parsed.telemetry.udp_mark_kind, None);
+        assert_eq!(parsed.telemetry.udp_mark_expires_in_secs, None);
 
-        // Older StatusTelemetry JSON without `active_server_label`/`decision_log_tail` still parses.
+        // Older StatusTelemetry JSON without `active_server_label`/`decision_log_tail` or Phase 09 fields still parses.
         let pre_wave4_telemetry =
             r#"{"phase":"connected","active_server_ip":"203.0.113.7","rtt_ms":30}"#;
         let parsed_t: StatusTelemetry = serde_json::from_str(pre_wave4_telemetry).unwrap();
@@ -409,6 +434,11 @@ mod tests {
         assert_eq!(parsed_t.rtt_ms, Some(30));
         assert_eq!(parsed_t.active_server_label, None);
         assert!(parsed_t.decision_log_tail.is_empty());
+        assert_eq!(parsed_t.requested_transport, None);
+        assert_eq!(parsed_t.transport_decision_reason, None);
+        assert_eq!(parsed_t.backup_state, None);
+        assert_eq!(parsed_t.udp_mark_kind, None);
+        assert_eq!(parsed_t.udp_mark_expires_in_secs, None);
 
         let legacy_event = r#"{"resp":"event","state":"Connecting","rates":null}"#;
         let Response::Event(parsed_evt) = serde_json::from_str(legacy_event).unwrap() else {
@@ -416,6 +446,57 @@ mod tests {
         };
         assert_eq!(parsed_evt.state, Some(State::Connecting));
         assert_eq!(parsed_evt.telemetry, None);
+    }
+
+    #[test]
+    fn phase09_transport_telemetry_fields_round_trip_and_stay_backward_compatible() {
+        // Pre-Phase-09 JSON containing Wave-4 fields but none of the 5 Phase 09 fields must
+        // deserialize cleanly with all 5 new fields defaulting to None.
+        let pre_phase09_json = r#"{
+            "phase": "connected",
+            "tun_ip": "10.71.0.2",
+            "applied_mtu": 1340,
+            "dns_servers": ["1.1.1.1"],
+            "ipv6_policy": "ipv4-only",
+            "kill_switch": "session",
+            "suppress_aaaa": false,
+            "active_server_ip": "198.51.100.1",
+            "active_transport": "udp",
+            "rtt_ms": 22,
+            "reconnect_count": 0,
+            "last_reason": null,
+            "active_server_label": "Amsterdam",
+            "decision_log_tail": ["Транспорт l1_quic_v2 подключён за 22 мс"]
+        }"#;
+        let parsed: StatusTelemetry = serde_json::from_str(pre_phase09_json).unwrap();
+        assert_eq!(parsed.phase, HelperPhase::Connected);
+        assert_eq!(parsed.active_transport.as_deref(), Some("udp"));
+        assert_eq!(parsed.active_server_label.as_deref(), Some("Amsterdam"));
+        assert_eq!(parsed.requested_transport, None);
+        assert_eq!(parsed.transport_decision_reason, None);
+        assert_eq!(parsed.backup_state, None);
+        assert_eq!(parsed.udp_mark_kind, None);
+        assert_eq!(parsed.udp_mark_expires_in_secs, None);
+
+        // Full roundtrip verifying exact wire names for all 5 fields.
+        let populated = StatusTelemetry {
+            phase: HelperPhase::Connected,
+            active_transport: Some("tcp".into()),
+            requested_transport: Some("auto".into()),
+            transport_decision_reason: Some("L1 QUICv2 не отвечает по UDP (timeout)".into()),
+            backup_state: Some("active".into()),
+            udp_mark_kind: Some("dead".into()),
+            udp_mark_expires_in_secs: Some(590),
+            ..StatusTelemetry::default()
+        };
+        let wire = serde_json::to_string(&populated).unwrap();
+        assert!(wire.contains("\"requested_transport\":\"auto\""));
+        assert!(wire.contains("\"transport_decision_reason\":"));
+        assert!(wire.contains("\"backup_state\":\"active\""));
+        assert!(wire.contains("\"udp_mark_kind\":\"dead\""));
+        assert!(wire.contains("\"udp_mark_expires_in_secs\":590"));
+        let round_tripped: StatusTelemetry = serde_json::from_str(&wire).unwrap();
+        assert_eq!(round_tripped, populated);
     }
 
     #[test]

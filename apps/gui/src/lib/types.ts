@@ -74,6 +74,11 @@ export interface StatusTelemetry {
   last_reason: string | null;
   active_server_label?: string | null;
   decision_log_tail?: string[];
+  requested_transport?: string | null;
+  transport_decision_reason?: string | null;
+  backup_state?: string | null;
+  udp_mark_kind?: string | null;
+  udp_mark_expires_in_secs?: number | null;
 }
 
 export interface GuiStatusSnapshot {

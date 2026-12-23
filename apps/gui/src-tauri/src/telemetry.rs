@@ -1,7 +1,7 @@
 //! Unified live connection telemetry snapshots propagated from the privileged VPN helper
 //! (`leshiy_helper::StatusTelemetry`) and the local proxy supervisor to the Tauri webview
 //! (`status-update` event / `get_status` command) and system tray.
-use leshiy_client::{Mode, Rates, SplitMode, SplitPlan, State, SubscriptionCache};
+use leshiy_client::{Mode, Rates, SplitMode, SplitPlan, State, SubscriptionCache, TransportPref};
 use leshiy_tun::{Ipv6Policy, KillSwitchMode};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,14 @@ pub fn zero_rates() -> Rates {
         down_bps: 0,
         total_up: 0,
         total_down: 0,
+    }
+}
+
+fn initial_backup_state(pref: TransportPref) -> &'static str {
+    if pref == TransportPref::Auto {
+        "ready"
+    } else {
+        "manual"
     }
 }
 
@@ -99,6 +107,16 @@ pub struct GuiTelemetry {
     pub active_server_label: Option<String>,
     #[serde(default)]
     pub decision_log_tail: Vec<String>,
+    #[serde(default)]
+    pub requested_transport: Option<String>,
+    #[serde(default)]
+    pub transport_decision_reason: Option<String>,
+    #[serde(default)]
+    pub backup_state: Option<String>,
+    #[serde(default)]
+    pub udp_mark_kind: Option<String>,
+    #[serde(default)]
+    pub udp_mark_expires_in_secs: Option<u64>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -123,6 +141,13 @@ impl From<leshiy_helper::StatusTelemetry> for GuiTelemetry {
                 .into_iter()
                 .map(|s| sanitize_error_with_uri(&s, None))
                 .collect(),
+            requested_transport: t.requested_transport,
+            transport_decision_reason: t
+                .transport_decision_reason
+                .map(|r| sanitize_error_with_uri(&r, None)),
+            backup_state: t.backup_state,
+            udp_mark_kind: t.udp_mark_kind,
+            udp_mark_expires_in_secs: t.udp_mark_expires_in_secs,
         }
     }
 }
@@ -222,6 +247,11 @@ impl GuiStatusSnapshot {
                 last_reason: None,
                 active_server_label: None,
                 decision_log_tail: Vec::new(),
+                requested_transport: None,
+                transport_decision_reason: None,
+                backup_state: None,
+                udp_mark_kind: None,
+                udp_mark_expires_in_secs: None,
             },
             rtt_source: None,
             active_server_label: None,
@@ -264,6 +294,11 @@ impl GuiStatusSnapshot {
             last_reason: None,
             active_server_label: None,
             decision_log_tail: Vec::new(),
+            requested_transport: Some(format_transport(settings.transport).into()),
+            transport_decision_reason: None,
+            backup_state: Some(initial_backup_state(settings.transport).into()),
+            udp_mark_kind: None,
+            udp_mark_expires_in_secs: None,
         };
         self.rtt_source = None;
         self.active_server_label = None;
@@ -364,15 +399,29 @@ impl GuiStatusSnapshot {
                 self.telemetry.rtt_ms = None;
                 self.rtt_source = None;
                 self.telemetry.last_reason = None;
+                self.telemetry.requested_transport = None;
+                self.telemetry.transport_decision_reason = None;
+                self.telemetry.backup_state = None;
+                self.telemetry.udp_mark_kind = None;
+                self.telemetry.udp_mark_expires_in_secs = None;
             }
             State::Connecting => {
                 self.telemetry.phase = GuiPhase::Connecting;
                 self.telemetry.active_transport = Some(format_transport(settings.transport).into());
+                self.telemetry.requested_transport =
+                    Some(format_transport(settings.transport).into());
+                self.telemetry.transport_decision_reason = None;
+                self.telemetry.backup_state = Some(initial_backup_state(settings.transport).into());
+                self.telemetry.udp_mark_kind = None;
+                self.telemetry.udp_mark_expires_in_secs = None;
                 self.telemetry.last_reason = None;
             }
             State::Connected => {
                 self.telemetry.phase = GuiPhase::Connected;
                 self.telemetry.active_transport = Some(format_transport(settings.transport).into());
+                self.telemetry.requested_transport =
+                    Some(format_transport(settings.transport).into());
+                self.telemetry.backup_state = Some(initial_backup_state(settings.transport).into());
                 self.telemetry.last_reason = None;
             }
             State::Reconnecting => {
@@ -457,7 +506,7 @@ impl GuiStatusSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leshiy_client::{SplitTunnel, TransportPref};
+    use leshiy_client::SplitTunnel;
 
     #[test]
     fn disconnected_snapshot_never_fabricates_tun_ip_or_mtu() {
@@ -472,6 +521,11 @@ mod tests {
         assert_eq!(snap.telemetry.applied_mtu, None);
         assert!(snap.telemetry.dns_servers.is_empty());
         assert_eq!(snap.telemetry.rtt_ms, None);
+        assert_eq!(snap.telemetry.requested_transport, None);
+        assert_eq!(snap.telemetry.transport_decision_reason, None);
+        assert_eq!(snap.telemetry.backup_state, None);
+        assert_eq!(snap.telemetry.udp_mark_kind, None);
+        assert_eq!(snap.telemetry.udp_mark_expires_in_secs, None);
     }
 
     #[test]
@@ -521,6 +575,8 @@ mod tests {
         };
         let mut snap = GuiStatusSnapshot::disconnected(&settings, &SubscriptionCache::default());
         snap.begin_vpn_connect(&settings, &SubscriptionCache::default());
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("tcp"));
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("manual"));
 
         // Intermediate ConfiguringInterface event
         snap.apply_helper_event(leshiy_helper::Event {
@@ -541,6 +597,11 @@ mod tests {
                 last_reason: None,
                 active_server_label: Some("Frankfurt".into()),
                 decision_log_tail: vec!["Connected to Frankfurt (tcp): RTT 38 ms".into()],
+                requested_transport: Some("tcp".into()),
+                transport_decision_reason: Some("Manual TCP selected".into()),
+                backup_state: Some("manual".into()),
+                udp_mark_kind: None,
+                udp_mark_expires_in_secs: None,
             }),
         });
         assert_eq!(snap.state, "Connecting");
@@ -551,6 +612,12 @@ mod tests {
         assert_eq!(snap.rtt_source.as_deref(), Some("tunnel"));
         assert_eq!(snap.active_server_label.as_deref(), Some("Frankfurt"));
         assert_eq!(snap.decision_log_tail.len(), 1);
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("tcp"));
+        assert_eq!(
+            snap.telemetry.transport_decision_reason.as_deref(),
+            Some("Manual TCP selected")
+        );
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("manual"));
 
         // Connected status with real TUN IP
         snap.apply_helper_status(leshiy_helper::Status {
@@ -576,6 +643,11 @@ mod tests {
                 last_reason: None,
                 active_server_label: Some("Tokyo".into()),
                 decision_log_tail: vec!["Switched to Tokyo".into()],
+                requested_transport: Some("auto".into()),
+                transport_decision_reason: Some("L2 fallback after L1 deadline".into()),
+                backup_state: Some("active".into()),
+                udp_mark_kind: Some("uncertain".into()),
+                udp_mark_expires_in_secs: Some(38),
             },
         });
         assert_eq!(snap.state, "Connected");
@@ -586,6 +658,14 @@ mod tests {
         assert_eq!(snap.rtt_source.as_deref(), Some("tunnel"));
         assert_eq!(snap.active_server_label.as_deref(), Some("Tokyo"));
         assert_eq!(snap.decision_log_tail, vec!["Switched to Tokyo"]);
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("auto"));
+        assert_eq!(
+            snap.telemetry.transport_decision_reason.as_deref(),
+            Some("L2 fallback after L1 deadline")
+        );
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("active"));
+        assert_eq!(snap.telemetry.udp_mark_kind.as_deref(), Some("uncertain"));
+        assert_eq!(snap.telemetry.udp_mark_expires_in_secs, Some(38));
 
         // Degraded event keeps Connected state while showing Degraded phase and redacted reason.
         snap.apply_helper_event(leshiy_helper::Event {
@@ -610,6 +690,13 @@ mod tests {
                 decision_log_tail: vec![
                     "degraded leshiy://secretkey@203.0.113.9:443?sid=aabbccdd".into()
                 ],
+                requested_transport: Some("auto".into()),
+                transport_decision_reason: Some(
+                    "fallback for leshiy://secretkey@203.0.113.9:443?sid=aabbccdd".into(),
+                ),
+                backup_state: Some("active".into()),
+                udp_mark_kind: Some("dead".into()),
+                udp_mark_expires_in_secs: Some(540),
             }),
         });
         assert_eq!(snap.state, "Connected");
@@ -618,6 +705,10 @@ mod tests {
         assert!(!reason.contains("secretkey"));
         assert!(!reason.contains("aabbccdd"));
         assert!(reason.contains("203.0.113.9:443"));
+        let tr_reason = snap.telemetry.transport_decision_reason.as_deref().unwrap();
+        assert!(!tr_reason.contains("secretkey"));
+        assert!(!tr_reason.contains("aabbccdd"));
+        assert!(tr_reason.contains("203.0.113.9:443"));
         assert!(!snap.decision_log_tail[0].contains("secretkey"));
         assert!(!snap.decision_log_tail[0].contains("aabbccdd"));
 
@@ -640,6 +731,130 @@ mod tests {
             snap.telemetry.last_reason.as_deref(),
             Some("dial timed out")
         );
+    }
+
+    #[test]
+    fn gui_telemetry_roundtrip_and_backward_compat_deserialization() {
+        let full = GuiTelemetry {
+            phase: GuiPhase::Connected,
+            tun_ip: Some("10.71.0.2".into()),
+            applied_mtu: Some(1340),
+            dns_servers: vec!["1.1.1.1".into()],
+            ipv6_policy: Ipv6Policy::Ipv4Only,
+            kill_switch: KillSwitchMode::Session,
+            suppress_aaaa: true,
+            active_server_ip: Some("198.51.100.7".into()),
+            active_transport: Some("tcp".into()),
+            rtt_ms: Some(42),
+            reconnect_count: 1,
+            last_reason: None,
+            active_server_label: Some("Amsterdam".into()),
+            decision_log_tail: vec!["L2 won race while L1 still handshaking".into()],
+            requested_transport: Some("auto".into()),
+            transport_decision_reason: Some("L2 won race; UDP marked uncertain".into()),
+            backup_state: Some("active".into()),
+            udp_mark_kind: Some("uncertain".into()),
+            udp_mark_expires_in_secs: Some(38),
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize GuiTelemetry");
+        let decoded: GuiTelemetry =
+            serde_json::from_str(&encoded).expect("deserialize GuiTelemetry");
+        assert_eq!(decoded, full);
+
+        // Legacy payload missing all 5 Phase 09 fields (and earlier optional fields) must still
+        // deserialize cleanly with `#[serde(default)]`.
+        let legacy_json = r#"{
+            "phase": "connected",
+            "tun_ip": "10.71.0.2",
+            "applied_mtu": 1340,
+            "dns_servers": ["1.1.1.1"],
+            "ipv6_policy": "ipv4-only",
+            "kill_switch": "session",
+            "suppress_aaaa": true,
+            "active_server_ip": "198.51.100.7",
+            "active_transport": "quic",
+            "rtt_ms": 21,
+            "reconnect_count": 0,
+            "last_reason": null
+        }"#;
+        let legacy: GuiTelemetry =
+            serde_json::from_str(legacy_json).expect("deserialize legacy GuiTelemetry");
+        assert_eq!(legacy.phase, GuiPhase::Connected);
+        assert_eq!(legacy.active_transport.as_deref(), Some("quic"));
+        assert_eq!(legacy.active_server_label, None);
+        assert!(legacy.decision_log_tail.is_empty());
+        assert_eq!(legacy.requested_transport, None);
+        assert_eq!(legacy.transport_decision_reason, None);
+        assert_eq!(legacy.backup_state, None);
+        assert_eq!(legacy.udp_mark_kind, None);
+        assert_eq!(legacy.udp_mark_expires_in_secs, None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn from_helper_telemetry_maps_and_sanitizes_transport_decision_fields() {
+        let helper = leshiy_helper::StatusTelemetry {
+            phase: leshiy_helper::HelperPhase::Connected,
+            active_transport: Some("tcp".into()),
+            requested_transport: Some("auto".into()),
+            transport_decision_reason: Some(
+                "UDP blocked on leshiy://secretkey@198.51.100.7:443?sid=deadbeef".into(),
+            ),
+            backup_state: Some("active".into()),
+            udp_mark_kind: Some("dead".into()),
+            udp_mark_expires_in_secs: Some(540),
+            ..leshiy_helper::StatusTelemetry::default()
+        };
+        let gui = GuiTelemetry::from(helper);
+        assert_eq!(gui.active_transport.as_deref(), Some("tcp"));
+        assert_eq!(gui.requested_transport.as_deref(), Some("auto"));
+        assert_eq!(gui.backup_state.as_deref(), Some("active"));
+        assert_eq!(gui.udp_mark_kind.as_deref(), Some("dead"));
+        assert_eq!(gui.udp_mark_expires_in_secs, Some(540));
+        let reason = gui.transport_decision_reason.as_deref().unwrap();
+        assert!(!reason.contains("secretkey"));
+        assert!(!reason.contains("deadbeef"));
+        assert!(reason.contains("198.51.100.7:443"));
+    }
+
+    #[test]
+    fn begin_vpn_connect_and_proxy_state_track_requested_transport_and_backup_state() {
+        let auto_settings = GuiSettings {
+            mode: Mode::Vpn,
+            transport: TransportPref::Auto,
+            ..GuiSettings::default()
+        };
+        let mut snap =
+            GuiStatusSnapshot::disconnected(&auto_settings, &SubscriptionCache::default());
+        snap.begin_vpn_connect(&auto_settings, &SubscriptionCache::default());
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("auto"));
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("ready"));
+        assert_eq!(snap.telemetry.transport_decision_reason, None);
+        assert_eq!(snap.telemetry.udp_mark_kind, None);
+        assert_eq!(snap.telemetry.udp_mark_expires_in_secs, None);
+
+        let quic_settings = GuiSettings {
+            mode: Mode::Proxy,
+            transport: TransportPref::Quic,
+            ..GuiSettings::default()
+        };
+        snap.apply_proxy_state(State::Connecting, &quic_settings);
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("quic"));
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("manual"));
+
+        snap.telemetry.transport_decision_reason = Some("QUIC connected".into());
+        snap.telemetry.udp_mark_kind = Some("uncertain".into());
+        snap.telemetry.udp_mark_expires_in_secs = Some(25);
+        snap.apply_proxy_state(State::Connected, &quic_settings);
+        assert_eq!(snap.telemetry.requested_transport.as_deref(), Some("quic"));
+        assert_eq!(snap.telemetry.backup_state.as_deref(), Some("manual"));
+
+        snap.apply_proxy_state(State::Disconnected, &quic_settings);
+        assert_eq!(snap.telemetry.requested_transport, None);
+        assert_eq!(snap.telemetry.transport_decision_reason, None);
+        assert_eq!(snap.telemetry.backup_state, None);
+        assert_eq!(snap.telemetry.udp_mark_kind, None);
+        assert_eq!(snap.telemetry.udp_mark_expires_in_secs, None);
     }
 
     #[test]
