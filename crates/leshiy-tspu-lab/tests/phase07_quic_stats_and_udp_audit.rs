@@ -19,7 +19,7 @@ use leshiy_quic::endpoint::{
 };
 use leshiy_quic::masquerade::Masquerade;
 use leshiy_quic::server::serve_quic_on_endpoint_with_telemetry;
-use leshiy_quic::stats::QuicServerTelemetry;
+use leshiy_quic::stats::{QuicServerTelemetry, UdpSocketBuffers};
 use leshiy_reality::egress::{DirectEgress, Egress};
 use leshiy_reality::user::{InMemoryUserStore, User, UserStore};
 use leshiy_tspu_lab::diag_harness::{
@@ -52,31 +52,37 @@ fn read_sysctl(path: &str) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UdpSnmpCounters {
-    in_datagrams: u64,
-    no_ports: u64,
-    in_errors: u64,
-    out_datagrams: u64,
-    rcvbuf_errors: u64,
-    sndbuf_errors: u64,
+    in_datagrams: Option<u64>,
+    no_ports: Option<u64>,
+    in_errors: Option<u64>,
+    out_datagrams: Option<u64>,
+    rcvbuf_errors: Option<u64>,
+    sndbuf_errors: Option<u64>,
+}
+
+fn sub_opt(after: Option<u64>, before: Option<u64>) -> Option<u64> {
+    match (after, before) {
+        (Some(a), Some(b)) => Some(a.saturating_sub(b)),
+        _ => None,
+    }
 }
 
 impl UdpSnmpCounters {
     fn delta_since(self, earlier: Self) -> Self {
         Self {
-            in_datagrams: self.in_datagrams.saturating_sub(earlier.in_datagrams),
-            no_ports: self.no_ports.saturating_sub(earlier.no_ports),
-            in_errors: self.in_errors.saturating_sub(earlier.in_errors),
-            out_datagrams: self.out_datagrams.saturating_sub(earlier.out_datagrams),
-            rcvbuf_errors: self.rcvbuf_errors.saturating_sub(earlier.rcvbuf_errors),
-            sndbuf_errors: self.sndbuf_errors.saturating_sub(earlier.sndbuf_errors),
+            in_datagrams: sub_opt(self.in_datagrams, earlier.in_datagrams),
+            no_ports: sub_opt(self.no_ports, earlier.no_ports),
+            in_errors: sub_opt(self.in_errors, earlier.in_errors),
+            out_datagrams: sub_opt(self.out_datagrams, earlier.out_datagrams),
+            rcvbuf_errors: sub_opt(self.rcvbuf_errors, earlier.rcvbuf_errors),
+            sndbuf_errors: sub_opt(self.sndbuf_errors, earlier.sndbuf_errors),
         }
     }
 }
 
-fn read_udp_snmp() -> Option<UdpSnmpCounters> {
-    let content = std::fs::read_to_string("/proc/net/snmp").ok()?;
+fn parse_udp_snmp(content: &str) -> Option<UdpSnmpCounters> {
     let mut lines = content.lines().filter(|l| l.starts_with("Udp:"));
     let header: Vec<&str> = lines.next()?.split_whitespace().collect();
     let values: Vec<&str> = lines.next()?.split_whitespace().collect();
@@ -90,17 +96,78 @@ fn read_udp_snmp() -> Option<UdpSnmpCounters> {
         .filter_map(|(k, v)| Some((k, v.parse::<u64>().ok()?)))
         .collect();
     Some(UdpSnmpCounters {
-        in_datagrams: *map.get("InDatagrams").unwrap_or(&0),
-        no_ports: *map.get("NoPorts").unwrap_or(&0),
-        in_errors: *map.get("InErrors").unwrap_or(&0),
-        out_datagrams: *map.get("OutDatagrams").unwrap_or(&0),
-        rcvbuf_errors: *map.get("RcvbufErrors").unwrap_or(&0),
-        sndbuf_errors: *map.get("SndbufErrors").unwrap_or(&0),
+        in_datagrams: map.get("InDatagrams").copied(),
+        no_ports: map.get("NoPorts").copied(),
+        in_errors: map.get("InErrors").copied(),
+        out_datagrams: map.get("OutDatagrams").copied(),
+        rcvbuf_errors: map.get("RcvbufErrors").copied(),
+        sndbuf_errors: map.get("SndbufErrors").copied(),
     })
 }
 
+fn read_udp_snmp() -> Option<UdpSnmpCounters> {
+    let content = std::fs::read_to_string("/proc/net/snmp").ok()?;
+    parse_udp_snmp(&content)
+}
+
+fn extract_skmem_drops(line: &str) -> Option<u64> {
+    let start = line.find("skmem:(")?;
+    let rest = &line[start + "skmem:(".len()..];
+    let end = rest.find(')')?;
+    for token in rest[..end].split(',') {
+        if let Some(digits) = token.trim().strip_prefix('d')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return digits.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn parse_ss_udp_drops_for_port(text: &str, port: u16) -> Option<u64> {
+    let lines: Vec<&str> = text.lines().collect();
+    // `ss -u -a -n -m` normally prints `State Recv-Q Send-Q Local Peer` (local at index 3),
+    // while combined modes include a leading `Netid` column (local at index 4).
+    let has_netid = lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|hdr| hdr.trim_start().starts_with("Netid"));
+    let local_col_idx = if has_netid { 4 } else { 3 };
+
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty()
+            || line.starts_with(char::is_whitespace)
+            || line.starts_with("State")
+            || line.starts_with("Netid")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(local_endpoint) = cols.get(local_col_idx) else {
+            continue;
+        };
+        let Some((_local_ip, local_port_str)) = local_endpoint.rsplit_once(':') else {
+            continue;
+        };
+        if local_port_str.parse::<u16>().ok() != Some(port) {
+            continue;
+        }
+        // `skmem:(r...,rb...,t...,tb...,f...,w...,o...,bl...,d<N>)` is typically on the next line.
+        let check = lines
+            .get(i + 1)
+            .filter(|next| next.contains("skmem:("))
+            .copied()
+            .unwrap_or(line);
+        if let Some(drops) = extract_skmem_drops(check) {
+            return Some(drops);
+        }
+    }
+    None
+}
+
 /// Inspect local loopback UDP socket drop counter (`skmem` last field `d<N>`) via `ss -u -a -n -m`
-/// filtered locally to the given `port` (never logs raw host IP tables or unrelated processes).
+/// filtered locally to the exact local `port` boundary (never substring or peer column).
 fn inspect_ss_udp_drops_for_port(port: u16) -> Option<u64> {
     let out = std::process::Command::new("ss")
         .args(["-u", "-a", "-n", "-m"])
@@ -110,26 +177,167 @@ fn inspect_ss_udp_drops_for_port(port: u16) -> Option<u64> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let needle = format!(":{port}");
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if line.contains(&needle) {
-            // `skmem:(r...,rb...,t...,tb...,f...,w...,o...,bl...,d<N>)` is typically on the next line.
-            let check = lines
-                .get(i + 1)
-                .filter(|next| next.contains("skmem:"))
-                .copied()
-                .unwrap_or(line);
-            if let Some(pos) = check.find(",d") {
-                let tail = &check[pos + 2..];
-                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(drops) = digits.parse::<u64>() {
-                    return Some(drops);
-                }
-            }
+    parse_ss_udp_drops_for_port(&text, port)
+}
+
+/// Verify pre/post-wrap `SO_RCVBUF`/`SO_SNDBUF` `getsockopt` readback consistency (M16).
+fn verify_socket_buffer_wrap_consistency(
+    audit: &UdpSocketBuffers,
+    rmem_max: Option<u64>,
+    wmem_max: Option<u64>,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(ref err) = audit.recv_set_err {
+        return Err(format!("{label}: SO_RCVBUF set failed: {err}"));
+    }
+    if let Some(ref err) = audit.send_set_err {
+        return Err(format!("{label}: SO_SNDBUF set failed: {err}"));
+    }
+    let before_r = audit
+        .effective_recv_before_wrap
+        .ok_or_else(|| format!("{label}: missing effective_recv_before_wrap"))?;
+    let after_r = audit
+        .effective_recv_after_wrap
+        .ok_or_else(|| format!("{label}: missing effective_recv_after_wrap"))?;
+    let before_s = audit
+        .effective_send_before_wrap
+        .ok_or_else(|| format!("{label}: missing effective_send_before_wrap"))?;
+    let after_s = audit
+        .effective_send_after_wrap
+        .ok_or_else(|| format!("{label}: missing effective_send_after_wrap"))?;
+    if before_r == 0 || after_r != before_r {
+        return Err(format!(
+            "{label}: SO_RCVBUF wrap mismatch before={before_r} after={after_r}"
+        ));
+    }
+    if before_s == 0 || after_s != before_s {
+        return Err(format!(
+            "{label}: SO_SNDBUF wrap mismatch before={before_s} after={after_s}"
+        ));
+    }
+    if let (Some(req_r), Some(max_r)) = (audit.requested_recv, rmem_max) {
+        let clamped = req_r.min(max_r as usize);
+        let max_doubled = (max_r as usize).saturating_mul(2);
+        if after_r < clamped || after_r > max_doubled {
+            return Err(format!(
+                "{label}: SO_RCVBUF readback {after_r} outside Linux bounds [{clamped}, {max_doubled}] for req={req_r} rmem_max={max_r}"
+            ));
         }
     }
-    None
+    if let (Some(req_s), Some(max_s)) = (audit.requested_send, wmem_max) {
+        let clamped = req_s.min(max_s as usize);
+        let max_doubled = (max_s as usize).saturating_mul(2);
+        if after_s < clamped || after_s > max_doubled {
+            return Err(format!(
+                "{label}: SO_SNDBUF readback {after_s} outside Linux bounds [{clamped}, {max_doubled}] for req={req_s} wmem_max={max_s}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn m16_repro_ss_port_boundary_must_not_match_substring_or_peer_port() {
+    let sample = "\
+State  Recv-Q Send-Q  Local Address:Port Peer Address:PortProcess
+UNCONN 0      0       127.0.0.1:12345    0.0.0.0:*
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d77)
+ESTAB  0      0       127.0.0.1:55555    127.0.0.1:1234
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d88)
+UNCONN 0      0       127.0.0.1:1234     0.0.0.0:*
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d3)
+UNCONN 0      0       [::1]:4321         [::]:*
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d9)
+UNCONN 0      0       127.0.0.1:9999     0.0.0.0:*
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0)
+";
+    assert_eq!(
+        parse_ss_udp_drops_for_port(sample, 1234),
+        Some(3),
+        "must match exact local port 1234 (d=3), not :12345 (d=77) or peer :1234 (d=88)"
+    );
+    assert_eq!(
+        parse_ss_udp_drops_for_port(sample, 123),
+        None,
+        "prefix port 123 must not match :1234 or :12345"
+    );
+    assert_eq!(parse_ss_udp_drops_for_port(sample, 4321), Some(9));
+    assert_eq!(
+        parse_ss_udp_drops_for_port(sample, 9999),
+        None,
+        "missing d<N> field in skmem must return None, not 0"
+    );
+
+    // Also verify Netid column layout (`ss -u -a -n -m` with Netid header).
+    let with_netid = "\
+Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port
+udp   UNCONN 0      0      127.0.0.1:7777     0.0.0.0:*
+\t skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d12)
+";
+    assert_eq!(parse_ss_udp_drops_for_port(with_netid, 7777), Some(12));
+}
+
+#[test]
+fn m16_missing_proc_snmp_fields_remain_none_not_zero() {
+    let partial = "\
+Udp: InDatagrams NoPorts InErrors OutDatagrams
+Udp: 100 1 2 200
+";
+    let parsed = parse_udp_snmp(partial).expect("valid header/values pair");
+    assert_eq!(parsed.in_datagrams, Some(100));
+    assert_eq!(parsed.out_datagrams, Some(200));
+    assert_eq!(
+        parsed.rcvbuf_errors, None,
+        "missing RcvbufErrors must be None, never silently coerced to 0"
+    );
+    assert_eq!(
+        parsed.sndbuf_errors, None,
+        "missing SndbufErrors must be None, never silently coerced to 0"
+    );
+    let delta = parsed.delta_since(parsed);
+    assert_eq!(delta.in_datagrams, Some(0));
+    assert_eq!(delta.rcvbuf_errors, None);
+    assert_eq!(delta.sndbuf_errors, None);
+}
+
+#[test]
+fn m16_ss_drops_delta_and_getsockopt_wrap_consistency_reject_regressions() {
+    assert_eq!(sub_opt(Some(7), Some(5)), Some(2));
+    assert_eq!(sub_opt(Some(7), None), None);
+    assert_eq!(sub_opt(None, Some(5)), None);
+
+    let ok_audit = UdpSocketBuffers {
+        is_ipv6: false,
+        requested_recv: Some(2 * 1024 * 1024),
+        effective_recv_before_wrap: Some(4 * 1024 * 1024),
+        effective_recv_after_wrap: Some(4 * 1024 * 1024),
+        requested_send: Some(1024 * 1024),
+        effective_send_before_wrap: Some(2 * 1024 * 1024),
+        effective_send_after_wrap: Some(2 * 1024 * 1024),
+        recv_set_err: None,
+        send_set_err: None,
+    };
+    verify_socket_buffer_wrap_consistency(
+        &ok_audit,
+        Some(4 * 1024 * 1024),
+        Some(4 * 1024 * 1024),
+        "ok",
+    )
+    .unwrap();
+
+    // Post-wrap drift (e.g., runtime resetting SO_RCVBUF) MUST fail verification even if > 0.
+    let mut drifted = ok_audit.clone();
+    drifted.effective_recv_after_wrap = Some(212_992);
+    assert!(
+        verify_socket_buffer_wrap_consistency(
+            &drifted,
+            Some(4 * 1024 * 1024),
+            Some(4 * 1024 * 1024),
+            "drifted",
+        )
+        .is_err(),
+        "pre/post-wrap mismatch must be rejected even though after_wrap > 0"
+    );
 }
 
 async fn spawn_byte_stream_target(download_bytes: usize, upload_expect_bytes: usize) -> SocketAddr {
@@ -211,12 +419,10 @@ async fn phase07_quic_stats_deltas_wait_timings_and_socket_buffer_audit() {
         srv_bufs.effective_send_before_wrap,
         srv_bufs.effective_send_after_wrap,
     );
-    assert!(srv_bufs.effective_recv_before_wrap.is_some());
-    assert!(srv_bufs.effective_recv_after_wrap.is_some());
-    assert!(srv_bufs.effective_send_before_wrap.is_some());
-    assert!(srv_bufs.effective_send_after_wrap.is_some());
-    assert_eq!(srv_bufs.recv_set_err, None);
-    assert_eq!(srv_bufs.send_set_err, None);
+    let rmem_max = read_sysctl("/proc/sys/net/core/rmem_max");
+    let wmem_max = read_sysctl("/proc/sys/net/core/wmem_max");
+    verify_socket_buffer_wrap_consistency(&srv_bufs, rmem_max, wmem_max, "Q0 server")
+        .expect("Q0 server UDP buffers must match pre/post-wrap");
 
     // Also verify requesting 1 MiB, 2 MiB, 4 MiB buffers works and logs real kernel clamping/doubling.
     for req_mb in [1usize, 2, 4] {
@@ -244,8 +450,13 @@ async fn phase07_quic_stats_deltas_wait_timings_and_socket_buffer_audit() {
             audit.recv_set_err,
             audit.send_set_err,
         );
-        assert!(audit.effective_recv_after_wrap.unwrap() > 0);
-        assert!(audit.effective_send_after_wrap.unwrap() > 0);
+        verify_socket_buffer_wrap_consistency(
+            &audit,
+            rmem_max,
+            wmem_max,
+            &format!("req={req_mb}MiB"),
+        )
+        .expect("requested UDP buffers must preserve pre/post-wrap getsockopt readback");
         ep_probe.close(0u32.into(), b"done");
     }
 
@@ -291,8 +502,8 @@ async fn phase07_quic_stats_deltas_wait_timings_and_socket_buffer_audit() {
         cli_bufs.effective_send_before_wrap,
         cli_bufs.effective_send_after_wrap,
     );
-    assert!(cli_bufs.effective_recv_after_wrap.is_some());
-    assert!(cli_bufs.effective_send_after_wrap.is_some());
+    verify_socket_buffer_wrap_consistency(&cli_bufs, rmem_max, wmem_max, "Q0 client")
+        .expect("Q0 client UDP buffers must match pre/post-wrap");
 
     let tunnel = QuicTunnel::from_conn(conn);
 
@@ -451,20 +662,23 @@ async fn phase07_udp_snmp_and_socket_drops_controlled_audit() {
     .unwrap();
     let srv_addr = srv_ep.local_addr().unwrap();
     let srv_port = srv_addr.port();
+    let srv_telemetry = Arc::new(QuicServerTelemetry::new());
     let srv_ep_clone = srv_ep.clone();
+    let srv_tel_clone = srv_telemetry.clone();
     let srv_task = tokio::spawn(async move {
         let _ = serve_quic_on_endpoint_with_telemetry(
             srv_ep_clone,
             store,
             Masquerade::Page("ok".into()),
             egress,
-            None,
+            Some(srv_tel_clone),
         )
         .await;
     });
     let target_addr = spawn_byte_stream_target(2 * 1024 * 1024, 1).await;
 
     let run_l1_burst = || async {
+        let prev_streams = srv_telemetry.wait_snapshot().completed_streams;
         let conn = connect_quic_with_tuning(
             srv_addr,
             "quic-audit.test",
@@ -476,6 +690,7 @@ async fn phase07_udp_snmp_and_socket_drops_controlled_audit() {
         .await
         .unwrap();
         let tunnel = QuicTunnel::from_conn(conn);
+        let cli_before = tunnel.conn().stats_snapshot();
         let s = tunnel.open(&target_addr.to_string()).await.unwrap();
         s.send(Bytes::from_static(b"D")).await.unwrap();
         s.shutdown_write().await.unwrap();
@@ -488,10 +703,17 @@ async fn phase07_udp_snmp_and_socket_drops_controlled_audit() {
             got += c.len();
         }
         assert_eq!(got, 2 * 1024 * 1024);
-        let snap = tunnel.conn().stats_snapshot();
-        let ss_drops = inspect_ss_udp_drops_for_port(srv_port);
+        let cli_after = tunnel.conn().stats_snapshot();
+        let cli_lost = cli_after.delta_since(&cli_before).map(|d| d.lost_packets);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while srv_telemetry.wait_snapshot().completed_streams <= prev_streams {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let srv_lost = srv_telemetry.last_stream_delta().map(|d| d.lost_packets);
         drop(tunnel);
-        (snap, ss_drops)
+        (cli_lost, srv_lost)
     };
 
     let run_l2_burst = || async {
@@ -555,43 +777,60 @@ async fn phase07_udp_snmp_and_socket_drops_controlled_audit() {
         ("reverse", ["l1", "idle1", "l2", "idle2"]),
     ] {
         for phase in phases {
-            let before = read_udp_snmp().unwrap_or_default();
-            let mut ss_drops = None;
-            let mut quic_lost = 0u64;
+            let before = read_udp_snmp();
+            let ss_drops_before = inspect_ss_udp_drops_for_port(srv_port);
+            let mut cli_lost = None;
+            let mut srv_lost = None;
             match phase {
                 "idle1" | "idle2" => tokio::time::sleep(Duration::from_millis(200)).await,
                 "l2" => run_l2_burst().await,
                 "l1" => {
-                    let (snap, d) = run_l1_burst().await;
-                    quic_lost = snap.lost_packets;
-                    ss_drops = d;
+                    let (cl, sl) = run_l1_burst().await;
+                    cli_lost = cl;
+                    srv_lost = sl;
                 }
                 _ => {}
             }
-            let after = read_udp_snmp().unwrap_or_default();
-            let delta = after.delta_since(before);
+            let after = read_udp_snmp();
+            let ss_drops_after = inspect_ss_udp_drops_for_port(srv_port);
+            let ss_drops_delta = sub_opt(ss_drops_after, ss_drops_before);
+            let delta = match (before, after) {
+                (Some(b), Some(a)) => Some(a.delta_since(b)),
+                _ => None,
+            };
             println!(
-                "[Phase 07 UDP Audit {order_label}:{phase:5}] snmp_delta(in={} out={} in_err={} rcvbuf_err={} sndbuf_err={}) ss_sock_drops={ss_drops:?} quic_lost={quic_lost}",
-                delta.in_datagrams,
-                delta.out_datagrams,
-                delta.in_errors,
-                delta.rcvbuf_errors,
-                delta.sndbuf_errors,
+                "[Phase 07 UDP Audit {order_label}:{phase:5}] snmp_delta={delta:?} ss_sock_drops_delta={ss_drops_delta:?} (before={ss_drops_before:?}, after={ss_drops_after:?}) quic_cli_lost={cli_lost:?} quic_srv_lost={srv_lost:?}",
             );
-            if phase != "l1" {
+            if let Some(d) = delta {
+                if phase != "l1" {
+                    assert_eq!(
+                        d.rcvbuf_errors,
+                        Some(0),
+                        "idle/L2 interval {order_label}:{phase} must report RcvbufErrors delta Some(0)"
+                    );
+                }
                 assert_eq!(
-                    delta.rcvbuf_errors, 0,
-                    "idle/L2 interval {order_label}:{phase} must not accumulate UDP RcvbufErrors"
+                    d.sndbuf_errors,
+                    Some(0),
+                    "local loopback {order_label}:{phase} must report SndbufErrors delta Some(0)"
+                );
+            } else {
+                #[cfg(target_os = "linux")]
+                panic!("/proc/net/snmp must be readable on Linux for {order_label}:{phase}");
+            }
+            if phase != "l1"
+                && let Some(drop_delta) = ss_drops_delta
+            {
+                assert_eq!(
+                    drop_delta, 0,
+                    "idle/L2 interval {order_label}:{phase} must have 0 socket drop delta"
                 );
             }
-            assert_eq!(
-                delta.sndbuf_errors, 0,
-                "local loopback {order_label}:{phase} must not fail UDP sends in SndbufErrors"
-            );
         }
     }
 
-    assert!(srv_bufs.effective_recv_after_wrap.unwrap() > 0);
+    verify_socket_buffer_wrap_consistency(&srv_bufs, rmem_max, wmem_max, "UDP audit server")
+        .expect("UDP audit server socket buffers must match pre/post-wrap");
     srv_ep.close(0u32.into(), b"done");
     srv_task.abort();
 }

@@ -32,6 +32,7 @@ use leshiy_quic::endpoint::{
 };
 use leshiy_quic::masquerade::Masquerade;
 use leshiy_quic::server::serve_quic_on_endpoint_with_telemetry;
+use leshiy_quic::stats::QuicServerTelemetry;
 use leshiy_reality::DirectEgress;
 use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
 use leshiy_reality::config::{ClientAuthConfig, ServerAuthConfig};
@@ -900,7 +901,8 @@ struct QuicTransferSpec {
 struct QuicTransferOutcome {
     mbps: f64,
     proxy_dropped: u64,
-    lost_packets: u64,
+    cli_lost_packets: u64,
+    srv_lost_packets: Option<u64>,
 }
 
 async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome, String> {
@@ -915,6 +917,7 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
         rate_down: None,
     }]));
     let egress: Arc<dyn Egress> = Arc::new(DirectEgress::allowing_private());
+    let telemetry = Arc::new(QuicServerTelemetry::new());
 
     let (srv_ep, _audit) = server_endpoint_with_tuning(
         "127.0.0.1:0".parse().unwrap(),
@@ -926,13 +929,14 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
     .map_err(|e| format!("server endpoint: {e}"))?;
     let srv_addr = srv_ep.local_addr().unwrap();
     let srv_ep_task = srv_ep.clone();
+    let tel_srv = telemetry.clone();
     let srv_handle = tokio::spawn(async move {
         let _ = serve_quic_on_endpoint_with_telemetry(
             srv_ep_task,
             store,
             Masquerade::Page("ok".into()),
             egress,
-            None,
+            Some(tel_srv),
         )
         .await;
     });
@@ -1069,10 +1073,28 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
 
     let dur = t0.elapsed();
     let cli_after = tunnel.conn().stats_snapshot();
-    let lost_packets = cli_after
+    let cli_lost_packets = cli_after
         .delta_since(&cli_before)
         .map_or(0, |d| d.lost_packets);
     let proxy_dropped = proxy.dropped_packets.load(Ordering::Relaxed);
+
+    // Wait briefly for server-side stream telemetry flush before tearing down the endpoint so
+    // download trials capture true server-sent packet loss instead of only client ACK loss (M16).
+    let srv_lost_packets = if transfer_res.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ws = telemetry.wait_snapshot();
+                if ws.completed_streams + ws.errored_streams >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        telemetry.last_stream_delta().map(|d| d.lost_packets)
+    } else {
+        None
+    };
 
     drop(tunnel);
     srv_ep.close(0u32.into(), b"done");
@@ -1089,7 +1111,8 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
     Ok(QuicTransferOutcome {
         mbps,
         proxy_dropped,
-        lost_packets,
+        cli_lost_packets,
+        srv_lost_packets,
     })
 }
 
@@ -1131,8 +1154,8 @@ async fn phase10_fragment_and_credit_and_owner_boundaries() {
         assert_eq!(ss.rx_buffer_overflow_resets, 0);
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 
     // 2. Credit boundaries: 64 KiB ±1/exact, 128 KiB ±1/exact, 256 KiB ±1/exact (both DL & UL)
@@ -1187,8 +1210,8 @@ async fn phase10_fragment_and_credit_and_owner_boundaries() {
         assert_eq!(ss.rx_buffer_overflow_resets, 0);
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 
     // 3. Owner's exact case: 4 MiB - 128 KiB, 4 MiB - 1, 4 MiB, 4 MiB + 1 (all bytes delivered
@@ -1224,8 +1247,8 @@ async fn phase10_fragment_and_credit_and_owner_boundaries() {
         assert_eq!(ss.rx_buffer_overflow_resets, 0);
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 }
 
@@ -1329,9 +1352,14 @@ async fn phase10_concurrency_starvation_and_slow_reader() {
             .await
             .expect("probe task timed out")
             .unwrap();
+        let max_allowed_probe_ms = if cfg!(debug_assertions) {
+            1000.0
+        } else {
+            500.0
+        };
         assert!(
-            max_probe_ms < 500.0,
-            "concurrency={concurrency}: VIP probe starved (max={max_probe_ms:.1}ms)"
+            max_probe_ms < max_allowed_probe_ms,
+            "concurrency={concurrency}: VIP probe starved (max={max_probe_ms:.1}ms, limit={max_allowed_probe_ms:.1}ms)"
         );
 
         tokio::time::timeout(Duration::from_secs(15), slow_task)
@@ -1354,8 +1382,8 @@ async fn phase10_concurrency_starvation_and_slow_reader() {
         );
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 }
 
@@ -1400,8 +1428,8 @@ async fn phase10_rtt_sweep_and_termination_modes() {
         );
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 
     // Part B: All 5 termination modes over real REALITY + ActiveStreamMetricsSink verifying
@@ -1714,8 +1742,8 @@ async fn phase10_mixed_version_compatibility_matrix() {
         );
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 
     // Part B: All 4 QUIC config/version pairs (baseline_q0 vs aegis_default).
@@ -1746,8 +1774,8 @@ async fn phase10_mixed_version_compatibility_matrix() {
         .unwrap_or_else(|e| panic!("{label}: bidirectional QUIC transfer failed: {e}"));
         assert_eq!(out.proxy_dropped, 0);
         println!(
-            "[Phase 10 mixed {label}] bidi={len}B agg={:.2} Mbps lost_pkts={}",
-            out.mbps, out.lost_packets
+            "[Phase 10 mixed {label}] bidi={len}B agg={:.2} Mbps cli_lost={} srv_lost={:?}",
+            out.mbps, out.cli_lost_packets, out.srv_lost_packets
         );
     }
 
@@ -1782,18 +1810,34 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
 
         if loss_permille == 0 {
             assert_eq!(out.proxy_dropped, 0);
+            assert_eq!(out.cli_lost_packets, 0);
+            assert_eq!(out.srv_lost_packets, Some(0));
         } else {
             assert!(
                 out.proxy_dropped > 0,
                 "loss_permille={loss_permille} must inject at least 1 real UDP drop"
             );
+            assert!(
+                out.srv_lost_packets.is_some(),
+                "loss_permille={loss_permille} download must capture server QUIC loss telemetry"
+            );
+            if loss_permille >= 5 {
+                assert!(
+                    out.srv_lost_packets.unwrap_or(0) > 0,
+                    "loss_permille={loss_permille} download must observe server-sent QUIC packet loss (proxy_dropped={}, cli_lost={}, srv_lost={:?})",
+                    out.proxy_dropped,
+                    out.cli_lost_packets,
+                    out.srv_lost_packets
+                );
+            }
         }
         println!(
-            "[Phase 10 UDP loss={:.1}%] DL={loss_len}B {:.2} Mbps | proxy_dropped={} | quic_lost={} | corruption=0",
+            "[Phase 10 UDP loss={:.1}%] DL={loss_len}B {:.2} Mbps | proxy_dropped={} | cli_lost={} | srv_lost={:?} | corruption=0",
             f64::from(loss_permille) / 10.0,
             out.mbps,
             out.proxy_dropped,
-            out.lost_packets
+            out.cli_lost_packets,
+            out.srv_lost_packets
         );
     }
 
@@ -1851,8 +1895,8 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
     assert_eq!(ss.rx_buffer_overflow_resets, 0);
 
     drop(cli);
-    proxy.shutdown().await;
     srv_task.await.unwrap();
+    proxy.shutdown().await;
 }
 
 // ============================================================================
@@ -1991,8 +2035,8 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
         assert_eq!(cli.session_buffered_bytes(), 0);
 
         drop(cli);
-        proxy.shutdown().await;
         srv_task.await.unwrap();
+        proxy.shutdown().await;
     }
 
     // --- Part 3: Bounded lab stability loop (3 warm-up + 20 mixed burst/pause cycles) ---
