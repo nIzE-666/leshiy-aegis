@@ -26,6 +26,7 @@ use crate::supervisor::backoff_delay;
 use crate::transport::{Transport, Tunnel};
 use async_trait::async_trait;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -90,6 +91,12 @@ pub struct ReconnectingTunnel {
     active_server: Arc<Mutex<Option<String>>>,
     /// Optional multi-server failover pool (TiredVPN `EndpointSelector` + `HealthHistory`).
     failover: Option<Arc<FailoverPool>>,
+    /// Monotonic OS network epoch bumped under [`Self::publish_guard`] by
+    /// [`Self::notify_network_change`] so stale-epoch dials are never published.
+    network_epoch: Arc<AtomicU64>,
+    /// Tiny synchronous guard serializing network-change invalidations against supervisor
+    /// publication of newly dialed tunnels.
+    publish_guard: Arc<Mutex<()>>,
     /// Kick handle used to force an immediate reconnect (e.g. on OS network change).
     kick: Arc<Notify>,
     hold: Duration,
@@ -130,6 +137,8 @@ impl ReconnectingTunnel {
         let (tx, rx) = watch::channel(Some(seed.clone()));
         let tx = Arc::new(tx);
         let (ip_tx, ip_rx) = watch::channel(initial_ip);
+        let network_epoch = Arc::new(AtomicU64::new(0));
+        let publish_guard = Arc::new(Mutex::new(()));
         let uri = uri.into();
         let kick_for_task = Arc::clone(&kick);
         let task = tokio::spawn(supervise(
@@ -140,6 +149,8 @@ impl ReconnectingTunnel {
             params,
             Arc::clone(&tx),
             ip_tx,
+            Arc::clone(&network_epoch),
+            Arc::clone(&publish_guard),
             kick_for_task,
         ));
         Arc::new(ReconnectingTunnel {
@@ -148,6 +159,8 @@ impl ReconnectingTunnel {
             server_ip: ip_rx,
             active_server: Arc::new(Mutex::new(None)),
             failover: None,
+            network_epoch,
+            publish_guard,
             kick,
             hold: params.hold,
             _task: AbortOnDrop(task),
@@ -185,6 +198,8 @@ impl ReconnectingTunnel {
         let tx = Arc::new(tx);
         let (ip_tx, ip_rx) = watch::channel(initial_ip);
         let active_server = Arc::new(Mutex::new(Some(seed_id.clone())));
+        let network_epoch = Arc::new(AtomicU64::new(0));
+        let publish_guard = Arc::new(Mutex::new(()));
         let task = tokio::spawn(supervise_failover(
             transport,
             Arc::clone(&pool),
@@ -195,6 +210,8 @@ impl ReconnectingTunnel {
             Arc::clone(&tx),
             ip_tx,
             Arc::clone(&active_server),
+            Arc::clone(&network_epoch),
+            Arc::clone(&publish_guard),
             Arc::clone(&kick),
         ));
         Arc::new(ReconnectingTunnel {
@@ -203,6 +220,8 @@ impl ReconnectingTunnel {
             server_ip: ip_rx,
             active_server,
             failover: Some(pool),
+            network_epoch,
+            publish_guard,
             kick,
             hold: params.hold,
             _task: AbortOnDrop(task),
@@ -239,10 +258,14 @@ impl ReconnectingTunnel {
     /// is attached), synchronously invalidates the stale old-network tunnel so new `open()` calls
     /// hold cleanly for the re-dialed tunnel, and kicks an immediate reconnect on the new network.
     pub fn notify_network_change(&self, fp: NetworkFingerprint) {
-        if let Some(ref pool) = self.failover {
-            pool.on_network_changed(fp);
+        {
+            let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
+            self.network_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Some(ref pool) = self.failover {
+                pool.on_network_changed(fp);
+            }
+            let _ = self.current_tx.send(None);
         }
-        let _ = self.current_tx.send(None);
         self.kick.notify_one();
     }
 }
@@ -303,6 +326,8 @@ async fn supervise<T: Transport>(
     params: ReconnectParams,
     tx: Arc<watch::Sender<Option<Arc<dyn Tunnel>>>>,
     ip_tx: watch::Sender<Option<IpAddr>>,
+    network_epoch: Arc<AtomicU64>,
+    publish_guard: Arc<Mutex<()>>,
     kick: Arc<Notify>,
 ) {
     let mut current = seed;
@@ -321,6 +346,7 @@ async fn supervise<T: Transport>(
         // Re-dial with capped exponential backoff until it succeeds.
         let mut attempt = 0u32;
         loop {
+            let dial_epoch = network_epoch.load(Ordering::Acquire);
             let result = tokio::select! {
                 // Consume network changes before accepting a result from the old network.
                 biased;
@@ -333,15 +359,41 @@ async fn supervise<T: Transport>(
             match result {
                 Ok(tunnel) => {
                     let tunnel: Arc<dyn Tunnel> = Arc::from(tunnel);
-                    publish_server_ip(&ip_tx, tunnel.as_ref());
-                    current = tunnel.clone();
-                    if tx.send(Some(tunnel)).is_err() {
-                        return; // wrapper dropped
+                    let publish_outcome = {
+                        let _guard = publish_guard.lock().unwrap_or_else(|e| e.into_inner());
+                        if network_epoch.load(Ordering::Acquire) != dial_epoch {
+                            Err(tunnel)
+                        } else {
+                            publish_server_ip(&ip_tx, tunnel.as_ref());
+                            if tx.send(Some(tunnel.clone())).is_err() {
+                                return; // wrapper dropped
+                            }
+                            Ok(tunnel)
+                        }
+                    };
+                    match publish_outcome {
+                        Ok(tunnel) => {
+                            current = tunnel;
+                            tracing::info!("tunnel reconnected");
+                            break;
+                        }
+                        Err(stale_tunnel) => {
+                            drop(stale_tunnel);
+                            tracing::debug!(
+                                dial_epoch,
+                                current_epoch = network_epoch.load(Ordering::Acquire),
+                                "discarding stale-epoch tunnel dial result after network change"
+                            );
+                            attempt = 0;
+                            continue;
+                        }
                     }
-                    tracing::info!("tunnel reconnected");
-                    break;
                 }
                 Err(_) => {
+                    if network_epoch.load(Ordering::Acquire) != dial_epoch {
+                        attempt = 0;
+                        continue;
+                    }
                     let delay = backoff_delay(attempt, params.base, params.max);
                     tracing::debug!(attempt, ?delay, "reconnect dial failed; backing off");
                     attempt = attempt.saturating_add(1);
@@ -368,6 +420,8 @@ async fn supervise_failover<T: Transport>(
     tx: Arc<watch::Sender<Option<Arc<dyn Tunnel>>>>,
     ip_tx: watch::Sender<Option<IpAddr>>,
     active_server: Arc<Mutex<Option<String>>>,
+    network_epoch: Arc<AtomicU64>,
+    publish_guard: Arc<Mutex<()>>,
     kick: Arc<Notify>,
 ) {
     let mut current = seed;
@@ -409,10 +463,16 @@ async fn supervise_failover<T: Transport>(
 
         let mut attempt = 0u32;
         'reconnect: loop {
+            let pass_epoch = network_epoch.load(Ordering::Acquire);
             let candidates = pool.select_ordered_candidates();
             let mut kicked_mid_pass = false;
 
             for cand in candidates {
+                if network_epoch.load(Ordering::Acquire) != pass_epoch {
+                    attempt = 0;
+                    kicked_mid_pass = true;
+                    break;
+                }
                 // Under an active Strict System VPN, announce the candidate's target IP on
                 // `ip_tx` BEFORE dialing so a watching `TunEngine` can add its bypass route and
                 // firewall allowlist rule before packets leave the host (avoiding TUN-loop /
@@ -426,6 +486,11 @@ async fn supervise_failover<T: Transport>(
                     }
                     ip = extract_uri_ip(&cand.uri) => ip,
                 };
+                if network_epoch.load(Ordering::Acquire) != pass_epoch {
+                    attempt = 0;
+                    kicked_mid_pass = true;
+                    break;
+                }
                 if let Some(candidate_ip) = candidate_ip
                     && publish_ip(&ip_tx, candidate_ip)
                 {
@@ -438,7 +503,13 @@ async fn supervise_failover<T: Transport>(
                     // before `transport.dial()` transmits its first packet.
                     tokio::task::yield_now().await;
                 }
+                if network_epoch.load(Ordering::Acquire) != pass_epoch {
+                    attempt = 0;
+                    kicked_mid_pass = true;
+                    break;
+                }
 
+                let dial_epoch = network_epoch.load(Ordering::Acquire);
                 let dial_started = std::time::Instant::now();
                 let dial_res = tokio::select! {
                     biased;
@@ -461,35 +532,70 @@ async fn supervise_failover<T: Transport>(
                             .map(|us| (us as f64) / 1000.0)
                             .unwrap_or_else(|| dial_started.elapsed().as_secs_f64() * 1000.0);
 
-                        pool.report_dial_success(&cand.id, rtt_ms, kind);
-                        *active_server.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(cand.id.clone());
-                        // Reconcile with the actual connected peer IP if it differs from the
-                        // pre-dial IP (e.g., Happy Eyeballs chose a secondary A/AAAA record).
-                        publish_server_ip(&ip_tx, tunnel.as_ref());
-                        current = tunnel.clone();
-                        current_id = cand.id.clone();
-
-                        if tx.send(Some(tunnel)).is_err() {
-                            return; // wrapper dropped
+                        let publish_outcome = {
+                            let _guard = publish_guard.lock().unwrap_or_else(|e| e.into_inner());
+                            if network_epoch.load(Ordering::Acquire) != dial_epoch {
+                                Err(tunnel)
+                            } else {
+                                pool.report_dial_success(&cand.id, rtt_ms, kind);
+                                *active_server.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(cand.id.clone());
+                                // Reconcile with the actual connected peer IP if it differs from the
+                                // pre-dial IP (e.g., Happy Eyeballs chose a secondary A/AAAA record).
+                                publish_server_ip(&ip_tx, tunnel.as_ref());
+                                if tx.send(Some(tunnel.clone())).is_err() {
+                                    return; // wrapper dropped
+                                }
+                                Ok(tunnel)
+                            }
+                        };
+                        match publish_outcome {
+                            Ok(tunnel) => {
+                                current = tunnel;
+                                current_id = cand.id.clone();
+                                tracing::info!(server = %current_id, "failover tunnel reconnected");
+                                break 'reconnect;
+                            }
+                            Err(stale_tunnel) => {
+                                drop(stale_tunnel);
+                                tracing::debug!(
+                                    server = %cand.id,
+                                    dial_epoch,
+                                    current_epoch = network_epoch.load(Ordering::Acquire),
+                                    "discarding stale-epoch failover dial result after network change"
+                                );
+                                attempt = 0;
+                                kicked_mid_pass = true;
+                                break;
+                            }
                         }
-                        tracing::info!(server = %current_id, "failover tunnel reconnected");
-                        break 'reconnect;
                     }
                     Err(err) => {
-                        let failure = classify_client_error(&err);
-                        if pref == TransportPref::Auto {
-                            pool.report_dial_failure_all_transports(&cand.id, failure);
-                        } else {
-                            pool.report_dial_failure(
-                                &cand.id,
-                                failure,
-                                default_transport_kind(pref),
-                            );
+                        let stale = {
+                            let _guard = publish_guard.lock().unwrap_or_else(|e| e.into_inner());
+                            if network_epoch.load(Ordering::Acquire) != dial_epoch {
+                                true
+                            } else {
+                                let failure = classify_client_error(&err);
+                                if pref == TransportPref::Auto {
+                                    pool.report_dial_failure_all_transports(&cand.id, failure);
+                                } else {
+                                    pool.report_dial_failure(
+                                        &cand.id,
+                                        failure,
+                                        default_transport_kind(pref),
+                                    );
+                                }
+                                false
+                            }
+                        };
+                        if stale {
+                            attempt = 0;
+                            kicked_mid_pass = true;
+                            break;
                         }
                         tracing::debug!(
                             server = %cand.id,
-                            ?failure,
                             "failover candidate dial failed; trying next candidate"
                         );
                     }
@@ -1589,5 +1695,384 @@ mod tests {
             "localhost URI must resolve to a loopback IP, got {local:?}"
         );
         assert_eq!(extract_uri_ip("not-a-uri").await, None);
+    }
+
+    struct StaleTrackingTunnel {
+        drop_signal: Arc<Notify>,
+        alive: Arc<AtomicBool>,
+        addr: SocketAddr,
+        kind: TransportKind,
+        dropped: Arc<AtomicBool>,
+        on_rtt_barriers: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
+    }
+
+    impl Drop for StaleTrackingTunnel {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Tunnel for StaleTrackingTunnel {
+        async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+            if self.alive.load(Ordering::SeqCst) {
+                Ok(Box::new(OkStream))
+            } else {
+                Err(ClientError::ConnectFailed)
+            }
+        }
+        async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+            if self.alive.load(Ordering::SeqCst) {
+                Ok(Box::new(OkStream))
+            } else {
+                Err(ClientError::ConnectFailed)
+            }
+        }
+        async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+            self.open_datagram(target).await
+        }
+        async fn closed(&self) {
+            self.drop_signal.notified().await;
+        }
+        fn rtt_micros(&self) -> Option<u64> {
+            if let Some((entered, release)) = self.on_rtt_barriers.lock().unwrap().take() {
+                entered.wait();
+                release.wait();
+            }
+            Some(25_000)
+        }
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(self.addr)
+        }
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(self.kind)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_epoch_failover_dial_never_publishes_or_records_stale_failover_connected() {
+        use crate::failover::FailoverCandidate;
+        use crate::health::{InterfaceType, IpFamily, SelectorMode, UsageProfile};
+        use crate::ladder::NetworkProfileCache;
+        use std::sync::Barrier;
+
+        let addr_a_seed: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let addr_stale_b: SocketAddr = "198.51.100.99:443".parse().unwrap();
+        let addr_fresh_a: SocketAddr = "203.0.113.55:443".parse().unwrap();
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let pool = Arc::new(FailoverPool::new(
+            vec![
+                FailoverCandidate::new("srv-a", "Server A", "leshiy://k@198.51.100.10:443"),
+                FailoverCandidate::new("srv-b", "Server B", "leshiy://k@198.51.100.20:443"),
+            ],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            Arc::clone(&cache),
+        ));
+
+        let seed_alive = Arc::new(AtomicBool::new(true));
+        let seed_drop = Arc::new(Notify::new());
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(AddressedFakeTunnel {
+            drop_signal: Arc::clone(&seed_drop),
+            alive: Arc::clone(&seed_alive),
+            addr: addr_a_seed,
+            rtt_us: Some(20_000),
+            kind: TransportKind::Udp,
+        });
+
+        let post_dial_entered = Arc::new(Barrier::new(2));
+        let post_dial_release = Arc::new(Barrier::new(2));
+        let stale_dropped = Arc::new(AtomicBool::new(false));
+        let stale_dispatched = Arc::new(AtomicBool::new(false));
+        let fresh_dial_started = Arc::new(Notify::new());
+        let release_fresh_dial = Arc::new(Notify::new());
+
+        struct StaleRaceFailoverTransport {
+            stale_dispatched: Arc<AtomicBool>,
+            post_dial_entered: Arc<Barrier>,
+            post_dial_release: Arc<Barrier>,
+            stale_dropped: Arc<AtomicBool>,
+            fresh_dial_started: Arc<Notify>,
+            release_fresh_dial: Arc<Notify>,
+            addr_stale_b: SocketAddr,
+            addr_fresh_a: SocketAddr,
+        }
+
+        #[async_trait]
+        impl Transport for StaleRaceFailoverTransport {
+            async fn dial(&self, uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+                if self.stale_dispatched.load(Ordering::SeqCst) {
+                    // Any dial AFTER the stale epoch-0 dial notifies the test and waits for
+                    // release, so both failing (buggy) and passing (fixed) paths synchronize
+                    // immediately without blocking or timing out.
+                    self.fresh_dial_started.notify_one();
+                    self.release_fresh_dial.notified().await;
+                    return Ok(Box::new(AddressedFakeTunnel {
+                        drop_signal: Arc::new(Notify::new()),
+                        alive: Arc::new(AtomicBool::new(true)),
+                        addr: self.addr_fresh_a,
+                        rtt_us: Some(15_000),
+                        kind: TransportKind::Tcp,
+                    }));
+                }
+                if uri.contains("198.51.100.10") {
+                    return Err(ClientError::ConnectFailed);
+                }
+                self.stale_dispatched.store(true, Ordering::SeqCst);
+                // Candidate srv-b returns a tunnel whose post-dial `rtt_micros()` synchronizes
+                // with two rapid `notify_network_change()` calls before publication.
+                Ok(Box::new(StaleTrackingTunnel {
+                    drop_signal: Arc::new(Notify::new()),
+                    alive: Arc::new(AtomicBool::new(true)),
+                    addr: self.addr_stale_b,
+                    kind: TransportKind::Tcp,
+                    dropped: Arc::clone(&self.stale_dropped),
+                    on_rtt_barriers: Mutex::new(Some((
+                        Arc::clone(&self.post_dial_entered),
+                        Arc::clone(&self.post_dial_release),
+                    ))),
+                }))
+            }
+        }
+
+        let transport = StaleRaceFailoverTransport {
+            stale_dispatched: Arc::clone(&stale_dispatched),
+            post_dial_entered: Arc::clone(&post_dial_entered),
+            post_dial_release: Arc::clone(&post_dial_release),
+            stale_dropped: Arc::clone(&stale_dropped),
+            fresh_dial_started: Arc::clone(&fresh_dial_started),
+            release_fresh_dial: Arc::clone(&release_fresh_dial),
+            addr_stale_b,
+            addr_fresh_a,
+        };
+
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            transport,
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_tunnel,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+
+        let cur_rx = Arc::new(Mutex::new(tunnel.current.clone()));
+        let ip_rx = tunnel.subscribe_server_ip();
+
+        // Dedicated OS thread waits right after `dial()` finishes for srv-b, fires two rapid
+        // `notify_network_change()` transitions, snapshots `current` at epoch 2 (`None`), and
+        // releases the supervisor to attempt publication.
+        let notifier = {
+            let tunnel = Arc::clone(&tunnel);
+            let cur_rx = Arc::clone(&cur_rx);
+            let entered = Arc::clone(&post_dial_entered);
+            let release = Arc::clone(&post_dial_release);
+            std::thread::spawn(move || {
+                entered.wait();
+                let net_2 = NetworkFingerprint::from_typed(
+                    InterfaceType::Cellular,
+                    "lte-gw",
+                    IpFamily::Ipv4,
+                );
+                let net_3 = NetworkFingerprint::from_typed(
+                    InterfaceType::Wifi,
+                    "wifi-gw-2",
+                    IpFamily::Ipv4,
+                );
+                tunnel.notify_network_change(net_2);
+                tunnel.notify_network_change(net_3);
+                // Mark `None` at the post-network-change version as seen.
+                assert!(cur_rx.lock().unwrap().borrow_and_update().is_none());
+                release.wait();
+            })
+        };
+
+        // Kill seed -> srv-a fails -> srv-b dials -> races with two rapid network changes.
+        seed_alive.store(false, Ordering::SeqCst);
+        seed_drop.notify_one();
+
+        timeout(Duration::from_secs(2), fresh_dial_started.notified())
+            .await
+            .expect("supervisor must retry on the new epoch after discarding stale tunnel");
+        notifier.join().expect("notifier thread must succeed");
+
+        assert!(
+            stale_dropped.load(Ordering::SeqCst),
+            "stale-epoch tunnel must be dropped immediately without publishing"
+        );
+        assert!(
+            !cur_rx.lock().unwrap().has_changed().unwrap(),
+            "stale-epoch tunnel must NEVER be published to `current`"
+        );
+        assert!(
+            tunnel.is_reconnecting(),
+            "`current` must remain None while fresh-epoch dial is still in flight"
+        );
+        assert_eq!(
+            tunnel.active_server_id().as_deref(),
+            Some("srv-a"),
+            "stale-epoch dial must NEVER overwrite `active_server` with srv-b"
+        );
+        assert_eq!(
+            pool.active_candidate().map(|c| c.id),
+            Some("srv-a".to_string()),
+            "stale-epoch dial must NEVER record srv-b as active in FailoverPool"
+        );
+        assert_ne!(
+            *ip_rx.borrow(),
+            Some(addr_stale_b.ip()),
+            "stale-epoch tunnel remote IP must NEVER be published"
+        );
+        let events = pool.decision_log_snapshot(50);
+        assert!(
+            !events.iter().any(|e| e.reason_code == "failover_connected"
+                && e.server_id.as_deref() == Some("srv-b")),
+            "stale-epoch dial must NEVER record `failover_connected` for srv-b, events: {events:?}"
+        );
+
+        // Now release the fresh epoch-2 dial and verify normal publication succeeds.
+        release_fresh_dial.notify_one();
+        timeout(Duration::from_secs(2), tunnel.open("target.example:443"))
+            .await
+            .expect("open must succeed after fresh-epoch dial completes")
+            .expect("fresh-epoch tunnel must open streams");
+        assert_eq!(tunnel.remote_addr(), Some(addr_fresh_a));
+        assert_eq!(tunnel.active_server_id().as_deref(), Some("srv-a"));
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_single_server_dial_never_publishes_to_current() {
+        use crate::health::{InterfaceType, IpFamily};
+
+        let addr_stale: SocketAddr = "198.51.100.88:443".parse().unwrap();
+        let addr_fresh: SocketAddr = "203.0.113.66:443".parse().unwrap();
+
+        let tunnel_slot: Arc<Mutex<Option<Arc<ReconnectingTunnel>>>> = Arc::new(Mutex::new(None));
+        let cur_rx_slot: Arc<Mutex<Option<watch::Receiver<Option<Arc<dyn Tunnel>>>>>> =
+            Arc::new(Mutex::new(None));
+        let dial1_started = Arc::new(Notify::new());
+        let release_dial1 = Arc::new(Notify::new());
+        let dial2_started = Arc::new(Notify::new());
+        let release_dial2 = Arc::new(Notify::new());
+        let stale_dropped = Arc::new(AtomicBool::new(false));
+        let dials = Arc::new(AtomicUsize::new(0));
+
+        struct StaleRaceSingleTransport {
+            dials: Arc<AtomicUsize>,
+            tunnel_slot: Arc<Mutex<Option<Arc<ReconnectingTunnel>>>>,
+            cur_rx_slot: Arc<Mutex<Option<watch::Receiver<Option<Arc<dyn Tunnel>>>>>>,
+            dial1_started: Arc<Notify>,
+            release_dial1: Arc<Notify>,
+            dial2_started: Arc<Notify>,
+            release_dial2: Arc<Notify>,
+            stale_dropped: Arc<AtomicBool>,
+            addr_stale: SocketAddr,
+            addr_fresh: SocketAddr,
+        }
+
+        #[async_trait]
+        impl Transport for StaleRaceSingleTransport {
+            async fn dial(&self, _uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+                let n = self.dials.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.dial1_started.notify_one();
+                    self.release_dial1.notified().await;
+                    // Right as dial #1 finishes on the same poll, trigger two rapid
+                    // `notify_network_change` calls so `select!` still returns `Ok(stale_tunnel)`
+                    // while the network epoch has already advanced twice.
+                    let rt = self.tunnel_slot.lock().unwrap().clone().unwrap();
+                    rt.notify_network_change(NetworkFingerprint::from_typed(
+                        InterfaceType::Cellular,
+                        "lte-1",
+                        IpFamily::Ipv4,
+                    ));
+                    rt.notify_network_change(NetworkFingerprint::from_typed(
+                        InterfaceType::Wifi,
+                        "wifi-2",
+                        IpFamily::Ipv4,
+                    ));
+                    let mut rx_guard = self.cur_rx_slot.lock().unwrap();
+                    assert!(rx_guard.as_mut().unwrap().borrow_and_update().is_none());
+                    return Ok(Box::new(StaleTrackingTunnel {
+                        drop_signal: Arc::new(Notify::new()),
+                        alive: Arc::new(AtomicBool::new(true)),
+                        addr: self.addr_stale,
+                        kind: TransportKind::Tcp,
+                        dropped: Arc::clone(&self.stale_dropped),
+                        on_rtt_barriers: Mutex::new(None),
+                    }));
+                }
+                self.dial2_started.notify_one();
+                self.release_dial2.notified().await;
+                Ok(Box::new(AddressedFakeTunnel {
+                    drop_signal: Arc::new(Notify::new()),
+                    alive: Arc::new(AtomicBool::new(true)),
+                    addr: self.addr_fresh,
+                    rtt_us: Some(12_000),
+                    kind: TransportKind::Tcp,
+                }))
+            }
+        }
+
+        let (seed, alive, signal) = seed();
+        let tunnel = ReconnectingTunnel::spawn_with_kick(
+            StaleRaceSingleTransport {
+                dials: Arc::clone(&dials),
+                tunnel_slot: Arc::clone(&tunnel_slot),
+                cur_rx_slot: Arc::clone(&cur_rx_slot),
+                dial1_started: Arc::clone(&dial1_started),
+                release_dial1: Arc::clone(&release_dial1),
+                dial2_started: Arc::clone(&dial2_started),
+                release_dial2: Arc::clone(&release_dial2),
+                stale_dropped: Arc::clone(&stale_dropped),
+                addr_stale,
+                addr_fresh,
+            },
+            "leshiy://x",
+            TransportPref::Tcp,
+            seed,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+        *tunnel_slot.lock().unwrap() = Some(Arc::clone(&tunnel));
+        *cur_rx_slot.lock().unwrap() = Some(tunnel.current.clone());
+        let ip_rx = tunnel.subscribe_server_ip();
+
+        alive.store(false, Ordering::SeqCst);
+        signal.notify_one();
+
+        timeout(Duration::from_secs(2), dial1_started.notified())
+            .await
+            .expect("first dial must start");
+        release_dial1.notify_one();
+
+        timeout(Duration::from_secs(2), dial2_started.notified())
+            .await
+            .expect("second dial must start on new epoch");
+
+        assert!(
+            stale_dropped.load(Ordering::SeqCst),
+            "stale single-server tunnel must be dropped immediately"
+        );
+        assert!(
+            !cur_rx_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_changed()
+                .unwrap(),
+            "stale single-server tunnel must NEVER be published to `current`"
+        );
+        assert!(tunnel.is_reconnecting());
+        assert_ne!(*ip_rx.borrow(), Some(addr_stale.ip()));
+
+        release_dial2.notify_one();
+        timeout(Duration::from_secs(2), tunnel.open("example.com:443"))
+            .await
+            .expect("open must succeed on fresh tunnel")
+            .expect("fresh tunnel open ok");
+        assert_eq!(tunnel.remote_addr(), Some(addr_fresh));
     }
 }
