@@ -42,6 +42,10 @@ impl DatagramRegistry {
         &self.diagnostics
     }
 
+    pub(crate) fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
     pub(crate) fn register_sync(&self, stream_id: StreamId) -> mpsc::Receiver<Bytes> {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
         let key = stream_id.into_inner();

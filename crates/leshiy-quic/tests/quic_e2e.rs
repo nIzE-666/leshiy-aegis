@@ -2747,3 +2747,232 @@ async fn quic_live_bidirectional_idle_exceeding_half_close_timeout_succeeds() {
     srv.abort();
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn quic_server_enforces_shared_session_and_egress_semaphores_and_releases_on_close_or_error()
+{
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite, UdpEgress};
+
+    struct RoutingFailOpenEgress {
+        direct: DirectEgress,
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for RoutingFailOpenEgress {
+        async fn open(
+            &self,
+            target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            if target == "fail-open:443" {
+                return Err(leshiy_reality::RealityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "injected egress open failure",
+                )));
+            }
+            self.direct.open(target).await
+        }
+
+        async fn open_udp(&self, target: &str) -> leshiy_reality::Result<Box<dyn UdpEgress>> {
+            if target == "fail-udp:53" {
+                return Err(leshiy_reality::RealityError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "injected udp egress open failure",
+                )));
+            }
+            self.direct.open_udp(target).await
+        }
+    }
+
+    let sid = [106; 8];
+    let echo = spawn_echo().await;
+    let udp_echo = spawn_udp_echo().await;
+    let shared_session_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let shared_egress_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let limits = leshiy_quic::server::QuicConnectionLimits {
+        max_conns: 16,
+        max_conns_per_ip: 16,
+        max_pending_handshakes: 16,
+    };
+
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(RoutingFailOpenEgress {
+            direct: DirectEgress::allowing_private(),
+        }),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_connection_limits(limits)
+            .with_shared_session_semaphore(shared_session_sem.clone())
+            .with_shared_egress_semaphore(shared_egress_sem.clone()),
+    ));
+
+    // Part A: Shared L1+L2 session semaphore (simulate L2 REALITY holding 1 of 2 permits).
+    let l2_session_permit = shared_session_sem
+        .clone()
+        .try_acquire_owned()
+        .expect("acquire simulated L2 session permit");
+    assert_eq!(shared_session_sem.available_permits(), 1);
+
+    // 1st QUIC connection takes the remaining shared session permit.
+    let cli_ep1 = leshiy_quic::endpoint::client_endpoint(CertVerification::Pinned(pin), addr)
+        .expect("client endpoint 1");
+    let raw_conn1 = cli_ep1
+        .connect(addr, "example.test")
+        .unwrap()
+        .await
+        .expect("conn1 within shared session budget");
+    assert_eq!(shared_session_sem.available_permits(), 0);
+
+    // 2nd QUIC connection exceeds shared session budget (even though local max_conns=16) -> ignored.
+    let blocked_conn = tokio::time::timeout(
+        Duration::from_millis(300),
+        connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin)),
+    )
+    .await;
+    assert!(
+        blocked_conn.is_err(),
+        "QUIC connection must be silently ignored when shared L1+L2 session semaphore is exhausted"
+    );
+
+    // Releasing L2's permit immediately allows a new QUIC connection to succeed.
+    drop(l2_session_permit);
+    assert_eq!(shared_session_sem.available_permits(), 1);
+    let conn2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin)),
+    )
+    .await
+    .expect("releasing L2 permit must allow QUIC connection")
+    .expect("conn2 should connect");
+    assert_eq!(shared_session_sem.available_permits(), 0);
+
+    // Closing conn1 synchronously releases its shared session permit back to 1.
+    raw_conn1.close(0u32.into(), b"release shared permit");
+    drop(raw_conn1);
+    drop(cli_ep1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared_session_sem.available_permits() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing QUIC connection must release its shared session permit");
+
+    // Part B: Shared egress semaphore bounds concurrent TCP + UDP tunnels and releases on close/error.
+    assert_eq!(shared_egress_sem.available_permits(), 2);
+
+    // 1st egress tunnel: TCP CONNECT.
+    let (mut tcp_send, mut tcp_recv) = leshiy_quic::client::open_connect(&conn2, &echo)
+        .await
+        .expect("first TCP CONNECT within egress cap");
+    assert_eq!(shared_egress_sem.available_permits(), 1);
+
+    // 2nd egress tunnel: CONNECT-UDP.
+    let udp_flow = conn2
+        .open_datagram(&udp_echo)
+        .await
+        .expect("second egress (UDP) within egress cap");
+    assert_eq!(shared_egress_sem.available_permits(), 0);
+
+    // 3rd TCP CONNECT must be rejected cleanly with HTTP 503 without killing the QUIC connection.
+    let tcp_over = leshiy_quic::client::open_connect(&conn2, &echo).await;
+    assert!(
+        matches!(tcp_over, Err(leshiy_quic::QuicError::ConnectStatus(503))),
+        "expected HTTP 503 when shared egress cap exhausted, got {}",
+        match tcp_over {
+            Ok(_) => "Ok(stream)".to_string(),
+            Err(e) => format!("Err({e:?})"),
+        }
+    );
+
+    // 3rd CONNECT-UDP must also be rejected cleanly with HTTP 503.
+    let udp_over = conn2.open_datagram(&udp_echo).await;
+    assert!(
+        matches!(udp_over, Err(leshiy_quic::QuicError::ConnectStatus(503))),
+        "expected HTTP 503 for CONNECT-UDP when shared egress cap exhausted, got {}",
+        match udp_over {
+            Ok(_) => "Ok(flow)".to_string(),
+            Err(e) => format!("Err({e:?})"),
+        }
+    );
+
+    // Closing the UDP association immediately releases 1 egress permit.
+    drop(udp_flow);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared_egress_sem.available_permits() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping UDP association must release egress permit");
+
+    // Egress open failures (TCP 502 and UDP 502) must NOT leak egress permits!
+    let tcp_err = leshiy_quic::client::open_connect(&conn2, "fail-open:443").await;
+    assert!(
+        matches!(tcp_err, Err(leshiy_quic::QuicError::ConnectStatus(502))),
+        "expected 502 on TCP egress failure, got {}",
+        match tcp_err {
+            Ok(_) => "Ok(stream)".to_string(),
+            Err(e) => format!("Err({e:?})"),
+        }
+    );
+    let udp_err = conn2.open_datagram("fail-udp:53").await;
+    assert!(
+        matches!(udp_err, Err(leshiy_quic::QuicError::ConnectStatus(502))),
+        "expected 502 on UDP egress failure"
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while shared_egress_sem.available_permits() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failed TCP/UDP egress opens must immediately release egress permits");
+
+    // Existing TCP stream still works, and closing it releases the final egress permit back to 2.
+    tcp_send
+        .send_data(Bytes::from_static(b"still-healthy"))
+        .await
+        .unwrap();
+    let mut got = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.copy_to_bytes(got.remaining()).as_ref(),
+        b"still-healthy"
+    );
+    tcp_send.finish().await.unwrap();
+    let eof = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(eof.is_none());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared_egress_sem.available_permits() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing all TCP/UDP tunnels must restore full shared egress permit count");
+
+    drop(conn2);
+    ep.close(0u32.into(), b"done");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared_session_sem.available_permits() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing all QUIC connections must restore full shared session permit count");
+
+    srv.abort();
+    let _ = srv.await;
+}

@@ -58,6 +58,14 @@ pub struct QuicServerOptions {
     pub telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
     /// Optional privacy-safe callback for datagram decode/demux/send drop events.
     pub datagram_hook: Option<crate::stats::DatagramDiagHook>,
+    /// Optional shared L1+L2 session/connection admission semaphore (High #5).
+    /// When set, each accepted QUIC connection acquires one RAII permit before spawning
+    /// (silently ignoring excess connections when exhausted, releasing synchronously on drop).
+    pub shared_session_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    /// Optional shared concurrent egress tunnel semaphore (High #5) bounding simultaneous
+    /// outbound TCP CONNECT and CONNECT-UDP relays across L1 QUIC and L2 REALITY.
+    /// When exhausted, new tunnel requests receive HTTP 503 Service Unavailable cleanly.
+    pub shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     /// Test-only hook: optional pause right after sending CONNECT-UDP `200 OK` to verify that
     /// server-side `DatagramRegistry` registration happens BEFORE `200 OK` (P0.0).
     #[doc(hidden)]
@@ -73,6 +81,8 @@ impl Default for QuicServerOptions {
             half_close_total_limit: QUIC_HALF_CLOSE_TOTAL_LIMIT,
             telemetry: None,
             datagram_hook: None,
+            shared_session_semaphore: None,
+            shared_egress_semaphore: None,
             udp_post_response_delay: None,
         }
     }
@@ -106,6 +116,16 @@ impl QuicServerOptions {
 
     pub fn with_datagram_hook(mut self, hook: crate::stats::DatagramDiagHook) -> Self {
         self.datagram_hook = Some(hook);
+        self
+    }
+
+    pub fn with_shared_session_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.shared_session_semaphore = Some(semaphore);
+        self
+    }
+
+    pub fn with_shared_egress_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.shared_egress_semaphore = Some(semaphore);
         self
     }
 
@@ -238,6 +258,7 @@ pub async fn serve_quic_on_endpoint_with_options(
         .clamp(1, max_conns);
     let limiter = leshiy_reality::connlimit::ConnLimiter::new(max_conns, max_conns_per_ip);
     let pending_handshakes = Arc::new(tokio::sync::Semaphore::new(max_pending));
+    let shared_session_sem = options.shared_session_semaphore.clone();
     let datagram_diag = options
         .telemetry
         .as_ref()
@@ -254,7 +275,19 @@ pub async fn serve_quic_on_endpoint_with_options(
             incoming.ignore();
             continue;
         };
+        let shared_session_permit = match &shared_session_sem {
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    drop(guard);
+                    incoming.ignore();
+                    continue;
+                }
+            },
+            None => None,
+        };
         let Ok(handshake_permit) = pending_handshakes.clone().try_acquire_owned() else {
+            drop(shared_session_permit);
             drop(guard);
             incoming.ignore();
             continue;
@@ -267,7 +300,8 @@ pub async fn serve_quic_on_endpoint_with_options(
             datagram_diag.clone(),
         );
         tokio::spawn(async move {
-            let _guard = guard; // released when the connection handler returns
+            let _guard = guard; // released synchronously when the connection handler returns/drops
+            let _shared_session_permit = shared_session_permit;
             let conn = match tokio::time::timeout(handshake_timeout, incoming).await {
                 Ok(Ok(conn)) => {
                     drop(handshake_permit);
@@ -359,29 +393,12 @@ async fn handle_request(
             req.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::CONNECT_UDP);
         if is_udp {
             return tunnel_udp(
-                stream,
-                &target,
-                sid,
-                limits,
-                store,
-                egress,
-                dgram_conn,
-                registry,
-                options.udp_post_response_delay,
+                stream, &target, sid, limits, store, egress, dgram_conn, registry, options,
             )
             .await;
         }
         return tunnel(
-            stream,
-            &target,
-            sid,
-            limits,
-            store,
-            egress,
-            dgram_conn,
-            options.telemetry.clone(),
-            options.half_close_idle_timeout,
-            options.half_close_total_limit,
+            stream, &target, sid, limits, store, egress, dgram_conn, options,
         )
         .await;
     }
@@ -594,20 +611,47 @@ async fn tunnel(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
-    telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
-    half_close_idle: Duration,
-    half_close_total: Duration,
+    options: Arc<QuicServerOptions>,
 ) -> Result<()> {
     let mut stream = stream;
+    let telemetry = options.telemetry.clone();
+    let half_close_idle = options.half_close_idle_timeout;
+    let half_close_total = options.half_close_total_limit;
     let before_stats = telemetry
         .as_ref()
         .map(|_| crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn));
 
+    // Bound concurrent outbound egress tunnels across L1+L2 before dialing (High #5).
+    // Rejects cleanly with HTTP 503 without tearing down the QUIC connection when exhausted.
+    let _egress_permit = match &options.shared_egress_semaphore {
+        Some(sem) => match sem.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let _ = stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await;
+                let _ = stream.finish().await;
+                if let (Some(tel), Some(before)) = (telemetry, before_stats) {
+                    let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
+                    tel.record_stream_errored(0, 0, before, after);
+                }
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
     // Open egress connection. Netguard is enforced inside DirectEgress / the egress impl.
-    // On failure send 502 so the legitimate client gets a clean proxy error.
+    // On failure drop the egress permit immediately and send 502 so the client gets a clean proxy error.
     let (mut er, mut ew) = match egress.open(target).await {
         Ok(halves) => halves,
         Err(_) => {
+            drop(_egress_permit);
             let _ = stream
                 .send_response(http::Response::builder().status(502).body(()).unwrap())
                 .await;
@@ -837,17 +881,40 @@ async fn tunnel_udp(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
-    post_response_delay: Option<Duration>,
+    options: Arc<QuicServerOptions>,
 ) -> Result<()> {
     let diag = registry.diagnostics().clone();
     let _task_guard = UdpTaskGuard::enter(diag.clone());
-    let conn_id = dgram_conn.stable_id() as u64;
+    let conn_id = registry.conn_id();
     let stream_id = stream.id();
     let raw_stream_id = stream_id.into_inner();
-    // Open the UDP egress; on failure reply 502 so the client sees a clean proxy error.
+    let post_response_delay = options.udp_post_response_delay;
+
+    // Bound concurrent outbound egress tunnels across L1+L2 before binding a UDP socket (High #5).
+    let _egress_permit = match &options.shared_egress_semaphore {
+        Some(sem) => match sem.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let _ = stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await;
+                let _ = stream.finish().await;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
+    // Open the UDP egress; on failure drop the egress permit immediately and reply 502.
     let udp = match egress.open_udp(target).await {
         Ok(u) => u,
         Err(_) => {
+            drop(_egress_permit);
             let _ = stream
                 .send_response(http::Response::builder().status(502).body(()).unwrap())
                 .await;

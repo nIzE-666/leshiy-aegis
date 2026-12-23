@@ -571,10 +571,46 @@ pub fn quic_connection_limits_for_profile(
     }
 }
 
-/// Build [`leshiy_quic::server::QuicServerOptions`] bound to `profile` with a rate-limited,
-/// privacy-safe datagram diagnostic logging hook (P0.0 / H4).
+/// Shared process-wide L1 (QUIC) + L2 (REALITY) session and concurrent egress admission budgets
+/// derived from a [`leshiy_core::ResourceProfile`] (High #5).
+#[derive(Clone)]
+pub struct SharedAdmissionBudgets {
+    /// Global L1+L2 concurrent session/connection budget (`profile.limits().max_logical_sessions`).
+    pub session_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Global concurrent outbound egress tunnel budget across L1+L2.
+    pub egress_semaphore: Arc<tokio::sync::Semaphore>,
+    pub max_sessions: usize,
+    pub max_concurrent_egress: usize,
+}
+
+/// Concurrent outbound egress tunnel budget for a [`leshiy_core::ResourceProfile`] (High #5).
+pub fn max_concurrent_egress_for_profile(profile: leshiy_core::ResourceProfile) -> usize {
+    match profile {
+        leshiy_core::ResourceProfile::SmallVps => 256,
+        leshiy_core::ResourceProfile::StandardVps => 1024,
+        leshiy_core::ResourceProfile::PerformanceVps => 2048,
+    }
+}
+
+/// Construct the single process-wide shared session & egress admission semaphores for `profile` (High #5).
+pub fn shared_admission_budgets_for_profile(
+    profile: leshiy_core::ResourceProfile,
+) -> SharedAdmissionBudgets {
+    let max_sessions = profile.limits().max_logical_sessions;
+    let max_concurrent_egress = max_concurrent_egress_for_profile(profile);
+    SharedAdmissionBudgets {
+        session_semaphore: Arc::new(tokio::sync::Semaphore::new(max_sessions)),
+        egress_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_egress)),
+        max_sessions,
+        max_concurrent_egress,
+    }
+}
+
+/// Build [`leshiy_quic::server::QuicServerOptions`] bound to `profile` and shared L1+L2
+/// `budgets`, with a rate-limited, privacy-safe datagram diagnostic logging hook (P0.0 / H4 / H5).
 fn build_quic_server_options(
     profile: leshiy_core::ResourceProfile,
+    budgets: &SharedAdmissionBudgets,
 ) -> leshiy_quic::server::QuicServerOptions {
     let limits = quic_connection_limits_for_profile(profile);
     let hook: leshiy_quic::stats::DatagramDiagHook = Arc::new(|ev| {
@@ -595,6 +631,8 @@ fn build_quic_server_options(
     });
     leshiy_quic::server::QuicServerOptions::new()
         .with_connection_limits(limits)
+        .with_shared_session_semaphore(budgets.session_semaphore.clone())
+        .with_shared_egress_semaphore(budgets.egress_semaphore.clone())
         .with_datagram_hook(hook)
 }
 
@@ -1685,6 +1723,9 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
     let effective_profile = overrides.resource_profile.unwrap_or(cfg.resource_profile);
     let sessions = Arc::new(SessionRegistry::from_resource_profile(effective_profile));
     let registry_limits = sessions.limits();
+    // Single shared L1+L2 session and egress admission semaphores sized to ResourceProfile (High #5).
+    // Wired into QuicServerOptions below (and passed into RealityServerOptions once R2-W3 merges).
+    let shared_budgets = shared_admission_budgets_for_profile(effective_profile);
 
     let metrics = Arc::new(ServerMetrics::new());
     let mut readiness = ReadinessTracker::new(Some(metrics.clone()));
@@ -1918,7 +1959,7 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
         let qegress = egress.clone();
         let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
 
-        let quic_options = build_quic_server_options(effective_profile);
+        let quic_options = build_quic_server_options(effective_profile, &shared_budgets);
         let quic_limits = quic_options.connection_limits;
         let quic_tuning = leshiy_quic::endpoint::QuicTuningConfig::aegis_default();
 
@@ -2211,6 +2252,8 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
                 role = %effective_role,
                 resource_profile = %effective_profile,
                 max_sessions = registry_limits.max_sessions,
+                shared_max_sessions = shared_budgets.max_sessions,
+                max_concurrent_egress = shared_budgets.max_concurrent_egress,
                 max_buffer_mib = registry_limits.max_total_buffer_bytes / (1024 * 1024),
                 strict_entry = built_egress.strict_entry,
                 listen = %bound_listen,
@@ -2834,10 +2877,187 @@ mod tests {
         assert_eq!(perf.max_conns_per_ip, 64);
         assert_eq!(perf.max_pending_handshakes, 256);
 
-        // Server options inherit profile limits and attach the privacy-safe datagram hook.
-        let opts = build_quic_server_options(leshiy_core::ResourceProfile::SmallVps);
+        // Server options inherit profile limits, share the single session/egress semaphores, and
+        // attach the privacy-safe datagram hook.
+        let budgets = shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::SmallVps);
+        let opts = build_quic_server_options(leshiy_core::ResourceProfile::SmallVps, &budgets);
         assert_eq!(opts.connection_limits, small);
         assert!(opts.datagram_hook.is_some());
+        assert!(Arc::ptr_eq(
+            opts.shared_session_semaphore
+                .as_ref()
+                .expect("shared session semaphore wired"),
+            &budgets.session_semaphore
+        ));
+        assert!(Arc::ptr_eq(
+            opts.shared_egress_semaphore
+                .as_ref()
+                .expect("shared egress semaphore wired"),
+            &budgets.egress_semaphore
+        ));
+    }
+
+    #[test]
+    fn shared_admission_budgets_match_resource_profiles_and_share_permits() {
+        let small = shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::SmallVps);
+        assert_eq!(small.max_sessions, 128);
+        assert_eq!(small.max_concurrent_egress, 256);
+        assert_eq!(small.session_semaphore.available_permits(), 128);
+        assert_eq!(small.egress_semaphore.available_permits(), 256);
+
+        let std_b = shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::StandardVps);
+        assert_eq!(std_b.max_sessions, 512);
+        assert_eq!(std_b.max_concurrent_egress, 1024);
+        assert_eq!(std_b.session_semaphore.available_permits(), 512);
+        assert_eq!(std_b.egress_semaphore.available_permits(), 1024);
+
+        let perf =
+            shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::PerformanceVps);
+        assert_eq!(perf.max_sessions, 1024);
+        assert_eq!(perf.max_concurrent_egress, 2048);
+        assert_eq!(perf.session_semaphore.available_permits(), 1024);
+        assert_eq!(perf.egress_semaphore.available_permits(), 2048);
+
+        // Acquiring from the shared budget immediately reduces permits seen by QUIC options, and
+        // dropping releases them synchronously.
+        let opts = build_quic_server_options(leshiy_core::ResourceProfile::SmallVps, &small);
+        let q_sess = opts.shared_session_semaphore.as_ref().unwrap();
+        let q_eg = opts.shared_egress_semaphore.as_ref().unwrap();
+        let l2_sess = small
+            .session_semaphore
+            .clone()
+            .try_acquire_many_owned(128)
+            .unwrap();
+        assert_eq!(q_sess.available_permits(), 0);
+        assert!(q_sess.clone().try_acquire_owned().is_err());
+        drop(l2_sess);
+        assert_eq!(q_sess.available_permits(), 128);
+
+        let l2_eg = small
+            .egress_semaphore
+            .clone()
+            .try_acquire_many_owned(256)
+            .unwrap();
+        assert_eq!(q_eg.available_permits(), 0);
+        assert!(q_eg.clone().try_acquire_owned().is_err());
+        drop(l2_eg);
+        assert_eq!(q_eg.available_permits(), 256);
+    }
+
+    #[tokio::test]
+    async fn shared_admission_budgets_enforce_live_quic_session_and_egress_caps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_l.local_addr().unwrap().to_string();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let sid = [0x61; 8];
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+        let pin = leshiy_quic::endpoint::cert_sha256(cert_der.as_ref());
+
+        let budgets = SharedAdmissionBudgets {
+            session_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            egress_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            max_sessions: 1,
+            max_concurrent_egress: 1,
+        };
+        let opts = build_quic_server_options(leshiy_core::ResourceProfile::SmallVps, &budgets);
+        let ep = leshiy_quic::endpoint::server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![cert_der],
+            key_der,
+        )
+        .unwrap();
+        let addr = ep.local_addr().unwrap();
+        let srv_task = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+            ep.clone(),
+            Arc::new(InMemoryUserStore::from_short_ids([sid])),
+            leshiy_quic::masquerade::Masquerade::default(),
+            Arc::new(DirectEgress::allowing_private()),
+            opts,
+        ));
+
+        // 1st QUIC connection occupies the single shared session permit.
+        let conn = leshiy_quic::client::connect_quic(
+            addr,
+            "example.test",
+            sid,
+            leshiy_quic::endpoint::CertVerification::Pinned(pin),
+        )
+        .await
+        .expect("first QUIC connection admitted");
+        assert_eq!(budgets.session_semaphore.available_permits(), 0);
+
+        // 2nd QUIC connection is silently ignored while the shared session cap is full.
+        let second = tokio::time::timeout(
+            Duration::from_millis(250),
+            leshiy_quic::client::connect_quic(
+                addr,
+                "example.test",
+                sid,
+                leshiy_quic::endpoint::CertVerification::Pinned(pin),
+            ),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "2nd QUIC conn must be rejected at shared cap=1"
+        );
+
+        // 1st egress tunnel occupies the single shared egress permit; 2nd gets HTTP 503.
+        let (mut send1, mut recv1) = leshiy_quic::client::open_connect(&conn, &echo_addr)
+            .await
+            .expect("first egress tunnel admitted");
+        assert_eq!(budgets.egress_semaphore.available_permits(), 0);
+        let over = leshiy_quic::client::open_connect(&conn, &echo_addr).await;
+        assert!(matches!(
+            over,
+            Err(leshiy_quic::QuicError::ConnectStatus(503))
+        ));
+
+        // Closing the 1st egress tunnel releases the egress permit immediately.
+        send1.finish().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), recv1.recv_data()).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budgets.egress_semaphore.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("egress permit must release immediately on stream close");
+
+        // Closing the connection releases the shared session permit immediately.
+        drop(conn);
+        ep.close(0u32.into(), b"done");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while budgets.session_semaphore.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session permit must release immediately on connection close");
+
+        srv_task.abort();
+        echo_task.abort();
     }
 
     #[test]
