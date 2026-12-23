@@ -44,15 +44,34 @@ pub const FREEZE_COOLDOWN_TTL: Duration = Duration::from_secs(120);
 pub const MIN_PASSIVE_GOODPUT_BYTES: u64 = 256 * 1024;
 /// Minimum total observations required per transport before passive history can re-rank `Auto` tiers.
 pub const TRANSPORT_HISTORY_MIN_OBS: u32 = 3;
+/// Minimum independent qualified goodput observations (`>= 256 KiB` each) required on both
+/// incumbent and challenger before passive goodput can override base transport priority.
+pub const TRANSPORT_HISTORY_MIN_GOODPUT_OBS: usize = 3;
 /// Expiry window for per-`(network, server, transport)` passive transport history (2 hours).
 pub const TRANSPORT_HISTORY_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 /// Maximum number of recent passive goodput samples retained per `(route, tier)` entry.
 pub const TRANSPORT_HISTORY_MAX_SAMPLES: usize = 16;
+/// Maximum number of timestamped connect/stall events retained per `(route, tier)` entry.
+pub const TRANSPORT_HISTORY_MAX_EVENTS: usize = 64;
 /// Minimum relative score advantage (20%) required by hysteresis before promoting a non-default
 /// tier ahead of the incumbent tier in `Auto` ranking.
 pub const TRANSPORT_HISTORY_HYSTERESIS_RATIO: f64 = 0.20;
 /// Maximum number of `(route_key, tier)` passive history entries retained in memory.
 pub const MAX_TRANSPORT_HISTORY_ENTRIES: usize = 256;
+/// Maximum number of per-route [`RouteHealth`] entries retained in memory across roaming networks.
+pub const MAX_ROUTE_HEALTH_ENTRIES: usize = 256;
+/// Maximum idle gap between consecutive chunks before an incomplete passive goodput window is
+/// closed/discarded so idle periods never depress measured throughput.
+pub const PASSIVE_GOODPUT_IDLE_GAP: Duration = Duration::from_secs(2);
+/// Maximum wall-clock span of a single passive goodput accumulation window before an incomplete
+/// (`< 256 KiB`) trickle is discarded as interactive/idle traffic.
+pub const PASSIVE_GOODPUT_MAX_WINDOW: Duration = Duration::from_secs(10);
+/// Minimum active interval before a long-running stream emits an intermediate periodic goodput
+/// sample (preventing a single burst from manufacturing multiple correlated samples).
+pub const PASSIVE_GOODPUT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum first-chunk wait duration on a download stream that is still counted as active transfer
+/// rather than server think-time (TTFB).
+pub const PASSIVE_GOODPUT_FIRST_RECV_ACTIVE_MAX: Duration = Duration::from_millis(100);
 
 /// Default maximum simultaneous TLS dial attempts per server (anti-burst guard).
 pub const DEFAULT_MAX_CONCURRENT_DIALS: usize = 2;
@@ -158,6 +177,245 @@ impl RouteHealth {
     pub fn is_freeze_cooldown(&self, now: Instant) -> bool {
         self.freeze_cooldown_until.is_some_and(|until| now < until)
     }
+
+    pub fn has_any_active_mark(&self, now: Instant) -> bool {
+        self.is_udp_dead(now)
+            || self.is_udp_uncertain(now)
+            || self.is_16kb_cut(now)
+            || self.is_pq_dropped(now)
+            || self.is_sni_rst(now)
+            || self.is_freeze_cooldown(now)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RouteHealthRecord {
+    health: RouteHealth,
+    last_touched: Instant,
+}
+
+impl RouteHealthRecord {
+    fn new(now: Instant) -> Self {
+        Self {
+            health: RouteHealth::default(),
+            last_touched: now,
+        }
+    }
+}
+
+/// Direction of a passively observed transfer sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransferDirection {
+    Download,
+    Upload,
+}
+
+/// Fixed identity binding a passive goodput sampler to one live connection generation on one
+/// `(network_scope, route_key, tier)`. Any reconnect or network change invalidates this binding
+/// so in-progress samples are discarded instead of polluting another route or network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoodputBinding {
+    pub network_scope: String,
+    pub network_epoch: u64,
+    pub route_key: String,
+    pub tier: AegisTier,
+    pub connection_generation: u64,
+}
+
+/// Passive per-direction monotonic transfer window for a single stream or datagram flow.
+///
+/// Tracks confirmed transferred bytes over active monotonic intervals while ignoring idle gaps,
+/// server think-time (TTFB), and tiny/interactive transfers below [`MIN_PASSIVE_GOODPUT_BYTES`].
+#[derive(Clone, Debug)]
+pub struct DirectionalGoodputWindow {
+    direction: TransferDirection,
+    window_start: Option<Instant>,
+    last_activity: Option<Instant>,
+    bytes: u64,
+    active_elapsed: Duration,
+}
+
+impl DirectionalGoodputWindow {
+    pub fn new(direction: TransferDirection) -> Self {
+        Self {
+            direction,
+            window_start: None,
+            last_activity: None,
+            bytes: 0,
+            active_elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Discard any in-progress accumulation without emitting a sample.
+    pub fn reset(&mut self) {
+        self.window_start = None;
+        self.last_activity = None;
+        self.bytes = 0;
+        self.active_elapsed = Duration::ZERO;
+    }
+
+    fn take_qualified_if_ready(&mut self) -> Option<(u64, Duration)> {
+        let ready = self.bytes >= MIN_PASSIVE_GOODPUT_BYTES && !self.active_elapsed.is_zero();
+        let sample = ready.then_some((self.bytes, self.active_elapsed));
+        self.reset();
+        sample
+    }
+
+    /// Record a confirmed I/O operation spanning `[op_start, op_end]` that moved `bytes` payload
+    /// bytes. Returns a qualified `(bytes, active_duration)` sample whenever a completed burst or
+    /// sustained periodic interval crosses [`MIN_PASSIVE_GOODPUT_BYTES`].
+    pub fn record_io(
+        &mut self,
+        bytes: u64,
+        op_start: Instant,
+        op_end: Instant,
+    ) -> Option<(u64, Duration)> {
+        if bytes == 0 {
+            return None;
+        }
+        let op_end = op_end.max(op_start);
+        let op_dur = op_end.saturating_duration_since(op_start);
+        let mut emitted = None;
+
+        // If an existing window was interrupted by an idle gap or exceeded the max trickle window,
+        // flush it if it already reached >= 256 KiB; otherwise discard it as idle/interactive.
+        if let (Some(win_start), Some(last_act)) = (self.window_start, self.last_activity) {
+            let idle_gap = op_start.saturating_duration_since(last_act);
+            let window_age = op_end.saturating_duration_since(win_start);
+            if idle_gap > PASSIVE_GOODPUT_IDLE_GAP
+                || (window_age > PASSIVE_GOODPUT_MAX_WINDOW
+                    && self.bytes < MIN_PASSIVE_GOODPUT_BYTES)
+            {
+                emitted = self.take_qualified_if_ready();
+            }
+        }
+
+        if self.window_start.is_none() {
+            match self.direction {
+                TransferDirection::Upload => {
+                    // Uploads have no server think-time before send() completes: count full active
+                    // write duration directly.
+                    self.window_start = Some(op_start);
+                    self.last_activity = Some(op_end);
+                    self.bytes = bytes;
+                    self.active_elapsed = op_dur;
+                }
+                TransferDirection::Download => {
+                    if bytes >= MIN_PASSIVE_GOODPUT_BYTES && op_dur <= PASSIVE_GOODPUT_MAX_WINDOW {
+                        // Single large read carrying >= 256 KiB within the active window bound.
+                        self.window_start = Some(op_start);
+                        self.last_activity = Some(op_end);
+                        self.bytes = bytes;
+                        self.active_elapsed = op_dur;
+                    } else if op_dur <= PASSIVE_GOODPUT_FIRST_RECV_ACTIVE_MAX {
+                        // Prompt first chunk (no significant idle/TTFB wait): count from op_start.
+                        self.window_start = Some(op_start);
+                        self.last_activity = Some(op_end);
+                        self.bytes = bytes;
+                        self.active_elapsed = op_dur;
+                    } else {
+                        // First chunk waited >100ms (may include idle read or server TTFB): anchor
+                        // active streaming timing from chunk 1 arrival without counting think-time.
+                        self.window_start = Some(op_end);
+                        self.last_activity = Some(op_end);
+                        self.bytes = 0;
+                        self.active_elapsed = Duration::ZERO;
+                    }
+                }
+            }
+        } else if let Some(last_act) = self.last_activity {
+            let step = op_end.saturating_duration_since(last_act);
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.active_elapsed = self.active_elapsed.saturating_add(step);
+            self.last_activity = Some(op_end);
+        }
+
+        // For long-running continuous transfers, emit independent periodic samples once both
+        // >= 256 KiB and >= PASSIVE_GOODPUT_SAMPLE_INTERVAL (1s) have elapsed.
+        if emitted.is_none()
+            && self.bytes >= MIN_PASSIVE_GOODPUT_BYTES
+            && self.active_elapsed >= PASSIVE_GOODPUT_SAMPLE_INTERVAL
+        {
+            emitted = self.take_qualified_if_ready();
+        }
+
+        emitted
+    }
+
+    /// Finalize the window on clean stream EOF / half-close / graceful drop, returning a sample
+    /// only if `>= 256 KiB` were transferred over a non-zero monotonic active interval.
+    pub fn finish(&mut self) -> Option<(u64, Duration)> {
+        self.take_qualified_if_ready()
+    }
+}
+
+/// Thread-safe tunnel-scoped passive goodput recorder bound to one live connection generation.
+#[derive(Debug)]
+pub struct PassiveGoodputTracker {
+    cache: Arc<NetworkProfileCache>,
+    binding: GoodputBinding,
+    invalidated: std::sync::atomic::AtomicBool,
+}
+
+impl PassiveGoodputTracker {
+    /// Bind a new passive goodput tracker to `(route_key, tier, connection_generation)` under the
+    /// cache's current network scope and epoch, superseding any prior connection generation on
+    /// `route_key`.
+    pub fn bind(
+        cache: Arc<NetworkProfileCache>,
+        route_key: impl Into<String>,
+        tier: AegisTier,
+        connection_generation: u64,
+    ) -> Arc<Self> {
+        let resolved_route = cache.resolve_key(&route_key.into());
+        let (network_scope, network_epoch) = cache.current_network_state();
+        cache.register_active_connection_generation(&resolved_route, connection_generation);
+        Arc::new(Self {
+            cache,
+            binding: GoodputBinding {
+                network_scope,
+                network_epoch,
+                route_key: resolved_route,
+                tier,
+                connection_generation,
+            },
+            invalidated: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn binding(&self) -> &GoodputBinding {
+        &self.binding
+    }
+
+    /// Mark this tracker invalid (e.g. tunnel dropped or closed) so all in-progress stream samples
+    /// are discarded rather than committed.
+    pub fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` iff this connection generation is still live on the exact network scope and
+    /// epoch it was bound to.
+    pub fn is_valid(&self) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.is_goodput_binding_valid(&self.binding)
+    }
+
+    /// Commit a qualified passive goodput sample if and only if the binding is still valid.
+    pub fn commit_sample(
+        &self,
+        direction: TransferDirection,
+        bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        self.cache
+            .record_transport_goodput_bound(&self.binding, direction, bytes, duration, now)
+    }
 }
 
 /// Bounded per-`(network, server, transport)` passive observation record stored inside
@@ -170,6 +428,10 @@ pub struct TransportHistoryEntry {
     pub connect_rtt_ewma_ms: Option<f64>,
     pub goodput_samples: VecDeque<(Instant, f64)>,
     pub last_updated: Instant,
+    connect_success_events: VecDeque<Instant>,
+    connect_failure_events: VecDeque<Instant>,
+    stall_events: VecDeque<Instant>,
+    connect_rtt_updated_at: Option<Instant>,
 }
 
 impl TransportHistoryEntry {
@@ -181,11 +443,32 @@ impl TransportHistoryEntry {
             connect_rtt_ewma_ms: None,
             goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
             last_updated: now,
+            connect_success_events: VecDeque::with_capacity(8),
+            connect_failure_events: VecDeque::with_capacity(8),
+            stall_events: VecDeque::with_capacity(4),
+            connect_rtt_updated_at: None,
         }
     }
 
     fn is_expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_updated) >= TRANSPORT_HISTORY_TTL
+    }
+
+    fn prune_ts_queue(q: &mut VecDeque<Instant>, now: Instant) {
+        while let Some(&ts) = q.front() {
+            if now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_ts_bounded(q: &mut VecDeque<Instant>, ts: Instant) {
+        while q.len() >= TRANSPORT_HISTORY_MAX_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(ts);
     }
 
     fn prune_samples(&mut self, now: Instant) {
@@ -196,6 +479,25 @@ impl TransportHistoryEntry {
                 break;
             }
         }
+        Self::prune_ts_queue(&mut self.connect_success_events, now);
+        Self::prune_ts_queue(&mut self.connect_failure_events, now);
+        Self::prune_ts_queue(&mut self.stall_events, now);
+        if self
+            .connect_rtt_updated_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL)
+        {
+            self.connect_rtt_ewma_ms = None;
+            self.connect_rtt_updated_at = None;
+        }
+        self.connect_successes = self.connect_success_events.len() as u32;
+        self.connect_failures = self.connect_failure_events.len() as u32;
+        self.stalls = self.stall_events.len() as u32;
+    }
+
+    fn active_event_count(q: &VecDeque<Instant>, now: Instant) -> u32 {
+        q.iter()
+            .filter(|&&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
+            .count() as u32
     }
 
     fn active_goodput_samples(&self, now: Instant) -> Vec<f64> {
@@ -206,10 +508,22 @@ impl TransportHistoryEntry {
             .collect()
     }
 
-    fn summarize(&self, tier: AegisTier, now: Instant) -> Option<TransportHistorySummary> {
+    fn summarize_detailed(
+        &self,
+        tier: AegisTier,
+        now: Instant,
+    ) -> Option<(TransportHistorySummary, f64, Option<f64>)> {
         if self.is_expired(now) {
             return None;
         }
+        let active_successes = Self::active_event_count(&self.connect_success_events, now);
+        let active_failures = Self::active_event_count(&self.connect_failure_events, now);
+        let active_stalls = Self::active_event_count(&self.stall_events, now);
+        let active_rtt = self
+            .connect_rtt_updated_at
+            .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
+            .and(self.connect_rtt_ewma_ms);
+
         let mut active_goodput = self.active_goodput_samples(now);
         let goodput_sample_count = active_goodput.len();
         let median_goodput_mbps = if active_goodput.is_empty() {
@@ -224,50 +538,64 @@ impl TransportHistoryEntry {
             }
         };
 
-        let observations = self
-            .connect_successes
-            .saturating_add(self.connect_failures)
-            .saturating_add(self.stalls)
+        let observations = active_successes
+            .saturating_add(active_failures)
+            .saturating_add(active_stalls)
             .saturating_add(goodput_sample_count as u32);
         if observations == 0 {
             return None;
         }
 
-        let connect_total = self.connect_successes.saturating_add(self.connect_failures);
+        let connect_total = active_successes.saturating_add(active_failures);
         let connect_pts = if connect_total > 0 {
-            45.0 * (f64::from(self.connect_successes) / f64::from(connect_total))
+            35.0 * (f64::from(active_successes) / f64::from(connect_total))
         } else {
             35.0
         };
 
-        let stability_denom = self
-            .connect_successes
+        let stability_denom = active_successes
             .saturating_add(goodput_sample_count as u32)
-            .saturating_add(self.stalls)
+            .saturating_add(active_stalls)
             .max(1);
-        let stall_ratio = (f64::from(self.stalls) / f64::from(stability_denom)).min(1.0);
-        let stability_pts = 25.0 * (1.0 - stall_ratio) * 0.7_f64.powi(self.stalls.min(6) as i32);
+        let stall_ratio = (f64::from(active_stalls) / f64::from(stability_denom)).min(1.0);
+        let stability_pts = 25.0 * (1.0 - stall_ratio) * 0.7_f64.powi(active_stalls.min(6) as i32);
 
-        let perf_pts = if let Some(mbps) = median_goodput_mbps {
-            30.0 * (mbps / (mbps + 25.0))
-        } else if let Some(rtt_ms) = self.connect_rtt_ewma_ms {
-            15.0 * (100.0 / (100.0 + rtt_ms.max(0.0)))
+        // RTT contributes at most 10 pts (healthy non-goodput range [60..70], max ratio 1.167 < 1.20),
+        // guaranteeing handshake RTT alone can NEVER flip base transport priority without either
+        // reliability/stall degradation or >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS goodput samples.
+        let rtt_pts = if let Some(rtt_ms) = active_rtt {
+            10.0 * (100.0 / (100.0 + rtt_ms.max(0.0)))
         } else {
-            0.0
+            5.0
+        };
+        let score_without_goodput = (connect_pts + stability_pts + rtt_pts).clamp(0.0, 100.0);
+
+        let score_with_goodput = if goodput_sample_count >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS {
+            median_goodput_mbps.map(|mbps| {
+                let goodput_pts = 40.0 * (mbps / (mbps + 15.0));
+                (connect_pts + stability_pts + goodput_pts).clamp(0.0, 100.0)
+            })
+        } else {
+            None
         };
 
-        let score = (connect_pts + stability_pts + perf_pts).clamp(0.0, 100.0);
-        Some(TransportHistorySummary {
+        let score = score_with_goodput.unwrap_or(score_without_goodput);
+        let summary = TransportHistorySummary {
             tier,
             observations,
-            connect_successes: self.connect_successes,
-            connect_failures: self.connect_failures,
-            stalls: self.stalls,
-            connect_rtt_ewma_ms: self.connect_rtt_ewma_ms,
+            connect_successes: active_successes,
+            connect_failures: active_failures,
+            stalls: active_stalls,
+            connect_rtt_ewma_ms: active_rtt,
             median_goodput_mbps,
             goodput_sample_count,
             score,
-        })
+        };
+        Some((summary, score_without_goodput, score_with_goodput))
+    }
+
+    fn summarize(&self, tier: AegisTier, now: Instant) -> Option<TransportHistorySummary> {
+        self.summarize_detailed(tier, now).map(|(s, _, _)| s)
     }
 }
 
@@ -299,10 +627,13 @@ fn beats_with_hysteresis(challenger_score: f64, incumbent_score: f64) -> bool {
 /// so mobile and Wi-Fi observations never contaminate each other.
 #[derive(Clone, Debug)]
 pub struct NetworkProfileCache {
-    entries: Arc<Mutex<HashMap<String, RouteHealth>>>,
+    entries: Arc<Mutex<HashMap<String, RouteHealthRecord>>>,
     transport_history: Arc<Mutex<HashMap<(String, AegisTier), TransportHistoryEntry>>>,
     active_network: Arc<Mutex<String>>,
     generation: Arc<AtomicU64>,
+    network_epoch: Arc<AtomicU64>,
+    connection_generation: Arc<AtomicU64>,
+    active_route_generations: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for NetworkProfileCache {
@@ -318,7 +649,100 @@ impl NetworkProfileCache {
             transport_history: Arc::new(Mutex::new(HashMap::new())),
             active_network: Arc::new(Mutex::new(DEFAULT_NETWORK_SCOPE.to_string())),
             generation: Arc::new(AtomicU64::new(0)),
+            network_epoch: Arc::new(AtomicU64::new(0)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
+            active_route_generations: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Return the current monotonic network scope change epoch (incremented on every scope switch).
+    pub fn network_epoch(&self) -> u64 {
+        self.network_epoch.load(Ordering::Acquire)
+    }
+
+    /// Atomically snapshot `(active_network_scope, network_epoch)`.
+    pub fn current_network_state(&self) -> (String, u64) {
+        let scope = self
+            .active_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let epoch = self.network_epoch.load(Ordering::Acquire);
+        (scope, epoch)
+    }
+
+    /// Allocate the next monotonic connection/dial generation identifier (`>= 1`).
+    pub fn next_connection_generation(&self) -> u64 {
+        self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn register_active_connection_generation(&self, resolved_route: &str, gen_id: u64) {
+        let mut map = self
+            .active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_ROUTE_HEALTH_ENTRIES
+            && !map.contains_key(resolved_route)
+            && let Some(oldest) = map.iter().min_by_key(|(_, g)| **g).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(resolved_route.to_string(), gen_id);
+    }
+
+    /// Return the currently registered active connection generation for `route_key`, if any.
+    pub fn active_connection_generation(&self, route_key: &str) -> Option<u64> {
+        let resolved = self.resolve_key(route_key);
+        self.active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resolved)
+            .copied()
+    }
+
+    fn is_goodput_binding_valid(&self, binding: &GoodputBinding) -> bool {
+        let (scope, epoch) = self.current_network_state();
+        if epoch != binding.network_epoch || scope != binding.network_scope {
+            return false;
+        }
+        self.active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&binding.route_key)
+            .copied()
+            == Some(binding.connection_generation)
+    }
+
+    fn evict_route_health_if_needed(map: &mut HashMap<String, RouteHealthRecord>, now: Instant) {
+        if map.len() < MAX_ROUTE_HEALTH_ENTRIES {
+            return;
+        }
+        map.retain(|_, rec| rec.health.has_any_active_mark(now));
+        while map.len() >= MAX_ROUTE_HEALTH_ENTRIES {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, rec)| rec.last_touched)
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest_key else {
+                break;
+            };
+            map.remove(&k);
+        }
+    }
+
+    fn touch_route_health_mut(
+        map: &mut HashMap<String, RouteHealthRecord>,
+        resolved: String,
+        now: Instant,
+    ) -> &mut RouteHealth {
+        if !map.contains_key(&resolved) {
+            Self::evict_route_health_if_needed(map, now);
+        }
+        let rec = map
+            .entry(resolved)
+            .or_insert_with(|| RouteHealthRecord::new(now));
+        rec.last_touched = now;
+        &mut rec.health
     }
 
     /// Build a canonical cache key from an optional network signature (e.g. anonymized
@@ -358,7 +782,10 @@ impl NetworkProfileCache {
             .active_network
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *active = next.clone();
+        if *active != next {
+            *active = next.clone();
+            self.network_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         next
     }
 
@@ -396,7 +823,7 @@ impl NetworkProfileCache {
     pub fn mark_udp_dead_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let health = map.entry(resolved).or_default();
+        let health = Self::touch_route_health_mut(&mut map, resolved, now);
         health.udp_dead_until = Some(now + UDP_DEAD_TTL);
         health.udp_uncertain_until = None;
     }
@@ -411,7 +838,7 @@ impl NetworkProfileCache {
     pub fn mark_udp_uncertain_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let health = map.entry(resolved).or_default();
+        let health = Self::touch_route_health_mut(&mut map, resolved, now);
         health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
     }
 
@@ -419,9 +846,9 @@ impl NetworkProfileCache {
     pub fn clear_udp_marks(&self, key: &str) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(health) = map.get_mut(&resolved) {
-            health.udp_dead_until = None;
-            health.udp_uncertain_until = None;
+        if let Some(rec) = map.get_mut(&resolved) {
+            rec.health.udp_dead_until = None;
+            rec.health.udp_uncertain_until = None;
         }
     }
 
@@ -437,7 +864,7 @@ impl NetworkProfileCache {
     ) -> Option<(&'static str, Duration)> {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).and_then(|h| h.udp_mark(now))
+        map.get(&resolved).and_then(|r| r.health.udp_mark(now))
     }
 
     /// Record that long TCP connections freeze near 16 KiB on `key` (TTL: 2 hours).
@@ -448,7 +875,8 @@ impl NetworkProfileCache {
     pub fn mark_16kb_freeze_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resolved).or_default().cut_16kb_until = Some(now + CUT_16KB_TTL);
+        Self::touch_route_health_mut(&mut map, resolved, now).cut_16kb_until =
+            Some(now + CUT_16KB_TTL);
     }
 
     /// Record that multi-segment post-quantum ClientHellos are dropped on `key` (TTL: 2 hours).
@@ -459,7 +887,8 @@ impl NetworkProfileCache {
     pub fn mark_pq_dropped_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resolved).or_default().pq_dropped_until = Some(now + PQ_DROPPED_TTL);
+        Self::touch_route_health_mut(&mut map, resolved, now).pq_dropped_until =
+            Some(now + PQ_DROPPED_TTL);
     }
 
     /// Record that SNI inspection injected a TCP RST on `key` (TTL: 2 hours).
@@ -470,7 +899,8 @@ impl NetworkProfileCache {
     pub fn mark_sni_rst_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resolved).or_default().sni_rst_until = Some(now + SNI_RST_TTL);
+        Self::touch_route_health_mut(&mut map, resolved, now).sni_rst_until =
+            Some(now + SNI_RST_TTL);
     }
 
     /// Record a TSPU behavioral freeze on `key`, activating the 120-second **Anti-Flap Shield**.
@@ -481,15 +911,18 @@ impl NetworkProfileCache {
     pub fn mark_behavioral_freeze_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resolved).or_default().freeze_cooldown_until = Some(now + FREEZE_COOLDOWN_TTL);
+        Self::touch_route_health_mut(&mut map, resolved, now).freeze_cooldown_until =
+            Some(now + FREEZE_COOLDOWN_TTL);
     }
 
     /// Lock a TLS profile name on `key` so [`Self::effective_profile`] preserves it while
     /// the 120-second behavioral freeze cooldown is active.
     pub fn lock_profile(&self, key: &str, profile_name: &str) {
         let resolved = self.resolve_key(key);
+        let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resolved).or_default().locked_profile = Some(profile_name.to_string());
+        Self::touch_route_health_mut(&mut map, resolved, now).locked_profile =
+            Some(profile_name.to_string());
     }
 
     /// Returns `true` while the 120-second behavioral freeze cooldown is active on `key`.
@@ -503,7 +936,7 @@ impl NetworkProfileCache {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&resolved)
-            .is_some_and(|h| h.is_freeze_cooldown(now))
+            .is_some_and(|r| r.health.is_freeze_cooldown(now))
     }
 
     pub fn is_udp_dead(&self, key: &str) -> bool {
@@ -513,7 +946,8 @@ impl NetworkProfileCache {
     pub fn is_udp_dead_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|h| h.is_udp_dead(now))
+        map.get(&resolved)
+            .is_some_and(|r| r.health.is_udp_dead(now))
     }
 
     pub fn is_udp_uncertain(&self, key: &str) -> bool {
@@ -523,7 +957,8 @@ impl NetworkProfileCache {
     pub fn is_udp_uncertain_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|h| h.is_udp_uncertain(now))
+        map.get(&resolved)
+            .is_some_and(|r| r.health.is_udp_uncertain(now))
     }
 
     pub fn is_16kb_cut(&self, key: &str) -> bool {
@@ -533,7 +968,8 @@ impl NetworkProfileCache {
     pub fn is_16kb_cut_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|h| h.is_16kb_cut(now))
+        map.get(&resolved)
+            .is_some_and(|r| r.health.is_16kb_cut(now))
     }
 
     pub fn is_pq_dropped(&self, key: &str) -> bool {
@@ -543,7 +979,8 @@ impl NetworkProfileCache {
     pub fn is_pq_dropped_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|h| h.is_pq_dropped(now))
+        map.get(&resolved)
+            .is_some_and(|r| r.health.is_pq_dropped(now))
     }
 
     pub fn is_sni_rst(&self, key: &str) -> bool {
@@ -553,7 +990,7 @@ impl NetworkProfileCache {
     pub fn is_sni_rst_at(&self, key: &str, now: Instant) -> bool {
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).is_some_and(|h| h.is_sni_rst(now))
+        map.get(&resolved).is_some_and(|r| r.health.is_sni_rst(now))
     }
 
     /// Clear cached health state and passive transport history for a specific route key or for
@@ -580,6 +1017,13 @@ impl NetworkProfileCache {
                 k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix)
             });
         }
+        {
+            let mut gens = self
+                .active_route_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            gens.retain(|k, _| k != key_or_network_sig && k != &scoped && !k.starts_with(&prefix));
+        }
     }
 
     /// Clear every entry from the cache (e.g. on OS network interface change).
@@ -589,6 +1033,10 @@ impl NetworkProfileCache {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.active_route_generations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -657,7 +1105,8 @@ impl NetworkProfileCache {
         entry.prune_samples(now);
         entry.last_updated = now;
         if succeeded {
-            entry.connect_successes = entry.connect_successes.saturating_add(1);
+            TransportHistoryEntry::push_ts_bounded(&mut entry.connect_success_events, now);
+            entry.connect_successes = entry.connect_success_events.len() as u32;
             if let Some(elapsed) = handshake_elapsed {
                 let ms = elapsed.as_secs_f64() * 1000.0;
                 if ms.is_finite() && ms >= 0.0 {
@@ -665,10 +1114,12 @@ impl NetworkProfileCache {
                         Some(prev) => 0.35 * ms + 0.65 * prev,
                         None => ms,
                     });
+                    entry.connect_rtt_updated_at = Some(now);
                 }
             }
         } else {
-            entry.connect_failures = entry.connect_failures.saturating_add(1);
+            TransportHistoryEntry::push_ts_bounded(&mut entry.connect_failure_events, now);
+            entry.connect_failures = entry.connect_failure_events.len() as u32;
         }
     }
 
@@ -694,8 +1145,31 @@ impl NetworkProfileCache {
             *entry = TransportHistoryEntry::new(now);
         }
         entry.prune_samples(now);
-        entry.stalls = entry.stalls.saturating_add(1);
+        TransportHistoryEntry::push_ts_bounded(&mut entry.stall_events, now);
+        entry.stalls = entry.stall_events.len() as u32;
         entry.last_updated = now;
+    }
+
+    /// Record a passive goodput sample strictly bound to a live [`GoodputBinding`], rejecting
+    /// stale/roamed samples if the network epoch, network scope, or connection generation changed.
+    pub fn record_transport_goodput_bound(
+        &self,
+        binding: &GoodputBinding,
+        _direction: TransferDirection,
+        transferred_bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        if !self.is_goodput_binding_valid(binding) {
+            return false;
+        }
+        self.record_transport_goodput_at(
+            &binding.route_key,
+            binding.tier,
+            transferred_bytes,
+            duration,
+            now,
+        )
     }
 
     /// Record a passive goodput observation for `(route_key, tier)`.
@@ -822,23 +1296,36 @@ impl NetworkProfileCache {
 
         if primary.len() > 1 {
             let incumbent = primary[0];
-            let incumbent_summary = hist
+            let incumbent_detail = hist
                 .get(&(resolved.clone(), incumbent))
-                .and_then(|e| e.summarize(incumbent, now));
+                .and_then(|e| e.summarize_detailed(incumbent, now));
 
-            if let Some(inc) = incumbent_summary
+            if let Some((inc, inc_no_gp, inc_with_gp)) = incumbent_detail
                 && inc.observations >= TRANSPORT_HISTORY_MIN_OBS
             {
                 let mut best_challenger: Option<(usize, f64)> = None;
                 for (idx, &tier) in primary.iter().enumerate().skip(1) {
-                    if let Some(sum) = hist
+                    let Some((sum, cand_no_gp, cand_with_gp)) = hist
                         .get(&(resolved.clone(), tier))
-                        .and_then(|e| e.summarize(tier, now))
-                        && sum.observations >= TRANSPORT_HISTORY_MIN_OBS
-                        && beats_with_hysteresis(sum.score, inc.score)
-                        && best_challenger.is_none_or(|(_, best_score)| sum.score > best_score)
+                        .and_then(|e| e.summarize_detailed(tier, now))
+                    else {
+                        continue;
+                    };
+                    if sum.observations < TRANSPORT_HISTORY_MIN_OBS {
+                        continue;
+                    }
+                    // Compare apples-to-apples: passive goodput only overrides base priority once
+                    // BOTH incumbent and challenger have >= TRANSPORT_HISTORY_MIN_GOODPUT_OBS
+                    // independent qualified goodput samples. Otherwise compare reliability/stability
+                    // without goodput so 3 handshakes + 1 slow sample can never flip choice.
+                    let (cand_score, inc_score) = match (cand_with_gp, inc_with_gp) {
+                        (Some(c), Some(i)) => (c, i),
+                        _ => (cand_no_gp, inc_no_gp),
+                    };
+                    if beats_with_hysteresis(cand_score, inc_score)
+                        && best_challenger.is_none_or(|(_, best_score)| cand_score > best_score)
                     {
-                        best_challenger = Some((idx, sum.score));
+                        best_challenger = Some((idx, cand_score));
                     }
                 }
                 if let Some((winner_idx, _)) = best_challenger {
@@ -859,7 +1346,7 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&resolved)
-            .cloned()
+            .map(|r| r.health.clone())
     }
 
     /// Return the currently selected SNI for `key` from `sni_pool` (or `fallback` if empty).
@@ -869,15 +1356,16 @@ impl NetworkProfileCache {
         }
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor = map.get(&resolved).map_or(0, |h| h.sni_cursor);
+        let cursor = map.get(&resolved).map_or(0, |r| r.health.sni_cursor);
         sni_pool[cursor % sni_pool.len()].as_str()
     }
 
     /// Advance the rotating SNI cursor for `key` and return the new index.
     pub fn advance_sni(&self, key: &str) -> usize {
         let resolved = self.resolve_key(key);
+        let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(resolved).or_default();
+        let entry = Self::touch_route_health_mut(&mut map, resolved, now);
         entry.sni_cursor = entry.sni_cursor.wrapping_add(1);
         entry.sni_cursor
     }
@@ -898,9 +1386,10 @@ impl NetworkProfileCache {
 
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(health) = map.get(&resolved) else {
+        let Some(rec) = map.get(&resolved) else {
             return base;
         };
+        let health = &rec.health;
 
         if health.is_freeze_cooldown(now) {
             if let Some(locked) = health.locked_profile.as_deref().and_then(Profile::by_name) {
@@ -931,7 +1420,7 @@ impl NetworkProfileCache {
 
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&resolved).is_some_and(|h| h.is_sni_rst(now)) {
+        if map.get(&resolved).is_some_and(|r| r.health.is_sni_rst(now)) {
             return DesyncMode::Combined;
         }
         base
@@ -955,7 +1444,7 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&resolved)
-            .cloned()
+            .map(|r| r.health.clone())
             .unwrap_or_default();
 
         let has_pinned_quic = uri.quic.as_ref().is_some_and(|q| q.cert_sha256.is_some());
@@ -1830,5 +2319,239 @@ mod tests {
             map_len <= MAX_TRANSPORT_HISTORY_ENTRIES,
             "transport history map exceeded cap: {map_len} > {MAX_TRANSPORT_HISTORY_ENTRIES}"
         );
+    }
+
+    #[test]
+    fn m11_old_failures_and_stalls_age_out_independently_despite_active_updates() {
+        let cache = NetworkProfileCache::new();
+        let addr = "198.51.100.77:443";
+        let t0 = Instant::now();
+
+        // Record early failures and stalls at t0.
+        cache.record_transport_connect_at(addr, AegisTier::L1QuicV2, false, None, t0);
+        cache.record_transport_connect_at(addr, AegisTier::L1QuicV2, false, None, t0);
+        cache.record_transport_stall_at(addr, AegisTier::L1QuicV2, t0);
+
+        // Keep refreshing `last_updated` with healthy traffic every 30 minutes for 2.5 hours.
+        for step in 1..=5u64 {
+            let ti = t0 + Duration::from_secs(step * 30 * 60);
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(25)),
+                ti,
+            );
+            assert!(cache.record_transport_goodput_at(
+                addr,
+                AegisTier::L1QuicV2,
+                4 * 1024 * 1024,
+                Duration::from_secs(1),
+                ti,
+            ));
+        }
+
+        // At t0 + 2h30m, entry is still actively updated (not expired), YET the t0 failures
+        // and stalls are > TRANSPORT_HISTORY_TTL (2h) old and MUST have aged out!
+        let t_check = t0 + Duration::from_secs(5 * 30 * 60);
+        let summary = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t_check)
+            .expect("actively used entry must still exist");
+        assert_eq!(
+            summary.connect_failures, 0,
+            "old connect failures (>2h) must age out even while last_updated keeps advancing"
+        );
+        assert_eq!(
+            summary.stalls, 0,
+            "old stalls (>2h) must age out even while last_updated keeps advancing"
+        );
+        assert!(
+            summary.connect_successes >= 3,
+            "recent connect successes within 2h window must remain active"
+        );
+        assert!(
+            summary.goodput_sample_count >= 3,
+            "recent goodput samples within 2h window must remain active"
+        );
+    }
+
+    #[test]
+    fn p13_three_handshakes_plus_single_goodput_sample_cannot_flip_priority() {
+        let cache = NetworkProfileCache::new();
+        let addr = "198.51.100.78:443";
+        let base = [AegisTier::L1QuicV2, AegisTier::L2Reality];
+        let t0 = Instant::now();
+
+        // Both transports complete 3 healthy handshakes with identical RTT.
+        for i in 0..3u64 {
+            let ti = t0 + Duration::from_secs(i);
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(40)),
+                ti,
+            );
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L2Reality,
+                true,
+                Some(Duration::from_millis(40)),
+                ti,
+            );
+        }
+
+        // Only 1 slow goodput sample on L1 + 1 fast sample on L2:
+        // Total observations is 4 (>= 3), BUT qualified goodput count is only 1 (< 3).
+        // Must NOT flip base priority!
+        assert!(cache.record_transport_goodput_at(
+            addr,
+            AegisTier::L1QuicV2,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(10), // ~0.2 Mbps
+            t0 + Duration::from_secs(10),
+        ));
+        assert!(cache.record_transport_goodput_at(
+            addr,
+            AegisTier::L2Reality,
+            32 * 1024 * 1024,
+            Duration::from_secs(1), // ~268 Mbps
+            t0 + Duration::from_secs(10),
+        ));
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(11)),
+            base,
+            "3 handshakes + 1 goodput sample must NEVER flip Auto tier priority"
+        );
+
+        // Even if L2 has 3 fast goodput samples while L1 still only has 1 slow sample,
+        // L1 has not accumulated multiple independent goodput observations -> must NOT flip!
+        for i in 12..14u64 {
+            assert!(cache.record_transport_goodput_at(
+                addr,
+                AegisTier::L2Reality,
+                32 * 1024 * 1024,
+                Duration::from_secs(1),
+                t0 + Duration::from_secs(i),
+            ));
+        }
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(15)),
+            base,
+            "incumbent with <3 qualified goodput samples must not be demoted by goodput alone"
+        );
+
+        // Once L1 ALSO has >= 3 consistently slow goodput samples (while L2 has >= 3 fast),
+        // Auto ranking flips to [L2Reality, L1QuicV2] (never dropping L1).
+        for i in 16..18u64 {
+            assert!(cache.record_transport_goodput_at(
+                addr,
+                AegisTier::L1QuicV2,
+                MIN_PASSIVE_GOODPUT_BYTES,
+                Duration::from_secs(4), // ~0.5 Mbps
+                t0 + Duration::from_secs(i),
+            ));
+        }
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(20)),
+            vec![AegisTier::L2Reality, AegisTier::L1QuicV2],
+            "sustained >=3 qualified goodput samples on both tiers must flip ranking"
+        );
+    }
+
+    #[test]
+    fn m11_route_health_map_is_capped_across_roaming_networks() {
+        let cache = NetworkProfileCache::new();
+        let t0 = Instant::now();
+
+        for i in 0..320u64 {
+            let ti = t0 + Duration::from_secs(i);
+            let key = format!("roam-net-{i}::198.51.100.1:443");
+            cache.mark_udp_dead_at(&key, ti);
+        }
+
+        let entries_len = cache.entries.lock().unwrap().len();
+        assert!(
+            entries_len <= 256,
+            "RouteHealth map exceeded 256-entry cap: {entries_len} > 256"
+        );
+    }
+
+    #[test]
+    fn p13_directional_goodput_window_ignores_idle_gaps_ttfb_and_trickles() {
+        let t0 = Instant::now();
+
+        // 1. Download after 30s idle think-time (TTFB > 100ms): think-time is excluded,
+        //    only subsequent streaming interval counts!
+        let mut dl = DirectionalGoodputWindow::new(TransferDirection::Download);
+        assert!(
+            dl.record_io(16 * 1024, t0, t0 + Duration::from_secs(30))
+                .is_none()
+        );
+        for i in 1..=16u64 {
+            let start = t0 + Duration::from_secs(30) + Duration::from_millis((i - 1) * 5);
+            let end = start + Duration::from_millis(5);
+            assert!(dl.record_io(16 * 1024, start, end).is_none());
+        }
+        let (bytes, dur) = dl.finish().expect("256 KiB burst after TTFB must qualify");
+        assert_eq!(bytes, 256 * 1024);
+        assert_eq!(
+            dur,
+            Duration::from_millis(80),
+            "30s TTFB idle wait must NOT leak into transfer duration"
+        );
+
+        // 2. Idle gap (> 2s) between two 128 KiB bursts discards both (< 256 KiB each).
+        let mut dl_gap = DirectionalGoodputWindow::new(TransferDirection::Download);
+        assert!(
+            dl_gap
+                .record_io(128 * 1024, t0, t0 + Duration::from_millis(20))
+                .is_none()
+        );
+        let after_idle = t0 + Duration::from_secs(4);
+        assert!(
+            dl_gap
+                .record_io(
+                    128 * 1024,
+                    after_idle,
+                    after_idle + Duration::from_millis(20)
+                )
+                .is_none()
+        );
+        assert!(
+            dl_gap.finish().is_none(),
+            "two 128 KiB bursts separated by >2s idle must not combine into a fake 256 KiB sample"
+        );
+
+        // 3. Slow interactive trickle (10 KiB every 500ms for 15s) never reaches 256 KiB within
+        //    PASSIVE_GOODPUT_MAX_WINDOW (10s) and is discarded cleanly.
+        let mut ul_trickle = DirectionalGoodputWindow::new(TransferDirection::Upload);
+        for i in 0..30u64 {
+            let start = t0 + Duration::from_millis(i * 500);
+            assert!(
+                ul_trickle
+                    .record_io(10 * 1024, start, start + Duration::from_millis(5))
+                    .is_none()
+            );
+        }
+        assert!(ul_trickle.finish().is_none());
+
+        // 4. Upload counts full write duration from chunk 1 onward (no TTFB exclusion).
+        let mut ul = DirectionalGoodputWindow::new(TransferDirection::Upload);
+        assert!(
+            ul.record_io(128 * 1024, t0, t0 + Duration::from_millis(250))
+                .is_none()
+        );
+        assert!(
+            ul.record_io(
+                128 * 1024,
+                t0 + Duration::from_millis(250),
+                t0 + Duration::from_millis(500),
+            )
+            .is_none()
+        );
+        let (ul_bytes, ul_dur) = ul.finish().expect("256 KiB upload must qualify");
+        assert_eq!(ul_bytes, 256 * 1024);
+        assert_eq!(ul_dur, Duration::from_millis(500));
     }
 }

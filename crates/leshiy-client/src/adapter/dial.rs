@@ -17,8 +17,8 @@ use crate::failure::{ConnectionFailure, classify_client_error, classify_error, c
 use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
 use crate::ladder::{
     AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES, DEFAULT_FREEZE_STALL_TIMEOUT,
-    FreezeCooldownGuard, HandshakePacer, NetworkProfileCache, SilentFreezeDetector,
-    UDP_UNCERTAIN_TTL,
+    DirectionalGoodputWindow, FreezeCooldownGuard, HandshakePacer, NetworkProfileCache,
+    PassiveGoodputTracker, SilentFreezeDetector, TransferDirection, UDP_UNCERTAIN_TTL,
 };
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
@@ -531,6 +531,351 @@ impl Tunnel for FreezeDetectingTunnel {
             () = self.inner.closed() => {}
             () = &mut notified => {}
         }
+    }
+
+    fn rtt_micros(&self) -> Option<u64> {
+        self.inner.rtt_micros()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
+
+    fn transport_kind(&self) -> Option<TransportKind> {
+        self.inner.transport_kind()
+    }
+}
+
+// ============================================================================
+// Passive Goodput Observation Wrapper (P1.3 / M11)
+// ============================================================================
+
+struct GoodputObservingStream {
+    inner: Box<dyn ProxyStream>,
+    tracker: Arc<PassiveGoodputTracker>,
+    download: Mutex<DirectionalGoodputWindow>,
+    upload: Mutex<DirectionalGoodputWindow>,
+    errored: AtomicBool,
+}
+
+impl GoodputObservingStream {
+    fn new(inner: Box<dyn ProxyStream>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+        Self {
+            inner,
+            tracker,
+            download: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Download)),
+            upload: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Upload)),
+            errored: AtomicBool::new(false),
+        }
+    }
+
+    fn discard_all(&self) {
+        self.errored.store(true, Ordering::Release);
+        self.download
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        self.upload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+
+    fn record_io(
+        &self,
+        direction: TransferDirection,
+        bytes: u64,
+        op_start: Instant,
+        op_end: Instant,
+    ) {
+        if self.errored.load(Ordering::Acquire) || !self.tracker.is_valid() {
+            self.discard_all();
+            return;
+        }
+        let sample = match direction {
+            TransferDirection::Download => self
+                .download
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_io(bytes, op_start, op_end),
+            TransferDirection::Upload => self
+                .upload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_io(bytes, op_start, op_end),
+        };
+        if let Some((sample_bytes, sample_dur)) = sample {
+            self.tracker
+                .commit_sample(direction, sample_bytes, sample_dur, op_end);
+        }
+    }
+
+    fn flush_direction(&self, direction: TransferDirection) {
+        if self.errored.load(Ordering::Acquire) || !self.tracker.is_valid() {
+            self.discard_all();
+            return;
+        }
+        let sample = match direction {
+            TransferDirection::Download => self
+                .download
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(),
+            TransferDirection::Upload => self
+                .upload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(),
+        };
+        if let Some((sample_bytes, sample_dur)) = sample {
+            self.tracker
+                .commit_sample(direction, sample_bytes, sample_dur, Instant::now());
+        }
+    }
+}
+
+impl Drop for GoodputObservingStream {
+    fn drop(&mut self) {
+        if !self.errored.load(Ordering::Acquire) && self.tracker.is_valid() {
+            self.flush_direction(TransferDirection::Upload);
+            self.flush_direction(TransferDirection::Download);
+        } else {
+            self.discard_all();
+        }
+    }
+}
+
+#[async_trait]
+impl ProxyStream for GoodputObservingStream {
+    async fn send(&self, data: Bytes) -> Result<()> {
+        let len = data.len() as u64;
+        let op_start = Instant::now();
+        let res = self.inner.send(data).await;
+        match &res {
+            Ok(()) => self.record_io(TransferDirection::Upload, len, op_start, Instant::now()),
+            Err(_) => self.discard_all(),
+        }
+        res
+    }
+
+    async fn recv(&self) -> Result<Bytes> {
+        let op_start = Instant::now();
+        let res = self.inner.recv().await;
+        match &res {
+            Ok(chunk) if chunk.is_empty() => self.flush_direction(TransferDirection::Download),
+            Ok(chunk) => self.record_io(
+                TransferDirection::Download,
+                chunk.len() as u64,
+                op_start,
+                Instant::now(),
+            ),
+            Err(_) => self.discard_all(),
+        }
+        res
+    }
+
+    async fn shutdown_write(&self) -> Result<()> {
+        let res = self.inner.shutdown_write().await;
+        if res.is_ok() {
+            self.flush_direction(TransferDirection::Upload);
+        } else {
+            self.discard_all();
+        }
+        res
+    }
+
+    async fn close(&self) -> Result<()> {
+        let res = self.inner.close().await;
+        if res.is_ok() {
+            self.flush_direction(TransferDirection::Upload);
+            self.flush_direction(TransferDirection::Download);
+        } else {
+            self.discard_all();
+        }
+        res
+    }
+
+    async fn reset(&self) -> Result<()> {
+        self.discard_all();
+        self.inner.reset().await
+    }
+
+    fn supports_half_close(&self) -> bool {
+        self.inner.supports_half_close()
+    }
+}
+
+struct GoodputObservingDatagram {
+    inner: Box<dyn DatagramFlow>,
+    tracker: Arc<PassiveGoodputTracker>,
+    download: DirectionalGoodputWindow,
+    upload: DirectionalGoodputWindow,
+    errored: bool,
+}
+
+impl GoodputObservingDatagram {
+    fn new(inner: Box<dyn DatagramFlow>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+        Self {
+            inner,
+            tracker,
+            download: DirectionalGoodputWindow::new(TransferDirection::Download),
+            upload: DirectionalGoodputWindow::new(TransferDirection::Upload),
+            errored: false,
+        }
+    }
+
+    fn discard_all(&mut self) {
+        self.errored = true;
+        self.download.reset();
+        self.upload.reset();
+    }
+
+    fn flush_all(&mut self) {
+        if self.errored || !self.tracker.is_valid() {
+            self.discard_all();
+            return;
+        }
+        let now = Instant::now();
+        if let Some((b, d)) = self.upload.finish() {
+            self.tracker
+                .commit_sample(TransferDirection::Upload, b, d, now);
+        }
+        if let Some((b, d)) = self.download.finish() {
+            self.tracker
+                .commit_sample(TransferDirection::Download, b, d, now);
+        }
+    }
+}
+
+impl Drop for GoodputObservingDatagram {
+    fn drop(&mut self) {
+        self.flush_all();
+    }
+}
+
+#[async_trait]
+impl DatagramFlow for GoodputObservingDatagram {
+    async fn send(&mut self, data: Bytes) -> Result<()> {
+        let len = data.len() as u64;
+        let op_start = Instant::now();
+        let res = self.inner.send(data).await;
+        match &res {
+            Ok(()) => {
+                if self.errored || !self.tracker.is_valid() {
+                    self.discard_all();
+                } else {
+                    let op_end = Instant::now();
+                    if let Some((b, d)) = self.upload.record_io(len, op_start, op_end) {
+                        self.tracker
+                            .commit_sample(TransferDirection::Upload, b, d, op_end);
+                    }
+                }
+            }
+            Err(_) => self.discard_all(),
+        }
+        res
+    }
+
+    async fn recv(&mut self) -> Result<Bytes> {
+        let op_start = Instant::now();
+        let res = self.inner.recv().await;
+        match &res {
+            Ok(chunk) if chunk.is_empty() => {
+                if !self.errored && self.tracker.is_valid() {
+                    if let Some((b, d)) = self.download.finish() {
+                        self.tracker.commit_sample(
+                            TransferDirection::Download,
+                            b,
+                            d,
+                            Instant::now(),
+                        );
+                    }
+                } else {
+                    self.discard_all();
+                }
+            }
+            Ok(chunk) => {
+                if self.errored || !self.tracker.is_valid() {
+                    self.discard_all();
+                } else {
+                    let op_end = Instant::now();
+                    if let Some((b, d)) =
+                        self.download
+                            .record_io(chunk.len() as u64, op_start, op_end)
+                    {
+                        self.tracker
+                            .commit_sample(TransferDirection::Download, b, d, op_end);
+                    }
+                }
+            }
+            Err(_) => self.discard_all(),
+        }
+        res
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        let res = self.inner.close().await;
+        if res.is_ok() {
+            self.flush_all();
+        } else {
+            self.discard_all();
+        }
+        res
+    }
+}
+
+/// [`Tunnel`] wrapper that passively records confirmed transfer goodput (`>= 256 KiB` active
+/// directional intervals) into [`NetworkProfileCache`] for the bound
+/// `(network_scope, route_key, tier, connection_generation)`.
+///
+/// Never initiates probes or interrupts live sessions; automatically invalidates and discards
+/// in-progress samples on tunnel close, drop, reconnect, or OS network change.
+pub(crate) struct GoodputObservingTunnel {
+    inner: Box<dyn Tunnel>,
+    tracker: Arc<PassiveGoodputTracker>,
+}
+
+impl GoodputObservingTunnel {
+    pub(crate) fn new(inner: Box<dyn Tunnel>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+        Self { inner, tracker }
+    }
+}
+
+impl Drop for GoodputObservingTunnel {
+    fn drop(&mut self) {
+        self.tracker.invalidate();
+    }
+}
+
+#[async_trait]
+impl Tunnel for GoodputObservingTunnel {
+    async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+        let stream = self.inner.open(target).await?;
+        Ok(Box::new(GoodputObservingStream::new(
+            stream,
+            Arc::clone(&self.tracker),
+        )))
+    }
+
+    async fn open_datagram(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+        let flow = self.inner.open_datagram(target).await?;
+        Ok(Box::new(GoodputObservingDatagram::new(
+            flow,
+            Arc::clone(&self.tracker),
+        )))
+    }
+
+    async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
+        let flow = self.inner.open_icmp(target).await?;
+        Ok(Box::new(GoodputObservingDatagram::new(
+            flow,
+            Arc::clone(&self.tracker),
+        )))
+    }
+
+    async fn closed(&self) {
+        self.inner.closed().await;
+        self.tracker.invalidate();
     }
 
     fn rtt_micros(&self) -> Option<u64> {
@@ -1380,7 +1725,15 @@ where
                     | None => {}
                 }
             }
-            Ok(outcome.value)
+            let wrapped = if let Some(tier) = winner_tier {
+                let conn_gen = cache.next_connection_generation();
+                let tracker =
+                    PassiveGoodputTracker::bind(Arc::clone(cache), route_key, tier, conn_gen);
+                Box::new(GoodputObservingTunnel::new(outcome.value, tracker)) as Box<dyn Tunnel>
+            } else {
+                outcome.value
+            };
+            Ok(wrapped)
         }
         Err(race_err) => {
             // Only mark udp_dead on an all-failed race if L1 hit a confirmed UDP blackout
@@ -2789,6 +3142,570 @@ mod tests {
         assert_eq!(
             tiers(&cache),
             vec![AegisTier::L2Reality, AegisTier::L1QuicV2]
+        );
+    }
+
+    // ---- P1.3 & M11 end-to-end passive goodput integration tests (NO manual record_transport_goodput!) ----
+
+    struct PacedTransferStream {
+        chunk_size: usize,
+        recv_delay: Duration,
+        send_delay: Duration,
+        remaining_recv: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ProxyStream for PacedTransferStream {
+        async fn send(&self, _data: Bytes) -> Result<()> {
+            if !self.send_delay.is_zero() {
+                tokio::time::sleep(self.send_delay).await;
+            }
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Bytes> {
+            let take = {
+                let mut rem = self.remaining_recv.lock().unwrap();
+                if *rem == 0 {
+                    return Ok(Bytes::new());
+                }
+                let n = (*rem).min(self.chunk_size);
+                *rem -= n;
+                n
+            };
+            if !self.recv_delay.is_zero() {
+                tokio::time::sleep(self.recv_delay).await;
+            }
+            Ok(Bytes::from(vec![0xCD; take]))
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct PacedTransferTunnel {
+        addr: SocketAddr,
+        kind: TransportKind,
+        total_recv_bytes: usize,
+        chunk_size: usize,
+        recv_delay: Duration,
+        send_delay: Duration,
+        close_notify: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Tunnel for PacedTransferTunnel {
+        async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+            Ok(Box::new(PacedTransferStream {
+                chunk_size: self.chunk_size,
+                recv_delay: self.recv_delay,
+                send_delay: self.send_delay,
+                remaining_recv: Mutex::new(self.total_recv_bytes),
+            }))
+        }
+
+        async fn closed(&self) {
+            self.close_notify.notified().await;
+        }
+
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(self.addr)
+        }
+
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(self.kind)
+        }
+    }
+
+    async fn drain_stream(stream: &dyn ProxyStream) -> usize {
+        let mut total = 0usize;
+        loop {
+            let chunk = stream.recv().await.expect("paced recv");
+            if chunk.is_empty() {
+                break;
+            }
+            total += chunk.len();
+        }
+        total
+    }
+
+    #[tokio::test]
+    async fn p13_e2e_passive_goodput_from_real_transfers_flips_next_dial_and_preserves_invariants()
+    {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let decision_log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.60:443", "198.51.100.60:8443");
+        let l1_addr: SocketAddr = "198.51.100.60:8443".parse().unwrap();
+        let l2_addr: SocketAddr = "198.51.100.60:443".parse().unwrap();
+
+        // Identical handshake RTT (15ms) for L1 and L2; stagger 200ms so priority-0 wins alone
+        // unless explicitly delayed.
+        let handshake_rtt = Duration::from_millis(15);
+        let budget = DialBudget {
+            total: Duration::from_secs(4),
+            stagger_delay: Duration::from_millis(120),
+            max_concurrent: 2,
+        };
+
+        cache.set_network(Some("net-a"));
+        let key_a = cache.scoped_route_key(&parsed.server_addr);
+
+        // Helper dialing through the REAL build_auto_candidates + race_auto_candidates path
+        // (ZERO manual `record_transport_goodput` calls anywhere!).
+        let dial_once = |cache: &Arc<NetworkProfileCache>,
+                         key: &str,
+                         l1_stall_for_l2_probe: bool,
+                         l1_chunk_delay: Duration,
+                         l2_chunk_delay: Duration,
+                         total_recv_bytes: usize,
+                         l1_dropped: Arc<AtomicUsize>,
+                         l2_dropped: Arc<AtomicUsize>,
+                         close_sig: Arc<Notify>| {
+            let cands = build_auto_candidates(cache, key, &parsed);
+            let cache_c = Arc::clone(cache);
+            let log_c = Arc::clone(&decision_log);
+            let key_s = key.to_string();
+            async move {
+                struct DropBump(Arc<AtomicUsize>);
+                impl Drop for DropBump {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let q_started = Arc::new(AtomicBool::new(false));
+                let qf = Arc::clone(&q_started);
+                let first_cand_tier = cands.first().and_then(|c| c.tier);
+                let tunnel = race_auto_candidates(
+                    cands,
+                    &key_s,
+                    &cache_c,
+                    &log_c,
+                    budget,
+                    CancelToken::new(),
+                    q_started,
+                    move |cand| {
+                        let qf = Arc::clone(&qf);
+                        let l1_d = Arc::clone(&l1_dropped);
+                        let l2_d = Arc::clone(&l2_dropped);
+                        let close_n = Arc::clone(&close_sig);
+                        async move {
+                            if cand.tier == Some(AegisTier::L1QuicV2) {
+                                qf.store(true, Ordering::Release);
+                                let _guard = DropBump(l1_d);
+                                if l1_stall_for_l2_probe {
+                                    // Stall past stagger so L2 wins while L1 is cancelled cleanly!
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    Err(ConnectionFailure::Timeout)
+                                } else {
+                                    tokio::time::sleep(handshake_rtt).await;
+                                    Ok(Box::new(PacedTransferTunnel {
+                                        addr: l1_addr,
+                                        kind: TransportKind::Udp,
+                                        total_recv_bytes,
+                                        chunk_size: 32 * 1024,
+                                        recv_delay: l1_chunk_delay,
+                                        send_delay: l1_chunk_delay,
+                                        close_notify: close_n,
+                                    }) as Box<dyn Tunnel>)
+                                }
+                            } else {
+                                let _guard = DropBump(l2_d);
+                                tokio::time::sleep(handshake_rtt).await;
+                                Ok(Box::new(PacedTransferTunnel {
+                                    addr: l2_addr,
+                                    kind: TransportKind::Tcp,
+                                    total_recv_bytes,
+                                    chunk_size: 32 * 1024,
+                                    recv_delay: l2_chunk_delay,
+                                    send_delay: l2_chunk_delay,
+                                    close_notify: close_n,
+                                }) as Box<dyn Tunnel>)
+                            }
+                        }
+                    },
+                )
+                .await
+                .expect("auto dial must succeed");
+                (first_cand_tier, tunnel)
+            }
+        };
+
+        // 1. Idle / sub-256 KiB transfers over L1 MUST NOT create any goodput samples.
+        let (first, idle_tunnel) = dial_once(
+            &cache,
+            &key_a,
+            false,
+            Duration::from_millis(40),
+            Duration::from_millis(2),
+            128 * 1024, // < 256 KiB!
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        assert_eq!(first, Some(AegisTier::L1QuicV2));
+        for _ in 0..4 {
+            let s = idle_tunnel.open("small.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 128 * 1024);
+            s.close().await.unwrap();
+        }
+        assert_eq!(
+            cache
+                .transport_history_summary(&key_a, AegisTier::L1QuicV2)
+                .unwrap()
+                .goodput_sample_count,
+            0,
+            "sub-256 KiB transfers must be completely ignored"
+        );
+        drop(idle_tunnel);
+
+        // 2. Active L1 session + single slow outlier (1 transfer of 320 KiB) MUST NOT flip
+        //    ranking AND active session must remain undisturbed!
+        let active_l1_close = Arc::new(Notify::new());
+        let (first, l1_tunnel) = dial_once(
+            &cache,
+            &key_a,
+            false,
+            Duration::from_millis(55), // ~4.7 Mbps slow L1
+            Duration::from_millis(2),  // ~130 Mbps fast L2
+            320 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&active_l1_close),
+        )
+        .await;
+        assert_eq!(first, Some(AegisTier::L1QuicV2));
+        assert_eq!(l1_tunnel.transport_kind(), Some(TransportKind::Udp));
+
+        // 1 slow transfer on L1 -> count = 1.
+        {
+            let s = l1_tunnel.open("bulk1.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        assert_eq!(
+            cache
+                .transport_history_summary(&key_a, AegisTier::L1QuicV2)
+                .unwrap()
+                .goodput_sample_count,
+            1
+        );
+        // Active session stability: keep using `l1_tunnel` for 2 more independent real transfers
+        // (1 download + 1 upload >= 256 KiB) without any interruption.
+        {
+            let s = l1_tunnel.open("bulk2.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        {
+            let s = l1_tunnel.open("upload1.test:443").await.unwrap();
+            for _ in 0..10 {
+                s.send(Bytes::from(vec![0x5A; 32 * 1024])).await.unwrap();
+            }
+            s.shutdown_write().await.unwrap();
+        }
+        assert_eq!(
+            cache
+                .transport_history_summary(&key_a, AegisTier::L1QuicV2)
+                .unwrap()
+                .goodput_sample_count,
+            3,
+            "real passive download + upload transfers must populate 3 independent L1 samples"
+        );
+        // L2 still has 0 goodput samples -> priority MUST still be [L1, L2]!
+        assert_eq!(
+            build_auto_candidates(&cache, &key_a, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality]
+        );
+        drop(l1_tunnel);
+
+        // 3. L1 momentarily stalls past stagger -> L2 wins AND cancels losing L1 task cleanly
+        //    (marking only soft udp_uncertain, NOT udp_dead).
+        let l1_cancel_drops = Arc::new(AtomicUsize::new(0));
+        let (_first, l2_tunnel) = dial_once(
+            &cache,
+            &key_a,
+            true,
+            Duration::from_millis(55),
+            Duration::from_millis(2),
+            320 * 1024,
+            Arc::clone(&l1_cancel_drops),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        assert_eq!(l2_tunnel.transport_kind(), Some(TransportKind::Tcp));
+        assert!(
+            l1_cancel_drops.load(Ordering::SeqCst) >= 1,
+            "losing L1 dial task must be cancelled and dropped when L2 wins"
+        );
+        assert!(cache.is_udp_uncertain(&key_a));
+        assert!(!cache.is_udp_dead(&key_a));
+
+        // 1 fast L2 transfer alone (< 3 goodput obs) must NOT flip priority yet!
+        {
+            let s = l2_tunnel.open("l2-1.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        assert_eq!(
+            build_auto_candidates(&cache, &key_a, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
+            "single fast L2 sample (<3) must not flip Auto priority"
+        );
+
+        // 2 more fast L2 transfers (total 3 independent qualified samples on L2).
+        for idx in 2..=3 {
+            let s = l2_tunnel.open(&format!("l2-{idx}.test:443")).await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        assert_eq!(
+            cache
+                .transport_history_summary(&key_a, AegisTier::L2Reality)
+                .unwrap()
+                .goodput_sample_count,
+            3
+        );
+        // Active session stability: existing `l2_tunnel` remains usable even after history updates!
+        {
+            let s = l2_tunnel.open("l2-still-alive.test:443").await.unwrap();
+            assert!(!s.recv().await.unwrap().is_empty());
+        }
+        drop(l2_tunnel);
+
+        // 4. NEXT DIAL on Network A with IDENTICAL handshake RTT: passive goodput from real
+        //    transfers MUST flip candidate priority to [L2Reality, L1QuicV2] (keeping L1!) and
+        //    L2 MUST win first without even starting L1!
+        let next_cands = build_auto_candidates(&cache, &key_a, &parsed);
+        assert_eq!(
+            next_cands.iter().filter_map(|c| c.tier).collect::<Vec<_>>(),
+            vec![AegisTier::L2Reality, AegisTier::L1QuicV2],
+            "consistent real goodput advantage must flip priority on NEXT dial without dropping L1"
+        );
+        let l1_started_after_flip = Arc::new(AtomicUsize::new(0));
+        let (promoted_first, next_tunnel) = dial_once(
+            &cache,
+            &key_a,
+            false,
+            Duration::from_millis(55),
+            Duration::from_millis(2),
+            320 * 1024,
+            Arc::clone(&l1_started_after_flip),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        assert_eq!(promoted_first, Some(AegisTier::L2Reality));
+        assert_eq!(next_tunnel.transport_kind(), Some(TransportKind::Tcp));
+        assert_eq!(
+            l1_started_after_flip.load(Ordering::SeqCst),
+            0,
+            "promoted L2 must win before stagger without starting L1"
+        );
+
+        // 5. In-progress sample MUST be discarded on OS network change (A -> B -> A isolation!).
+        let mid_stream = next_tunnel.open("mid-roam.test:443").await.unwrap();
+        // Pull 9 of 10 chunks (288 KiB >= 256 KiB, stream still open / no EOF yet!).
+        for _ in 0..9 {
+            assert!(!mid_stream.recv().await.unwrap().is_empty());
+        }
+        let samples_before_roam = cache
+            .transport_history_summary(&key_a, AegisTier::L2Reality)
+            .unwrap()
+            .goodput_sample_count;
+
+        // Roam to Network B BEFORE stream finishes!
+        cache.on_network_changed(Some("net-b"));
+        let key_b = cache.scoped_route_key(&parsed.server_addr);
+        // Drop/finish the old stream after network change -> sample MUST be discarded from BOTH A and B!
+        drop(mid_stream);
+        drop(next_tunnel);
+
+        assert_eq!(
+            cache
+                .transport_history_summary(&key_a, AegisTier::L2Reality)
+                .unwrap()
+                .goodput_sample_count,
+            samples_before_roam,
+            "in-progress sample across network change must NOT commit to old network A"
+        );
+        assert!(
+            cache
+                .transport_history_summary(&key_b, AegisTier::L2Reality)
+                .is_none(),
+            "in-progress sample across network change must NOT pollute new network B"
+        );
+        // Network B starts clean with default [L1, L2] priority!
+        assert_eq!(
+            build_auto_candidates(&cache, &key_b, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality]
+        );
+
+        // Return to Network A: Network A preserves its learned [L2, L1] ranking!
+        cache.on_network_changed(Some("net-a"));
+        assert_eq!(
+            build_auto_candidates(&cache, &key_a, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L2Reality, AegisTier::L1QuicV2]
+        );
+
+        // 5b. Forced manual L1 (Quic) / L2 (Tcp) dials on a flipped Auto cache must NOT mutate
+        //     Network A's passive transport history or UDP marks!
+        let closed_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_tcp.local_addr().unwrap().to_string();
+        drop(closed_tcp);
+        let manual_uri = format_reality_uri_aegis(
+            &[0x11u8; 32],
+            &closed_addr,
+            "phase09.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &AegisUriOptions {
+                quic: Some(&QuicEndpoint {
+                    addr: "127.0.0.1:1".into(),
+                    sni: "phase09.example.com".into(),
+                    cert_sha256: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let manual_transport = RealTransport::with_cache(
+            Arc::clone(&cache),
+            Arc::new(HandshakePacer::with_limits(2, Duration::from_millis(5))),
+        );
+        assert_eq!(
+            manual_transport
+                .dial_classified(&manual_uri, TransportPref::Quic, CancelToken::new())
+                .await
+                .err(),
+            Some(ConnectionFailure::InvalidConfiguration)
+        );
+        assert_eq!(
+            manual_transport
+                .dial_classified(&manual_uri, TransportPref::Tcp, CancelToken::new())
+                .await
+                .err(),
+            Some(ConnectionFailure::ServerUnavailable)
+        );
+        assert!(
+            cache
+                .transport_history_summary(&closed_addr, AegisTier::L1QuicV2)
+                .is_none()
+        );
+        assert!(
+            cache
+                .transport_history_summary(&closed_addr, AegisTier::L2Reality)
+                .is_none()
+        );
+        assert_eq!(
+            build_auto_candidates(&cache, &key_a, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L2Reality, AegisTier::L1QuicV2],
+            "forced manual L1/L2 attempts must not disturb Network A's Auto history"
+        );
+
+        // 6. Single slow outlier on a fresh network (3 fast + 1 slow outlier on L1 vs 3 fast on L2)
+        //    MUST NOT flip priority because median ignores the single outlier!
+        cache.on_network_changed(Some("net-outlier"));
+        let key_out = cache.scoped_route_key(&parsed.server_addr);
+        for slow_outlier in [false, false, false, true] {
+            let delay = if slow_outlier {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(2)
+            };
+            let (_, t) = dial_once(
+                &cache,
+                &key_out,
+                false,
+                delay,
+                Duration::from_millis(2),
+                320 * 1024,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(Notify::new()),
+            )
+            .await;
+            let s = t.open("out.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+            drop(s);
+            drop(t);
+        }
+        let (_, l2_out) = dial_once(
+            &cache,
+            &key_out,
+            true,
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            320 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        for _ in 0..3 {
+            let s = l2_out.open("l2-out.test:443").await.unwrap();
+            assert_eq!(drain_stream(s.as_ref()).await, 320 * 1024);
+        }
+        drop(l2_out);
+        assert_eq!(
+            build_auto_candidates(&cache, &key_out, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
+            "single slow outlier must never flip median-based Auto priority"
+        );
+    }
+
+    #[tokio::test]
+    async fn p13_in_progress_sample_is_discarded_on_reconnect_generation_change() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let key = cache.scoped_route_key("198.51.100.61:443");
+        let gen1 = cache.next_connection_generation();
+        let tracker1 =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L1QuicV2, gen1);
+        let tunnel1 = GoodputObservingTunnel::new(
+            Box::new(PacedTransferTunnel {
+                addr: "198.51.100.61:8443".parse().unwrap(),
+                kind: TransportKind::Udp,
+                total_recv_bytes: 320 * 1024,
+                chunk_size: 32 * 1024,
+                recv_delay: Duration::from_millis(2),
+                send_delay: Duration::from_millis(2),
+                close_notify: Arc::new(Notify::new()),
+            }),
+            tracker1,
+        );
+
+        let stream1 = tunnel1.open("reconnect.test:443").await.unwrap();
+        for _ in 0..9 {
+            assert!(!stream1.recv().await.unwrap().is_empty());
+        }
+
+        // Reconnect establishes generation 2 on the same route before stream1 finishes!
+        let gen2 = cache.next_connection_generation();
+        let _tracker2 =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen2);
+
+        // Finishing/dropping stream1 from superseded gen1 MUST discard its sample!
+        drop(stream1);
+        drop(tunnel1);
+        assert!(
+            cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .is_none(),
+            "in-progress sample from superseded connection generation must be discarded"
         );
     }
 }
