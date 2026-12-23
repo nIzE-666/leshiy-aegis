@@ -111,6 +111,19 @@ impl QuicTuningConfig {
             udp_send_buffer_size: None,
         }
     }
+
+    /// Override `SO_RCVBUF` request (bytes) on the underlying UDP socket.
+    pub const fn with_udp_recv_buffer_size(mut self, bytes: Option<usize>) -> Self {
+        self.udp_recv_buffer_size = bytes;
+        self
+    }
+
+    /// Override `SO_SNDBUF` request (bytes) on the underlying UDP socket (`None` keeps OS default
+    /// for controlled A/B experiments, M6).
+    pub const fn with_udp_send_buffer_size(mut self, bytes: Option<usize>) -> Self {
+        self.udp_send_buffer_size = bytes;
+        self
+    }
 }
 
 fn bbr_transport_for(
@@ -188,6 +201,23 @@ pub fn server_endpoint_with_profile(
     Ok(ep)
 }
 
+/// Server endpoint with BBR congestion control accepting both QUICv2 (`0x6b3343cf`) and
+/// QUICv1 (`0x00000001`), using [`QuicTransportProfile::Balanced`] and returning the pre/post-wrap
+/// [`crate::stats::UdpSocketBuffers`] audit (M6).
+pub fn server_endpoint_with_audit(
+    listen: std::net::SocketAddr,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<(Endpoint, crate::stats::UdpSocketBuffers)> {
+    server_endpoint_with_tuning(
+        listen,
+        certs,
+        key,
+        QuicTransportProfile::default(),
+        QuicTuningConfig::aegis_default(),
+    )
+}
+
 /// Server endpoint with explicit [`QuicTuningConfig`] and pre/post-wrap [`crate::stats::UdpSocketBuffers`]
 /// readback for Phase 07/08 diagnostics and experiments.
 pub fn server_endpoint_with_tuning(
@@ -196,6 +226,20 @@ pub fn server_endpoint_with_tuning(
     key: PrivateKeyDer<'static>,
     profile: QuicTransportProfile,
     tuning: QuicTuningConfig,
+) -> Result<(Endpoint, crate::stats::UdpSocketBuffers)> {
+    server_endpoint_with_limits(listen, certs, key, profile, tuning, None)
+}
+
+/// Server endpoint with explicit [`QuicTuningConfig`], optional pre-accept `max_incoming` bound
+/// (H4, replacing Quinn's 65536 / 100 MiB default on small VPS nodes), and pre/post-wrap
+/// [`crate::stats::UdpSocketBuffers`] audit (M6).
+pub fn server_endpoint_with_limits(
+    listen: std::net::SocketAddr,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    profile: QuicTransportProfile,
+    tuning: QuicTuningConfig,
+    max_incoming: Option<usize>,
 ) -> Result<(Endpoint, crate::stats::UdpSocketBuffers)> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -219,6 +263,20 @@ pub fn server_endpoint_with_tuning(
     let quic_crypto = QuicV2ServerConfig::try_from_rustls(tls)?;
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
     cfg.transport_config(bbr_transport_for(profile, tuning));
+    if let Some(limit) = max_incoming {
+        let bounded = limit.max(1);
+        // Bound Quinn's pre-accept `Incoming` table & buffers proportionally to ResourceProfile so
+        // an unauthenticated Initial flood cannot chew 100 MiB before `accept()` sees it (H4).
+        const PER_INCOMING_BUF_BYTES: u64 = 256 * 1024;
+        const MAX_TOTAL_INCOMING_BUF_BYTES: u64 = 16 * 1024 * 1024;
+        cfg.max_incoming(bounded);
+        cfg.incoming_buffer_size(PER_INCOMING_BUF_BYTES);
+        cfg.incoming_buffer_size_total(
+            (bounded as u64)
+                .saturating_mul(PER_INCOMING_BUF_BYTES)
+                .min(MAX_TOTAL_INCOMING_BUF_BYTES),
+        );
+    }
     // Build the UDP socket ourselves so a v6 wildcard is dual-stack (accepts
     // IPv4 clients as v4-mapped), wrap it for RFC 9369 QUICv2 inbound type translation,
     // then hand it to quinn via Endpoint::new_with_abstract_socket.
@@ -788,5 +846,49 @@ mod tests {
         assert!(packets.iter().any(|(c, _, v)| *c && *v == QUIC_VERSION_V2));
         assert!(packets.iter().any(|(c, _, v)| !*c && *v == 0));
         assert!(packets.iter().any(|(c, _, v)| *c && *v == QUIC_VERSION_V1));
+    }
+
+    #[tokio::test]
+    async fn server_endpoint_audit_defaults_sndbuf_to_none_and_supports_explicit_sndbuf() {
+        let default_tuning = QuicTuningConfig::aegis_default();
+        assert_eq!(
+            default_tuning.udp_recv_buffer_size,
+            Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE)
+        );
+        assert_eq!(
+            default_tuning.udp_send_buffer_size, None,
+            "default SO_SNDBUF must remain None (OS default) unless explicitly configured"
+        );
+
+        let (certs, key, _) = test_self_signed();
+        let (ep1, audit_default) =
+            server_endpoint_with_audit("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+        assert_eq!(
+            audit_default.requested_recv,
+            Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE)
+        );
+        assert_eq!(audit_default.requested_send, None);
+        assert!(audit_default.effective_recv_before_wrap.is_some());
+        assert!(audit_default.effective_recv_after_wrap.is_some());
+        assert!(audit_default.effective_send_before_wrap.is_some());
+        assert!(audit_default.effective_send_after_wrap.is_some());
+        ep1.close(0u32.into(), b"done");
+
+        let (certs2, key2, _) = test_self_signed();
+        let explicit_snd = default_tuning.with_udp_send_buffer_size(Some(512 * 1024));
+        assert_eq!(explicit_snd.udp_send_buffer_size, Some(512 * 1024));
+        let (ep2, audit_snd) = server_endpoint_with_limits(
+            "127.0.0.1:0".parse().unwrap(),
+            certs2,
+            key2,
+            QuicTransportProfile::Balanced,
+            explicit_snd,
+            Some(32),
+        )
+        .unwrap();
+        assert_eq!(audit_snd.requested_send, Some(512 * 1024));
+        assert!(audit_snd.effective_send_before_wrap.is_some());
+        assert!(audit_snd.effective_send_after_wrap.is_some());
+        ep2.close(0u32.into(), b"done");
     }
 }

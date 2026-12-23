@@ -9,9 +9,51 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Conservative default concurrent QUIC connection cap matching `SmallVps` (1–2 GiB RAM VPS, H4).
+pub const DEFAULT_MAX_QUIC_CONNS: usize = 128;
+/// Conservative default per-IP (/32 v4, /64 v6) concurrent QUIC connection cap (H4).
+pub const DEFAULT_MAX_QUIC_CONNS_PER_IP: usize = 16;
+/// Conservative default concurrent pre-auth/pending QUIC handshakes (H4).
+pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 32;
+/// Wall-clock bound on completing an incoming QUIC handshake before releasing its slot (H4).
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum silence in the remaining direction after the opposite direction cleanly half-closes (P0.2).
+pub const QUIC_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard total cap for draining a half-closed stream even under slow trickle traffic (P0.2).
+pub const QUIC_HALF_CLOSE_TOTAL_LIMIT: Duration = Duration::from_secs(600);
+
+/// Pre-auth and concurrent connection admission limits for the QUIC server (H4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuicConnectionLimits {
+    /// Maximum total concurrent QUIC connections (active + handshaking).
+    pub max_conns: usize,
+    /// Maximum concurrent QUIC connections per source bucket (/32 v4, /64 v6).
+    pub max_conns_per_ip: usize,
+    /// Maximum concurrent in-flight QUIC handshakes waiting on `incoming.await`.
+    pub max_pending_handshakes: usize,
+}
+
+impl Default for QuicConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_conns: DEFAULT_MAX_QUIC_CONNS,
+            max_conns_per_ip: DEFAULT_MAX_QUIC_CONNS_PER_IP,
+            max_pending_handshakes: DEFAULT_MAX_PENDING_HANDSHAKES,
+        }
+    }
+}
+
 /// Runtime options for [`serve_quic_on_endpoint_with_options`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct QuicServerOptions {
+    /// Concurrent total, per-IP, and pending-handshake admission caps (H4).
+    pub connection_limits: QuicConnectionLimits,
+    /// Wall-clock limit for completing an incoming QUIC handshake.
+    pub handshake_timeout: Duration,
+    /// Idle bound on the remaining half-open direction after receiving FIN (P0.2).
+    pub half_close_idle_timeout: Duration,
+    /// Hard total bound on draining a half-closed stream even under slow trickle traffic (P0.2).
+    pub half_close_total_limit: Duration,
     /// Optional server-side telemetry + datagram diagnostics collector.
     pub telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
     /// Optional privacy-safe callback for datagram decode/demux/send drop events.
@@ -22,9 +64,39 @@ pub struct QuicServerOptions {
     pub udp_post_response_delay: Option<Duration>,
 }
 
+impl Default for QuicServerOptions {
+    fn default() -> Self {
+        Self {
+            connection_limits: QuicConnectionLimits::default(),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            half_close_idle_timeout: QUIC_HALF_CLOSE_IDLE_TIMEOUT,
+            half_close_total_limit: QUIC_HALF_CLOSE_TOTAL_LIMIT,
+            telemetry: None,
+            datagram_hook: None,
+            udp_post_response_delay: None,
+        }
+    }
+}
+
 impl QuicServerOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_connection_limits(mut self, limits: QuicConnectionLimits) -> Self {
+        self.connection_limits = limits;
+        self
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    pub fn with_half_close_timeouts(mut self, idle: Duration, total: Duration) -> Self {
+        self.half_close_idle_timeout = idle;
+        self.half_close_total_limit = total;
+        self
     }
 
     pub fn with_telemetry(mut self, telemetry: Arc<crate::stats::QuicServerTelemetry>) -> Self {
@@ -76,8 +148,41 @@ pub async fn run_quic_server(
     masquerade: Masquerade,
     egress: Arc<dyn Egress>,
 ) -> Result<()> {
-    let ep = crate::endpoint::server_endpoint(listen, certs, key)?;
-    serve_quic_on_endpoint(ep, store, masquerade, egress).await
+    run_quic_server_with_options(
+        listen,
+        certs,
+        key,
+        store,
+        masquerade,
+        egress,
+        QuicServerOptions::default(),
+    )
+    .await
+}
+
+/// Bind a QUIC server endpoint with bounded incoming limits and socket buffer audit capture (M6/H4),
+/// then run the accept loop with [`QuicServerOptions`].
+pub async fn run_quic_server_with_options(
+    listen: SocketAddr,
+    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    store: Arc<dyn UserStore>,
+    masquerade: Masquerade,
+    egress: Arc<dyn Egress>,
+    options: QuicServerOptions,
+) -> Result<()> {
+    let (ep, audit) = crate::endpoint::server_endpoint_with_limits(
+        listen,
+        certs,
+        key,
+        crate::endpoint::QuicTransportProfile::default(),
+        crate::endpoint::QuicTuningConfig::aegis_default(),
+        Some(options.connection_limits.max_pending_handshakes),
+    )?;
+    if let Some(ref tel) = options.telemetry {
+        tel.record_server_socket_buffers(audit);
+    }
+    serve_quic_on_endpoint_with_options(ep, store, masquerade, egress, options).await
 }
 
 /// Run the accept loop on an already-built [`quinn::Endpoint`], spawning a detached
@@ -118,12 +223,21 @@ pub async fn serve_quic_on_endpoint_with_options(
     egress: Arc<dyn Egress>,
     options: QuicServerOptions,
 ) -> Result<()> {
-    // Pre-auth admission control, mirroring the REALITY/TCP server: no client cert is required, so
-    // without this an unauthenticated peer could open unbounded concurrent QUIC connections — each
-    // spawning an h3 driver + demux task with per-stream flow-control buffers — before any auth
-    // runs (H5). A rejected attempt is ignored silently (no response), so it's not a probe oracle.
-    let limiter =
-        leshiy_reality::connlimit::ConnLimiter::new(MAX_QUIC_CONNS, MAX_QUIC_CONNS_PER_IP);
+    // Pre-auth admission control bound to ResourceProfile (H4/H5): no client cert is required, so
+    // without bounded total, per-IP, and pending-handshake limits an unauthenticated flood could
+    // exhaust RAM/FDs on a 1.9 GiB VPS before auth runs. Excess attempts are ignored silently
+    // (no response), so admission control is not a probe oracle.
+    let max_conns = options.connection_limits.max_conns.max(1);
+    let max_conns_per_ip = options
+        .connection_limits
+        .max_conns_per_ip
+        .clamp(1, max_conns);
+    let max_pending = options
+        .connection_limits
+        .max_pending_handshakes
+        .clamp(1, max_conns);
+    let limiter = leshiy_reality::connlimit::ConnLimiter::new(max_conns, max_conns_per_ip);
+    let pending_handshakes = Arc::new(tokio::sync::Semaphore::new(max_pending));
     let datagram_diag = options
         .telemetry
         .as_ref()
@@ -132,10 +246,16 @@ pub async fn serve_quic_on_endpoint_with_options(
     if let Some(hook) = options.datagram_hook.clone() {
         datagram_diag.set_hook(Some(hook));
     }
+    let handshake_timeout = options.handshake_timeout;
     let options = Arc::new(options);
     while let Some(incoming) = endpoint.accept().await {
         let ip = leshiy_reality::netguard::canonical_ip(incoming.remote_address().ip());
         let Some(guard) = limiter.try_acquire(ip) else {
+            incoming.ignore();
+            continue;
+        };
+        let Ok(handshake_permit) = pending_handshakes.clone().try_acquire_owned() else {
+            drop(guard);
             incoming.ignore();
             continue;
         };
@@ -148,18 +268,22 @@ pub async fn serve_quic_on_endpoint_with_options(
         );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection handler returns
-            if let Ok(conn) = incoming.await {
-                let _ = serve_h3_conn(conn, store, masq, egress, options, datagram_diag).await;
-            }
+            let conn = match tokio::time::timeout(handshake_timeout, incoming).await {
+                Ok(Ok(conn)) => {
+                    drop(handshake_permit);
+                    conn
+                }
+                _ => {
+                    drop(handshake_permit);
+                    return;
+                }
+            };
+            let _ = serve_h3_conn(conn, store, masq, egress, options, datagram_diag).await;
         });
     }
     Ok(())
 }
 
-/// Total concurrent QUIC connections serviced at once (mirrors the REALITY server's cap).
-const MAX_QUIC_CONNS: usize = 4096;
-/// Concurrent QUIC connections from a single source bucket (/32 v4, /64 v6).
-const MAX_QUIC_CONNS_PER_IP: usize = 64;
 /// Maximum QPACK header-section size we advertise to peers (H3 SETTINGS), in bytes (M7).
 const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 
@@ -253,6 +377,8 @@ async fn handle_request(
             egress,
             dgram_conn,
             options.telemetry.clone(),
+            options.half_close_idle_timeout,
+            options.half_close_total_limit,
         )
         .await;
     }
@@ -412,6 +538,50 @@ async fn serve_masquerade_reverse(
     Ok(())
 }
 
+/// Await `fut`, applying `idle_limit` (per I/O step) and `total_limit` (since `peer_done` flipped)
+/// once the opposite direction has cleanly half-closed (P0.2).
+async fn await_half_close_step<F, T>(
+    fut: F,
+    peer_done: &tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    idle_limit: Duration,
+    total_limit: Duration,
+) -> std::result::Result<T, QuicError>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut peer_done = peer_done.clone();
+    loop {
+        let done = *peer_done.borrow_and_update();
+        if let Some(done_at) = done {
+            let total_rem =
+                (done_at + total_limit).saturating_duration_since(tokio::time::Instant::now());
+            if total_rem.is_zero() {
+                return Err(QuicError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "half-close drain total limit exceeded",
+                )));
+            }
+            let budget = idle_limit.min(total_rem);
+            return tokio::time::timeout(budget, &mut fut).await.map_err(|_| {
+                QuicError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "half-close drain idle timeout",
+                ))
+            });
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            changed = peer_done.changed() => {
+                if changed.is_err() {
+                    return Ok(fut.await);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tunnel(
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -422,6 +592,8 @@ async fn tunnel(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
+    half_close_idle: Duration,
+    half_close_total: Duration,
 ) -> Result<()> {
     let mut stream = stream;
     let before_stats = telemetry
@@ -437,15 +609,25 @@ async fn tunnel(
                 .send_response(http::Response::builder().status(502).body(()).unwrap())
                 .await;
             let _ = stream.finish().await;
+            if let (Some(tel), Some(before)) = (telemetry, before_stats) {
+                let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
+                tel.record_stream_errored(0, 0, before, after);
+            }
             return Ok(());
         }
     };
 
     // Send 200, then bidirectional relay over the split h3 stream.
-    stream
+    if let Err(e) = stream
         .send_response(http::Response::builder().status(200).body(()).unwrap())
         .await
-        .map_err(|e| QuicError::Conn(e.to_string()))?;
+    {
+        if let (Some(tel), Some(before)) = (telemetry, before_stats) {
+            let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
+            tel.record_stream_errored(0, 0, before, after);
+        }
+        return Err(QuicError::Conn(e.to_string()));
+    }
 
     // split() -> (RequestStream<SendStream<Bytes>, Bytes>, RequestStream<RecvStream, Bytes>)
     let (mut send, mut recv) = stream.split();
@@ -456,14 +638,35 @@ async fn tunnel(
     let mut acc_up = 0u64;
     let mut total_down = 0u64;
     let mut total_up = 0u64;
+    let mut down_finished = false;
+    let mut up_finished = false;
     let tel_down = telemetry.clone();
     let tel_up = telemetry.clone();
+    let (peer_done_tx, peer_done_rx) =
+        tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+    let mark_done = || {
+        peer_done_tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(tokio::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        });
+    };
+
     let result = {
         let down = async {
             let mut buf = vec![0u8; 16384];
             loop {
                 let er_t0 = tel_down.as_ref().map(|_| std::time::Instant::now());
-                let n = er.read(&mut buf).await?;
+                let n = await_half_close_step(
+                    er.read(&mut buf),
+                    &peer_done_rx,
+                    half_close_idle,
+                    half_close_total,
+                )
+                .await??;
                 if let (Some(tel), Some(t0)) = (&tel_down, er_t0) {
                     tel.record_egress_read_wait(
                         t0.elapsed().as_micros().min(u64::MAX as u128) as u64
@@ -473,12 +676,23 @@ async fn tunnel(
                     break;
                 }
                 if let Some(tb) = &limits.down {
-                    tb.consume(n as u64).await;
+                    await_half_close_step(
+                        tb.consume(n as u64),
+                        &peer_done_rx,
+                        half_close_idle,
+                        half_close_total,
+                    )
+                    .await?;
                 }
                 let sd_t0 = tel_down.as_ref().map(|_| std::time::Instant::now());
-                send.send_data(Bytes::copy_from_slice(&buf[..n]))
-                    .await
-                    .map_err(|e| QuicError::Conn(e.to_string()))?;
+                await_half_close_step(
+                    send.send_data(Bytes::copy_from_slice(&buf[..n])),
+                    &peer_done_rx,
+                    half_close_idle,
+                    half_close_total,
+                )
+                .await?
+                .map_err(|e| QuicError::Conn(e.to_string()))?;
                 if let (Some(tel), Some(t0)) = (&tel_down, sd_t0) {
                     tel.record_send_data_wait(t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
                 }
@@ -492,18 +706,29 @@ async fn tunnel(
                     }
                 }
             }
-            send.finish()
-                .await
-                .map_err(|e| QuicError::Conn(e.to_string()))?;
+            await_half_close_step(
+                send.finish(),
+                &peer_done_rx,
+                half_close_idle,
+                half_close_total,
+            )
+            .await?
+            .map_err(|e| QuicError::Conn(e.to_string()))?;
+            down_finished = true;
+            mark_done();
             Ok::<(), QuicError>(())
         };
         let up = async {
             loop {
                 let rd_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
-                let maybe_chunk = recv
-                    .recv_data()
-                    .await
-                    .map_err(|e| QuicError::Conn(e.to_string()))?;
+                let maybe_chunk = await_half_close_step(
+                    recv.recv_data(),
+                    &peer_done_rx,
+                    half_close_idle,
+                    half_close_total,
+                )
+                .await?
+                .map_err(|e| QuicError::Conn(e.to_string()))?;
                 if let (Some(tel), Some(t0)) = (&tel_up, rd_t0) {
                     tel.record_recv_data_wait(t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
                 }
@@ -514,10 +739,22 @@ async fn tunnel(
                     let c = chunk.chunk();
                     let n = c.len();
                     if let Some(tb) = &limits.up {
-                        tb.consume(n as u64).await;
+                        await_half_close_step(
+                            tb.consume(n as u64),
+                            &peer_done_rx,
+                            half_close_idle,
+                            half_close_total,
+                        )
+                        .await?;
                     }
                     let ew_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
-                    ew.write_all(c).await?;
+                    await_half_close_step(
+                        ew.write_all(c),
+                        &peer_done_rx,
+                        half_close_idle,
+                        half_close_total,
+                    )
+                    .await??;
                     if let (Some(tel), Some(t0)) = (&tel_up, ew_t0) {
                         tel.record_egress_write_wait(
                             t0.elapsed().as_micros().min(u64::MAX as u128) as u64,
@@ -535,7 +772,15 @@ async fn tunnel(
                     }
                 }
             }
-            ew.shutdown().await?;
+            await_half_close_step(
+                ew.shutdown(),
+                &peer_done_rx,
+                half_close_idle,
+                half_close_total,
+            )
+            .await??;
+            up_finished = true;
+            mark_done();
             Ok::<(), QuicError>(())
         };
         let revoked = async {
@@ -547,16 +792,26 @@ async fn tunnel(
                 }
             }
         };
-        // Normal EOF preserves half-close; errors and policy expiry terminate both halves.
+        // Normal EOF preserves bounded half-close (P0.2); errors, timeouts, and policy expiry
+        // cancel the opposite direction immediately and reset unfinished H3 stream halves.
         tokio::select! {
+            biased;
+            () = revoked => Err(QuicError::Conn("session revoked".into())),
             r = async { tokio::try_join!(down, up).map(|_| ()) } => r,
-            () = revoked => Ok(()),
         }
     };
+    if result.is_err() {
+        if !down_finished {
+            send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+        if !up_finished {
+            recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    }
     store.add_usage(&sid, acc_up, acc_down);
     if let (Some(tel), Some(before)) = (telemetry, before_stats) {
         let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
-        tel.record_stream_finished(total_down, total_up, before, after);
+        tel.record_stream_outcome(result.is_ok(), total_down, total_up, before, after);
     }
     result
 }

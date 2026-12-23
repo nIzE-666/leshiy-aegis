@@ -1811,3 +1811,675 @@ async fn connect_udp_deregisters_on_send_response_error_and_revocation() {
     srv_task.abort();
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn p0_2_repro_errored_write_must_not_increment_completed_streams() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct FailingWriteReadPendingEgress;
+    struct PendingRead;
+    struct FailingWrite;
+
+    #[async_trait::async_trait]
+    impl EgressRead for PendingRead {
+        async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for FailingWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "injected egress write error",
+            ))
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for FailingWriteReadPendingEgress {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            Ok((Box::new(PendingRead), Box::new(FailingWrite)))
+        }
+    }
+
+    let sid = [98; 8];
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let ep_task = ep.clone();
+    let srv_task = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep_task,
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(FailingWriteReadPendingEgress),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, "example.com:443")
+        .await
+        .unwrap();
+    send.send_data(Bytes::from_static(b"trigger-write-err"))
+        .await
+        .unwrap();
+
+    // Server must immediately cancel down and terminate the stream cleanly.
+    let recv_res = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .expect("egress write error must wake client without hanging");
+    assert!(!matches!(recv_res, Ok(Some(_))));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = telemetry.wait_snapshot();
+    assert_eq!(
+        snap.completed_streams, 0,
+        "errored stream must NOT be counted as cleanly completed: {snap:?}"
+    );
+    assert_eq!(
+        snap.errored_streams, 1,
+        "egress write error must increment errored_streams: {snap:?}"
+    );
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 12+: P0.2 (half-close bounds + shutdown error propagation) & H4 (connection caps)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn quic_half_close_bounds_silent_egress_after_client_fin() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct SilentAfterFinEgress;
+    struct PendingRead;
+    struct SinkWrite;
+
+    #[async_trait::async_trait]
+    impl EgressRead for PendingRead {
+        async fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for SinkWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for SilentAfterFinEgress {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            Ok((Box::new(PendingRead), Box::new(SinkWrite)))
+        }
+    }
+
+    let sid = [99; 8];
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let ep_task = ep.clone();
+    let srv_task = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep_task,
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(SilentAfterFinEgress),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(telemetry.clone())
+            .with_half_close_timeouts(Duration::from_millis(120), Duration::from_secs(2)),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, "example.com:443")
+        .await
+        .unwrap();
+    send.send_data(Bytes::from_static(b"req-then-fin"))
+        .await
+        .unwrap();
+    send.finish().await.unwrap();
+
+    // Egress stays silent forever after FIN -> server must enforce half-close idle timeout (~120ms)
+    // and reset the send stream so the client wakes up cleanly without hanging.
+    let t0 = std::time::Instant::now();
+    let recv_res = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .expect("server must bound half-close wait when egress stays silent");
+    assert!(!matches!(recv_res, Ok(Some(_))));
+    assert!(
+        t0.elapsed() >= Duration::from_millis(80),
+        "should wait roughly idle timeout before cutting off, took {:?}",
+        t0.elapsed()
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while telemetry.wait_snapshot().errored_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("half-close timeout must record errored_streams");
+    let snap = telemetry.wait_snapshot();
+    assert_eq!(snap.completed_streams, 0);
+    assert_eq!(snap.errored_streams, 1);
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn quic_half_close_bounds_silent_client_after_egress_eof() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct ImmediateEofEgress;
+    struct OneChunkRead(Option<Vec<u8>>);
+    struct SinkWrite;
+
+    #[async_trait::async_trait]
+    impl EgressRead for OneChunkRead {
+        async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(data) = self.0.take() {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for SinkWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for ImmediateEofEgress {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            Ok((
+                Box::new(OneChunkRead(Some(b"egress-eof".to_vec()))),
+                Box::new(SinkWrite),
+            ))
+        }
+    }
+
+    let sid = [100; 8];
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let ep_task = ep.clone();
+    let srv_task = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep_task,
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(ImmediateEofEgress),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(telemetry.clone())
+            .with_half_close_timeouts(Duration::from_millis(120), Duration::from_secs(2)),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (_send_held_open, mut recv) = leshiy_quic::client::open_connect(&conn, "example.com:443")
+        .await
+        .unwrap();
+
+    // Read full response + clean server FIN, intentionally keeping `_send_held_open` open without FIN.
+    let mut got = Vec::new();
+    while let Some(mut chunk) = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        got.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(got, b"egress-eof");
+
+    // Server's upload half must time out after ~120ms instead of hanging forever.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while telemetry.wait_snapshot().errored_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server must bound half-close wait when client never sends FIN");
+    let snap = telemetry.wait_snapshot();
+    assert_eq!(snap.completed_streams, 0);
+    assert_eq!(snap.errored_streams, 1);
+
+    drop(_send_held_open);
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn quic_half_close_preserves_delayed_response_and_propagates_shutdown_error() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct DelayedOrFailShutdownEgress {
+        fail_shutdown: bool,
+    }
+    struct DelayedRead {
+        fin_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        payload: Option<Vec<u8>>,
+        fail_shutdown: bool,
+    }
+    struct NotifyWrite {
+        fin_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        fail_shutdown: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl EgressRead for DelayedRead {
+        async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_shutdown {
+                std::future::pending().await
+            } else {
+                if let Some(rx) = self.fin_rx.take() {
+                    let _ = rx.await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                if let Some(data) = self.payload.take() {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for NotifyWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            if self.fail_shutdown {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected egress shutdown error",
+                ));
+            }
+            if let Some(tx) = self.fin_tx.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for DelayedOrFailShutdownEgress {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            Ok((
+                Box::new(DelayedRead {
+                    fin_rx: Some(rx),
+                    payload: Some(b"delayed-half-close-ok".to_vec()),
+                    fail_shutdown: self.fail_shutdown,
+                }),
+                Box::new(NotifyWrite {
+                    fin_tx: Some(tx),
+                    fail_shutdown: self.fail_shutdown,
+                }),
+            ))
+        }
+    }
+
+    // Part A: clean delayed response within half-close idle budget completes cleanly.
+    let sid = [101; 8];
+    let tel_ok = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep1 = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr1 = ep1.local_addr().unwrap();
+    let srv1 = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep1.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DelayedOrFailShutdownEgress {
+            fail_shutdown: false,
+        }),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(tel_ok.clone())
+            .with_half_close_timeouts(Duration::from_millis(500), Duration::from_secs(2)),
+    ));
+
+    let conn1 = connect_quic(addr1, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (mut send1, mut recv1) = leshiy_quic::client::open_connect(&conn1, "example.com:443")
+        .await
+        .unwrap();
+    send1.send_data(Bytes::from_static(b"req")).await.unwrap();
+    send1.finish().await.unwrap();
+    let mut got = Vec::new();
+    while let Some(mut chunk) = tokio::time::timeout(Duration::from_secs(2), recv1.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        got.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(got, b"delayed-half-close-ok");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while tel_ok.wait_snapshot().completed_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tel_ok.wait_snapshot().completed_streams, 1);
+    assert_eq!(tel_ok.wait_snapshot().errored_streams, 0);
+    ep1.close(0u32.into(), b"done");
+    srv1.abort();
+    let _ = srv1.await;
+
+    // Part B: egress shutdown() error propagates immediately (does NOT wait 5s idle timeout!).
+    let tel_err = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs2, key2) = self_signed();
+    let pin2 = cert_sha256(certs2[0].as_ref());
+    let ep2 = server_endpoint("127.0.0.1:0".parse().unwrap(), certs2, key2).unwrap();
+    let addr2 = ep2.local_addr().unwrap();
+    let srv2 = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep2.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DelayedOrFailShutdownEgress {
+            fail_shutdown: true,
+        }),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(tel_err.clone())
+            .with_half_close_timeouts(Duration::from_secs(5), Duration::from_secs(10)),
+    ));
+
+    let conn2 = connect_quic(addr2, "example.test", sid, CertVerification::Pinned(pin2))
+        .await
+        .unwrap();
+    let (mut send2, mut recv2) = leshiy_quic::client::open_connect(&conn2, "example.com:443")
+        .await
+        .unwrap();
+    send2.send_data(Bytes::from_static(b"req")).await.unwrap();
+    let t0 = std::time::Instant::now();
+    send2.finish().await.unwrap();
+    let recv_res = tokio::time::timeout(Duration::from_secs(2), recv2.recv_data())
+        .await
+        .expect(
+            "egress shutdown error must cancel down immediately without waiting for idle timeout",
+        );
+    assert!(!matches!(recv_res, Ok(Some(_))));
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "shutdown error must propagate immediately, took {:?}",
+        t0.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while tel_err.wait_snapshot().errored_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tel_err.wait_snapshot().completed_streams, 0);
+    assert_eq!(tel_err.wait_snapshot().errored_streams, 1);
+
+    ep2.close(0u32.into(), b"done");
+    srv2.abort();
+    let _ = srv2.await;
+}
+
+#[tokio::test]
+async fn quic_half_close_bounds_trickle_total_limit() {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite};
+
+    struct TrickleEgress;
+    struct TrickleRead(Option<tokio::sync::oneshot::Receiver<()>>);
+    struct NotifyWrite(Option<tokio::sync::oneshot::Sender<()>>);
+
+    #[async_trait::async_trait]
+    impl EgressRead for TrickleRead {
+        async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(rx) = self.0.take() {
+                let _ = rx.await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EgressWrite for NotifyWrite {
+        async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for TrickleEgress {
+        async fn open(
+            &self,
+            _target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            Ok((
+                Box::new(TrickleRead(Some(rx))),
+                Box::new(NotifyWrite(Some(tx))),
+            ))
+        }
+    }
+
+    let sid = [102; 8];
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(TrickleEgress),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_telemetry(telemetry.clone())
+            .with_half_close_timeouts(Duration::from_millis(200), Duration::from_millis(260)),
+    ));
+
+    let conn = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, "example.com:443")
+        .await
+        .unwrap();
+    send.finish().await.unwrap();
+
+    // Drain trickled bytes until server enforces total half-close drain limit (~260ms).
+    let t0 = std::time::Instant::now();
+    let mut trickled = 0usize;
+    let drain_res = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(chunk)) = recv.recv_data().await {
+            trickled += chunk.remaining();
+        }
+    })
+    .await;
+    assert!(drain_res.is_ok(), "total limit must stop endless trickle");
+    assert!(
+        trickled > 0,
+        "expected some trickled bytes before total cap"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(200),
+        "expected trickle to hit total limit, elapsed {:?}",
+        t0.elapsed()
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while telemetry.wait_snapshot().errored_streams == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(telemetry.wait_snapshot().completed_streams, 0);
+    assert_eq!(telemetry.wait_snapshot().errored_streams, 1);
+
+    ep.close(0u32.into(), b"done");
+    srv.abort();
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn quic_server_enforces_bounded_connection_limits_and_releases_on_close() {
+    let sid = [103; 8];
+    let echo = spawn_echo().await;
+    let limits = leshiy_quic::server::QuicConnectionLimits {
+        max_conns: 2,
+        max_conns_per_ip: 2,
+        max_pending_handshakes: 2,
+    };
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let (ep, _audit) = leshiy_quic::endpoint::server_endpoint_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        certs,
+        key,
+        leshiy_quic::endpoint::QuicTransportProfile::Balanced,
+        leshiy_quic::endpoint::QuicTuningConfig::aegis_default(),
+        Some(limits.max_pending_handshakes),
+    )
+    .unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+        leshiy_quic::server::QuicServerOptions::new().with_connection_limits(limits),
+    ));
+
+    // Connections 1 & 2 succeed up to max_conns=2. Use raw quinn::Connection for conn1 so we
+    // can send an immediate QUIC CONNECTION_CLOSE frame when testing slot release.
+    let cli_ep1 = leshiy_quic::endpoint::client_endpoint(CertVerification::Pinned(pin), addr)
+        .expect("client endpoint 1");
+    let raw_conn1 = cli_ep1
+        .connect(addr, "example.test")
+        .unwrap()
+        .await
+        .expect("conn1 within limit");
+    let conn2 = connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("conn2 within limit");
+
+    // Verify conn2 carries traffic while both slots are occupied.
+    let (mut s2, mut r2) = leshiy_quic::client::open_connect(&conn2, &echo)
+        .await
+        .unwrap();
+    s2.send_data(Bytes::from_static(b"c2")).await.unwrap();
+    let mut c = tokio::time::timeout(Duration::from_secs(2), r2.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.copy_to_bytes(c.remaining()).as_ref(), b"c2");
+
+    // Connection 3 exceeds max_conns=2 -> server silently ignores it so handshake times out.
+    let conn3_attempt = tokio::time::timeout(
+        Duration::from_millis(350),
+        connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin)),
+    )
+    .await;
+    assert!(
+        conn3_attempt.is_err(),
+        "3rd concurrent QUIC connection must be silently ignored when cap=2"
+    );
+
+    // Close conn1 explicitly to free a slot; confirm a new connection now succeeds.
+    raw_conn1.close(0u32.into(), b"release slot");
+    drop(raw_conn1);
+    drop(cli_ep1);
+    let mut conn3 = None;
+    for _ in 0..20 {
+        if let Ok(Ok(c)) = tokio::time::timeout(
+            Duration::from_millis(400),
+            connect_quic(addr, "example.test", sid, CertVerification::Pinned(pin)),
+        )
+        .await
+        {
+            conn3 = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let conn3 = conn3.expect("releasing a connection slot must allow a new QUIC connection");
+    let (mut s3, mut r3) = leshiy_quic::client::open_connect(&conn3, &echo)
+        .await
+        .unwrap();
+    s3.send_data(Bytes::from_static(b"c3")).await.unwrap();
+    let mut c = tokio::time::timeout(Duration::from_secs(2), r3.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.copy_to_bytes(c.remaining()).as_ref(), b"c3");
+
+    drop(s2);
+    drop(r2);
+    drop(conn2);
+    drop(conn3);
+    ep.close(0u32.into(), b"done");
+    srv.abort();
+    let _ = srv.await;
+}

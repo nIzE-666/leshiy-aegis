@@ -162,8 +162,19 @@ pub struct QuicTunnelWaitSnapshot {
     pub down_bytes: u64,
     /// Total upload bytes relayed from QUIC stream to egress.
     pub up_bytes: u64,
-    /// Completed CONNECT stream count.
+    /// Cleanly completed CONNECT stream count (bidirectional EOF without error/timeout/revocation).
     pub completed_streams: u64,
+    /// Errored, timed-out, reset, or revoked CONNECT stream count (kept separate from
+    /// [`Self::completed_streams`], M7).
+    pub errored_streams: u64,
+}
+
+/// Atomically paired connection snapshot and per-stream counter delta captured from the same
+/// stream completion under a single lock so concurrent completions can never interleave them (M7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastStreamStats {
+    pub snapshot: QuicStatsSnapshot,
+    pub delta: Option<QuicStatsDelta>,
 }
 
 /// Direction of a QUIC HTTP/3 datagram diagnostic event (P0.0).
@@ -430,8 +441,9 @@ pub struct QuicServerTelemetry {
     down_bytes: AtomicU64,
     up_bytes: AtomicU64,
     completed_streams: AtomicU64,
-    last_stream_delta: Mutex<Option<QuicStatsDelta>>,
-    last_conn_snapshot: Mutex<Option<QuicStatsSnapshot>>,
+    errored_streams: AtomicU64,
+    last_stream: Mutex<Option<LastStreamStats>>,
+    server_socket_buffers: Mutex<Option<UdpSocketBuffers>>,
     datagrams: Arc<DatagramDiagnostics>,
 }
 
@@ -450,6 +462,22 @@ impl QuicServerTelemetry {
         self.datagrams.snapshot()
     }
 
+    /// Record the server UDP socket `SO_RCVBUF`/`SO_SNDBUF` startup audit (M6).
+    pub fn record_server_socket_buffers(&self, audit: UdpSocketBuffers) {
+        *self
+            .server_socket_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(audit);
+    }
+
+    /// Retrieve the recorded server UDP socket buffer audit, if any (M6).
+    pub fn server_socket_buffers(&self) -> Option<UdpSocketBuffers> {
+        self.server_socket_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn record_send_data_wait(&self, us: u64) {
         self.send_data_wait_us.fetch_add(us, Ordering::Relaxed);
     }
@@ -466,6 +494,7 @@ impl QuicServerTelemetry {
         self.egress_write_wait_us.fetch_add(us, Ordering::Relaxed);
     }
 
+    /// Record a cleanly completed CONNECT stream.
     pub fn record_stream_finished(
         &self,
         down_bytes: u64,
@@ -473,19 +502,42 @@ impl QuicServerTelemetry {
         before: QuicStatsSnapshot,
         after: QuicStatsSnapshot,
     ) {
+        self.record_stream_outcome(true, down_bytes, up_bytes, before, after);
+    }
+
+    /// Record a CONNECT stream that terminated with an error, timeout, reset, or revocation (M7).
+    pub fn record_stream_errored(
+        &self,
+        down_bytes: u64,
+        up_bytes: u64,
+        before: QuicStatsSnapshot,
+        after: QuicStatsSnapshot,
+    ) {
+        self.record_stream_outcome(false, down_bytes, up_bytes, before, after);
+    }
+
+    /// Record a CONNECT stream outcome, separating cleanly completed streams from errored streams
+    /// and updating `snapshot` + `delta` atomically under a single lock (M7).
+    pub fn record_stream_outcome(
+        &self,
+        clean_ok: bool,
+        down_bytes: u64,
+        up_bytes: u64,
+        before: QuicStatsSnapshot,
+        after: QuicStatsSnapshot,
+    ) {
         self.down_bytes.fetch_add(down_bytes, Ordering::Relaxed);
         self.up_bytes.fetch_add(up_bytes, Ordering::Relaxed);
-        self.completed_streams.fetch_add(1, Ordering::Relaxed);
-        *self
-            .last_conn_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(after);
-        if let Some(delta) = after.delta_since(&before) {
-            *self
-                .last_stream_delta
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(delta);
+        if clean_ok {
+            self.completed_streams.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.errored_streams.fetch_add(1, Ordering::Relaxed);
         }
+        let paired = LastStreamStats {
+            snapshot: after,
+            delta: after.delta_since(&before),
+        };
+        *self.last_stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(paired);
     }
 
     pub fn wait_snapshot(&self) -> QuicTunnelWaitSnapshot {
@@ -497,21 +549,21 @@ impl QuicServerTelemetry {
             down_bytes: self.down_bytes.load(Ordering::Relaxed),
             up_bytes: self.up_bytes.load(Ordering::Relaxed),
             completed_streams: self.completed_streams.load(Ordering::Relaxed),
+            errored_streams: self.errored_streams.load(Ordering::Relaxed),
         }
     }
 
+    /// Read the last completed stream's connection snapshot and delta atomically from one lock (M7).
+    pub fn last_stream_stats(&self) -> Option<LastStreamStats> {
+        *self.last_stream.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn last_stream_delta(&self) -> Option<QuicStatsDelta> {
-        *self
-            .last_stream_delta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.last_stream_stats().and_then(|s| s.delta)
     }
 
     pub fn last_conn_snapshot(&self) -> Option<QuicStatsSnapshot> {
-        *self
-            .last_conn_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.last_stream_stats().map(|s| s.snapshot)
     }
 }
 
@@ -615,5 +667,174 @@ mod tests {
             c.delta_since(&a).is_none(),
             "different stable_id must return None to start a fresh interval"
         );
+    }
+
+    #[test]
+    fn m7_repro_conn_change_must_not_leave_stale_delta_for_old_stable_id() {
+        let tel = QuicServerTelemetry::new();
+        let before1 = QuicStatsSnapshot {
+            stable_id: 1,
+            sent_packets: 10,
+            ..Default::default()
+        };
+        let after1 = QuicStatsSnapshot {
+            stable_id: 1,
+            sent_packets: 110,
+            ..Default::default()
+        };
+        tel.record_stream_finished(1000, 500, before1, after1);
+        assert_eq!(tel.last_conn_snapshot().unwrap().stable_id, 1);
+        assert_eq!(tel.last_stream_delta().unwrap().stable_id, 1);
+
+        // Now a stream finishes with a mismatched before/after stable_id (reconnected):
+        // last_conn_snapshot updates to stable_id=2, so last_stream_delta MUST become None
+        // (never remain stale at stable_id=1!).
+        let after2 = QuicStatsSnapshot {
+            stable_id: 2,
+            sent_packets: 50,
+            ..Default::default()
+        };
+        tel.record_stream_finished(200, 100, before1, after2);
+        assert_eq!(tel.last_conn_snapshot().unwrap().stable_id, 2);
+        assert_eq!(
+            tel.last_stream_delta(),
+            None,
+            "delta must not stay stale from stable_id=1 after snapshot moved to stable_id=2"
+        );
+        let paired = tel.last_stream_stats().unwrap();
+        assert_eq!(paired.snapshot.stable_id, 2);
+        assert_eq!(paired.delta, None);
+    }
+
+    #[test]
+    fn telemetry_separates_completed_and_errored_streams() {
+        let tel = QuicServerTelemetry::new();
+        let before = QuicStatsSnapshot {
+            stable_id: 11,
+            sent_packets: 10,
+            ..Default::default()
+        };
+        let after = QuicStatsSnapshot {
+            stable_id: 11,
+            sent_packets: 25,
+            ..Default::default()
+        };
+        tel.record_stream_finished(100, 50, before, after);
+        tel.record_stream_finished(200, 75, before, after);
+        tel.record_stream_errored(40, 10, before, after);
+        tel.record_stream_errored(0, 5, before, after);
+        tel.record_stream_errored(12, 0, before, after);
+
+        let snap = tel.wait_snapshot();
+        assert_eq!(snap.completed_streams, 2);
+        assert_eq!(snap.errored_streams, 3);
+        assert_eq!(snap.down_bytes, 352);
+        assert_eq!(snap.up_bytes, 140);
+    }
+
+    #[test]
+    fn concurrent_stream_completions_keep_snapshot_and_delta_paired_under_one_lock() {
+        let tel = Arc::new(QuicServerTelemetry::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        // Writer 1: stable_id=1, sent_packets delta = 100
+        {
+            let tel = tel.clone();
+            handles.push(std::thread::spawn(move || {
+                let b = QuicStatsSnapshot {
+                    stable_id: 1,
+                    sent_packets: 10,
+                    ..Default::default()
+                };
+                let a = QuicStatsSnapshot {
+                    stable_id: 1,
+                    sent_packets: 110,
+                    ..Default::default()
+                };
+                for _ in 0..2_000 {
+                    tel.record_stream_outcome(true, 1, 1, b, a);
+                }
+            }));
+        }
+        // Writer 2: stable_id=2, sent_packets delta = 250
+        {
+            let tel = tel.clone();
+            handles.push(std::thread::spawn(move || {
+                let b = QuicStatsSnapshot {
+                    stable_id: 2,
+                    sent_packets: 200,
+                    ..Default::default()
+                };
+                let a = QuicStatsSnapshot {
+                    stable_id: 2,
+                    sent_packets: 450,
+                    ..Default::default()
+                };
+                for _ in 0..2_000 {
+                    tel.record_stream_outcome(false, 2, 2, b, a);
+                }
+            }));
+        }
+        // Writer 3: cross-connection (before=3, after=4) -> delta MUST be None
+        {
+            let tel = tel.clone();
+            handles.push(std::thread::spawn(move || {
+                let b = QuicStatsSnapshot {
+                    stable_id: 3,
+                    sent_packets: 50,
+                    ..Default::default()
+                };
+                let a = QuicStatsSnapshot {
+                    stable_id: 4,
+                    sent_packets: 99,
+                    ..Default::default()
+                };
+                for _ in 0..2_000 {
+                    tel.record_stream_outcome(false, 3, 3, b, a);
+                }
+            }));
+        }
+
+        // Reader continuously checks that snapshot & delta are always mutually consistent.
+        let reader_tel = tel.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            let mut observed = 0usize;
+            while !reader_done.load(Ordering::Relaxed) || observed < 100 {
+                if let Some(st) = reader_tel.last_stream_stats() {
+                    observed += 1;
+                    match st.snapshot.stable_id {
+                        1 => {
+                            let d = st.delta.expect("stable_id=1 must have delta");
+                            assert_eq!(d.stable_id, 1);
+                            assert_eq!(d.sent_packets, 100);
+                        }
+                        2 => {
+                            let d = st.delta.expect("stable_id=2 must have delta");
+                            assert_eq!(d.stable_id, 2);
+                            assert_eq!(d.sent_packets, 250);
+                        }
+                        4 => {
+                            assert_eq!(
+                                st.delta, None,
+                                "stable_id=4 reconnect must have None delta"
+                            );
+                        }
+                        other => panic!("unexpected stable_id {other}"),
+                    }
+                }
+            }
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let snap = tel.wait_snapshot();
+        assert_eq!(snap.completed_streams, 2_000);
+        assert_eq!(snap.errored_streams, 4_000);
     }
 }

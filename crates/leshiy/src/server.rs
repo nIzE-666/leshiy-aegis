@@ -548,6 +548,98 @@ pub fn registry_limits_for_profile(profile: leshiy_core::ResourceProfile) -> Reg
     }
 }
 
+/// Map a [`leshiy_core::ResourceProfile`] to bounded QUIC server connection admission caps (H4).
+///
+/// Ties total concurrent QUIC connections directly to `profile.limits().max_logical_sessions`
+/// (`SmallVps` = 128, `StandardVps` = 512, `PerformanceVps` = 1024) instead of an uncapped 4096
+/// constant on a 1.9 GiB VPS, bounding per-IP buckets and concurrent pending handshakes as well.
+pub fn quic_connection_limits_for_profile(
+    profile: leshiy_core::ResourceProfile,
+) -> leshiy_quic::server::QuicConnectionLimits {
+    let lim = profile.limits();
+    let max_conns = lim.max_logical_sessions;
+    let max_conns_per_ip = lim
+        .max_sessions_per_user
+        .saturating_mul(2)
+        .clamp(8, 64)
+        .min(max_conns);
+    let max_pending_handshakes = lim.max_orphaned_sessions.clamp(16, 256).min(max_conns);
+    leshiy_quic::server::QuicConnectionLimits {
+        max_conns,
+        max_conns_per_ip,
+        max_pending_handshakes,
+    }
+}
+
+/// Build [`leshiy_quic::server::QuicServerOptions`] bound to `profile` with a rate-limited,
+/// privacy-safe datagram diagnostic logging hook (P0.0 / H4).
+fn build_quic_server_options(
+    profile: leshiy_core::ResourceProfile,
+) -> leshiy_quic::server::QuicServerOptions {
+    let limits = quic_connection_limits_for_profile(profile);
+    let hook: leshiy_quic::stats::DatagramDiagHook = Arc::new(|ev| {
+        // Rate-limit to first 4 events, powers of two, and every 1000th event so floods never
+        // spam logs. Privacy invariant: log ONLY kind, direction, stream_id, elapsed_ms, count —
+        // never payload bytes or target addresses.
+        if ev.count <= 4 || ev.count.is_power_of_two() || ev.count.is_multiple_of(1000) {
+            tracing::debug!(
+                kind = ?ev.kind,
+                direction = ?ev.direction,
+                stream_id = ev.stream_id,
+                elapsed_ms = ev.elapsed_ms,
+                count = ev.count,
+                "QUIC datagram diagnostic event"
+            );
+        }
+    });
+    leshiy_quic::server::QuicServerOptions::new()
+        .with_connection_limits(limits)
+        .with_datagram_hook(hook)
+}
+
+/// Log effective pre/post-wrap UDP `SO_RCVBUF`/`SO_SNDBUF` readback and any `setsockopt` errors
+/// captured when binding the QUIC server endpoint (M6).
+fn log_quic_socket_buffer_audit(
+    listen: std::net::SocketAddr,
+    profile: leshiy_core::ResourceProfile,
+    limits: leshiy_quic::server::QuicConnectionLimits,
+    audit: &leshiy_quic::stats::UdpSocketBuffers,
+) {
+    tracing::info!(
+        quic_listen = %listen,
+        resource_profile = %profile,
+        quic_max_conns = limits.max_conns,
+        quic_max_conns_per_ip = limits.max_conns_per_ip,
+        quic_max_pending_handshakes = limits.max_pending_handshakes,
+        is_ipv6 = audit.is_ipv6,
+        requested_recv = ?audit.requested_recv,
+        effective_recv_before_wrap = ?audit.effective_recv_before_wrap,
+        effective_recv_after_wrap = ?audit.effective_recv_after_wrap,
+        requested_send = ?audit.requested_send,
+        effective_send_before_wrap = ?audit.effective_send_before_wrap,
+        effective_send_after_wrap = ?audit.effective_send_after_wrap,
+        "QUIC server endpoint socket buffer audit"
+    );
+    if audit.recv_set_err.is_some() || audit.send_set_err.is_some() {
+        tracing::warn!(
+            quic_listen = %listen,
+            recv_set_err = ?audit.recv_set_err,
+            send_set_err = ?audit.send_set_err,
+            "QUIC server UDP socket buffer configuration reported OS error"
+        );
+    }
+    if let (Some(req), Some(eff)) = (audit.requested_recv, audit.effective_recv_after_wrap)
+        && eff < req
+    {
+        tracing::warn!(
+            quic_listen = %listen,
+            requested_recv = req,
+            effective_recv_after_wrap = eff,
+            "QUIC server SO_RCVBUF clamped below requested size by OS limits"
+        );
+    }
+}
+
 /// Seed an [`InMemoryDnsCredentials`] store from every user in `admin`, deriving
 /// cryptographically isolated per-device PSKs via HKDF-SHA256 (`derive_device_psk`).
 pub(crate) fn seed_dns_credentials(
@@ -1756,125 +1848,150 @@ pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> 
 
     // --- Optional (or required for Exit) QUIC server (shares UserStore + egress + metrics) ---
     let mut quic_candidate_cfg: Option<QuicEndpoint> = None;
-    let mut quic_component: Option<PendingComponent<std::net::SocketAddr>> =
-        if let Some(ref ql) = cfg.quic_listen {
-            let qaddr: std::net::SocketAddr = ql
-                .parse()
-                .with_context(|| format!("quic_listen addr: {ql}"))?;
-            let cert_path = cfg
-                .quic_cert_path
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_cert_path missing"))?;
-            let key_path = cfg
-                .quic_key_path
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_key_path missing"))?;
+    let mut quic_component: Option<PendingComponent<std::net::SocketAddr>> = if let Some(ref ql) =
+        cfg.quic_listen
+    {
+        let qaddr: std::net::SocketAddr = ql
+            .parse()
+            .with_context(|| format!("quic_listen addr: {ql}"))?;
+        let cert_path = cfg
+            .quic_cert_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_cert_path missing"))?;
+        let key_path = cfg
+            .quic_key_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("quic_listen set but quic_key_path missing"))?;
 
-            // Parse PEM cert chain.
-            let cert_pem =
-                std::fs::read(cert_path).with_context(|| format!("read quic cert {cert_path}"))?;
-            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .with_context(|| format!("parse quic cert PEM {cert_path}"))?;
+        // Parse PEM cert chain.
+        let cert_pem =
+            std::fs::read(cert_path).with_context(|| format!("read quic cert {cert_path}"))?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("parse quic cert PEM {cert_path}"))?;
 
-            // Parse PEM private key (first key of any supported kind) and retain PEM bytes (zeroized)
-            // so bounded optional QUIC recovery can re-bind cleanly if the UDP endpoint drops mid-run.
-            let key_pem = Zeroizing::new(
-                std::fs::read(key_path).with_context(|| format!("read quic key {key_path}"))?,
-            );
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)
-                .with_context(|| format!("parse quic key PEM {key_path}"))?;
+        // Parse PEM private key (first key of any supported kind) and retain PEM bytes (zeroized)
+        // so bounded optional QUIC recovery can re-bind cleanly if the UDP endpoint drops mid-run.
+        let key_pem = Zeroizing::new(
+            std::fs::read(key_path).with_context(|| format!("read quic key {key_path}"))?,
+        );
+        let key = PrivateKeyDer::from_pem_slice(&key_pem)
+            .with_context(|| format!("parse quic key PEM {key_path}"))?;
 
-            let domain = cfg
-                .quic_domain
-                .clone()
-                .unwrap_or_else(|| "cdn.example.com".into());
+        let domain = cfg
+            .quic_domain
+            .clone()
+            .unwrap_or_else(|| "cdn.example.com".into());
 
-            // Always derive the pin from the cert we actually loaded, so issued URIs stay
-            // consistent even if the operator rotated the cert without updating the config hash.
-            let pin = leshiy_quic::endpoint::cert_sha256(certs[0].as_ref());
-            if let Some(config_hash) = cfg.quic_cert_sha256.as_deref() {
-                let config_bytes: Option<[u8; 32]> = hex::decode(config_hash)
-                    .ok()
-                    .and_then(|v| v.as_slice().try_into().ok());
-                if config_bytes.as_ref() != Some(&pin) {
-                    tracing::warn!(
-                        "config quic_cert_sha256 does not match the loaded cert; \
+        // Always derive the pin from the cert we actually loaded, so issued URIs stay
+        // consistent even if the operator rotated the cert without updating the config hash.
+        let pin = leshiy_quic::endpoint::cert_sha256(certs[0].as_ref());
+        if let Some(config_hash) = cfg.quic_cert_sha256.as_deref() {
+            let config_bytes: Option<[u8; 32]> = hex::decode(config_hash)
+                .ok()
+                .and_then(|v| v.as_slice().try_into().ok());
+            if config_bytes.as_ref() != Some(&pin) {
+                tracing::warn!(
+                    "config quic_cert_sha256 does not match the loaded cert; \
                      using the loaded cert's fingerprint"
-                    );
+                );
+            }
+        }
+        let cert_sha256 = Some(pin);
+
+        quic_candidate_cfg = Some(QuicEndpoint {
+            // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
+            addr: advertised_quic_addr(&cfg.host, ql),
+            sni: domain,
+            cert_sha256,
+        });
+
+        let qstore: Arc<dyn UserStore> = Arc::new(MetricsQuicUserStore {
+            inner: user_store.clone(),
+            metrics: metrics.clone(),
+        });
+        let masq = match &cfg.masquerade_origin {
+            Some(origin) => leshiy_quic::masquerade::Masquerade::Reverse(origin.clone()),
+            None => leshiy_quic::masquerade::Masquerade::default(),
+        };
+        let qegress = egress.clone();
+        let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
+
+        let quic_options = build_quic_server_options(effective_profile);
+        let quic_limits = quic_options.connection_limits;
+        let quic_tuning = leshiy_quic::endpoint::QuicTuningConfig::aegis_default();
+
+        let initial_certs = certs.clone();
+        let initial_qstore = qstore.clone();
+        let initial_masq = masq.clone();
+        let initial_qegress = qegress.clone();
+        let initial_quic_options = quic_options.clone();
+        let handle = tokio::spawn(async move {
+            match leshiy_quic::endpoint::server_endpoint_with_limits(
+                qaddr,
+                initial_certs,
+                key,
+                leshiy_quic::endpoint::QuicTransportProfile::default(),
+                quic_tuning,
+                Some(quic_limits.max_pending_handshakes),
+            ) {
+                Ok((ep, audit)) => {
+                    let local = ep.local_addr().unwrap_or(qaddr);
+                    log_quic_socket_buffer_audit(local, effective_profile, quic_limits, &audit);
+                    let _ = tx.send(Ok(local));
+                    leshiy_quic::server::serve_quic_on_endpoint_with_options(
+                        ep,
+                        initial_qstore,
+                        initial_masq,
+                        initial_qegress,
+                        initial_quic_options,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("QUIC server exited: {e}"))
+                }
+                Err(e) => {
+                    let msg = format!("bind QUIC endpoint on {qaddr}: {e}");
+                    tracing::error!("{msg}");
+                    let _ = tx.send(Err(msg.clone()));
+                    Err(anyhow::anyhow!("{msg}"))
                 }
             }
-            let cert_sha256 = Some(pin);
+        });
 
-            quic_candidate_cfg = Some(QuicEndpoint {
-                // Advertise on the public host, not the bind address (`ql`, often 0.0.0.0).
-                addr: advertised_quic_addr(&cfg.host, ql),
-                sni: domain,
-                cert_sha256,
-            });
-
-            let qstore: Arc<dyn UserStore> = Arc::new(MetricsQuicUserStore {
-                inner: user_store.clone(),
-                metrics: metrics.clone(),
-            });
-            let masq = match &cfg.masquerade_origin {
-                Some(origin) => leshiy_quic::masquerade::Masquerade::Reverse(origin.clone()),
-                None => leshiy_quic::masquerade::Masquerade::default(),
-            };
-            let qegress = egress.clone();
-            let (tx, rx) = oneshot::channel::<std::result::Result<std::net::SocketAddr, String>>();
-
-            let initial_certs = certs.clone();
-            let initial_qstore = qstore.clone();
-            let initial_masq = masq.clone();
-            let initial_qegress = qegress.clone();
-            let handle = tokio::spawn(async move {
-                match leshiy_quic::endpoint::server_endpoint(qaddr, initial_certs, key) {
-                    Ok(ep) => {
-                        let local = ep.local_addr().unwrap_or(qaddr);
-                        let _ = tx.send(Ok(local));
-                        leshiy_quic::server::serve_quic_on_endpoint(
-                            ep,
-                            initial_qstore,
-                            initial_masq,
-                            initial_qegress,
-                        )
+        let restarter_key_pem = Arc::new(key_pem);
+        let restarter: ComponentRestarter = Arc::new(move || {
+            let c = certs.clone();
+            let kp = restarter_key_pem.clone();
+            let qs = qstore.clone();
+            let mq = masq.clone();
+            let qe = qegress.clone();
+            let qopts = quic_options.clone();
+            Box::pin(async move {
+                let parsed_key = PrivateKeyDer::from_pem_slice(&kp)
+                    .map_err(|e| format!("parse quic key PEM: {e}"))?;
+                let (ep, audit) = leshiy_quic::endpoint::server_endpoint_with_limits(
+                    qaddr,
+                    c,
+                    parsed_key,
+                    leshiy_quic::endpoint::QuicTransportProfile::default(),
+                    quic_tuning,
+                    Some(quic_limits.max_pending_handshakes),
+                )
+                .map_err(|e| format!("bind QUIC endpoint on {qaddr}: {e}"))?;
+                let local = ep.local_addr().unwrap_or(qaddr);
+                log_quic_socket_buffer_audit(local, effective_profile, quic_limits, &audit);
+                Ok(tokio::spawn(async move {
+                    leshiy_quic::server::serve_quic_on_endpoint_with_options(ep, qs, mq, qe, qopts)
                         .await
                         .map_err(|e| anyhow::anyhow!("QUIC server exited: {e}"))
-                    }
-                    Err(e) => {
-                        let msg = format!("bind QUIC endpoint on {qaddr}: {e}");
-                        tracing::error!("{msg}");
-                        let _ = tx.send(Err(msg.clone()));
-                        Err(anyhow::anyhow!("{msg}"))
-                    }
-                }
-            });
+                }))
+            })
+        });
 
-            let restarter_key_pem = Arc::new(key_pem);
-            let restarter: ComponentRestarter = Arc::new(move || {
-                let c = certs.clone();
-                let kp = restarter_key_pem.clone();
-                let qs = qstore.clone();
-                let mq = masq.clone();
-                let qe = qegress.clone();
-                Box::pin(async move {
-                    let parsed_key = PrivateKeyDer::from_pem_slice(&kp)
-                        .map_err(|e| format!("parse quic key PEM: {e}"))?;
-                    let ep = leshiy_quic::endpoint::server_endpoint(qaddr, c, parsed_key)
-                        .map_err(|e| format!("bind QUIC endpoint on {qaddr}: {e}"))?;
-                    Ok(tokio::spawn(async move {
-                        leshiy_quic::server::serve_quic_on_endpoint(ep, qs, mq, qe)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("QUIC server exited: {e}"))
-                    }))
-                })
-            });
-
-            Some((handle, rx, restarter))
-        } else {
-            None
-        };
+        Some((handle, rx, restarter))
+    } else {
+        None
+    };
 
     // --- Primary REALITY/TCP listener (required; confirmed via oneshot; live MetricsSink wired) ---
     let cert = Arc::new(ServerCert::generate());
@@ -2697,6 +2814,29 @@ mod tests {
         let perf = registry_limits_for_profile(leshiy_core::ResourceProfile::PerformanceVps);
         assert_eq!(perf.max_sessions, 1024);
         assert_eq!(perf.max_total_buffer_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn quic_connection_limits_match_resource_profiles() {
+        let small = quic_connection_limits_for_profile(leshiy_core::ResourceProfile::SmallVps);
+        assert_eq!(small.max_conns, 128);
+        assert_eq!(small.max_conns_per_ip, 16);
+        assert_eq!(small.max_pending_handshakes, 32);
+
+        let std_lim = quic_connection_limits_for_profile(leshiy_core::ResourceProfile::StandardVps);
+        assert_eq!(std_lim.max_conns, 512);
+        assert_eq!(std_lim.max_conns_per_ip, 32);
+        assert_eq!(std_lim.max_pending_handshakes, 128);
+
+        let perf = quic_connection_limits_for_profile(leshiy_core::ResourceProfile::PerformanceVps);
+        assert_eq!(perf.max_conns, 1024);
+        assert_eq!(perf.max_conns_per_ip, 64);
+        assert_eq!(perf.max_pending_handshakes, 256);
+
+        // Server options inherit profile limits and attach the privacy-safe datagram hook.
+        let opts = build_quic_server_options(leshiy_core::ResourceProfile::SmallVps);
+        assert_eq!(opts.connection_limits, small);
+        assert!(opts.datagram_hook.is_some());
     }
 
     #[test]
