@@ -106,13 +106,14 @@ impl FreezeTracker {
         if bytes == 0 {
             return;
         }
-        let was_below_floor = self.bytes_sent < self.detector.min_bytes;
         self.bytes_sent = self.bytes_sent.saturating_add(bytes);
         self.sent_since_last_recv = self.sent_since_last_recv.saturating_add(bytes);
 
         // Keep `SilentFreezeDetector` within the freeze corridor until verified server replies
         // (`bytes_recv`) actually cross `max_bytes`, so local kernel TCP send-buffer queuing
-        // cannot mask a genuine 16 KiB TSPU stall.
+        // cannot mask a genuine 16 KiB TSPU stall — while still advancing `last_progress` on
+        // confirmed ongoing TX writes so legitimate long unidirectional uploads (e.g. 4–8 MiB
+        // POST bodies before server reply) never trigger a false freeze (M12).
         if self.bytes_recv <= self.detector.max_bytes {
             let room = self
                 .detector
@@ -121,14 +122,14 @@ impl FreezeTracker {
             let feed = bytes.min(room);
             if feed > 0 {
                 self.detector.record_bytes(feed, now);
+            } else {
+                self.detector.touch_progress(now);
             }
         } else {
             self.detector.record_bytes(bytes, now);
         }
 
-        if was_below_floor || self.pending_reads == 0 {
-            self.last_progress = now;
-        }
+        self.last_progress = now;
     }
 
     fn record_recv(&mut self, bytes: u64, now: Instant) {
@@ -333,7 +334,16 @@ impl ProxyStream for FreezeDetectingStream {
             )));
         }
         let len = data.len() as u64;
-        let res = self.inner.send(data).await;
+        let res = tokio::select! {
+            biased;
+            () = self.state.frozen_notify.notified() => {
+                return Err(ClientError::Io(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "tunnel frozen at 16 KiB",
+                )));
+            }
+            res = self.inner.send(data) => res,
+        };
         if res.is_ok() {
             self.state.record_send(len);
         }
@@ -4140,6 +4150,184 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
             "distinct QUIC endpoint sharing same REALITY TCP host must remain L1-eligible"
+        );
+    }
+
+    // ---- M12: L2 stall detector false positive during long unidirectional uploads ----
+
+    struct UploadThenReplyStream {
+        upload_done: Arc<Notify>,
+        bytes_uploaded: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ProxyStream for UploadThenReplyStream {
+        async fn send(&self, data: Bytes) -> Result<()> {
+            self.bytes_uploaded.fetch_add(data.len(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Bytes> {
+            // Legitimate HTTP/POST server holds its response until the entire request body arrives.
+            self.upload_done.notified().await;
+            Ok(Bytes::from_static(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+            ))
+        }
+
+        async fn shutdown_write(&self) -> Result<()> {
+            self.upload_done.notify_one();
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct UploadThenReplyTunnel {
+        upload_done: Arc<Notify>,
+        bytes_uploaded: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tunnel for UploadThenReplyTunnel {
+        async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+            Ok(Box::new(UploadThenReplyStream {
+                upload_done: Arc::clone(&self.upload_done),
+                bytes_uploaded: Arc::clone(&self.bytes_uploaded),
+            }))
+        }
+
+        async fn closed(&self) {
+            std::future::pending::<()>().await;
+        }
+
+        fn transport_kind(&self) -> Option<TransportKind> {
+            Some(TransportKind::Tcp)
+        }
+    }
+
+    #[tokio::test]
+    async fn m12_long_unidirectional_upload_does_not_false_trigger_freeze_or_l3_fallback() {
+        // 1. Deterministic FreezeTracker check: 8 MiB unidirectional POST over 6.4s (> 5s, with
+        //    production 4s stall_timeout) while a reader awaits server reply -> NEVER frozen!
+        let t0 = Instant::now();
+        let mut tracker = FreezeTracker::new(
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            DEFAULT_FREEZE_STALL_TIMEOUT,
+            t0,
+        );
+        tracker.enter_read(t0);
+        for i in 0..128u64 {
+            let ti = t0 + Duration::from_millis(i * 50); // 0..6.35s, 8 MiB total
+            tracker.record_send(64 * 1024, ti);
+            assert!(
+                !tracker.is_frozen_at(ti + Duration::from_millis(40)),
+                "active unidirectional upload at t={}ms must NEVER trigger 16 KiB freeze",
+                i * 50 + 40
+            );
+        }
+        // Genuine stall AFTER upload stops (zero TX and zero RX for > 4s, still 0 bytes recv):
+        let last_tx = t0 + Duration::from_millis(127 * 50);
+        assert!(
+            tracker
+                .is_frozen_at(last_tx + DEFAULT_FREEZE_STALL_TIMEOUT + Duration::from_millis(10)),
+            "genuine stall with zero TX and zero RX after burst must still trigger freeze"
+        );
+
+        // 2. Live async >5s unidirectional upload through FreezeDetectingTunnel::new (default 4s
+        //    stall timeout) in Auto mode -> NO false freeze, NO cut_16kb, NO L3 fallback!
+        let cache = Arc::new(NetworkProfileCache::new());
+        let parsed = sample_pinned_aegis_uri("198.51.100.90:443", "198.51.100.90:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let upload_done = Arc::new(Notify::new());
+        let bytes_uploaded = Arc::new(AtomicUsize::new(0));
+        let tunnel = FreezeDetectingTunnel::new(
+            Box::new(UploadThenReplyTunnel {
+                upload_done: Arc::clone(&upload_done),
+                bytes_uploaded: Arc::clone(&bytes_uploaded),
+            }),
+            Arc::clone(&cache),
+            &route_key,
+        );
+
+        let stream = Arc::new(tunnel.open("upload.example.com:443").await.unwrap());
+        let recv_stream = Arc::clone(&stream);
+        let recv_task = tokio::spawn(async move { recv_stream.recv().await });
+
+        // Upload 4 MiB across 52 chunks x 100ms = ~5.2s (> 5s > 4s DEFAULT_FREEZE_STALL_TIMEOUT)
+        // with zero server bytes received until the entire upload completes.
+        let chunk = Bytes::from(vec![0x42; 80 * 1024]); // 52 * 80 KiB = 4.16 MiB
+        for _ in 0..52 {
+            stream
+                .send(chunk.clone())
+                .await
+                .expect("ongoing unidirectional upload must never be killed as a false freeze");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stream.shutdown_write().await.unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("server reply after upload must arrive")
+            .unwrap()
+            .expect("recv must succeed with server reply after >5s upload");
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(bytes_uploaded.load(Ordering::SeqCst), 52 * 80 * 1024);
+        assert!(!tunnel.is_frozen(), "tunnel must NOT be marked frozen");
+        assert!(
+            !cache.is_16kb_cut(&route_key),
+            "legitimate >5s upload must NOT poison 2-hour cut_16kb"
+        );
+        assert_eq!(
+            build_auto_candidates(&cache, &route_key, &parsed)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L1QuicV2, AegisTier::L2Reality],
+            "Auto mode must keep L2Reality (no false L3MicroPool downgrade)"
+        );
+
+        // 3. Companion genuine stall test: initial 16 KiB burst then ZERO RX and ZERO TX progress
+        //    for > stall_timeout MUST still trigger freeze detection and Auto L3 promotion!
+        let stall_key = cache.scoped_route_key("198.51.100.91:443");
+        let stall_tunnel = FreezeDetectingTunnel::with_thresholds(
+            Box::new(StallingTunnel),
+            Arc::clone(&cache),
+            &stall_key,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            Duration::from_millis(80),
+        );
+        let stalled_stream = stall_tunnel.open("stalled.example.com:443").await.unwrap();
+        stalled_stream
+            .send(Bytes::from(vec![0x33; 16 * 1024]))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), stalled_stream.recv())
+            .await
+            .expect("genuine stall must trigger promptly")
+            .expect_err("genuine stall must fail stream");
+        assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+        assert!(stall_tunnel.is_frozen());
+        assert!(cache.is_16kb_cut(&stall_key));
+        let tcp_only = RealityUri::parse(&format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.91:443",
+            "stalled.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &AegisUriOptions::default(),
+        ))
+        .unwrap();
+        assert_eq!(
+            build_auto_candidates(&cache, &stall_key, &tcp_only)
+                .iter()
+                .filter_map(|c| c.tier)
+                .collect::<Vec<_>>(),
+            vec![AegisTier::L3MicroPool],
+            "genuine zero-RX/zero-TX stall must still promote Auto to L3MicroPool"
         );
     }
 }

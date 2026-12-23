@@ -1857,6 +1857,14 @@ impl SilentFreezeDetector {
         }
     }
 
+    /// Refresh the last-progress timestamp without advancing `bytes_moved` (e.g. during ongoing
+    /// unidirectional upload progress while verified inbound bytes have not yet crossed `max_bytes`).
+    pub fn touch_progress(&mut self, now: Instant) {
+        if now > self.last_progress {
+            self.last_progress = now;
+        }
+    }
+
     pub fn bytes_moved(&self) -> u64 {
         self.bytes_moved
     }
