@@ -1,284 +1,173 @@
-# LESHIY
+# Leshiy-AEGIS
 
-**A tunnel that looks like ordinary HTTPS.**
+**Защищённый Pure-Rust VPN/прокси-туннель с 4-этажным харденингом против российского ТСПУ/DPI образца 2026 года.**
 
-Self-hosted censorship circumvention in pure Rust, built to resist modern Deep Packet
-Inspection — with Russia / TSPU as the primary threat model. You run the server; clients
-connect with a single `leshiy://` link.
+> **English summary:** **Leshiy-AEGIS** is a hardened personal fork of [bigunmd/leshiy](https://github.com/bigunmd/leshiy) (by Mikhail Bigun, `AGPL-3.0-only`) focused on surviving 2026 Russian TSPU/DPI censorship regimes in pure Rust (`#![forbid(unsafe_code)]` in core crates). It adds a 4-tier transport survival stack — **L1** QUICv2 (RFC 9369) + HMAC Port Hopping + GF(2⁸) RS-FEC, **L2** REALITY PQ/Classic + Aparecium active-probe hardening + Rootless Userspace Desync + Early Padding + VIP QoS, **L3** `<14 KiB` Micro-Session Pool over Session Continuity, and **L4** Multipath DNS / TCP-53 (RFC 7766) + Ed25519 Fountain Bootstrap — alongside strict `Ingress ≠ Egress` (`BlackholeEgress` + `nftables`), eBPF `SYN-ACK wsize` desync, an Android 1-tap 43-RU-apps anti-ban preset, and a deterministic local TSPU simulator (`leshiy-tspu-lab`). Full Russian architecture & operations manual: [`docs/AEGIS_ARCHITECTURE_RU.md`](docs/AEGIS_ARCHITECTURE_RU.md).
 
-> **Beta.** The protocol is stable and the Linux, Windows and Android clients are used
-> daily. The core crates (~16k LOC) had a full line-by-line adversarial review in July
-> 2026 — every Critical, High and Medium finding is fixed, most with regression tests.
-> 716 tests, and CI gates every push.
+---
+
+> ### Лицензия и благодарность (`AGPL-3.0-only`)
 >
-> **But there has been no independent security audit**, and no systematic field testing
-> against a live censor. If being identified as a circumvention user carries real
-> consequences for you, prefer a tool that has been audited and battle-proven.
+> **Leshiy-AEGIS** — это форк и специализированное развитие оригинального проекта **[bigunmd/leshiy](https://github.com/bigunmd/leshiy)**, созданного **Михаилом Бигуном (Mikhail Bigun)**.
+> Огромная благодарность автору за чистую Pure-Rust архитектуру без C-стека TLS, `#![forbid(unsafe_code)]` в основных крейтах, гибрид REALITY + HTTP/3-QUIC, встроенную цепочку `Entry → Exit`, кроссплатформенный TUN-движок и нативный клиент Android.
+>
+> Как и оригинал, проект распространяется под лицензией **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** — см. [`LICENSE`](LICENSE). Расширения протокола обратно совместимы с базовым `leshiy` через согласование capability-битов внутри зашифрованного рукопожатия (`leshiy-core/src/version.rs`).
 
 ---
 
-## Table of contents
+## Содержание
 
-- [What it does](#what-it-does)
-- [Features](#features)
-- [Quick start](#quick-start)
-  - [1. Install](#1-install)
-  - [2. Get a server](#2-get-a-server)
-  - [3. Connect](#3-connect)
-  - [4. Manage users](#4-manage-users)
-- [Interactive mode](#interactive-mode)
-- [Going further](#going-further)
-- [Desktop and mobile apps](#desktop-and-mobile-apps)
-- [How it compares](#how-it-compares)
-- [License](#license)
+- [Архитектура 4 этажей выживания](#архитектура-4-этажей-выживания)
+- [Что добавлено в Leshiy-AEGIS поверх базового Leshiy](#что-добавлено-в-leshiy-aegis-поверх-базового-leshiy)
+- [Быстрый старт](#быстрый-старт)
+  - [1. Готовые сборки (Actions / Releases) или локальная сборка](#1-готовые-сборки-actions--releases-или-локальная-сборка)
+  - [2. Развёртывание пары `Entry → Exit` VPS](#2-развёртывание-пары-entry--exit-vps)
+  - [3. Локальный симулятор ТСПУ-2026 (`leshiy-tspu-lab`)](#3-локальный-симулятор-тспу-2026-leshiy-tspu-lab)
+  - [4. Полная документация](#4-полная-документация)
+- [Безопасность и статус проекта](#безопасность-и-статус-проекта)
+- [Лицензия](#лицензия)
 
 ---
 
-## What it does
+## Архитектура 4 этажей выживания
 
-Leshiy gives you a local **SOCKS5 proxy** or a **full-device VPN**. To a censor watching
-the wire, your traffic looks like an ordinary visit to a real website.
+Сеть на разных операторах и в разное время ведёт себя по-разному: дома открыт скоростной UDP, в метро включается UDP Blackout, на мобильном LTE срабатывает «тихая заморозка» TCP после 16 КБ, а при жёстком белом списке (СЗС) наружу выходят только DNS-запросы. **Leshiy-AEGIS** каскадно спускается по 4 этажам защиты, сохраняя логическую сессию приложений:
 
+```text
+  Приложения (Браузер, мессенджеры, SSH, звонки) → TUN (MTU 1340 + DNS AAAA-Guard)
+                                      │
+          ┌───────────────────────────▼───────────────────────────┐
+          │   Session Continuity («Неубиваемая нить») + VIP QoS   │
+          │   seq: u64 + RetransmitRing 512 КБ + HMAC Resume      │
+          └──┬──────────────────┬─────────────────┬────────────┬──┘
+             ▼                  ▼                 ▼            ▼
+    ┌─────────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────────┐
+    │  ЭТАЖ 1 (L1)    │ │  ЭТАЖ 2 (L2) │ │  ЭТАЖ 3 (L3) │ │  ЭТАЖ 4 (L4)     │
+    │  QUICv2 RFC9369 │ │  REALITY TLS │ │  <14 КБ      │ │  Multipath DNS   │
+    │  + Port Hopping │ │  PQ/Classic  │ │  Micro-      │ │  UDP/53 → TCP/53 │
+    │  + GF(2⁸) FEC   │ │  + Desync    │ │  Session     │ │  + Ed25519       │
+    │                 │ │  + Padding   │ │  Pool        │ │    Fountain      │
+    │  [Макс. скор.]  │ │ [No UDP/DPI] │ │ [16КБ Freeze]│ │ [Белый список]   │
+    └─────────────────┘ └──────────────┘ └──────────────┘ └──────────────────┘
 ```
-                  censored network            │   open internet
-  ┌────────┐   REALITY (TLS) or HTTP/3-QUIC   │
-  │ client │ ──────── (auto-selected) ───────▶│  Entry  ──connector──▶  Exit  ──▶  Internet
-  └────────┘     looks like real HTTPS to     │  (cloak +              (clean
-   SOCKS5         the censor; cert-verified    │   per-user limits)     egress)
-                                               │      └── chainable: Entry ▶ A ▶ B ▶ … ▶ Exit
-```
-
-## Features
-
-- **Two cloaked transports, picked automatically.** **REALITY** borrows a real site's TLS
-  identity on TCP/443; **QUIC/HTTP-3** runs a real HTTP/3 server. `auto` uses QUIC where
-  UDP is open and **falls back to TCP when it is blocked**.
-- **Anti-active-probing on both paths.** A wrong key never reveals a proxy — probers are
-  transparently relayed to the real site, or get a normal web page.
-- **Carries UDP, not just TCP.** DNS, QUIC, WebRTC and games ride the tunnel.
-- **Full dual-stack IPv6**, with a fail-closed kill-switch so it cannot leak around a
-  v6-unaware path.
-- **Post-quantum key exchange** (X25519MLKEM768 hybrid) on the REALITY path.
-- **Stream multiplexing** — the published defense against TLS-in-TLS traffic analysis.
-- **Built-in multi-user management** — per-user data caps, speed limits and expiry,
-  enforced in the data path. No external panel.
-- **Entry/Exit chaining.** Split the censor-facing entry from the internet-facing exit,
-  joined by a built-in QUIC carrier and chainable across hops. The chain lives in
-  server-side config, so a leaked client link exposes only the entry.
-- **Pure Rust, no C TLS stack.** `#![forbid(unsafe_code)]` in the core crates.
 
 ---
 
-## Quick start
+## Что добавлено в Leshiy-AEGIS поверх базового Leshiy
 
-Every setup command below takes **`-i`**, which asks you what it needs instead of making
-you look up flags. That is the recommended path; the flags are all still there for
-scripting.
-
-### 1. Install
-
-On the machine you want to tunnel *from* — Linux or macOS (Intel or Apple Silicon), no root
-needed:
-
-```sh
-curl -fsSL https://github.com/bigunmd/leshiy/releases/latest/download/install-client.sh | sh
-```
-
-Needs `minisign` on PATH to verify the download (`apt install minisign`, `brew install minisign`, …).
-Or build it yourself: `cargo build --release`.
-
-> **On macOS** everything except `leshiy service` works: that command manages a systemd
-> unit, so run `leshiy connect` or `sudo leshiy tun` in the foreground instead.
-
-### 2. Get a server
-
-**From your laptop, onto a fresh VPS** — the easiest path. Leshiy SSHes in, installs
-everything, and hands you a client link:
-
-```sh
-leshiy remote provision -i
-```
-
-It asks for the SSH target, offers a list of camouflage sites (and **live-probes** the one
-you pick for TLS 1.3), lets you choose the role and ports, then shows you exactly what it
-is about to do before touching anything. Saved servers go into an encrypted vault, so
-later commands just let you pick one from a list.
-
-> Provisioning pulls the container image matching your CLI
-> (`ghcr.io/bigunmd/leshiy:v<version>`), so run a released build — or point `--image`
-> somewhere else.
-
-**Or, if you are already on the VPS**, as root:
-
-```sh
-curl -fsSL https://github.com/bigunmd/leshiy/releases/latest/download/install.sh | sh
-```
-
-This installs a signed binary, runs the setup, and starts a hardened systemd service on
-443. To do it by hand instead — including entry/exit roles — use `leshiy quickstart -i`,
-which detects the machine's public address for you.
-
-Either way you end up with a `leshiy://…` link and a QR code.
-
-### 3. Connect
-
-```sh
-leshiy connect -i
-```
-
-It asks **how** you want to connect:
-
-```
-? How do you want to connect? ›
-❯ Local SOCKS5 proxy                  no root needed; point your apps at 127.0.0.1:1080
-  Full-device VPN                     routes everything on this machine; will prompt for sudo
-  Full-device VPN via the helper      same, but no sudo prompt
-  Background proxy service            a systemd user unit; survives logout
-  Background full-device VPN service  survives reboot, needs root
-```
-
-…then **which server** — picked from the ones you provisioned, so there is nothing to copy
-and paste. Given a link by someone else? Paste it instead.
-
-With a proxy running, point any app at it:
-
-```sh
-curl --socks5-hostname 127.0.0.1:1080 https://example.com
-```
-
-Already know what you want? Skip straight to it:
-
-```sh
-leshiy connect 'leshiy://…'      # proxy, one shot
-leshiy tun -i                    # full-device VPN
-leshiy service start -i          # background service
-```
-
-### 4. Manage users
-
-Your server starts with one user. Add more to a **running** server:
-
-```sh
-leshiy remote user add -i                             # a server you provisioned
-leshiy user add --data-cap 50GB --expires +30d --qr   # on the server itself
-```
-
-Each prints a new `leshiy://` link to hand out. Also `user list`, `user show <id>`,
-`user disable <id>` (cuts access instantly) and `user rm <id>`.
+| Компонент / Этаж | Базовый `bigunmd/leshiy` | Добавлено в **Leshiy-AEGIS** |
+| --- | --- | --- |
+| **L1: QUIC-транспорт** (`leshiy-quic`) | QUICv1 (`0x00000001`), фиксированный UDP-порт | **QUICv2 (RFC 9369, `0x6b3343cf`)**, детерминированный **HKDF/HMAC-SHA256 Port Hopping** (`20000–40000`) + экстренный прыжок от 420-с 4-tuple бана, потоковый адаптивный **`GF(2^8)` Reed-Solomon FEC** (`K=2..8, P=0..2`, восстановление 1–2 потерь за 0 RTT) |
+| **L2: REALITY TLS + Desync + Шейпинг** (`leshiy-tls`, `leshiy-reality`, `leshiy-core`) | PQ-профиль (`yandex`/`chrome`), цельный `ClientHello`, фиксированный keepalive, общая очередь | Когерентные **PQ** (`yandex`, `chrome_pq`, `firefox_pq`) и односегментные **Classic** (`chrome_classic`, `firefox_classic`, `< 600 Б`) профили; **Aparecium-fix** (валидный `ServerHello`, сертификатный флайт и replay-консистентность через Self-Steal); **Rootless Userspace Desync** (`tls_record_split`, `tcp_write_split`, `combined`) без root/WinDivert; **Bidirectional Early Padding** (`12` кадров × `64..=768 Б` CSPRNG) + keepalive-джиттер `±35%`; двухуровневый **VIP QoS** (`VIP_BURST_LIMIT=8`) |
+| **L3: Непрерывность сессии и Micro-Session Pool** (`leshiy-core`, `leshiy-reality`) | Разрыв/зависание носителя обрывает потоки | **`<14 КБ` Micro-Session Pool** (`CAP_MICRO_POOL`) поверх **Session Continuity** (`CAP_SESSION_RESUME`, `RetransmitRing` 512 КБ, аутентифицированный HMAC-SHA256 `Resume`/`ResumeAck` с ростом `epoch`) — ротация TCP-носителей ниже 16-КБ порога тихой заморозки ТСПУ (`L4-25` / `L4-8`) без обрыва приложений |
+| **L4: Аварийный канал под белые списки** (`leshiy-dns`) | Отсутствует | **Multipath DNS-туннель** (Base32 `QNAME` / `TXT` + `ReplayWindow`) с автоэскалацией на **TCP/53 (RFC 7766)** при `TC=1` или потерях + **Ed25519 Fountain-Code Bootstrap** для доставки подписанных манифестов серверов даже при 50%+ потерях DNS |
+| **Изоляция Entry и eBPF-харденинг** (`leshiy-reality`, `scripts/server-hardening/`) | Прямой egress доступен при ошибке конфига, базовый `install.sh` | Программный предохранитель **`BlackholeEgress`** (запрет прямого TCP/UDP/ICMP с Entry-узла), файрвол **`Ingress ≠ Egress`** (`nftables` `output policy drop` + Port Hopping `20000-40000 → :443`), **Self-Steal Nginx** на 4+ своих поддоменов и **eBPF `SYN-ACK wsize` desync** (`aegis_wsize_desync.bpf.c` — фрагментация `ClientHello` для любых клиентов без root с возвратом окна до 4 МБ после 2 КБ) |
+| **TUN-движок и Android-клиент** (`leshiy-tun`, `apps/android/`) | MTU 1400, ручной выбор исключений | Безопасный **MTU `1340`** против чёрных дыр LTE/NAT64, локальный **DNS AAAA-Guard** (0-RTT пустой `NOERROR` при IPv4-only VPN), **Doze-aware Keepalive**, двойной DNS (`9.9.9.9` / `1.1.1.1`) и кнопка **«Исключить банки и сервисы РФ (Анти-бан)»** (**43 RU-приложения в 1 тап**) |
+| **Стенд проверки ТСПУ** (`leshiy-tspu-lab`) | Отсутствует | Локальный детерминированный симулятор **7 режимов ТСПУ-2026 + активный TLS-зонд `Aparecium`** (8 автоматических сценариев `selftest`, ручной `run`-прокси и `probe` для реального Entry VPS) |
+| **CI / Релизы форка** (`.github/workflows/`) | Сборка завязана на ключи подписи upstream | Готовые артефакты **Android Debug APK** (`android-ci`) и **Windows/Linux Desktop** (`desktop-ci`) на каждый пуш без секретов подписи; теги `v*`, `android-v*`, `desktop-v*` публикуют релизы форка |
 
 ---
 
-## Interactive mode
+## Быстрый старт
 
-`-i` works across the whole CLI. Anything you pass as a flag is not asked about, and every
-wizard ends by printing the equivalent flag-only command — so it teaches you the scriptable
-form as you go.
+### 1. Готовые сборки (Actions / Releases) или локальная сборка
 
-| Command | What `-i` gives you |
-| --- | --- |
-| `leshiy connect -i` | pick proxy / VPN / background service, then a saved server |
-| `leshiy remote provision -i` | stand up a remote VPS over SSH |
-| `leshiy remote <cmd> -i` | pick a saved server from a list instead of typing its id |
-| `leshiy quickstart -i` | stand up a server on this machine |
-| `leshiy tun -i`, `leshiy vpn -i` | full-device VPN, directly |
-| `leshiy service start -i` | install and start the background service |
+#### Скачать готовые сборки из репозитория
+- **GitHub Actions** (обновляются автоматически на каждый пуш в `main` / `master`):
+  - **Android APK:** вкладка **Actions → `android-ci`** → артефакт `leshiy-aegis-android-debug-apk`.
+  - **Windows / Linux Desktop:** вкладка **Actions → `desktop-ci`** → артефакты `leshiy-aegis-desktop-windows` (`.exe`/`.msi` с проверенным `wintun.dll`) и `leshiy-aegis-desktop-linux` (`.deb`, `.rpm`, `.AppImage`).
+- **GitHub Releases:** при публикации тегов `vX.Y.Z` (CLI/сервер + Docker-образ GHCR), `android-vX.Y.Z` и `desktop-vX.Y.Z` готовые сборки выкладываются во вкладке **Releases**.
 
-It needs a terminal — in a script it refuses immediately rather than hanging.
+> **Важно для Android:** сразу после импорта ссылки `leshiy://...` откройте **Раздельное туннелирование → Приложения** и нажмите **«Исключить банки и сервисы РФ (Анти-бан)»** — это в 1 тап исключит из VPN до 43 установленных российских банков, госсервисов и операторов, защищая ваш VPS от `/32`-бана.
 
----
+#### Собрать локально из исходников
+Требуется актуальный Rust (edition 2024):
 
-## Going further
+```bash
+# Сборка всех крейтов (CLI, сервер, helper, стенд leshiy-tspu-lab)
+cargo build --release
 
-**Entry → Exit chain.** Keep the censor-facing entry small and disposable; do the real
-egress on a separate, clean box. Stand the **exit up first**, then point an entry at it:
+# Или только бинарник leshiy (сервер + CLI-клиент)
+cargo build --release -p leshiy
 
-```sh
-leshiy remote provision -i --role exit     # prints a connector credential
-leshiy remote provision -i --role entry    # pick the exit from a list
+# Интерактивное подключение (SOCKS5-прокси без root или системный TUN VPN)
+./target/release/leshiy connect -i
 ```
 
-Give clients the **entry's** link. Add `--role middle` nodes for extra hops. The chain is
-server-side only, so a leaked client link never exposes your topology.
+---
 
-**QUIC.** Turned on by answering yes in `quickstart -i` / `remote provision -i`, or with
-`--quic-listen <host:port>`. Clients pick it up automatically and fall back to TCP when
-UDP is blocked.
+### 2. Развёртывание пары `Entry → Exit` VPS
 
-**Day-2 management.** The installer drops `leshiyctl`, which works for both native and
-Docker installs: `leshiyctl status | upgrade | uninstall | user …`.
+Для защиты от `/32`-банов и активного пробинга рекомендуется связка из двух Linux VPS (Ubuntu 24.04+ / Debian 12+, ядро 5.10+) с собственным доменом и 4 поддоменами (`cdn`, `static`, `api`, `assets`):
 
-For servers you provisioned remotely: `leshiy remote ls`, `status`, `upgrade`, `backup`
-(add `--connection-only` to share without SSH credentials), `restore` and `teardown` —
-all of them take `-i`.
+1. **Exit VPS** — поднимите `leshiy quickstart --role exit --quic-listen 0.0.0.0:443`, сохраните connector URI и примените файрвол:
+   ```bash
+   cd scripts/server-hardening
+   ./aegis-server-harden.sh --role exit --entry-ip <ENTRY_IP> --quic-port 443 --dry-run
+   sudo ./aegis-server-harden.sh --role exit --entry-ip <ENTRY_IP> --quic-port 443
+   ```
+2. **Entry VPS** — поднимите локальный **Self-Steal Nginx** (`./setup-self-steal.sh`), укажите `dest = "127.0.0.1:8443"` и `connector = "leshiy://<EXIT_URI>"` в `/etc/leshiy/server.toml`, соберите и загрузите **eBPF `SYN-ACK wsize` desync** (`make && sudo make load && sudo make install-systemd`), затем включите строгий режим **`Ingress ≠ Egress`** + Port Hopping:
+   ```bash
+   cd scripts/server-hardening
+   sudo ./aegis-server-harden.sh \
+     --role entry \
+     --exit-ip <EXIT_IP> \
+     --quic-port 443 \
+     --hop-range 20000-40000 \
+     --allow-ntp
+   ```
 
-To replace a saved server's SSH credentials after changing them on the server:
+Полная пошаговая инструкция, параметры `certbot` (DNS-01/HTTP-01), проверка eBPF и восстановление доступа описаны в **[`scripts/server-hardening/README.md`](scripts/server-hardening/README.md)**.
 
-```sh
-leshiy remote credentials my-server                      # hidden password prompt
-leshiy remote credentials my-server --key ~/.ssh/id_ed25519
-leshiy remote credentials -i                             # pick server and auth method
+---
+
+### 3. Локальный симулятор ТСПУ-2026 (`leshiy-tspu-lab`)
+
+Проверьте локально (на `127.0.0.1`, без root и без реального цензора), что все 8 встроенных сценариев обхода ТСПУ-2026 проходят:
+
+```bash
+# Прогон всех 8 сценариев (7 режимов ТСПУ-2026 + активный TLS-зонд Aparecium)
+cargo run -p leshiy-tspu-lab -- selftest
+
+# То же самое быстрее в release-профиле или в JSON-формате
+cargo run --release -p leshiy-tspu-lab -- selftest --json
 ```
 
-Use the server's ID or label. Encrypted private keys prompt for their passphrase and
-are validated before saving. This updates **only the local encrypted vault**, preserving
-server settings and client configs; it does not connect to the server, change its password
-or authorized keys, or change the vault passphrase. Remote acceptance is not checked.
+Проверяемые сценарии `selftest`:
+1. `quicv1-block` — блокировка QUICv1 + 420-с 4-tuple бан → проходит **QUICv2 + Port Hopping**.
+2. `udp-blackout` — 100% потеря UDP → автоматический уход на **L2 REALITY TCP**.
+3. `tcp-16kb-freeze` — тихая заморозка TCP после 16 КБ без RST/FIN → **`<14 КБ` Micro-Session Pool** поверх **Session Continuity**.
+4. `siberian-burst` — «Сибирская волна» (`> 3` `ClientHello` / 400 мс + штраф за смену JA4) → контроль всплесков и стабильный JA4.
+5. `sni-unfrag-rst` — немедленный RST на цельный SNI → **Rootless `TlsRecordSplit` / `Combined` Desync**.
+6. `pq-2seg-drop` — тихий дроп 2-сегментного PQ `ClientHello` (`> 1400 Б`) → откат на односегментный **Classic TLS-профиль**.
+7. `mobile-whitelist-dns` — белый список + 50% потерь UDP DNS + `TC=1` → автоэскалация на **TCP/53 (RFC 7766)** и сборка **Ed25519 Fountain-Code** манифеста.
+8. `aparecium-probe` — активный и replay TLS-пробинг проверяет валидный `ServerHello`, отсутствие 0-байтных обрывов и реалистичный размер сертификата.
 
-**Scripting.** Every wizard has a flag-only equivalent: run it once with `-i` and copy the
-command it prints. Credentials are never echoed into that line — keep a `leshiy://` link
-in a `0600` file and pass `--uri-file` to stay out of shell history and `ps`.
+Также можно проверить свой реальный Entry VPS зондом `Aparecium`:
 
----
-
-## Desktop and mobile apps
-
-Graphical clients for **Linux, Windows, macOS and Android** — paste a link or scan its QR
-and connect in one tap. Grab them from the
-[Releases page](https://github.com/bigunmd/leshiy/releases).
-
-Both proxy and full-VPN modes, **split tunnelling** (by domain, by CIDR, or per-app on
-Android), community rule lists that refresh themselves, and live throughput and latency.
-
-The **Android** app (native Kotlin/Compose, min Android 8.0) goes furthest: Quick Settings
-tile, home-screen widget, always-on VPN, biometric lock, signed in-app updates — and it can
-**provision and manage your servers from the phone**, including entry/exit cascades, with
-credentials in an encrypted on-device vault.
-
-> Linux, Windows and Android are tested and working; macOS is provided but less exercised.
-> There is no iOS app. The Android app is unit-tested in CI but has no on-device matrix
-> across vendors yet — OEM battery managers vary a lot in how aggressively they kill
-> background VPNs.
+```bash
+cargo run --release -p leshiy-tspu-lab -- probe --target <ENTRY_IP>:443 --sni cdn.example.com
+```
 
 ---
 
-## How it compares
+### 4. Полная документация
 
-Capability-level comparison (not a benchmark; the alternatives are mature and widely
-deployed, Leshiy is new):
-
-|                               |           **Leshiy**            |    Xray (VLESS+REALITY)    |      AmneziaWG       |     Hysteria2     |
-| ----------------------------- | :-----------------------------: | :------------------------: | :------------------: | :---------------: |
-| Censor-facing cloak           | REALITY **+** HTTP/3 masquerade |    REALITY (SNI-borrow)    | obfuscated WireGuard | HTTP/3 masquerade |
-| Transports                    |       **TCP _and_ QUIC**        |       TCP (primary)        |       UDP only       |  UDP (QUIC) only  |
-| Auto QUIC↔TCP fallback        |           ✅ built-in           |             ❌             |          ❌          |        ❌         |
-| Anti-active-probing           |          ✅ both paths          |             ✅             |       partial        |        ✅         |
-| Stream multiplexing           |            ✅ native            |       optional (mux)       |     n/a (L3 VPN)     |     ✅ (QUIC)     |
-| Post-quantum key exchange     |           ✅ default            |          optional          |          ❌          |      via TLS      |
-| Per-user caps / rate / expiry |      ✅ built-in (+sqlite)      | via panels (3x-ui/Marzban) |   external tooling   |      partial      |
-| Entry/Exit relay chaining     |   ✅ **built-in, chainable**    |   manual (`dialerProxy`)   |          ❌          |        ❌         |
-| Implementation                |          **pure Rust**          |             Go             |          Go          |        Go         |
-| Maturity                      |      **beta / unaudited**       |           mature           |        mature        |      mature       |
-
-**Where Leshiy differs:** one tool running *both* transports with automatic fallback, a
-built-in chainable entry/exit connector, multi-user management without a separate panel,
-and pure Rust with no BoringSSL/C dependency. The trade-off is track record — Xray,
-AmneziaWG and Hysteria2 are battle-tested over years.
+Детальное устройство всех 4 этажей, схемы протоколов, настройки TUN/Android, команды для ручных прогонов `leshiy-tspu-lab`, выпуск собственных релизов и контрольный чек-лист перед запуском собраны в **[`docs/AEGIS_ARCHITECTURE_RU.md`](docs/AEGIS_ARCHITECTURE_RU.md)**.
 
 ---
 
-## License
+## Безопасность и статус проекта
 
-[AGPL-3.0](LICENSE). Strong copyleft: if you modify Leshiy and let others use it over a
-network, you must offer them your modified source.
+- **Личный форк без независимого криптоаудита.** Несмотря на Pure-Rust реализацию (`#![forbid(unsafe_code)]` в базовых крейтах), наследие ревью и тестов оригинального `bigunmd/leshiy` и локальный стенд `leshiy-tspu-lab`, проект **не проходил стороннего криптографического аудита** и систематического полевого тестирования на всех операторах связи.
+- **Оценивайте свою модель угроз.** Если факт использования средств обхода блокировок несёт для вас серьёзные риски, используйте независимо аудитрованные и проверенные временем решения.
+- **Харденинг снижает риск, но не гарантирует анонимность.** `Ingress ≠ Egress`, `BlackholeEgress`, Self-Steal и исключение российских приложений на Android заметно уменьшают вероятность детектирования и `/32`-бана VPS, однако не заменяют операционную безопасность (OpSec) и не являются средством анонимизации.
+- **Публичность изменений (`AGPL-3.0-only`).** Если вы модифицируете серверную часть и предоставляете к ней доступ другим пользователям по сети, лицензия обязывает предоставить им исходный код ваших изменений.
 
-Contributions are accepted under the same license unless you state otherwise.
+---
+
+## Лицензия
+
+Проект распространяется под лицензией **[GNU AGPL-3.0-only](LICENSE)**.
+
+Оригинальная кодовая база: **[bigunmd/leshiy](https://github.com/bigunmd/leshiy)** © Mikhail Bigun (`AGPL-3.0-only`). Все модификации Leshiy-AEGIS публикуются под той же лицензией `AGPL-3.0-only`.

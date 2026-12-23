@@ -5,11 +5,11 @@ use crate::transport::Tunnel;
 use async_trait::async_trait;
 use leshiy_reality::client::RealityConn;
 
-/// `ProxyStream` over a REALITY mux stream.
-struct MuxProxyStream(leshiy_core::mux::Stream);
+/// `ProxyStream` over a mux stream (shared by REALITY and DNS adapters).
+pub(crate) struct MuxProxyStream(pub(crate) leshiy_core::mux::Stream);
 
-/// `DatagramFlow` over a REALITY mux datagram stream.
-struct MuxDatagramFlow(leshiy_core::mux::Stream);
+/// `DatagramFlow` over a mux datagram stream (shared by REALITY and DNS adapters).
+pub(crate) struct MuxDatagramFlow(pub(crate) leshiy_core::mux::Stream);
 
 #[async_trait]
 impl DatagramFlow for MuxDatagramFlow {

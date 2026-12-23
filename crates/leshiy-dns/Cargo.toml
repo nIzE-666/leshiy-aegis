@@ -1,0 +1,24 @@
+[package]
+name = "leshiy-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leshiy-core = { path = "../leshiy-core" }
+tokio = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

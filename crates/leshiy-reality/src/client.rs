@@ -5,11 +5,11 @@ use crate::auth::{AuthPayload, aad_from_client_hello, derive_auth_key, seal_sess
 use crate::config::ClientAuthConfig;
 use crate::tunnel::{establish_client, into_transport};
 use leshiy_core::handshake::PROTOCOL_MAJOR;
-use leshiy_core::mux::{Mux, Role};
+use leshiy_core::mux::{Mux, MuxOptions, Role};
 use leshiy_core::version::Hello;
 use leshiy_tls::client_hello::build_client_hello;
+use leshiy_tls::desync::{DesyncMode, write_client_hello_desync};
 use leshiy_tls::fingerprint::Profile;
-use leshiy_tls::record::{HANDSHAKE, Record, write_record};
 use leshiy_tls::tls13::mlkem::{MlKemDecapKey, generate as mlkem_generate};
 use rand::RngCore;
 use std::sync::Arc;
@@ -82,7 +82,7 @@ pub fn build_authed_client_hello(
 /// every 15s.
 const CLIENT_IDLE_TOLERANCE: u32 = 600;
 
-fn client_hello_version() -> Hello {
+pub(crate) fn client_hello_version() -> Hello {
     Hello {
         version: PROTOCOL_MAJOR,
         min_supported: 1,
@@ -90,8 +90,35 @@ fn client_hello_version() -> Hello {
             | leshiy_core::version::CAP_KEEPALIVE
             | leshiy_core::version::CAP_FLOWCONTROL
             | leshiy_core::version::CAP_ICMP
-            | leshiy_core::version::CAP_IDLE_TOLERANCE,
+            | leshiy_core::version::CAP_IDLE_TOLERANCE
+            | leshiy_core::version::CAP_EARLY_PADDING
+            | leshiy_core::version::CAP_QOS_VIP
+            | leshiy_core::version::CAP_SESSION_RESUME
+            | leshiy_core::version::CAP_MICRO_POOL,
         idle_tolerance: CLIENT_IDLE_TOLERANCE,
+    }
+}
+
+/// Client-side REALITY dial options controlling browser TLS fingerprint, ClientHello
+/// DPI desync strategy, and Leshiy-AEGIS mux tuning.
+#[derive(Clone, Debug)]
+pub struct ClientDialOptions {
+    /// Browser TLS ClientHello fingerprint profile (default: [`Profile::yandex`]).
+    pub profile: Profile,
+    /// Rootless userspace ClientHello DPI desync strategy (default: [`DesyncMode::Off`]).
+    pub desync: DesyncMode,
+    /// Enable Leshiy-AEGIS mux tuning (`MuxOptions::aegis_default()`: ±35% jittered
+    /// keepalive, bidirectional early padding, two-tier VIP QoS). Default: `true`.
+    pub aegis_mux: bool,
+}
+
+impl Default for ClientDialOptions {
+    fn default() -> Self {
+        Self {
+            profile: Profile::yandex(),
+            desync: DesyncMode::Off,
+            aegis_mux: true,
+        }
     }
 }
 
@@ -205,6 +232,17 @@ pub struct RealityConn {
 }
 
 impl RealityConn {
+    pub(crate) fn from_mux(started: Mux) -> Self {
+        let rtt = started.rtt_handle();
+        let closed = started.closed_receiver();
+        let mux = Arc::new(Mutex::new(started));
+        Self { mux, rtt, closed }
+    }
+
+    pub(crate) fn closed_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed.clone()
+    }
+
     /// Last keepalive round-trip latency to the server in microseconds, if measured.
     pub fn rtt_micros(&self) -> Option<u64> {
         self.rtt.micros()
@@ -253,7 +291,7 @@ impl RealityConn {
 /// from the VpnService (so the SYN egresses the physical NIC instead of looping back into our own
 /// tunnel) — we create the socket via `TcpSocket`, hand its fd to the registered protect callback
 /// *before* connecting, then connect. Everywhere else this is a plain `TcpStream::connect`.
-async fn connect_server(server_addr: &str) -> std::io::Result<TcpStream> {
+pub(crate) async fn connect_server(server_addr: &str) -> std::io::Result<TcpStream> {
     #[cfg(target_os = "android")]
     {
         use std::os::fd::AsRawFd;
@@ -293,23 +331,28 @@ async fn connect_server(server_addr: &str) -> std::io::Result<TcpStream> {
     }
 }
 
-/// Connect to the REALITY server, authenticate, and establish the mux tunnel.
-/// Returns a [`RealityConn`] that can be passed to [`serve_socks5`].
-pub async fn connect_reality(
-    server_addr: &str,
-    cfg: ClientAuthConfig,
-) -> crate::Result<RealityConn> {
-    let sock = connect_server(server_addr)
-        .await
-        .map_err(crate::RealityError::Io)?;
-    sock.set_nodelay(true).ok();
-
+/// Perform the REALITY TLS 1.3 client handshake over already-split stream halves using
+/// the profile and ClientHello desync mode in `opts`, returning the ready TLS frame
+/// transport halves.
+pub(crate) async fn handshake_reality_halves<R, W>(
+    cr: R,
+    mut cw: W,
+    cfg: &ClientAuthConfig,
+    opts: &ClientDialOptions,
+) -> crate::Result<(
+    crate::tunnel::TlsFrameReader<R>,
+    crate::tunnel::TlsFrameWriter<W>,
+)>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
 
-    let (ch, ephem, mlkem_dk) = build_authed_client_hello(&Profile::yandex(), &cfg, now);
+    let (ch, ephem, mlkem_dk) = build_authed_client_hello(&opts.profile, cfg, now);
 
     // Recompute auth_key: X25519(ephem, server_pub) then HKDF with the CH random.
     let shared = zeroize::Zeroizing::new(
@@ -322,28 +365,47 @@ pub async fn connect_reality(
         .random;
     let auth_key = derive_auth_key(&shared, &random);
 
-    let (cr, mut cw) = tokio::io::split(sock);
-    write_record(
-        &mut cw,
-        &Record {
-            content_type: HANDSHAKE,
-            payload: ch.clone(),
-        },
-    )
-    .await
-    .map_err(crate::RealityError::Tls)?;
+    write_client_hello_desync(&mut cw, &ch, &cfg.sni, opts.desync)
+        .await
+        .map_err(crate::RealityError::Tls)?;
 
     let (session, r, w) = establish_client(cr, cw, &ch, &ephem, &auth_key, &mlkem_dk).await?;
-    let (tr, tw) = into_transport(&session, Role::Client, r, w);
-    let started = Mux::start(tr, tw, client_hello_version(), Role::Client)
+    Ok(into_transport(&session, Role::Client, r, w))
+}
+
+/// Connect to the REALITY server with explicit [`ClientDialOptions`] (fingerprint profile,
+/// ClientHello desync mode, and AEGIS mux options) and establish the mux tunnel.
+pub async fn connect_reality_with_options(
+    server_addr: &str,
+    cfg: ClientAuthConfig,
+    opts: ClientDialOptions,
+) -> crate::Result<RealityConn> {
+    let sock = connect_server(server_addr)
+        .await
+        .map_err(crate::RealityError::Io)?;
+    sock.set_nodelay(true).ok();
+
+    let (cr, cw) = sock.into_split();
+    let (tr, tw) = handshake_reality_halves(cr, cw, &cfg, &opts).await?;
+    let mux_opts = if opts.aegis_mux {
+        MuxOptions::aegis_default()
+    } else {
+        MuxOptions::default()
+    };
+    let started = Mux::start_with_options(tr, tw, client_hello_version(), Role::Client, mux_opts)
         .await
         .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
-    // Grab the lock-free RTT handle before the mux moves behind the async mutex.
-    let rtt = started.rtt_handle();
-    let closed = started.closed_receiver();
-    let mux = Arc::new(Mutex::new(started));
 
-    Ok(RealityConn { mux, rtt, closed })
+    Ok(RealityConn::from_mux(started))
+}
+
+/// Connect to the REALITY server, authenticate, and establish the mux tunnel.
+/// Returns a [`RealityConn`] that can be passed to [`serve_socks5`].
+pub async fn connect_reality(
+    server_addr: &str,
+    cfg: ClientAuthConfig,
+) -> crate::Result<RealityConn> {
+    connect_reality_with_options(server_addr, cfg, ClientDialOptions::default()).await
 }
 
 /// Bind a SOCKS5 listener on `socks_addr` and serve tunneled connections over `conn`.

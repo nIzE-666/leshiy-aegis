@@ -8,6 +8,8 @@ license.workspace = true
 leshiy-core = { path = "../leshiy-core" }
 leshiy-reality = { path = "../leshiy-reality" }
 leshiy-quic = { path = "../leshiy-quic" }
+leshiy-dns = { path = "../leshiy-dns" }
+leshiy-tls = { path = "../leshiy-tls" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -18,6 +20,9 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+subtle = { workspace = true }
 
 [dev-dependencies]
 rustls = { workspace = true }

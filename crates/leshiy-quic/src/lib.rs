@@ -4,7 +4,10 @@ pub mod client;
 pub mod connector;
 mod dgram;
 pub mod endpoint;
+pub mod fec;
+pub mod hopping;
 pub mod masquerade;
+mod quicv2;
 pub mod server;
 
 #[derive(Debug, thiserror::Error)]

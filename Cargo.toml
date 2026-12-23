@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/leshiy-core", "crates/leshiy", "crates/leshiy-tls", "crates/leshiy-reality", "crates/leshiy-quic", "crates/leshiy-client", "crates/leshiy-tun", "crates/leshiy-helper", "crates/leshiy-provision", "crates/leshiy-mobile"]
+members = ["crates/leshiy-core", "crates/leshiy", "crates/leshiy-tls", "crates/leshiy-reality", "crates/leshiy-quic", "crates/leshiy-dns", "crates/leshiy-client", "crates/leshiy-tun", "crates/leshiy-helper", "crates/leshiy-provision", "crates/leshiy-mobile", "crates/leshiy-tspu-lab"]
 exclude = ["apps/gui/src-tauri"]
 
 [workspace.package]

@@ -13,6 +13,7 @@ pub mod control;
 pub mod egress;
 pub mod error;
 pub mod handshake;
+pub mod micro_pool;
 pub mod mtproxy;
 pub mod netguard;
 pub mod ratelimit;
@@ -22,5 +23,5 @@ pub mod sqlite_store;
 pub mod tunnel;
 pub mod user;
 
-pub use egress::{DirectEgress, Egress, EgressRead, EgressWrite, UdpEgress};
+pub use egress::{BlackholeEgress, DirectEgress, Egress, EgressRead, EgressWrite, UdpEgress};
 pub use error::{RealityError, Result};

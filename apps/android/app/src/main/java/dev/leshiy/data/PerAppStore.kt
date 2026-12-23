@@ -35,4 +35,13 @@ class PerAppStore(context: Context) {
         prefs.edit().putStringSet("pkgs", next).apply()
         _rules.value = read()
     }
+
+    /** Atomically update both the per-app mode and package set (used by one-tap presets). */
+    fun setRules(mode: PerAppMode, packages: Set<String>) {
+        prefs.edit()
+            .putString("mode", mode.name)
+            .putStringSet("pkgs", HashSet(packages))
+            .apply()
+        _rules.value = read()
+    }
 }

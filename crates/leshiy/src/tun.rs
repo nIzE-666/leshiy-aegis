@@ -1,9 +1,7 @@
 //! `leshiy tun`: dial the URI to a Tunnel, discover the server IP + original gateway,
 //! and run the full-tunnel engine. Must run with root / CAP_NET_ADMIN.
 use anyhow::{Context, Result, anyhow};
-use leshiy_client::{
-    RealTransport, ReconnectParams, ReconnectingTunnel, Transport as _, TransportPref,
-};
+use leshiy_client::{RealTransport, ReconnectParams, ReconnectingTunnel, Transport as _};
 use leshiy_reality::config::RealityUri;
 use leshiy_tun::{TunConfig, TunEngine};
 use std::sync::Arc;
@@ -58,6 +56,42 @@ fn announce(tun_name: &str, socks: Option<&str>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tun_config(
+    tun_name: &str,
+    mtu: u16,
+    server_ip: std::net::IpAddr,
+    orig_gateway: std::net::IpAddr,
+    orig_gateway6: Option<std::net::IpAddr>,
+    dns: &str,
+    ipv6: bool,
+    suppress_aaaa: bool,
+) -> Result<TunConfig> {
+    let clamped_mtu = leshiy_tun::clamp_tun_mtu(mtu);
+    if clamped_mtu != mtu {
+        tracing::warn!(
+            requested_mtu = mtu,
+            clamped_mtu,
+            "TUN MTU clamped to safe range [{}..={}]",
+            leshiy_tun::MIN_TUN_MTU,
+            leshiy_tun::MAX_TUN_MTU,
+        );
+    }
+    Ok(TunConfig {
+        tun_name: tun_name.to_string(),
+        mtu: clamped_mtu,
+        server_ip,
+        orig_gateway,
+        orig_gateway6,
+        // Dual-stack is opt-in (`--ipv6`): only carry v6 when asked, else fail-closed (kill-switch).
+        tun_addr6: ipv6.then(TunConfig::default_tun_addr6),
+        dns: vec![dns.parse().context("parse --dns")?],
+        suppress_aaaa_when_v4_only: suppress_aaaa,
+        ..TunConfig::default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     uri: &str,
     transport: crate::cli::Transport,
@@ -66,6 +100,7 @@ pub async fn run(
     dns: &str,
     ipv6: bool,
     socks: Option<&str>,
+    suppress_aaaa: bool,
 ) -> Result<()> {
     let parsed = RealityUri::parse(uri).map_err(|e| anyhow!("bad uri: {e}"))?;
     // Bind the optional SOCKS listener up front: everything below mutates the host (TUN
@@ -98,11 +133,7 @@ pub async fn run(
         leshiy_tun::discover::default_gateway_v6().await.ok()
     };
 
-    let pref = match transport {
-        crate::cli::Transport::Auto => TransportPref::Auto,
-        crate::cli::Transport::Quic => TransportPref::Quic,
-        crate::cli::Transport::Tcp => TransportPref::Tcp,
-    };
+    let pref = transport.to_pref();
     let seed: Arc<dyn leshiy_client::Tunnel> = Arc::from(
         RealTransport
             .dial(uri, pref)
@@ -115,18 +146,24 @@ pub async fn run(
     let tunnel =
         ReconnectingTunnel::spawn(RealTransport, uri, pref, seed, ReconnectParams::default());
 
-    let cfg = TunConfig {
-        tun_name: tun_name.to_string(),
+    let cfg = build_tun_config(
+        tun_name,
         mtu,
         server_ip,
         orig_gateway,
         orig_gateway6,
-        // Dual-stack is opt-in (`--ipv6`): only carry v6 when asked, else fail-closed (kill-switch).
-        tun_addr6: ipv6.then(TunConfig::default_tun_addr6),
-        dns: vec![dns.parse().context("parse --dns")?],
-        ..TunConfig::default()
-    };
-    tracing::info!(%server_ip, %orig_gateway, tun = %cfg.tun_name, "starting full-tunnel VPN");
+        dns,
+        ipv6,
+        suppress_aaaa,
+    )?;
+    tracing::info!(
+        %server_ip,
+        %orig_gateway,
+        tun = %cfg.tun_name,
+        mtu = cfg.mtu,
+        suppress_aaaa = cfg.should_suppress_aaaa(),
+        "starting full-tunnel VPN"
+    );
     announce(tun_name, socks);
     // The CLI doesn't display throughput; pass a throwaway counter.
     let counters = Arc::new(leshiy_client::ByteCounters::new());
@@ -165,4 +202,47 @@ pub async fn run(
         t.abort();
     }
     engine.map_err(|e| anyhow!("tun engine: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_tun_config_clamps_mtu_and_honors_suppress_aaaa() {
+        let server_ip = "203.0.113.5".parse().unwrap();
+        let gw = "192.168.1.1".parse().unwrap();
+
+        // Default MTU (1400) is preserved and suppress_aaaa defaults to false.
+        let def = build_tun_config(
+            "leshiy0", 1400, server_ip, gw, None, "1.1.1.1", false, false,
+        )
+        .unwrap();
+        assert_eq!(def.mtu, 1400);
+        assert!(!def.suppress_aaaa_when_v4_only);
+        assert!(!def.should_suppress_aaaa());
+
+        // --suppress-aaaa sets suppress_aaaa_when_v4_only = true when IPv4-only.
+        let sup =
+            build_tun_config("leshiy0", 1400, server_ip, gw, None, "1.1.1.1", false, true).unwrap();
+        assert!(sup.suppress_aaaa_when_v4_only);
+        assert!(sup.should_suppress_aaaa());
+
+        // When dual-stack (--ipv6) is enabled, should_suppress_aaaa stays false.
+        let v6 =
+            build_tun_config("leshiy0", 1400, server_ip, gw, None, "1.1.1.1", true, true).unwrap();
+        assert!(v6.suppress_aaaa_when_v4_only);
+        assert!(!v6.should_suppress_aaaa());
+
+        // Out-of-range MTUs are clamped into [MIN_TUN_MTU..=MAX_TUN_MTU].
+        let low =
+            build_tun_config("leshiy0", 500, server_ip, gw, None, "1.1.1.1", false, false).unwrap();
+        assert_eq!(low.mtu, leshiy_tun::MIN_TUN_MTU);
+
+        let high = build_tun_config(
+            "leshiy0", 9000, server_ip, gw, None, "1.1.1.1", false, false,
+        )
+        .unwrap();
+        assert_eq!(high.mtu, leshiy_tun::MAX_TUN_MTU);
+    }
 }

@@ -17,6 +17,12 @@ pub struct QuicConn {
     pub(crate) dgram_conn: quinn::Connection,
     /// Demux table routing inbound datagrams to their per-target association channels.
     pub(crate) registry: crate::dgram::DatagramRegistry,
+    /// Negotiated QUIC protocol version (`QUIC_VERSION_V2` or `QUIC_VERSION_V1`).
+    pub(crate) quic_version: u32,
+}
+
+fn bearer_auth(short_id: [u8; 8]) -> String {
+    format!("Bearer {}", hex::encode(short_id))
 }
 
 impl QuicConn {
@@ -27,16 +33,30 @@ impl QuicConn {
         let _ = rx.wait_for(|v| *v).await;
     }
 
+    /// Current smoothed QUIC round-trip time estimate in microseconds, or `None` once closed.
+    pub fn rtt_micros(&self) -> Option<u64> {
+        if self.dgram_conn.close_reason().is_some() {
+            return None;
+        }
+        u64::try_from(self.dgram_conn.rtt().as_micros()).ok()
+    }
+
+    /// The QUIC protocol version negotiated for this connection
+    /// ([`crate::endpoint::QUIC_VERSION_V2`] or [`crate::endpoint::QUIC_VERSION_V1`]).
+    pub fn quic_version(&self) -> u32 {
+        self.quic_version
+    }
+
     /// Open a CONNECT-UDP association (RFC 9298) to `target` ("host:port") and return a
     /// [`QuicDatagramFlow`] carrying UDP datagrams both ways over HTTP/3 datagrams.
     pub async fn open_datagram(&self, target: &str) -> Result<QuicDatagramFlow> {
-        let auth = hex::encode(self.short_id);
+        let auth = bearer_auth(self.short_id);
         let mut send_req = self.send_req.clone();
         // Extended CONNECT: method CONNECT + `:protocol = connect-udp` (carried in extensions).
         let req = http::Request::builder()
             .method(Method::CONNECT)
             .uri(target)
-            .header("leshiy-auth", &auth)
+            .header(http::header::AUTHORIZATION, &auth)
             .extension(h3::ext::Protocol::CONNECT_UDP)
             .body(())
             .map_err(|e| QuicError::Conn(e.to_string()))?;
@@ -129,7 +149,9 @@ impl Drop for QuicDatagramFlow {
     }
 }
 
-/// Establish a QUIC connection to `server_addr` and return a [`QuicConn`].
+/// Establish a QUIC connection to `server_addr` using the default
+/// [`crate::endpoint::QuicTransportProfile::Balanced`] profile (preferring QUICv2 with transparent
+/// QUICv1 fallback) and return a [`QuicConn`].
 /// The HTTP/3 connection driver is spawned onto the Tokio runtime and runs
 /// for the lifetime of the returned handle.
 pub async fn connect_quic(
@@ -138,12 +160,49 @@ pub async fn connect_quic(
     short_id: [u8; 8],
     verification: crate::endpoint::CertVerification,
 ) -> Result<QuicConn> {
-    let ep = crate::endpoint::client_endpoint(verification, server_addr)?;
-    let conn = ep
+    connect_quic_with_profile(
+        server_addr,
+        server_name,
+        short_id,
+        verification,
+        crate::endpoint::QuicTransportProfile::default(),
+    )
+    .await
+}
+
+/// Establish a QUIC connection to `server_addr` with an explicit
+/// [`crate::endpoint::QuicTransportProfile`], attempting QUICv2 (`0x6b3343cf`) first and
+/// transparently falling back to QUICv1 (`0x00000001`) if the server signals a version mismatch.
+pub async fn connect_quic_with_profile(
+    server_addr: SocketAddr,
+    server_name: &str,
+    short_id: [u8; 8],
+    verification: crate::endpoint::CertVerification,
+    profile: crate::endpoint::QuicTransportProfile,
+) -> Result<QuicConn> {
+    let ep =
+        crate::endpoint::client_endpoint_with_profile(verification.clone(), server_addr, profile)?;
+    let (conn, quic_version) = match ep
         .connect(server_addr, server_name)
         .map_err(|e| QuicError::Conn(e.to_string()))?
         .await
-        .map_err(|e| QuicError::Conn(e.to_string()))?;
+    {
+        Ok(conn) => (conn, crate::endpoint::QUIC_VERSION_V2),
+        Err(quinn::ConnectionError::VersionMismatch) => {
+            let v1_cfg = crate::endpoint::client_config_with_version(
+                verification,
+                profile,
+                crate::endpoint::QUIC_VERSION_V1,
+            )?;
+            let conn = ep
+                .connect_with(v1_cfg, server_addr, server_name)
+                .map_err(|e| QuicError::Conn(e.to_string()))?
+                .await
+                .map_err(|e| QuicError::Conn(e.to_string()))?;
+            (conn, crate::endpoint::QUIC_VERSION_V1)
+        }
+        Err(e) => return Err(QuicError::Conn(e.to_string())),
+    };
     // Keep a clone of the raw QUIC connection for CONNECT-UDP datagram I/O; the h3 driver owns the
     // wrapped one. Enable extended CONNECT (to send `:protocol=connect-udp`) and H3 datagrams.
     let dgram_conn = conn.clone();
@@ -172,6 +231,7 @@ pub async fn connect_quic(
         closed: closed_rx,
         dgram_conn,
         registry,
+        quic_version,
     })
 }
 
@@ -184,9 +244,29 @@ pub async fn connect_quic_multi(
     short_id: [u8; 8],
     verification: crate::endpoint::CertVerification,
 ) -> Result<QuicConn> {
+    connect_quic_multi_with_profile(
+        addrs,
+        server_name,
+        short_id,
+        verification,
+        crate::endpoint::QuicTransportProfile::default(),
+    )
+    .await
+}
+
+/// As [`connect_quic_multi`], using an explicit [`crate::endpoint::QuicTransportProfile`].
+pub async fn connect_quic_multi_with_profile(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    short_id: [u8; 8],
+    verification: crate::endpoint::CertVerification,
+    profile: crate::endpoint::QuicTransportProfile,
+) -> Result<QuicConn> {
     let mut last: Option<QuicError> = None;
     for &addr in addrs {
-        match connect_quic(addr, server_name, short_id, verification.clone()).await {
+        match connect_quic_with_profile(addr, server_name, short_id, verification.clone(), profile)
+            .await
+        {
             Ok(c) => return Ok(c),
             Err(e) => last = Some(e),
         }
@@ -204,7 +284,7 @@ pub async fn serve_socks5(conn: QuicConn, socks_addr: SocketAddr) -> Result<()> 
 /// As [`serve_socks5`], but on a listener the caller already bound, so bind failures
 /// surface before the caller announces readiness or mutates host state.
 pub async fn serve_socks5_on(conn: QuicConn, listener: TcpListener) -> Result<()> {
-    let auth = hex::encode(conn.short_id);
+    let auth = bearer_auth(conn.short_id);
     let send_req = conn.send_req;
     loop {
         let (cli, _) = listener.accept().await?;
@@ -223,7 +303,8 @@ pub async fn serve_socks5_on(conn: QuicConn, listener: TcpListener) -> Result<()
 
 /// Run the QUIC client: connect to `server_addr` using the given `verification` strategy,
 /// then listen on `socks_addr` and proxy SOCKS5 CONNECT requests over the QUIC connection.
-/// The `short_id` is sent as a hex `leshiy-auth` header on each tunnel request.
+/// The `short_id` is sent as a standard `authorization: Bearer <hex>` header on each tunnel
+/// request.
 ///
 /// This is a convenience compose of [`connect_quic`] + [`serve_socks5`].
 pub async fn run_quic_client(
@@ -250,12 +331,12 @@ pub async fn open_connect(
     h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
 )> {
-    let auth = hex::encode(conn.short_id);
+    let auth = bearer_auth(conn.short_id);
     let mut send_req = conn.send_req.clone();
     let req = http::Request::builder()
         .method(Method::CONNECT)
         .uri(target)
-        .header("leshiy-auth", &auth)
+        .header(http::header::AUTHORIZATION, &auth)
         .body(())
         .map_err(|e| QuicError::Conn(e.to_string()))?;
     let mut stream = send_req
@@ -284,7 +365,7 @@ async fn tunnel_one(
     let req = http::Request::builder()
         .method(Method::CONNECT)
         .uri(target)
-        .header("leshiy-auth", auth)
+        .header(http::header::AUTHORIZATION, auth)
         .body(())
         .map_err(|e| QuicError::Conn(e.to_string()))?;
     let mut stream = send_req

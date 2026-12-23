@@ -4,6 +4,7 @@
 
 pub mod camouflage;
 pub mod client_hello;
+pub mod desync;
 pub mod error;
 pub mod fingerprint;
 pub mod ja;

@@ -217,6 +217,7 @@ pub struct StartOpts<'a> {
     pub dns: &'a str,
     pub mtu: u16,
     pub ipv6: bool,
+    pub suppress_aaaa: bool,
 }
 
 /// Full-tunnel mode mutates routes and DNS, so it can only run as a system unit.
@@ -264,6 +265,9 @@ fn render_unit(exe: &Path, uri_file: &Path, o: &StartOpts<'_>, scope: Scope) -> 
         ));
         if o.ipv6 {
             exec.push_str(" --ipv6");
+        }
+        if o.suppress_aaaa {
+            exec.push_str(" --suppress-aaaa");
         }
         if let Some(s) = o.socks {
             exec.push_str(&format!(" --socks {s}"));
@@ -503,6 +507,7 @@ mod tests {
             dns: "1.1.1.1",
             mtu: 1400,
             ipv6: false,
+            suppress_aaaa: false,
         }
     }
 

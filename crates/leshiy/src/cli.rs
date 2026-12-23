@@ -82,11 +82,31 @@ pub enum Cmd {
         /// app (MTProxy, fake-TLS). Off by default — see `leshiy mtproxy --help` for the risk.
         #[arg(long)]
         mtproxy: bool,
+        /// Enforce `Ingress != Egress`: refuse direct egress (use BlackholeEgress) when no
+        /// upstream `--connector` (exit) is configured.
+        #[arg(long)]
+        strict_entry: bool,
     },
     /// Run the REALITY server from a config file.
     Server {
         #[arg(long, default_value = "leshiy-server.toml")]
         config: String,
+        /// Enforce `Ingress != Egress`: refuse direct egress (install BlackholeEgress) when
+        /// no upstream `connector` (exit) is configured.
+        #[arg(long)]
+        strict_entry: bool,
+        /// Authoritative base domain for the Tier-4 DNS tunnel (e.g. t.example.com).
+        #[arg(long)]
+        dns_domain: Option<String>,
+        /// UDP listen address for the Tier-4 DNS tunnel (e.g. 0.0.0.0:5353).
+        #[arg(long)]
+        dns_listen_udp: Option<String>,
+        /// TCP/53 (RFC 7766) listen address for the Tier-4 DNS tunnel (e.g. 0.0.0.0:5353).
+        #[arg(long)]
+        dns_listen_tcp: Option<String>,
+        /// 32-byte pre-shared key (64 hex chars) for the Tier-4 DNS tunnel.
+        #[arg(long)]
+        dns_psk: Option<String>,
     },
     /// Run a local SOCKS5 proxy tunneling to the REALITY server URI.
     Client {
@@ -99,7 +119,13 @@ pub enum Cmd {
         /// Local SOCKS5 listen address [default: 127.0.0.1:1080].
         #[arg(long)]
         socks: Option<String>,
-        /// Transport to use: auto (default: prefer QUIC, fall back to REALITY/TCP), quic, or tcp.
+        /// Require RFC 1929 Username/Password auth on the local SOCKS5 listener (`user:pass`).
+        #[arg(long, value_name = "USER:PASS", conflicts_with = "socks_auth_random")]
+        socks_auth: Option<String>,
+        /// Generate random per-session RFC 1929 SOCKS5 credentials and print them on startup.
+        #[arg(long, conflicts_with = "socks_auth")]
+        socks_auth_random: bool,
+        /// Transport to use: auto (default: 4-tier AEGIS ladder), quic, tcp, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
         /// Ask for whatever was not passed as a flag, including which saved server to use.
@@ -116,7 +142,13 @@ pub enum Cmd {
         /// Local SOCKS5 listen address [default: 127.0.0.1:1080].
         #[arg(long)]
         socks: Option<String>,
-        /// Transport: auto (default, prefer QUIC), quic, or tcp.
+        /// Require RFC 1929 Username/Password auth on the local SOCKS5 listener (`user:pass`).
+        #[arg(long, value_name = "USER:PASS", conflicts_with = "socks_auth_random")]
+        socks_auth: Option<String>,
+        /// Generate random per-session RFC 1929 SOCKS5 credentials and print them on startup.
+        #[arg(long, conflicts_with = "socks_auth")]
+        socks_auth_random: bool,
+        /// Transport: auto (default: 4-tier AEGIS ladder), quic, tcp, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
         /// Ask for whatever was not passed as a flag, including which saved server to use.
@@ -133,10 +165,10 @@ pub enum Cmd {
         /// the credential out of `ps`. Used by the generated systemd unit.
         #[arg(long)]
         uri_file: Option<String>,
-        /// Transport: tcp (REALITY — required for UDP today, the default), quic, or auto.
+        /// Transport: tcp (REALITY — default for full tunnel), quic, auto, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
-        /// TUN MTU (kept below the transport's to absorb TLS + mux framing) [default: 1400].
+        /// TUN MTU (kept below the transport's to absorb TLS + mux framing; clamped to 1280..=1420) [default: 1400].
         #[arg(long)]
         mtu: Option<u16>,
         /// TUN interface name [default: leshiy0].
@@ -149,6 +181,10 @@ pub enum Cmd {
         /// server has working outbound IPv6, else v6-preferred traffic blackholes.
         #[arg(long)]
         ipv6: bool,
+        /// Synthesize empty DNS NOERROR replies for AAAA queries while IPv4-only, preventing
+        /// 30-180 s app stalls on broken IPv6 fallbacks (AEGIS hardening).
+        #[arg(long)]
+        suppress_aaaa: bool,
         /// Also run a local SOCKS5 proxy on this address, sharing the same tunnel.
         ///
         /// For apps that need an explicit proxy endpoint while the whole device is already
@@ -167,10 +203,10 @@ pub enum Cmd {
         /// The leshiy:// server URI.
         #[arg(long)]
         uri: Option<String>,
-        /// Transport: tcp (REALITY — required for UDP today, the default), quic, or auto.
+        /// Transport: tcp (REALITY — default for full tunnel), quic, auto, micropool, or dns.
         #[arg(long)]
         transport: Option<Transport>,
-        /// TUN MTU [default: 1400].
+        /// TUN MTU (clamped to 1280..=1420) [default: 1400].
         #[arg(long)]
         mtu: Option<u16>,
         /// TUN interface name [default: leshiy0].
@@ -186,6 +222,9 @@ pub enum Cmd {
         /// server has working outbound IPv6, else v6-preferred traffic blackholes.
         #[arg(long)]
         ipv6: bool,
+        /// Synthesize empty DNS NOERROR replies for AAAA queries while IPv4-only (AEGIS hardening).
+        #[arg(long)]
+        suppress_aaaa: bool,
         /// Ask for whatever was not passed as a flag.
         #[arg(short = 'i', long)]
         interactive: bool,
@@ -352,6 +391,9 @@ pub enum ServiceCmd {
         /// Carry IPv6 through the tunnel (--tun only).
         #[arg(long)]
         ipv6: bool,
+        /// Synthesize empty DNS NOERROR replies for AAAA queries while IPv4-only (--tun only).
+        #[arg(long)]
+        suppress_aaaa: bool,
         /// Do not expose a SOCKS5 proxy at all (--tun only): tunnel everything, listen
         /// nowhere.
         #[arg(long, conflicts_with = "socks")]
@@ -393,13 +435,17 @@ impl Role {
 /// Transport selection for the client subcommand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Transport {
-    /// Prefer QUIC where the URI has a `quic=` endpoint and UDP is open; fall back
-    /// to REALITY/TCP when QUIC is blocked or absent.
+    /// Adaptive 4-tier AEGIS ladder: QUICv2 -> REALITY -> MicroPool -> DNS.
     Auto,
     /// Use QUIC/H3 transport (requires `quic=` in the URI).
     Quic,
     /// Use REALITY (TCP) transport.
     Tcp,
+    /// Use REALITY <14 KiB Micro-Session Pool (Tier 3, evades TSPU 16 KiB cutoff).
+    #[value(name = "micropool", alias = "micro-pool")]
+    MicroPool,
+    /// Use emergency Multipath DNS / TCP-53 transport (Tier 4, requires `dns=` & `dnsk=` in URI).
+    Dns,
 }
 
 impl Transport {
@@ -408,6 +454,19 @@ impl Transport {
             Self::Auto => "auto",
             Self::Quic => "quic",
             Self::Tcp => "tcp",
+            Self::MicroPool => "micropool",
+            Self::Dns => "dns",
+        }
+    }
+
+    pub fn to_pref(self) -> leshiy_client::settings::TransportPref {
+        use leshiy_client::settings::TransportPref;
+        match self {
+            Self::Auto => TransportPref::Auto,
+            Self::Quic => TransportPref::Quic,
+            Self::Tcp => TransportPref::Tcp,
+            Self::MicroPool => TransportPref::MicroPool,
+            Self::Dns => TransportPref::Dns,
         }
     }
 
@@ -1132,6 +1191,8 @@ mod tests {
             Cmd::Connect {
                 uri,
                 socks,
+                socks_auth,
+                socks_auth_random,
                 transport,
                 interactive,
             } => {
@@ -1140,10 +1201,214 @@ mod tests {
                     Some("leshiy://abc@1.2.3.4:443?sni=x&sid=00")
                 );
                 assert_eq!(socks, None);
+                assert_eq!(socks_auth, None);
+                assert!(!socks_auth_random);
                 assert_eq!(transport, None);
                 assert!(!interactive);
             }
             _ => panic!("expected Connect"),
+        }
+    }
+
+    #[test]
+    fn transport_parses_micropool_and_dns_and_maps_to_transport_pref() {
+        use leshiy_client::settings::TransportPref;
+
+        let pairs = [
+            ("auto", Transport::Auto, TransportPref::Auto),
+            ("quic", Transport::Quic, TransportPref::Quic),
+            ("tcp", Transport::Tcp, TransportPref::Tcp),
+            ("micropool", Transport::MicroPool, TransportPref::MicroPool),
+            ("dns", Transport::Dns, TransportPref::Dns),
+        ];
+
+        for (raw, expected, expected_pref) in pairs {
+            let connect = Cli::try_parse_from([
+                "leshiy",
+                "connect",
+                "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+                "--transport",
+                raw,
+            ])
+            .unwrap_or_else(|e| panic!("connect --transport {raw} must parse: {e}"));
+            let Cmd::Connect { transport, .. } = connect.cmd else {
+                panic!("expected Connect");
+            };
+            assert_eq!(transport, Some(expected));
+            assert_eq!(expected.as_flag(), raw);
+            assert_eq!(expected.to_pref(), expected_pref);
+
+            let tun = Cli::try_parse_from([
+                "leshiy",
+                "tun",
+                "--uri",
+                "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+                "--transport",
+                raw,
+            ])
+            .unwrap_or_else(|e| panic!("tun --transport {raw} must parse: {e}"));
+            let Cmd::Tun { transport, .. } = tun.cmd else {
+                panic!("expected Tun");
+            };
+            assert_eq!(transport, Some(expected));
+
+            let vpn = Cli::try_parse_from([
+                "leshiy",
+                "vpn",
+                "--uri",
+                "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+                "--transport",
+                raw,
+            ])
+            .unwrap_or_else(|e| panic!("vpn --transport {raw} must parse: {e}"));
+            let Cmd::Vpn { transport, .. } = vpn.cmd else {
+                panic!("expected Vpn");
+            };
+            assert_eq!(transport, Some(expected));
+        }
+    }
+
+    #[test]
+    fn server_parses_strict_entry_and_tier4_dns_flags() {
+        let psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let cli = Cli::try_parse_from([
+            "leshiy",
+            "server",
+            "--config",
+            "/etc/leshiy/entry.toml",
+            "--strict-entry",
+            "--dns-domain",
+            "t.example.com",
+            "--dns-listen-udp",
+            "0.0.0.0:5353",
+            "--dns-listen-tcp",
+            "0.0.0.0:5354",
+            "--dns-psk",
+            psk,
+        ])
+        .expect("server AEGIS flags should parse");
+        match cli.cmd {
+            Cmd::Server {
+                config,
+                strict_entry,
+                dns_domain,
+                dns_listen_udp,
+                dns_listen_tcp,
+                dns_psk,
+            } => {
+                assert_eq!(config, "/etc/leshiy/entry.toml");
+                assert!(strict_entry);
+                assert_eq!(dns_domain.as_deref(), Some("t.example.com"));
+                assert_eq!(dns_listen_udp.as_deref(), Some("0.0.0.0:5353"));
+                assert_eq!(dns_listen_tcp.as_deref(), Some("0.0.0.0:5354"));
+                assert_eq!(dns_psk.as_deref(), Some(psk));
+            }
+            _ => panic!("expected Server"),
+        }
+
+        // Defaults remain backward compatible when flags are omitted.
+        let plain = Cli::try_parse_from(["leshiy", "server"]).expect("plain server must parse");
+        match plain.cmd {
+            Cmd::Server {
+                config,
+                strict_entry,
+                dns_domain,
+                dns_listen_udp,
+                dns_listen_tcp,
+                dns_psk,
+            } => {
+                assert_eq!(config, "leshiy-server.toml");
+                assert!(!strict_entry);
+                assert!(dns_domain.is_none());
+                assert!(dns_listen_udp.is_none());
+                assert!(dns_listen_tcp.is_none());
+                assert!(dns_psk.is_none());
+            }
+            _ => panic!("expected Server"),
+        }
+    }
+
+    #[test]
+    fn connect_parses_socks_auth_and_rejects_conflict_with_random() {
+        let cli = Cli::try_parse_from([
+            "leshiy",
+            "connect",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--socks-auth",
+            "alice:s3cr3t",
+        ])
+        .expect("connect --socks-auth should parse");
+        match cli.cmd {
+            Cmd::Connect {
+                socks_auth,
+                socks_auth_random,
+                ..
+            } => {
+                assert_eq!(socks_auth.as_deref(), Some("alice:s3cr3t"));
+                assert!(!socks_auth_random);
+            }
+            _ => panic!("expected Connect"),
+        }
+
+        let rnd = Cli::try_parse_from([
+            "leshiy",
+            "connect",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--socks-auth-random",
+        ])
+        .expect("connect --socks-auth-random should parse");
+        match rnd.cmd {
+            Cmd::Connect {
+                socks_auth,
+                socks_auth_random,
+                ..
+            } => {
+                assert!(socks_auth.is_none());
+                assert!(socks_auth_random);
+            }
+            _ => panic!("expected Connect"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "leshiy",
+                "connect",
+                "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+                "--socks-auth",
+                "a:b",
+                "--socks-auth-random",
+            ])
+            .is_err(),
+            "--socks-auth and --socks-auth-random must conflict"
+        );
+    }
+
+    #[test]
+    fn tun_and_vpn_parse_suppress_aaaa_flag() {
+        let tun = Cli::try_parse_from([
+            "leshiy",
+            "tun",
+            "--uri",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--suppress-aaaa",
+        ])
+        .expect("tun --suppress-aaaa should parse");
+        match tun.cmd {
+            Cmd::Tun { suppress_aaaa, .. } => assert!(suppress_aaaa),
+            _ => panic!("expected Tun"),
+        }
+
+        let vpn = Cli::try_parse_from([
+            "leshiy",
+            "vpn",
+            "--uri",
+            "leshiy://abc@1.2.3.4:443?sni=x&sid=00",
+            "--suppress-aaaa",
+        ])
+        .expect("vpn --suppress-aaaa should parse");
+        match vpn.cmd {
+            Cmd::Vpn { suppress_aaaa, .. } => assert!(suppress_aaaa),
+            _ => panic!("expected Vpn"),
         }
     }
 }

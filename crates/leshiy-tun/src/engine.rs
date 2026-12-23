@@ -15,6 +15,22 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 
+/// Safe TUN MTU for Russian LTE / NAT64 / obfuscated transport paths. Leaves headroom for
+/// outer IP + UDP/TCP + TLS/QUIC + mux/padding overhead without triggering PMTU blackholes.
+pub const AEGIS_SAFE_MTU: u16 = 1340;
+
+/// Lower bound for TUN MTU (RFC 8200 minimum IPv6 link MTU).
+pub const MIN_TUN_MTU: u16 = 1280;
+
+/// Upper bound for TUN MTU to prevent outer-transport fragmentation over LTE / PPPoE / NAT64.
+pub const MAX_TUN_MTU: u16 = 1420;
+
+/// Clamp a requested TUN MTU into the safe operational range `[MIN_TUN_MTU..=MAX_TUN_MTU]`
+/// (`1280..=1420`).
+pub fn clamp_tun_mtu(mtu: u16) -> u16 {
+    mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
+}
+
 /// Configuration for one full-tunnel session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunConfig {
@@ -39,6 +55,11 @@ pub struct TunConfig {
     /// Two-directional split-tunnel plan (manual rules + subscriptions, merged). Empty (the
     /// default) = plain full tunnel.
     pub split: leshiy_client::SplitPlan,
+    /// Synthesize local empty DNS `NOERROR` (`ANCOUNT = 0`) responses for UDP/53 `AAAA` queries
+    /// when the tunnel is IPv4-only (`tun_addr6.is_none()`), preventing 30–180 s app stalls on
+    /// broken IPv6 fallbacks. Defaults to `false` in [`TunConfig::default`] and `true` in
+    /// [`TunConfig::aegis_default`].
+    pub suppress_aaaa_when_v4_only: bool,
 }
 
 impl Default for TunConfig {
@@ -58,11 +79,23 @@ impl Default for TunConfig {
             orig_gateway6: None,
             dns: vec!["1.1.1.1".parse().unwrap()],
             split: leshiy_client::SplitPlan::default(),
+            suppress_aaaa_when_v4_only: false,
         }
     }
 }
 
 impl TunConfig {
+    /// AEGIS-hardened defaults tuned for Russian LTE / NAT64 / DPI-obfuscated networks:
+    /// - Sets MTU to [`AEGIS_SAFE_MTU`] (`1340`).
+    /// - Enables local empty `AAAA` synthesis (`suppress_aaaa_when_v4_only = true`) while IPv4-only.
+    pub fn aegis_default() -> Self {
+        Self {
+            mtu: AEGIS_SAFE_MTU,
+            suppress_aaaa_when_v4_only: true,
+            ..Self::default()
+        }
+    }
+
     /// The IPv6 ULA assigned to the TUN interface when dual-stack is opted into. A ULA
     /// (`fd00::/8`) so it never collides with a real prefix; the `::/1`+`8000::/1` override
     /// carries all v6 through the tunnel.
@@ -94,6 +127,13 @@ impl TunConfig {
     pub fn ipv6_killswitch(&self) -> bool {
         self.tun_addr6.is_none()
             && matches!(self.split.base_mode, leshiy_client::SplitMode::Exclude)
+    }
+
+    /// Synthesize empty `NOERROR` replies for UDP/53 `AAAA` queries? Active only when
+    /// `suppress_aaaa_when_v4_only` is enabled AND the tunnel does not carry IPv6 (`tun_addr6` is
+    /// `None`).
+    pub fn should_suppress_aaaa(&self) -> bool {
+        self.suppress_aaaa_when_v4_only && self.tun_addr6.is_none()
     }
 }
 
@@ -190,6 +230,16 @@ impl TunEngine {
         if !<PlatformOps as PrivilegedOps>::CARRIES_V6 {
             cfg.tun_addr6 = None;
         }
+        let clamped_mtu = clamp_tun_mtu(cfg.mtu);
+        if clamped_mtu != cfg.mtu {
+            tracing::warn!(
+                requested_mtu = cfg.mtu,
+                clamped_mtu,
+                "tun MTU clamped to safe range [{MIN_TUN_MTU}..={MAX_TUN_MTU}]"
+            );
+            cfg.mtu = clamped_mtu;
+        }
+        let suppress_aaaa = cfg.should_suppress_aaaa();
         // Drop provably-redundant rules (e.g. Include rules under an Exclude base with no
         // excludes are already tunneled) before installing routes / resolving domains.
         let (eff_include, eff_exclude) = cfg.split.effective();
@@ -236,7 +286,13 @@ impl TunEngine {
                 cfg.ipv6_killswitch(),
             )
             .await?;
-        tracing::info!(tun = %cfg.tun_name, mtu = cfg.mtu, server_ip = %cfg.server_ip, "tun engine running; reading packets from the device");
+        tracing::info!(
+            tun = %cfg.tun_name,
+            mtu = cfg.mtu,
+            server_ip = %cfg.server_ip,
+            suppress_aaaa,
+            "tun engine running; reading packets from the device"
+        );
 
         // Keep a handle to the controller for the fast in-process bypass teardown below (the
         // resolver, if spawned, takes its own clone).
@@ -261,7 +317,16 @@ impl TunEngine {
         // never releases and the next session fails with "rings already registered" (0x4DF). So the
         // caller signals `cancel`; we return normally and tear down in a controlled order, which
         // guarantees the route/DNS restore (`guard`) runs to completion before we return.
-        let result = pump(device, cfg.mtu, tunnel, counters, cancel, reattach).await;
+        let result = pump(
+            device,
+            cfg.mtu,
+            suppress_aaaa,
+            tunnel,
+            counters,
+            cancel,
+            reattach,
+        )
+        .await;
         // Stop the resolver BEFORE teardown removes its routes — and *await* its termination, so no
         // in-flight route install can push into `installed_bypass` after teardown drains it (H7).
         if let Some(r) = resolver.as_mut() {
@@ -297,6 +362,7 @@ enum Pumped {
 async fn pump(
     mut device: tun::AsyncDevice,
     mtu: u16,
+    suppress_aaaa: bool,
     tunnel: Arc<dyn Tunnel>,
     counters: Arc<ByteCounters>,
     cancel: Arc<Notify>,
@@ -313,7 +379,7 @@ async fn pump(
                 Pumped::Stop(Ok(()))
             }
             () = reattach.notified() => Pumped::Reattach,
-            r = accept_loop(&mut ip_stack, tunnel.clone(), counters.clone(), flow_sem.clone()) => {
+            r = accept_loop(&mut ip_stack, tunnel.clone(), counters.clone(), flow_sem.clone(), suppress_aaaa) => {
                 tracing::info!(?r, "tun engine accept loop exited");
                 Pumped::Stop(r)
             }
@@ -336,6 +402,7 @@ async fn accept_loop(
     tunnel: Arc<dyn Tunnel>,
     counters: Arc<ByteCounters>,
     flow_sem: Arc<Semaphore>,
+    suppress_aaaa: bool,
 ) -> std::io::Result<()> {
     loop {
         match ip_stack.accept().await.map_err(to_io)? {
@@ -368,7 +435,7 @@ async fn accept_loop(
                 let c = counters.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = pump_udp(t, dst, udp, c).await {
+                    if let Err(e) = pump_udp(t, dst, udp, c, suppress_aaaa).await {
                         tracing::info!(%dst, "udp flow ended: {e}");
                     }
                 });
@@ -530,15 +597,49 @@ where
 async fn pump_udp(
     tunnel: Arc<dyn Tunnel>,
     dst: SocketAddr,
-    mut flow: ipstack::IpStackUdpStream,
+    flow: ipstack::IpStackUdpStream,
     counters: Arc<ByteCounters>,
+    suppress_aaaa: bool,
 ) -> std::io::Result<()> {
+    relay_udp(tunnel, dst, flow, &counters, suppress_aaaa).await
+}
+
+async fn recv_optional_datagram(
+    assoc: &mut Option<Box<dyn leshiy_client::DatagramFlow>>,
+) -> leshiy_client::Result<bytes::Bytes> {
+    match assoc.as_mut() {
+        Some(a) => a.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Bidirectional UDP relay between a device flow and a tunnel datagram association.
+///
+/// When `suppress_aaaa` is `true` and `dst.port() == 53`, well-formed single-question DNS
+/// `AAAA` queries are answered locally in 0 RTT with an empty `NOERROR` reply without opening
+/// a tunnel association. Non-`AAAA` queries on the same socket lazily open the tunnel
+/// association and pass through untouched.
+async fn relay_udp<F>(
+    tunnel: Arc<dyn Tunnel>,
+    dst: SocketAddr,
+    mut flow: F,
+    counters: &ByteCounters,
+    suppress_aaaa: bool,
+) -> std::io::Result<()>
+where
+    F: AsyncRead + AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut assoc = tunnel.open_datagram(&target_of(dst)).await.map_err(to_io)?;
+    let intercept_dns = suppress_aaaa && dst.port() == crate::dns_guard::DNS_PORT;
+    let mut assoc: Option<Box<dyn leshiy_client::DatagramFlow>> = if intercept_dns {
+        None
+    } else {
+        Some(tunnel.open_datagram(&target_of(dst)).await.map_err(to_io)?)
+    };
     let mut buf = vec![0u8; 65535];
     loop {
         tokio::select! {
-            inbound = assoc.recv() => match inbound {
+            inbound = recv_optional_datagram(&mut assoc), if assoc.is_some() => match inbound {
                 Ok(b) if !b.is_empty() => {
                     counters.add_down(b.len() as u64);
                     flow.write_all(&b).await?;
@@ -547,17 +648,37 @@ async fn pump_udp(
             },
             r = flow.read(&mut buf) => {
                 let n = r?;
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
+                if intercept_dns
+                    && let Some(reply) = crate::dns_guard::synthesize_empty_aaaa_response(&buf[..n])
+                {
+                    tracing::trace!(
+                        %dst,
+                        "synthesized empty NOERROR reply for AAAA query on IPv4-only VPN"
+                    );
+                    flow.write_all(&reply).await?;
+                    continue;
+                }
+                let a = match assoc.as_mut() {
+                    Some(a) => a,
+                    None => {
+                        let opened = tunnel.open_datagram(&target_of(dst)).await.map_err(to_io)?;
+                        assoc.insert(opened)
+                    }
+                };
                 counters.add_up(n as u64);
-                assoc
-                    .send(bytes::Bytes::copy_from_slice(&buf[..n]))
+                a.send(bytes::Bytes::copy_from_slice(&buf[..n]))
                     .await
                     .map_err(to_io)?;
             }
             _ = tokio::time::sleep(UDP_IDLE) => break,
         }
     }
-    let _ = assoc.close().await;
+    if let Some(mut a) = assoc {
+        let _ = a.close().await;
+    }
     Ok(())
 }
 
@@ -809,5 +930,215 @@ mod tests {
         });
         relay_tcp(far, stream, &counters).await.unwrap();
         assert_eq!(counters.totals(), (0, 6));
+    }
+
+    #[test]
+    fn clamp_tun_mtu_enforces_safe_bounds() {
+        assert_eq!(AEGIS_SAFE_MTU, 1340);
+        assert_eq!(MIN_TUN_MTU, 1280);
+        assert_eq!(MAX_TUN_MTU, 1420);
+        assert_eq!(clamp_tun_mtu(0), MIN_TUN_MTU);
+        assert_eq!(clamp_tun_mtu(576), MIN_TUN_MTU);
+        assert_eq!(clamp_tun_mtu(1280), 1280);
+        assert_eq!(clamp_tun_mtu(1340), 1340);
+        assert_eq!(clamp_tun_mtu(1400), 1400);
+        assert_eq!(clamp_tun_mtu(1420), 1420);
+        assert_eq!(clamp_tun_mtu(1500), MAX_TUN_MTU);
+        assert_eq!(clamp_tun_mtu(9000), MAX_TUN_MTU);
+    }
+
+    #[test]
+    fn default_vs_aegis_default_config() {
+        let d = TunConfig::default();
+        assert_eq!(d.mtu, 1400);
+        assert!(!d.suppress_aaaa_when_v4_only);
+        assert!(!d.should_suppress_aaaa());
+
+        let aegis = TunConfig::aegis_default();
+        assert_eq!(aegis.mtu, AEGIS_SAFE_MTU);
+        assert!(aegis.suppress_aaaa_when_v4_only);
+        assert_eq!(aegis.tun_addr6, None);
+        assert!(aegis.should_suppress_aaaa());
+
+        // Enabling IPv6 dual-stack automatically disables AAAA suppression.
+        let aegis_v6 = TunConfig::aegis_default().with_ipv6();
+        assert!(aegis_v6.suppress_aaaa_when_v4_only);
+        assert!(!aegis_v6.should_suppress_aaaa());
+    }
+
+    fn make_dns_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
+        q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        q.extend_from_slice(&[0; 6]); // AN/NS/AR = 0
+        for label in domain.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+        q
+    }
+
+    struct RecordingDatagramFlow {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        reply: Option<bytes::Bytes>,
+    }
+
+    #[async_trait]
+    impl leshiy_client::DatagramFlow for RecordingDatagramFlow {
+        async fn send(&mut self, data: bytes::Bytes) -> ClientResult<()> {
+            self.sent.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        async fn recv(&mut self) -> ClientResult<bytes::Bytes> {
+            match self.reply.take() {
+                Some(b) => Ok(b),
+                None => std::future::pending().await,
+            }
+        }
+        async fn close(&mut self) -> ClientResult<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingUdpTunnel {
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        reply: Mutex<Option<bytes::Bytes>>,
+    }
+
+    #[async_trait]
+    impl Tunnel for RecordingUdpTunnel {
+        async fn open(&self, _target: &str) -> ClientResult<Box<dyn ProxyStream>> {
+            Err(leshiy_client::ClientError::ConnectFailed)
+        }
+        async fn open_datagram(
+            &self,
+            _target: &str,
+        ) -> ClientResult<Box<dyn leshiy_client::DatagramFlow>> {
+            self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(RecordingDatagramFlow {
+                sent: self.sent.clone(),
+                reply: self.reply.lock().unwrap().take(),
+            }))
+        }
+        async fn closed(&self) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_udp_synthesizes_aaaa_without_opening_tunnel() {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let tunnel = Arc::new(RecordingUdpTunnel {
+            opens: opens.clone(),
+            sent: sent.clone(),
+            reply: Mutex::new(None),
+        });
+        let counters = ByteCounters::new();
+        let (mut device_end, relay_end) = tokio::io::duplex(512);
+        let dst: SocketAddr = "1.1.1.1:53".parse().unwrap();
+
+        let query = make_dns_query(0x4242, "instagram.com", 28);
+        let peer_task = async {
+            device_end.write_all(&query).await.unwrap();
+            let mut reply = vec![0u8; query.len()];
+            device_end.read_exact(&mut reply).await.unwrap();
+            device_end.shutdown().await.unwrap();
+            reply
+        };
+
+        let (res, reply) = tokio::join!(
+            relay_udp(tunnel, dst, relay_end, &counters, true),
+            peer_task
+        );
+        res.unwrap();
+
+        // Answered locally: zero tunnel datagram opens, zero tunneled bytes.
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(counters.totals(), (0, 0));
+
+        // Verify RFC 1035 empty NOERROR reply fields.
+        assert_eq!(&reply[0..2], &[0x42, 0x42]);
+        let flags = u16::from_be_bytes([reply[2], reply[3]]);
+        assert_ne!(flags & 0x8000, 0, "QR must be 1");
+        assert_eq!(flags & 0x000F, 0, "RCODE must be NOERROR (0)");
+        assert_eq!(u16::from_be_bytes([reply[4], reply[5]]), 1); // QDCOUNT=1
+        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0); // ANCOUNT=0
+        assert_eq!(&reply[12..], &query[12..]);
+    }
+
+    #[tokio::test]
+    async fn relay_udp_forwards_a_query_untouched_when_suppress_aaaa_enabled() {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let upstream_reply = b"fake-a-response";
+        let tunnel = Arc::new(RecordingUdpTunnel {
+            opens: opens.clone(),
+            sent: sent.clone(),
+            reply: Mutex::new(Some(bytes::Bytes::from_static(upstream_reply))),
+        });
+        let counters = ByteCounters::new();
+        let (mut device_end, relay_end) = tokio::io::duplex(512);
+        let dst: SocketAddr = "1.1.1.1:53".parse().unwrap();
+
+        let a_query = make_dns_query(0x5555, "instagram.com", 1);
+        let peer_task = async {
+            device_end.write_all(&a_query).await.unwrap();
+            let mut reply = vec![0u8; upstream_reply.len()];
+            device_end.read_exact(&mut reply).await.unwrap();
+            device_end.shutdown().await.unwrap();
+            reply
+        };
+
+        let (res, reply) = tokio::join!(
+            relay_udp(tunnel, dst, relay_end, &counters, true),
+            peer_task
+        );
+        res.unwrap();
+
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*sent.lock().unwrap(), vec![a_query.clone()]);
+        assert_eq!(reply, upstream_reply);
+        assert_eq!(
+            counters.totals(),
+            (a_query.len() as u64, upstream_reply.len() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_udp_forwards_aaaa_when_disabled_or_non_dns_port() {
+        for (port, suppress_aaaa) in [(53u16, false), (5353u16, true)] {
+            let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let tunnel = Arc::new(RecordingUdpTunnel {
+                opens: opens.clone(),
+                sent: sent.clone(),
+                reply: Mutex::new(None),
+            });
+            let counters = ByteCounters::new();
+            let (mut device_end, relay_end) = tokio::io::duplex(512);
+            let dst: SocketAddr = format!("1.1.1.1:{port}").parse().unwrap();
+
+            let aaaa_query = make_dns_query(0x7777, "telegram.org", 28);
+            let peer_task = async {
+                device_end.write_all(&aaaa_query).await.unwrap();
+                device_end.shutdown().await.unwrap();
+            };
+
+            let (res, ()) = tokio::join!(
+                relay_udp(tunnel, dst, relay_end, &counters, suppress_aaaa),
+                peer_task
+            );
+            res.unwrap();
+
+            assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(*sent.lock().unwrap(), vec![aaaa_query]);
+        }
     }
 }

@@ -9,11 +9,13 @@
 //! the privileged helper (the GUI, a later phase).
 
 pub mod discover;
+pub mod dns_guard;
 pub mod engine;
 pub mod netstack;
 pub mod resolver;
 pub mod route_plan;
 pub mod sys;
 
-pub use engine::{TunConfig, TunEngine};
+pub use dns_guard::{is_dns_aaaa_query, synthesize_empty_aaaa_response};
+pub use engine::{AEGIS_SAFE_MTU, MAX_TUN_MTU, MIN_TUN_MTU, TunConfig, TunEngine, clamp_tun_mtu};
 pub use route_plan::RoutePlan;

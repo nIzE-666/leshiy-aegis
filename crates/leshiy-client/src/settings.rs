@@ -8,13 +8,51 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportPref {
-    /// QUIC first, REALITY fallback (the spec default).
+    /// Adaptive 4-tier AEGIS ladder: QUICv2 -> REALITY -> MicroPool -> DNS (default).
     #[default]
     Auto,
-    /// QUIC only.
+    /// QUIC (L1) only.
     Quic,
-    /// REALITY (TCP) only.
+    /// REALITY TCP (L2) only.
     Tcp,
+    /// REALITY `<14 KiB` Micro-Session Pool (L3) only.
+    MicroPool,
+    /// Emergency Multipath DNS / TCP-53 (L4) only.
+    Dns,
+}
+
+/// Optional RFC 1929 Username/Password credentials for the local SOCKS5 listener.
+///
+/// Protects `127.0.0.1` loopback proxy ports against unauthorized local scanners and
+/// third-party apps probing localhost SOCKS proxies.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocksAuth {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SocksAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SocksAuth {
+    /// Generate fresh high-entropy per-session credentials using [`rand::rngs::OsRng`].
+    pub fn generate_session() -> Self {
+        use rand::RngCore;
+        let mut user_bytes = [0u8; 8];
+        let mut pass_bytes = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut user_bytes);
+        rand::rngs::OsRng.fill_bytes(&mut pass_bytes);
+        Self {
+            username: format!("leshiy-{}", hex::encode(user_bytes)),
+            password: hex::encode(pass_bytes),
+        }
+    }
 }
 
 /// Tunnel mode: the existing local SOCKS proxy, or full-device VPN (TUN).
@@ -84,6 +122,10 @@ pub struct Settings {
     pub vpn_ipv6: bool,
     #[serde(default = "default_socks_port")]
     pub socks_port: u16,
+    /// Optional RFC 1929 Username/Password credentials for the local SOCKS5 listener.
+    /// `None` preserves unauthenticated loopback SOCKS5 for full backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_auth: Option<SocksAuth>,
     #[serde(default)]
     pub start_minimized: bool,
     /// What to do when the user closes the main window (ask / quit / minimize to tray).
@@ -127,6 +169,7 @@ impl Default for Settings {
             vpn_dns: default_vpn_dns(),
             vpn_ipv6: false,
             socks_port: default_socks_port(),
+            socks_auth: None,
             start_minimized: false,
             close_behavior: CloseBehavior::Ask,
             split_tunnel: SplitTunnel::default(),
@@ -245,6 +288,51 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.close_behavior, CloseBehavior::Quit);
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn transport_aegis_variants_serialize_and_roundtrip() {
+        assert_eq!(
+            serde_json::to_string(&TransportPref::MicroPool).unwrap(),
+            "\"micropool\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TransportPref::Dns).unwrap(),
+            "\"dns\""
+        );
+        assert_eq!(
+            serde_json::from_str::<TransportPref>("\"micropool\"").unwrap(),
+            TransportPref::MicroPool
+        );
+        assert_eq!(
+            serde_json::from_str::<TransportPref>("\"dns\"").unwrap(),
+            TransportPref::Dns
+        );
+    }
+
+    #[test]
+    fn socks_auth_defaults_none_and_roundtrips() {
+        assert!(Settings::default().socks_auth.is_none());
+        let old: Settings = serde_json::from_str(r#"{"language":"ru","socks_port":1081}"#).unwrap();
+        assert!(old.socks_auth.is_none());
+
+        let auth = SocksAuth::generate_session();
+        assert!(auth.username.starts_with("leshiy-"));
+        assert!(auth.username.len() <= 255);
+        assert_eq!(auth.password.len(), 48);
+        assert!(format!("{auth:?}").contains("<redacted>"));
+        assert!(!format!("{auth:?}").contains(&auth.password));
+
+        let auth2 = SocksAuth::generate_session();
+        assert_ne!(auth.password, auth2.password);
+
+        let s = Settings {
+            socks_auth: Some(auth),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
     }
 }

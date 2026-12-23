@@ -1,8 +1,8 @@
 //! Async supervisor shell: drives the pure `supervisor::Machine` against a real
 //! `Transport` + `SystemProxy` + the metered SOCKS5 listener, exposing connection
 //! state and live throughput to the UI over `watch` channels.
-use crate::listener::serve_metered_on;
-use crate::settings::TransportPref;
+use crate::listener::serve_socks5_on_with_auth;
+use crate::settings::{SocksAuth, TransportPref};
 use crate::stats::{ByteCounters, Rates, Throughput};
 use crate::supervisor::{Action, Input, Machine, State};
 use crate::sysproxy::SystemProxy;
@@ -19,6 +19,7 @@ const STATS_PERIOD: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
     pub socks_addr: SocketAddr,
+    pub socks_auth: Option<SocksAuth>,
     pub pref: TransportPref,
     pub kill_switch: bool,
     pub backoff_base: Duration,
@@ -29,6 +30,7 @@ impl Default for SupervisorConfig {
     fn default() -> Self {
         Self {
             socks_addr: "127.0.0.1:1080".parse().unwrap(),
+            socks_auth: None,
             pref: TransportPref::Auto,
             kill_switch: true,
             backoff_base: Duration::from_millis(500),
@@ -105,6 +107,7 @@ where
         transport: Arc::new(transport),
         proxy,
         socks_addr: cfg.socks_addr,
+        socks_auth: cfg.socks_auth,
         pref: cfg.pref,
         current_uri: String::new(),
         current: None,
@@ -136,6 +139,7 @@ struct Inner<T, P> {
     transport: Arc<T>,
     proxy: P,
     socks_addr: SocketAddr,
+    socks_auth: Option<SocksAuth>,
     pref: TransportPref,
     current_uri: String,
     current: Option<Arc<dyn Tunnel>>,
@@ -209,10 +213,13 @@ impl<T: Transport + 'static, P: SystemProxy + 'static> Inner<T, P> {
                         self.socks_addr = listener.local_addr().expect("bound listener address");
                         let counters = self.counters.clone();
                         let serving = tunnel.clone();
+                        let socks_auth = self.socks_auth.clone();
                         let tx = self.dropped_tx.clone();
                         let generation = self.generation;
                         self.listener = Some(tokio::spawn(async move {
-                            let result = serve_metered_on(serving, listener, counters).await;
+                            let result =
+                                serve_socks5_on_with_auth(serving, listener, counters, socks_auth)
+                                    .await;
                             let _ = tx.send(generation).await;
                             result
                         }));

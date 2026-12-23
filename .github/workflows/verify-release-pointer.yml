@@ -18,5 +18,20 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      # Live assertion: "latest" resolves to a vX.Y.Z tag AND the README install assets are 200.
-      - run: sh scripts/check-latest-pointer.sh
+      # Live assertion scoped to this repository (${{ github.repository }}): skips cleanly before
+      # the first non-draft release is published, then enforces that "latest" resolves to vX.Y.Z
+      # and that the install assets return HTTP 200.
+      - name: Check latest release pointer for ${{ github.repository }}
+        env:
+          LESHIY_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$LESHIY_REPO/releases/latest")"
+          if [ "$status" = "404" ]; then
+            echo "SKIP: $LESHIY_REPO has no published non-draft releases yet."
+            exit 0
+          fi
+          sh scripts/check-latest-pointer.sh

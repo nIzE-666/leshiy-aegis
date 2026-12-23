@@ -95,12 +95,19 @@ pub fn classify(ch: &[u8], cfg: &ServerAuthConfig, now_secs: u32) -> Classificat
 
 use crate::egress::Egress;
 use crate::handshake::ServerCert;
-use crate::tunnel::{establish_server, into_transport};
+pub use crate::micro_pool::SessionRegistry;
+use crate::micro_pool::{MICRO_POOL_MAX_DATA_CHUNK, derive_resume_key};
+use crate::tunnel::{DEFAULT_POST_HANDSHAKE_TICKETS, establish_server, into_transport};
 use crate::user::{UserLimits, UserStore};
+use leshiy_core::continuity::{
+    ContinuityConfig, ContinuityTransport, ResumeAckPayload, ResumeToken,
+};
+use leshiy_core::frame::{Frame, FrameType, base_type};
 use leshiy_core::handshake::PROTOCOL_MAJOR;
-use leshiy_core::mux::{Mux, Role};
+use leshiy_core::mux::{Mux, MuxOptions, Role};
+use leshiy_core::transport::{FrameRead, FrameWrite};
 use leshiy_core::version::Hello;
-use leshiy_tls::record::read_record;
+use leshiy_tls::record::{read_client_hello_message, read_record};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -113,18 +120,73 @@ pub(crate) fn server_hello() -> Hello {
             | leshiy_core::version::CAP_KEEPALIVE
             | leshiy_core::version::CAP_FLOWCONTROL
             | leshiy_core::version::CAP_ICMP
-            | leshiy_core::version::CAP_IDLE_TOLERANCE,
+            | leshiy_core::version::CAP_IDLE_TOLERANCE
+            | leshiy_core::version::CAP_EARLY_PADDING
+            | leshiy_core::version::CAP_QOS_VIP
+            | leshiy_core::version::CAP_SESSION_RESUME
+            | leshiy_core::version::CAP_MICRO_POOL,
         // A server never suspends, so it asks for nothing beyond the default; advertising the cap
         // is what lets it *honour* a sleeping client's request (ADR-0031).
         idle_tolerance: leshiy_core::version::DEFAULT_IDLE_TOLERANCE,
     }
 }
 
-/// Handle one client connection: mirror the first record to dest, then relay (prober/garbage)
+/// Yields one already-read frame first, then delegates all subsequent reads to `inner`.
+struct PrependFrameReader<R> {
+    first: Option<Frame>,
+    inner: R,
+}
+
+impl<R: FrameRead + Send> FrameRead for PrependFrameReader<R> {
+    async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+        if let Some(frame) = self.first.take() {
+            return Ok(frame);
+        }
+        self.inner.read_frame().await
+    }
+}
+
+/// Drive the per-session stream accept loop on an established server [`Mux`].
+async fn serve_mux_streams(
+    mut mux: Mux,
+    short_id: [u8; 8],
+    limits: UserLimits,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    download_chunk: usize,
+) -> crate::Result<()> {
+    loop {
+        let mut stream = mux
+            .accept()
+            .await
+            .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+        let sid = short_id;
+        let lim = limits.clone();
+        let st = store.clone();
+        let eg = egress.clone();
+        tokio::spawn(async move {
+            match stream.kind {
+                leshiy_core::mux::StreamKind::Udp => {
+                    let _ = relay_datagram(&mut stream, sid, lim, st, eg).await;
+                }
+                leshiy_core::mux::StreamKind::Tcp => {
+                    let _ =
+                        relay_stream_chunked(&mut stream, sid, lim, st, eg, download_chunk).await;
+                }
+                leshiy_core::mux::StreamKind::Icmp => {
+                    let _ = relay_icmp(&mut stream, sid, lim, st, eg).await;
+                }
+            }
+            let _ = stream.close().await;
+        });
+    }
+}
+
+/// Handle one client connection: mirror the first record(s) to dest, then relay (prober/garbage)
 /// or take over (authed) and tunnel the mux streams to their targets.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection<S>(
-    mut client: S,
+    client: S,
     cfg: Arc<ServerAuthConfig>,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
@@ -135,19 +197,50 @@ pub async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // 1. read the client's first TLS record, bounded so a peer that completes the TCP
-    //    handshake and then stalls (or dribbles a partial record) can't pin its admission
-    //    slot forever — a slowloris against the ConnLimiter budget (H1). A timeout is the
-    //    same silent drop as a garbage/bare TCP open.
-    let first = match tokio::time::timeout(INITIAL_READ_TIMEOUT, read_record(&mut client)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) | Err(_) => return Ok(()),
-    };
-    let first_bytes = first.encode();
-    // 2. dial dest (bounded), forward the first record. Peek the SNI from the ClientHello so a
-    //    multi-name deployment mirrors each advertised name to its OWN origin (per-SNI dest); a
-    //    garbage/non-ClientHello first record just falls back to the default dest and is relayed.
-    let peek_sni = leshiy_tls::ja::extract_client_hello_fields(&first.payload)
+    serve_connection_with_sessions(
+        client,
+        cfg,
+        store,
+        egress,
+        cert,
+        replay,
+        now_secs,
+        Arc::new(SessionRegistry::new()),
+    )
+    .await
+}
+
+/// Like [`serve_connection`], with a shared [`SessionRegistry`] enabling Session Continuity
+/// (`FrameType::Resume` registration at `epoch == 0` and seamless carrier migration at
+/// `epoch >= 1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_connection_with_sessions<S>(
+    mut client: S,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    replay: Arc<crate::replay::ReplayGuard>,
+    now_secs: u32,
+    sessions: Arc<SessionRegistry>,
+) -> crate::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // 1. Read the client's initial ClientHello handshake message (transparently reassembling
+    //    multi-record ClientHellos from TlsRecordSplit / Combined desync), bounded so a peer
+    //    that completes TCP and stalls can't pin its ConnLimiter slot forever (H1).
+    let (ch_payload, raw_wire) =
+        match tokio::time::timeout(INITIAL_READ_TIMEOUT, read_client_hello_message(&mut client))
+            .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) | Err(_) => return Ok(()),
+        };
+    // 2. dial dest (bounded), forward the verbatim raw wire record(s). Peek the SNI from the
+    //    reassembled ClientHello so a multi-name deployment mirrors each advertised name to its
+    //    OWN origin (per-SNI dest); a garbage/non-ClientHello record falls back to default dest.
+    let peek_sni = leshiy_tls::ja::extract_client_hello_fields(&ch_payload)
         .ok()
         .and_then(|f| f.sni);
     let mut dest = match connect_dest(cfg.dest_for(peek_sni.as_deref()), DEST_CONNECT_TIMEOUT).await
@@ -164,15 +257,15 @@ where
             // the borrowed site — must NOT hang the connection forever. Without the
             // bound, `TcpStream::connect` blocks on the OS timeout (tens of seconds)
             // and every client stalls with no response and no close.
-            stall_then_drop(&mut client, &first_bytes).await;
+            stall_then_drop(&mut client, &raw_wire).await;
             return Ok(());
         }
     };
     dest.set_nodelay(true).ok();
-    dest.write_all(&first_bytes).await?;
+    dest.write_all(&raw_wire).await?;
     dest.flush().await?;
     // 3. decide
-    let fields = leshiy_tls::ja::extract_client_hello_fields(&first.payload);
+    let fields = leshiy_tls::ja::extract_client_hello_fields(&ch_payload);
     if fields.is_err() {
         // garbage that still framed as a record → just relay to dest
         let _ = tokio::io::copy_bidirectional(&mut client, &mut dest).await;
@@ -181,9 +274,9 @@ where
     // The MTProxy MAC is checked for every ClientHello when enabled, before knowing whether the
     // REALITY auth succeeds, so its (small) cost does not split the two outcomes in timing.
     let mtproxy = cfg.mtproxy.as_ref().and_then(|secret| {
-        crate::mtproxy::authenticate(&first.payload, secret, now_secs, cfg.max_time_diff)
+        crate::mtproxy::authenticate(&ch_payload, secret, now_secs, cfg.max_time_diff)
     });
-    match classify_full(&first.payload, &cfg, now_secs) {
+    match classify_full(&ch_payload, &cfg, now_secs) {
         ClassificationFull::Unauthed => {
             // A replayed MTProxy hello gets the dest, like a replayed REALITY one: answering it
             // would confirm to a censor that this recorded handshake opens a proxy.
@@ -237,42 +330,172 @@ where
             let _ = dest.shutdown().await;
             drop(dest);
             let (cr, cw) = tokio::io::split(client);
-            let (session, r, w) = establish_server(
-                cr,
-                cw,
-                &first.payload,
-                &dest_sh_rec.payload,
-                &auth_key,
-                &cert,
-            )
-            .await?;
-            let (tr, tw) = into_transport(&session, Role::Server, r, w);
-            let mut mux = Mux::start(tr, tw, server_hello(), Role::Server)
+            let (session, r, w) =
+                establish_server(cr, cw, &ch_payload, &dest_sh_rec.payload, &auth_key, &cert)
+                    .await?;
+            let (mut tr, mut tw) = into_transport(&session, Role::Server, r, w);
+
+            // Anti-Aparecium (RFC 8446 §4.6.1): emit 2 realistic encrypted post-handshake
+            // NewSessionTicket records immediately after handshake completion, mimicking
+            // OpenSSL/Nginx. Clients transparently skip them in `TlsFrameReader::recv()`.
+            tw.send_new_session_ticket(DEFAULT_POST_HANDSHAKE_TICKETS)
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
-            loop {
-                let mut stream = mux
-                    .accept()
-                    .await
+
+            // Inspect the first inner frame to distinguish:
+            // - `FrameType::Hello`: standard single-carrier Mux session.
+            // - `FrameType::Resume` with `epoch == 0`: register a new ContinuityTransport session.
+            // - `FrameType::Resume` with `epoch >= 1`: migrate an existing live session onto (tr, tw).
+            let first_frame =
+                match tokio::time::timeout(INITIAL_READ_TIMEOUT, tr.read_frame()).await {
+                    Ok(Ok(f)) => f,
+                    Ok(Err(_)) | Err(_) => return Ok(()),
+                };
+
+            let bt = base_type(first_frame.ftype);
+            if bt == FrameType::Resume as u8 {
+                let token = ResumeToken::decode(&first_frame.payload)
                     .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
-                let sid = short_id;
-                let lim = limits.clone();
-                let st = store.clone();
-                let eg = egress.clone();
-                tokio::spawn(async move {
-                    match stream.kind {
-                        leshiy_core::mux::StreamKind::Udp => {
-                            let _ = relay_datagram(&mut stream, sid, lim, st, eg).await;
-                        }
-                        leshiy_core::mux::StreamKind::Tcp => {
-                            let _ = relay_stream(&mut stream, sid, lim, st, eg).await;
-                        }
-                        leshiy_core::mux::StreamKind::Icmp => {
-                            let _ = relay_icmp(&mut stream, sid, lim, st, eg).await;
-                        }
+                if token.epoch == 0 {
+                    let server_public =
+                        PublicKey::from(&StaticSecret::from(*cfg.static_secret)).to_bytes();
+                    let resume_key = derive_resume_key(&server_public, &short_id, token.session_id);
+                    if !token.verify(&resume_key) {
+                        let nack = ResumeAckPayload {
+                            session_id: token.session_id,
+                            epoch: 0,
+                            peer_last_recv_seq: 0,
+                            accepted: false,
+                        };
+                        let _ = tw
+                            .write_frame(&Frame {
+                                stream_id: 0,
+                                ftype: FrameType::ResumeAck as u8,
+                                payload: bytes::Bytes::from(nack.encode()),
+                            })
+                            .await;
+                        return Err(crate::RealityError::Malformed(
+                            "invalid continuity registration HMAC".into(),
+                        ));
                     }
-                    let _ = stream.close().await;
-                });
+
+                    let cont_cfg =
+                        ContinuityConfig::new(token.session_id, resume_key, Role::Server);
+                    let (cont_r, mut cont_w, controller) =
+                        ContinuityTransport::new(tr, tw, cont_cfg).into_parts();
+
+                    if !sessions.register(token.session_id, short_id, controller.clone()) {
+                        let nack = ResumeAckPayload {
+                            session_id: token.session_id,
+                            epoch: 0,
+                            peer_last_recv_seq: 0,
+                            accepted: false,
+                        };
+                        let _ = cont_w
+                            .write_frame(&Frame {
+                                stream_id: 0,
+                                ftype: FrameType::ResumeAck as u8,
+                                payload: bytes::Bytes::from(nack.encode()),
+                            })
+                            .await;
+                        controller.close().await;
+                        return Err(crate::RealityError::Malformed(
+                            "continuity session registry full or duplicate session_id".into(),
+                        ));
+                    }
+
+                    let ack = ResumeAckPayload {
+                        session_id: token.session_id,
+                        epoch: 0,
+                        peer_last_recv_seq: 0,
+                        accepted: true,
+                    };
+                    if let Err(e) = cont_w
+                        .write_frame(&Frame {
+                            stream_id: 0,
+                            ftype: FrameType::ResumeAck as u8,
+                            payload: bytes::Bytes::from(ack.encode()),
+                        })
+                        .await
+                    {
+                        sessions.remove(&token.session_id);
+                        controller.close().await;
+                        return Err(crate::RealityError::Malformed(e.to_string()));
+                    }
+
+                    let mux_res = Mux::start_with_options(
+                        cont_r,
+                        cont_w,
+                        server_hello(),
+                        Role::Server,
+                        MuxOptions::aegis_default(),
+                    )
+                    .await;
+                    let res = match mux_res {
+                        Ok(mux) => {
+                            let download_chunk = if mux.negotiated.capabilities
+                                & leshiy_core::version::CAP_MICRO_POOL
+                                != 0
+                            {
+                                MICRO_POOL_MAX_DATA_CHUNK
+                            } else {
+                                leshiy_core::frame::MAX_FRAME_PAYLOAD
+                            };
+                            serve_mux_streams(mux, short_id, limits, store, egress, download_chunk)
+                                .await
+                        }
+                        Err(e) => Err(crate::RealityError::Malformed(e.to_string())),
+                    };
+                    sessions.remove(&token.session_id);
+                    controller.close().await;
+                    res
+                } else if let Some(controller) = sessions.get_for_user(&token.session_id, &short_id)
+                {
+                    let _ = controller.accept_resumed_carrier(tr, tw, token).await;
+                    Ok(())
+                } else {
+                    let nack = ResumeAckPayload {
+                        session_id: token.session_id,
+                        epoch: token.epoch,
+                        peer_last_recv_seq: 0,
+                        accepted: false,
+                    };
+                    let _ = tw
+                        .write_frame(&Frame {
+                            stream_id: 0,
+                            ftype: FrameType::ResumeAck as u8,
+                            payload: bytes::Bytes::from(nack.encode()),
+                        })
+                        .await;
+                    Ok(())
+                }
+            } else if bt == FrameType::Hello as u8 {
+                let reader = PrependFrameReader {
+                    first: Some(first_frame),
+                    inner: tr,
+                };
+                let mux = Mux::start_with_options(
+                    reader,
+                    tw,
+                    server_hello(),
+                    Role::Server,
+                    MuxOptions::aegis_default(),
+                )
+                .await
+                .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
+                serve_mux_streams(
+                    mux,
+                    short_id,
+                    limits,
+                    store,
+                    egress,
+                    leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                )
+                .await
+            } else {
+                Err(crate::RealityError::Malformed(format!(
+                    "unexpected first tunnel frame type {bt}"
+                )))
             }
         }
     }
@@ -328,6 +551,7 @@ where
 /// Open an egress connection to the stream's target and relay bytes both ways.
 /// Throttles via per-user TokenBuckets (None = unlimited, skips consume entirely).
 /// Reports usage every ~64 KB (atomic-only, ADR-0019 hot-path discipline).
+#[cfg(test)]
 async fn relay_stream(
     stream: &mut leshiy_core::mux::Stream,
     short_id: [u8; 8],
@@ -335,6 +559,26 @@ async fn relay_stream(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
 ) -> crate::Result<()> {
+    relay_stream_chunked(
+        stream,
+        short_id,
+        limits,
+        store,
+        egress,
+        leshiy_core::frame::MAX_FRAME_PAYLOAD,
+    )
+    .await
+}
+
+async fn relay_stream_chunked(
+    stream: &mut leshiy_core::mux::Stream,
+    short_id: [u8; 8],
+    limits: UserLimits,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    max_download_chunk: usize,
+) -> crate::Result<()> {
+    let download_chunk = max_download_chunk.clamp(1, leshiy_core::frame::MAX_FRAME_PAYLOAD);
     let (mut ur, mut uw) = egress
         .open(&stream.target)
         .await
@@ -370,8 +614,9 @@ async fn relay_stream(
         };
         let download = async {
             loop {
-                // Read at most one frame's worth so each read → one full TLS record.
-                let mut b = vec![0u8; leshiy_core::frame::MAX_FRAME_PAYLOAD];
+                // Read at most one frame's worth so each read → one full TLS record
+                // (or a <=2 KiB chunk for micro-pool sessions).
+                let mut b = vec![0u8; download_chunk];
                 let n = ur.read(&mut b).await.map_err(crate::RealityError::Io)?;
                 b.truncate(n);
                 if b.is_empty() {
@@ -583,13 +828,35 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Accept loop: spawn `serve_connection` per connection with the current wall-clock seconds.
+/// Accept loop: spawn `serve_connection_with_sessions` per connection with a shared
+/// [`SessionRegistry`] and the current wall-clock seconds.
 pub async fn run_reality_server(
     listener: tokio::net::TcpListener,
     cfg: Arc<ServerAuthConfig>,
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     cert: Arc<ServerCert>,
+) -> crate::Result<()> {
+    run_reality_server_with_sessions(
+        listener,
+        cfg,
+        store,
+        egress,
+        cert,
+        Arc::new(SessionRegistry::new()),
+    )
+    .await
+}
+
+/// Like [`run_reality_server`], using a caller-provided [`SessionRegistry`] (enabling
+/// cross-listener session continuity or external observability).
+pub async fn run_reality_server_with_sessions(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<ServerAuthConfig>,
+    store: Arc<dyn UserStore>,
+    egress: Arc<dyn Egress>,
+    cert: Arc<ServerCert>,
+    sessions: Arc<SessionRegistry>,
 ) -> crate::Result<()> {
     // One replay guard for the whole listener; TTL covers the full acceptance
     // window (±max_time_diff each side) so a replayed authed CH is caught for as
@@ -644,12 +911,13 @@ pub async fn run_reality_server(
             .with_time(KEEPALIVE_IDLE)
             .with_interval(KEEPALIVE_INTERVAL);
         socket2::SockRef::from(&sock).set_tcp_keepalive(&ka).ok();
-        let (c, st, eg, ce, rp) = (
+        let (c, st, eg, ce, rp, sess) = (
             cfg.clone(),
             store.clone(),
             egress.clone(),
             cert.clone(),
             replay.clone(),
+            sessions.clone(),
         );
         tokio::spawn(async move {
             let _guard = guard; // released when the connection finishes
@@ -657,7 +925,7 @@ pub async fn run_reality_server(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as u32)
                 .unwrap_or(0);
-            let _ = serve_connection(sock, c, st, eg, ce, rp, now).await;
+            let _ = serve_connection_with_sessions(sock, c, st, eg, ce, rp, now, sess).await;
         });
     }
 }

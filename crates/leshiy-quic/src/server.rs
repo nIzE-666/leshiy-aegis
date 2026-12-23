@@ -140,10 +140,31 @@ async fn handle_request(
     serve_masquerade(req, stream, masq).await
 }
 
-fn auth_short_id(req: &http::Request<()>) -> Option<[u8; 8]> {
-    let v = req.headers().get("leshiy-auth")?.to_str().ok()?;
+fn decode_short_id_hex(v: &str) -> Option<[u8; 8]> {
+    if v.len() != 16 {
+        return None;
+    }
     let bytes = hex::decode(v).ok()?;
     bytes.as_slice().try_into().ok()
+}
+
+fn auth_short_id(req: &http::Request<()>) -> Option<[u8; 8]> {
+    if let Some(auth) = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        // Standard RFC 9110/6750 Bearer scheme (case-insensitive scheme token).
+        if auth.len() > 7
+            && auth.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
+            && let Some(sid) = decode_short_id_hex(&auth[7..])
+        {
+            return Some(sid);
+        }
+    }
+    // Legacy backwards-compatible custom header.
+    let v = req.headers().get("leshiy-auth")?.to_str().ok()?;
+    decode_short_id_hex(v)
 }
 
 async fn serve_masquerade(
@@ -457,4 +478,73 @@ async fn tunnel_udp(
     }
     crate::dgram::deregister(&registry, stream_id).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_accepts_bearer_and_legacy_headers() {
+        let sid = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let hex_sid = hex::encode(sid);
+
+        let req_bearer = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::AUTHORIZATION, format!("Bearer {hex_sid}"))
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_bearer), Some(sid));
+
+        let req_bearer_lower = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::AUTHORIZATION, format!("bearer {hex_sid}"))
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_bearer_lower), Some(sid));
+
+        let req_legacy = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header("leshiy-auth", &hex_sid)
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_legacy), Some(sid));
+    }
+
+    #[test]
+    fn auth_rejects_malformed_or_missing_headers() {
+        let req_none = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_none), None);
+
+        let req_basic = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::AUTHORIZATION, "Basic 0123456789abcdef")
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_basic), None);
+
+        let req_short = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::AUTHORIZATION, "Bearer 01234567")
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_short), None);
+
+        let req_nonhex = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .header(http::header::AUTHORIZATION, "Bearer zzzzzzzzzzzzzzzz")
+            .body(())
+            .unwrap();
+        assert_eq!(auth_short_id(&req_nonhex), None);
+    }
 }

@@ -5,10 +5,32 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/**
+ * Safe TUN MTU bounds for Russian LTE / NAT64 / 464XLAT / L2TP carriers (MTS, Beeline, MegaFon)
+ * with headroom for TLS/REALITY framing and AEGIS padding. 1340 avoids silent PMTU blackholes when
+ * carrier middleboxes drop ICMP Fragmentation Needed.
+ */
+const val DEFAULT_TUNNEL_MTU = 1340
+const val MIN_TUNNEL_MTU = 1280
+const val MAX_TUNNEL_MTU = 1420
+
+/** Clamp a configured TUN MTU into the safe operational range [[MIN_TUNNEL_MTU]..[MAX_TUNNEL_MTU]]. Pure — unit-tested. */
+fun clampTunnelMtu(mtu: Int): Int = mtu.coerceIn(MIN_TUNNEL_MTU, MAX_TUNNEL_MTU)
+
 /** Misc app-level preferences (SharedPreferences, synchronous for the VpnService). */
 object AppPrefs {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    /**
+     * Configured TUN MTU, clamped to [MIN_TUNNEL_MTU]..[MAX_TUNNEL_MTU]. Defaults to
+     * [DEFAULT_TUNNEL_MTU] (1340) to avoid PMTU blackholes on Russian mobile networks.
+     */
+    fun tunnelMtu(context: Context): Int =
+        clampTunnelMtu(prefs(context).getInt("tunnel_mtu", DEFAULT_TUNNEL_MTU))
+
+    fun setTunnelMtu(context: Context, value: Int) =
+        prefs(context).edit().putInt("tunnel_mtu", clampTunnelMtu(value)).apply()
 
     /**
      * Block all IPv6 while connected (route ::/0 into the tunnel). Off by default: Android can't

@@ -1,21 +1,19 @@
 name: android-ci
 on:
-  # branches (and NOT tags): GitHub ignores `paths` filters on tag pushes, so without this every
-  # release tag (including v* and desktop-v*) re-ran this whole workflow on an unchanged tree.
-  # Listing `branches` is what excludes tags — a lone `tags-ignore` would disable branch pushes.
+  # Build and upload a downloadable debug APK on every push to main/master (never on tag pushes,
+  # which are handled by android-release.yml).
   push:
-    branches: ["**"]
-    paths:
-      - "apps/android/**"
-      - "crates/**"
-      - "scripts/build-android-jni.sh"
-      - ".github/workflows/android-ci.yml"
+    branches: ["main", "master"]
   pull_request:
     paths:
       - "apps/android/**"
       - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/build-android-jni.sh"
       - ".github/workflows/android-ci.yml"
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -75,6 +73,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: leshiy-android-debug-apk
+          name: leshiy-aegis-android-debug-apk
           path: apps/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 30
           if-no-files-found: error

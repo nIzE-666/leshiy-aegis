@@ -62,10 +62,13 @@ pub struct ClientPlan {
     pub source: UriSource,
     pub transport: Transport,
     pub socks: Option<String>,
+    pub socks_auth: Option<String>,
+    pub socks_auth_random: bool,
     pub mtu: u16,
     pub tun_name: String,
     pub dns: String,
     pub ipv6: bool,
+    pub suppress_aaaa: bool,
     pub socket: String,
 }
 
@@ -86,11 +89,14 @@ pub struct ClientFlags {
     pub uri_file: Option<String>,
     pub transport: Option<Transport>,
     pub socks: Option<String>,
+    pub socks_auth: Option<String>,
+    pub socks_auth_random: bool,
     pub no_socks: bool,
     pub mtu: Option<u16>,
     pub tun_name: Option<String>,
     pub dns: Option<String>,
     pub ipv6: bool,
+    pub suppress_aaaa: bool,
     pub socket: Option<String>,
 }
 
@@ -98,7 +104,7 @@ const TRANSPORTS: &[(Transport, &str, &str)] = &[
     (
         Transport::Auto,
         "auto",
-        "try QUIC, fall back to REALITY/TCP where UDP is blocked",
+        "adaptive 4-tier AEGIS ladder (QUIC -> REALITY -> MicroPool -> DNS)",
     ),
     (
         Transport::Quic,
@@ -108,7 +114,17 @@ const TRANSPORTS: &[(Transport, &str, &str)] = &[
     (
         Transport::Tcp,
         "tcp",
-        "REALITY over TCP/443 — the only transport carrying UDP and ICMP today",
+        "REALITY over TCP/443 — carries TCP, UDP and ICMP",
+    ),
+    (
+        Transport::MicroPool,
+        "micropool",
+        "REALITY <14 KiB micro-session pool — evades 16 KiB TSPU cutoff",
+    ),
+    (
+        Transport::Dns,
+        "dns",
+        "emergency multipath DNS / TCP-53 tunnel — needs dns= & dnsk= in URI",
     ),
 ];
 
@@ -222,12 +238,15 @@ pub fn plan_from_flags(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> {
         source,
         transport: flags.transport.unwrap_or_else(|| mode.default_transport()),
         socks: resolve_socks_from_flags(&flags, mode),
+        socks_auth: flags.socks_auth,
+        socks_auth_random: flags.socks_auth_random,
         mtu: flags.mtu.unwrap_or(cli::DEFAULT_MTU),
         tun_name: flags
             .tun_name
             .unwrap_or_else(|| cli::DEFAULT_TUN_NAME.to_string()),
         dns: flags.dns.unwrap_or_else(|| cli::DEFAULT_DNS.to_string()),
         ipv6: flags.ipv6,
+        suppress_aaaa: flags.suppress_aaaa,
         socket: flags
             .socket
             .unwrap_or_else(|| cli::DEFAULT_HELPER_SOCKET.to_string()),
@@ -300,10 +319,13 @@ pub fn plan_interactively(flags: ClientFlags, mode: Mode) -> Result<ClientPlan> 
         source,
         transport,
         socks,
+        socks_auth: flags.socks_auth,
+        socks_auth_random: flags.socks_auth_random,
         mtu,
         tun_name,
         dns,
         ipv6,
+        suppress_aaaa: flags.suppress_aaaa,
         socket,
     };
 
@@ -409,19 +431,20 @@ fn ask_transport(mode: Mode) -> Result<Transport> {
         .unwrap_or(0);
     let items: Vec<String> = TRANSPORTS
         .iter()
-        .map(|(_, name, help)| format!("{name:<5} {help}"))
+        .map(|(_, name, help)| format!("{name:<9} {help}"))
         .collect();
     let picked = TRANSPORTS[wizard::select("Transport", &items, default_idx)?].0;
-    // Same trap `service start` warns about: a full tunnel on QUIC serves TCP while DNS
-    // and ping die inside it, which looks like a dead network on a healthy-looking tunnel.
-    if mode.is_full_tunnel() && picked != Transport::Tcp {
+    // Same trap `service start` warns about: a full tunnel on QUIC serves TCP while ICMP
+    // is unsupported (`QuicTunnel` doesn't implement `open_icmp`). REALITY/TCP, MicroPool,
+    // and DNS all carry UDP and ICMP over Mux.
+    if mode.is_full_tunnel() && matches!(picked, Transport::Quic | Transport::Auto) {
         crate::ui::warn(
-            "a full tunnel needs UDP and ICMP, which only tcp carries today; \
-             DNS and ping will not work inside the tunnel",
+            "a full tunnel needs UDP and ICMP, which QUIC does not fully carry today; \
+             ping may not work inside the tunnel",
         );
         anyhow::ensure!(
             wizard::confirm("Use it anyway?", false)?,
-            "cancelled: pick tcp for a full tunnel"
+            "cancelled: pick tcp, micropool, or dns for a full tunnel"
         );
     }
     Ok(picked)
@@ -640,6 +663,12 @@ fn build_command(plan: &ClientPlan, mode: Mode, uri_file: Option<&str>) -> wizar
         }
         (Some(_), _) => {}
     }
+    if matches!(mode, Mode::Proxy | Mode::Connect) {
+        if plan.socks_auth.is_some() {
+            c.opt("--socks-auth", Some("<user:pass>"));
+        }
+        c.flag("--socks-auth-random", plan.socks_auth_random);
+    }
     if matches!(mode, Mode::Service { tun: true }) {
         c.flag("--tun", true);
     }
@@ -654,6 +683,7 @@ fn build_command(plan: &ClientPlan, mode: Mode, uri_file: Option<&str>) -> wizar
             c.opt("--tun-name", Some(plan.tun_name.as_str()));
         }
         c.flag("--ipv6", plan.ipv6);
+        c.flag("--suppress-aaaa", plan.suppress_aaaa);
         if mode == Mode::Vpn && plan.socket != cli::DEFAULT_HELPER_SOCKET {
             c.opt("--socket", Some(plan.socket.as_str()));
         }
@@ -1100,6 +1130,32 @@ mod tests {
         assert!(
             port_unavailable("127.0.0.1:0").is_none(),
             "an ephemeral port must be bindable"
+        );
+    }
+
+    #[test]
+    fn equivalent_command_redacts_socks_auth_and_preserves_aegis_flags() {
+        let mut p = plan(Mode::Connect);
+        p.transport = Transport::MicroPool;
+        p.socks_auth = Some("alice:TOPSECRET99".into());
+        let out = equivalent_command(&p, Mode::Connect);
+        assert!(out.contains("--transport micropool"), "got: {out}");
+        assert!(out.contains("--socks-auth"), "got: {out}");
+        assert!(!out.contains("TOPSECRET99"), "must redact password: {out}");
+
+        let mut p_rand = plan(Mode::Connect);
+        p_rand.transport = Transport::Dns;
+        p_rand.socks_auth_random = true;
+        let out_rand = equivalent_command(&p_rand, Mode::Connect);
+        assert!(out_rand.contains("--transport dns"), "got: {out_rand}");
+        assert!(out_rand.contains("--socks-auth-random"), "got: {out_rand}");
+
+        let mut p_tun = plan(Mode::Tun);
+        p_tun.suppress_aaaa = true;
+        let args = elevated_args(&p_tun, Mode::Tun, std::path::Path::new("/c.uri"));
+        assert!(
+            args.contains(&"--suppress-aaaa".to_string()),
+            "suppress_aaaa must survive sudo re-exec: {args:?}"
         );
     }
 }

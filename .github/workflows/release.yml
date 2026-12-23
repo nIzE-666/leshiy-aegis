@@ -69,16 +69,28 @@ jobs:
         with: { pattern: "tar-*", merge-multiple: true }
       - name: Checksums
         run: sha256sum leshiy-*.tar.gz > SHA256SUMS
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Sign checksums (minisign)
+      # Minisign signing is opt-in so forks without MINISIGN_SECRET_KEY can still publish releases.
+      - name: Sign checksums (minisign, optional)
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
-          trap 'rm -f minisign.key' EXIT   # never leave the secret key around
-          echo "$MINISIGN_PASSWORD" | minisign -S -s minisign.key -m SHA256SUMS
+          if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
+            sudo apt-get update && sudo apt-get install -y minisign
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
+            trap 'rm -f minisign.key' EXIT   # never leave the secret key around
+            echo "$MINISIGN_PASSWORD" | minisign -S -s minisign.key -m SHA256SUMS
+          else
+            echo "No MINISIGN_SECRET_KEY secret — publishing release without SHA256SUMS.minisig."
+          fi
+      - name: Stage release assets
+        run: |
+          mkdir -p release-assets
+          cp leshiy-*.tar.gz SHA256SUMS scripts/install.sh scripts/install-client.sh scripts/leshiyctl scripts/minisign.pub release-assets/
+          if [ -f SHA256SUMS.minisig ]; then
+            cp SHA256SUMS.minisig release-assets/
+          fi
+          ls -la release-assets
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -86,14 +98,7 @@ jobs:
           # releases/latest/download/{install,install-client}.sh + leshiyctl always resolve here.
           # desktop-v*/android-v* releases set make_latest:false to stay off it.
           make_latest: true
-          files: |
-            leshiy-*.tar.gz
-            SHA256SUMS
-            SHA256SUMS.minisig
-            scripts/install.sh
-            scripts/install-client.sh
-            scripts/leshiyctl
-            scripts/minisign.pub
+          files: release-assets/*
 
   image:
     runs-on: ubuntu-latest
@@ -103,6 +108,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      # GHCR requires strictly lowercase repository names (e.g. nIzE-666/leshiy-aegis -> nize-666/leshiy-aegis).
+      - name: Normalize GHCR repository name
+        id: meta
+        run: |
+          repo_lc="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "repo_lc=${repo_lc}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -118,7 +129,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
-      - name: Sign image (cosign keyless)
-        run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+            ghcr.io/${{ steps.meta.outputs.repo_lc }}:${{ github.ref_name }}
+            ghcr.io/${{ steps.meta.outputs.repo_lc }}:latest
+      - name: Sign image (cosign keyless, best-effort)
+        continue-on-error: true
+        run: cosign sign --yes ghcr.io/${{ steps.meta.outputs.repo_lc }}@${{ steps.build.outputs.digest }}

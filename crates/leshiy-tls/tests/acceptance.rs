@@ -178,3 +178,141 @@ async fn rustls_pq_server_selects_mlkem_group() {
         info.cipher_suite
     );
 }
+
+/// Helper: spin up a real `rustls` TLS 1.3 (aws-lc-rs PQ-preferring) server on localhost,
+/// send `ch` using the given `DesyncMode`, and return the parsed `ServerHelloInfo`.
+async fn handshake_with_rustls(
+    sni: &str,
+    ch: &[u8],
+    desync_mode: leshiy_tls::desync::DesyncMode,
+) -> leshiy_tls::server_hello::ServerHelloInfo {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![sni.to_string()]).unwrap();
+    let cert_der: CertificateDer<'static> = cert.into();
+    let key_der: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+    let acceptor = TlsAcceptor::from(make_server_config(cert_der, key_der));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = listener.accept().await {
+            let _ = acceptor.accept(sock).await;
+        }
+    });
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    leshiy_tls::desync::write_client_hello_desync(&mut tcp, ch, sni, desync_mode)
+        .await
+        .unwrap();
+
+    let rec = read_record(&mut tcp).await.unwrap();
+    check_not_alert(rec.content_type, &rec.payload)
+        .expect("rustls server rejected ClientHello with a TLS Alert");
+
+    let info = parse_server_hello(&rec.payload).expect("failed to parse ServerHello");
+    assert!(
+        matches!(info.cipher_suite, 0x1301..=0x1303),
+        "unexpected cipher suite: {:#06x}",
+        info.cipher_suite
+    );
+    info
+}
+
+#[tokio::test]
+async fn rustls_server_accepts_chrome_pq_and_firefox_pq() {
+    use leshiy_tls::desync::DesyncMode;
+    use leshiy_tls::tls13::mlkem;
+
+    let (_dk, mlkem_ek) = mlkem::generate();
+
+    for profile in [Profile::chrome_pq(), Profile::firefox_pq()] {
+        let sni = "pq-multi.example.com";
+        let ch = build_client_hello(&profile, sni, &[0x42u8; 32], &mlkem_ek, [0xCDu8; 32]);
+        let info = handshake_with_rustls(sni, &ch, DesyncMode::Off).await;
+        assert_eq!(
+            info.selected_group,
+            Some(0x11ec),
+            "profile {} should negotiate X25519MLKEM768 (0x11EC), got {:?}",
+            profile.name,
+            info.selected_group
+        );
+    }
+}
+
+#[tokio::test]
+async fn rustls_server_accepts_compact_classic_profiles() {
+    use leshiy_tls::desync::DesyncMode;
+
+    for profile in [Profile::chrome_classic(), Profile::firefox_classic()] {
+        let sni = "classic.example.com";
+        let ch = build_client_hello(&profile, sni, &[0x24u8; 32], &[0u8; 1184], [0xEFu8; 32]);
+        assert!(
+            ch.len() < 650,
+            "profile {} must be compact (< 650 B), got {} B",
+            profile.name,
+            ch.len()
+        );
+        let info = handshake_with_rustls(sni, &ch, DesyncMode::Off).await;
+        assert_eq!(
+            info.selected_group,
+            Some(0x001d),
+            "profile {} should negotiate x25519 (0x001D) without HRR, got {:?}",
+            profile.name,
+            info.selected_group
+        );
+    }
+}
+
+#[tokio::test]
+async fn rustls_server_accepts_tls_record_split_and_combined_desync() {
+    use leshiy_tls::desync::DesyncMode;
+    use leshiy_tls::tls13::mlkem;
+
+    let (_dk, mlkem_ek) = mlkem::generate();
+
+    // TlsRecordSplit with PQ Yandex + Firefox PQ + Classic Chrome.
+    for (profile, expected_group) in [
+        (Profile::yandex(), 0x11ec),
+        (Profile::firefox_pq(), 0x11ec),
+        (Profile::chrome_classic(), 0x001d),
+    ] {
+        let sni = "split-sni.example.com";
+        let ch = build_client_hello(&profile, sni, &[0x31u8; 32], &mlkem_ek, [0x55u8; 32]);
+        let info = handshake_with_rustls(sni, &ch, DesyncMode::TlsRecordSplit).await;
+        assert_eq!(
+            info.selected_group,
+            Some(expected_group),
+            "TlsRecordSplit with {} expected group {expected_group:#06x}, got {:?}",
+            profile.name,
+            info.selected_group
+        );
+    }
+
+    // TcpWriteSplit (single TLS record, TCP write split across SNI with 10 ms pause).
+    let sni_tcp = "tcp-split.example.com";
+    let ch_tcp = build_client_hello(
+        &Profile::chrome_classic(),
+        sni_tcp,
+        &[0x35u8; 32],
+        &[0u8; 1184],
+        [0x61u8; 32],
+    );
+    let info_tcp = handshake_with_rustls(sni_tcp, &ch_tcp, DesyncMode::TcpWriteSplit).await;
+    assert_eq!(info_tcp.selected_group, Some(0x001d));
+
+    // Combined (TLS record split + per-fragment flush with 8-15 ms jitter).
+    let sni = "combined-desync.example.com";
+    let ch = build_client_hello(
+        &Profile::firefox_classic(),
+        sni,
+        &[0x39u8; 32],
+        &[0u8; 1184],
+        [0x71u8; 32],
+    );
+    let info = handshake_with_rustls(sni, &ch, DesyncMode::Combined).await;
+    assert_eq!(info.selected_group, Some(0x001d));
+}

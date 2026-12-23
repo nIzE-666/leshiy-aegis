@@ -2,7 +2,6 @@
 //! This process stays unprivileged; the helper owns the TUN/routes/DNS. Ctrl-C (SIGINT) or
 //! `systemctl stop` (SIGTERM) tears down.
 use anyhow::{Context, Result};
-use leshiy_client::settings::TransportPref;
 use leshiy_helper::{HelperClient, StartParams};
 use std::time::Duration;
 
@@ -20,6 +19,38 @@ async fn stop_bounded(client: &HelperClient) {
     }
 }
 
+pub(crate) fn build_start_params(
+    uri: &str,
+    transport: crate::cli::Transport,
+    mtu: u16,
+    tun_name: &str,
+    dns: &str,
+    ipv6: bool,
+) -> StartParams {
+    let clamped_mtu = leshiy_tun::clamp_tun_mtu(mtu);
+    if clamped_mtu != mtu {
+        tracing::warn!(
+            requested_mtu = mtu,
+            clamped_mtu,
+            "TUN MTU clamped to safe range [{}..={}]",
+            leshiy_tun::MIN_TUN_MTU,
+            leshiy_tun::MAX_TUN_MTU,
+        );
+    }
+    StartParams {
+        uri: uri.to_string(),
+        transport: transport.to_pref(),
+        mtu: clamped_mtu,
+        tun_name: tun_name.to_string(),
+        dns: dns.to_string(),
+        // The CLI is full-tunnel for now; split-tunnel is configured via the desktop app.
+        split_tunnel: Default::default(),
+        // Dual-stack is opt-in (`--ipv6`): only carry v6 when the server supports it.
+        ipv6,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     uri: &str,
     transport: crate::cli::Transport,
@@ -28,12 +59,19 @@ pub async fn run(
     dns: &str,
     socket: &str,
     ipv6: bool,
+    suppress_aaaa: bool,
 ) -> Result<()> {
-    let pref = match transport {
-        crate::cli::Transport::Auto => TransportPref::Auto,
-        crate::cli::Transport::Quic => TransportPref::Quic,
-        crate::cli::Transport::Tcp => TransportPref::Tcp,
-    };
+    if suppress_aaaa && !ipv6 {
+        tracing::warn!(
+            "--suppress-aaaa requested for helper-backed VPN mode; \
+             use `leshiy tun --suppress-aaaa` if direct AAAA suppression is required"
+        );
+        crate::ui::warn(
+            "--suppress-aaaa is not yet forwarded by the leshiy-helper IPC protocol; \
+             MTU clamping is active, and `leshiy tun --suppress-aaaa` enforces local AAAA suppression directly",
+        );
+    }
+    let params = build_start_params(uri, transport, mtu, tun_name, dns, ipv6);
 
     // Installed before the VPN is started so a stop arriving during start-up still reaches
     // the `client.stop()` path below rather than killing us and leaving the helper running.
@@ -45,17 +83,7 @@ pub async fn run(
     // handler replaced SIGINT/SIGTERM's default "die now" disposition, so an un-raced await
     // would *swallow* Ctrl-C and leave the user unable to interrupt an unresponsive helper.
     tokio::select! {
-        r = client.start_vpn(StartParams {
-            uri: uri.to_string(),
-            transport: pref,
-            mtu,
-            tun_name: tun_name.to_string(),
-            dns: dns.to_string(),
-            // The CLI is full-tunnel for now; split-tunnel is configured via the desktop app.
-            split_tunnel: Default::default(),
-            // Dual-stack is opt-in (`--ipv6`): only carry v6 when the server supports it.
-            ipv6,
-        }) => r.context("start VPN via helper")?,
+        r = client.start_vpn(params) => r.context("start VPN via helper")?,
         sig = shutdown.recv() => {
             tracing::info!(signal = sig, "interrupted during start-up");
             // The request may already have reached the helper, so stop is best-effort
@@ -92,4 +120,46 @@ pub async fn run(
 
     stop_bounded(&client).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::Transport;
+    use leshiy_client::settings::TransportPref;
+
+    #[test]
+    fn build_start_params_maps_aegis_transports_and_clamps_mtu() {
+        let p = build_start_params(
+            "leshiy://x",
+            Transport::MicroPool,
+            1400,
+            "leshiy0",
+            "1.1.1.1",
+            false,
+        );
+        assert_eq!(p.transport, TransportPref::MicroPool);
+        assert_eq!(p.mtu, 1400);
+
+        let d = build_start_params(
+            "leshiy://x",
+            Transport::Dns,
+            1500,
+            "leshiy0",
+            "1.1.1.1",
+            false,
+        );
+        assert_eq!(d.transport, TransportPref::Dns);
+        assert_eq!(d.mtu, leshiy_tun::MAX_TUN_MTU);
+
+        let low = build_start_params(
+            "leshiy://x",
+            Transport::Tcp,
+            1000,
+            "leshiy0",
+            "1.1.1.1",
+            false,
+        );
+        assert_eq!(low.mtu, leshiy_tun::MIN_TUN_MTU);
+    }
 }

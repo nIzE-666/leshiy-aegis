@@ -65,6 +65,23 @@ pub struct RealityServerConfig {
     /// `tg://proxy` link are served on the REALITY listener (ADR-0035).
     #[serde(default)]
     pub mtproxy_secret: Option<String>,
+    /// Enforce the AEGIS `Ingress != Egress` invariant on Entry nodes: when `true` and
+    /// `connector` is absent, refuse `DirectEgress` and install `BlackholeEgress` so no
+    /// client traffic can ever leave this node directly to the internet.
+    #[serde(default)]
+    pub strict_entry: bool,
+    /// Optional authoritative base domain for the Tier-4 DNS tunnel (e.g. `t.example.com`).
+    #[serde(default)]
+    pub dns_domain: Option<String>,
+    /// Optional UDP listen address for the Tier-4 DNS tunnel (e.g. `0.0.0.0:5353`).
+    #[serde(default)]
+    pub dns_listen_udp: Option<String>,
+    /// Optional TCP/53 (RFC 7766) listen address for the Tier-4 DNS tunnel (e.g. `0.0.0.0:5353`).
+    #[serde(default)]
+    pub dns_listen_tcp: Option<String>,
+    /// Optional 32-byte pre-shared key (64 hex chars) for the Tier-4 DNS tunnel.
+    #[serde(default)]
+    pub dns_psk: Option<String>,
 }
 
 impl RealityServerConfig {
@@ -129,6 +146,11 @@ mod tests {
             allow_private_egress: false,
             masquerade_origin: None,
             mtproxy_secret: None,
+            strict_entry: false,
+            dns_domain: None,
+            dns_listen_udp: None,
+            dns_listen_tcp: None,
+            dns_psk: None,
         };
         let ac = c.to_auth_config().unwrap();
         assert!(ac.mtproxy.is_none());
@@ -150,6 +172,11 @@ max_time_diff_secs = 120
 "#;
         let legacy: RealityServerConfig = toml::from_str(base).unwrap();
         assert!(legacy.to_auth_config().unwrap().mtproxy.is_none());
+        assert!(!legacy.strict_entry);
+        assert!(legacy.dns_domain.is_none());
+        assert!(legacy.dns_listen_udp.is_none());
+        assert!(legacy.dns_listen_tcp.is_none());
+        assert!(legacy.dns_psk.is_none());
 
         let with = format!("{base}mtproxy_secret = \"00112233445566778899aabbccddeeff\"\n");
         let c: RealityServerConfig = toml::from_str(&with).unwrap();
@@ -158,5 +185,31 @@ max_time_diff_secs = 120
         let bad = format!("{base}mtproxy_secret = \"nothex\"\n");
         let c: RealityServerConfig = toml::from_str(&bad).unwrap();
         assert!(c.to_auth_config().is_err());
+    }
+
+    #[test]
+    fn aegis_strict_entry_and_dns_fields_parse_from_toml() {
+        let toml_str = r#"
+listen = "0.0.0.0:443"
+dest = "www.microsoft.com:443"
+server_names = ["www.microsoft.com"]
+static_private_key_b64 = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+short_ids = []
+max_time_diff_secs = 120
+strict_entry = true
+dns_domain = "t.example.com"
+dns_listen_udp = "0.0.0.0:5353"
+dns_listen_tcp = "0.0.0.0:5353"
+dns_psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+"#;
+        let cfg: RealityServerConfig = toml::from_str(toml_str).unwrap();
+        assert!(cfg.strict_entry);
+        assert_eq!(cfg.dns_domain.as_deref(), Some("t.example.com"));
+        assert_eq!(cfg.dns_listen_udp.as_deref(), Some("0.0.0.0:5353"));
+        assert_eq!(cfg.dns_listen_tcp.as_deref(), Some("0.0.0.0:5353"));
+        assert_eq!(
+            cfg.dns_psk.as_deref(),
+            Some("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+        );
     }
 }

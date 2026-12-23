@@ -1,14 +1,23 @@
 //! Stream multiplexer over one Session. OPEN carries the target as UTF-8 in its payload.
 use crate::error::{Error, Result};
 use crate::frame::{Frame, FrameType, MAX_FRAME_PAYLOAD, base_type, is_critical};
+use crate::shaping::{
+    DEFAULT_KEEPALIVE_JITTER_PCT, EarlyPaddingConfig, PaddingState, jittered_interval,
+};
 use crate::transport::{FrameRead, FrameWrite};
-use crate::version::{CAP_FLOWCONTROL, CAP_KEEPALIVE, Hello, Negotiated, negotiate};
+use crate::version::{
+    CAP_EARLY_PADDING, CAP_FLOWCONTROL, CAP_KEEPALIVE, CAP_QOS_VIP, Hello, Negotiated, negotiate,
+};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc, watch};
+
+/// Maximum consecutive VIP frames sent before yielding one slot to a pending bulk frame
+/// (prevents bulk TCP starvation under heavy VIP/UDP/DNS load).
+const VIP_BURST_LIMIT: u8 = 8;
 
 /// Upper bound on concurrently-open peer-initiated streams. A peer that exceeds
 /// it is aborting the session via resource exhaustion, so we tear the session
@@ -43,6 +52,10 @@ pub struct KeepaliveConfig {
     /// Must be comfortably larger than `interval` (the peer echoes our pings, so a live
     /// idle tunnel still sees a frame every `interval`).
     pub idle_timeout: Duration,
+    /// Random ±jitter percentage applied to `interval` (e.g. `35` for ±35%).
+    /// Defaults to `0` in [`KeepaliveConfig::default`] to preserve deterministic timing
+    /// in legacy callers; use [`KeepaliveConfig::aegis_default`] for ±35% jitter.
+    pub jitter_pct: u8,
 }
 
 impl Default for KeepaliveConfig {
@@ -53,6 +66,45 @@ impl Default for KeepaliveConfig {
         Self {
             interval: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(45),
+            jitter_pct: 0,
+        }
+    }
+}
+
+impl KeepaliveConfig {
+    /// Leshiy-AEGIS keepalive profile: 15s base interval with ±35% jitter (9.75s–20.25s)
+    /// and 45s idle timeout.
+    pub fn aegis_default() -> Self {
+        Self {
+            interval: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(45),
+            jitter_pct: DEFAULT_KEEPALIVE_JITTER_PCT,
+        }
+    }
+}
+
+/// Optional AEGIS tuning passed to [`Mux::start_with_options`] / [`Mux::new_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MuxOptions {
+    /// Keepalive timing and jitter configuration.
+    pub keepalive: KeepaliveConfig,
+    /// Bidirectional early-session padding configuration. Emitted when `enabled` is `true`
+    /// and both peers negotiate [`CAP_EARLY_PADDING`].
+    pub early_padding: EarlyPaddingConfig,
+    /// Force-enable the two-tier VIP QoS writer queue even when the peer did not advertise
+    /// [`CAP_QOS_VIP`]. When `false`, VIP QoS activates automatically whenever [`CAP_QOS_VIP`]
+    /// is negotiated.
+    pub qos_vip: bool,
+}
+
+impl MuxOptions {
+    /// Full Leshiy-AEGIS profile: ±35% jittered keepalive, bidirectional early padding
+    /// (12 frames, 64–768 B), and local VIP QoS always enabled.
+    pub fn aegis_default() -> Self {
+        Self {
+            keepalive: KeepaliveConfig::aegis_default(),
+            early_padding: EarlyPaddingConfig::default(),
+            qos_vip: true,
         }
     }
 }
@@ -101,7 +153,7 @@ impl RttState {
 
 /// Which side of the connection owns this mux.
 /// Clients allocate odd stream ids; servers allocate even ids.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Client,
     Server,
@@ -134,6 +186,21 @@ fn parse_open_target(raw: String) -> (StreamKind, String) {
         }
     }
     (StreamKind::Tcp, raw)
+}
+
+/// Returns `true` when `target` addresses a DNS port (`:53` or `:853`), qualifying even TCP
+/// streams for the VIP QoS queue.
+fn is_dns_target(target: &str) -> bool {
+    target.ends_with(":53") || target.ends_with(":853")
+}
+
+/// Two-tier writer command handle: VIP traffic (`Datagram`, `Icmp`, `Open`, `Close`,
+/// `WindowUpdate`, `Ping`, `Pong`, and DNS `:53`/`:853` TCP streams) goes to `vip`; regular TCP
+/// `Data` goes to `bulk`. When two-tier QoS is inactive, both fields share the same channel.
+#[derive(Clone)]
+struct CommandTx {
+    vip: mpsc::Sender<Command>,
+    bulk: mpsc::Sender<Command>,
 }
 
 /// Internal commands sent from Stream/Mux to the writer task.
@@ -183,7 +250,7 @@ fn new_stream(
     id: u32,
     target: String,
     kind: StreamKind,
-    cmd_tx: mpsc::Sender<Command>,
+    cmd_tx: CommandTx,
     flowcontrol: bool,
 ) -> (Stream, StreamSink) {
     let (data_tx, rx) = mpsc::channel::<Bytes>(1024);
@@ -194,11 +261,13 @@ fn new_stream(
         buffered: buffered.clone(),
         send_window: send_window.clone(),
     };
+    let is_vip = kind != StreamKind::Tcp || is_dns_target(&target);
     let stream = Stream {
         target,
         kind,
         id,
         tx: cmd_tx,
+        is_vip,
         receive: tokio::sync::Mutex::new(ReceiveState {
             rx,
             consumed: 0,
@@ -217,7 +286,10 @@ pub struct Stream {
     /// Whether this stream carries TCP byte-stream data or UDP datagrams.
     pub kind: StreamKind,
     id: u32,
-    tx: mpsc::Sender<Command>,
+    tx: CommandTx,
+    /// Whether payloads on this stream route through the VIP QoS queue (UDP, ICMP, or DNS
+    /// `:53`/`:853` TCP).
+    is_vip: bool,
     receive: tokio::sync::Mutex<ReceiveState>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
     /// reader, which increments it and enforces [`MAX_BUFFERED`].
@@ -248,18 +320,22 @@ impl Stream {
                 // Chunk via zero-copy `split_to` — each chunk is a refcounted slice
                 // of `data`, not a fresh copy.
                 let mut data = data;
+                let tx = if self.is_vip {
+                    &self.tx.vip
+                } else {
+                    &self.tx.bulk
+                };
                 while !data.is_empty() {
                     let n = data.len().min(MAX_FRAME_PAYLOAD);
                     let chunk = data.split_to(n);
                     self.acquire_credit(n).await?;
-                    self.tx
-                        .send(Command::Write(Frame {
-                            stream_id: self.id,
-                            ftype: FrameType::Data as u8,
-                            payload: chunk,
-                        }))
-                        .await
-                        .map_err(|_| Error::Closed)?;
+                    tx.send(Command::Write(Frame {
+                        stream_id: self.id,
+                        ftype: FrameType::Data as u8,
+                        payload: chunk,
+                    }))
+                    .await
+                    .map_err(|_| Error::Closed)?;
                 }
                 Ok(())
             }
@@ -271,6 +347,7 @@ impl Stream {
                 }
                 self.acquire_credit(data.len()).await?;
                 self.tx
+                    .vip
                     .send(Command::Write(Frame {
                         stream_id: self.id,
                         ftype: FrameType::Datagram as u8,
@@ -311,7 +388,7 @@ impl Stream {
         if receive.consumed >= WINDOW_THRESHOLD {
             let credit = receive.consumed.min(u32::MAX as usize) as u32;
             // Reserve first: cancellation must not lose the payload or its credit update.
-            if let Ok(permit) = self.tx.reserve().await {
+            if let Ok(permit) = self.tx.vip.reserve().await {
                 permit.send(Command::Write(window_update_frame(self.id, credit)));
             }
             receive.consumed = 0;
@@ -322,6 +399,7 @@ impl Stream {
     /// Send a CLOSE frame and remove the stream from the registry.
     pub async fn close(&self) -> Result<()> {
         self.tx
+            .vip
             .send(Command::Write(Frame {
                 stream_id: self.id,
                 ftype: FrameType::Close as u8,
@@ -423,9 +501,62 @@ fn close_all_streams(streams: &Streams) {
     }
 }
 
+/// Pick the next command for the writer task with strict VIP priority and anti-starvation.
+///
+/// When two-tier QoS is active (`bulk_rx.is_some()`), `vip_rx` is always polled first via
+/// `tokio::select! { biased; ... }`, except after [`VIP_BURST_LIMIT`] consecutive VIP frames
+/// when a pending bulk frame is given one turn so bulk TCP streams can never starve.
+async fn recv_next_command(
+    vip_rx: &mut mpsc::Receiver<Command>,
+    bulk_rx: &mut Option<mpsc::Receiver<Command>>,
+    vip_streak: &mut u8,
+) -> Option<Command> {
+    loop {
+        if let Some(brx) = bulk_rx.as_mut() {
+            if *vip_streak >= VIP_BURST_LIMIT {
+                *vip_streak = 0;
+                match brx.try_recv() {
+                    Ok(cmd) => return Some(cmd),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        *bulk_rx = None;
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
+            tokio::select! {
+                biased;
+                opt = vip_rx.recv() => {
+                    match opt {
+                        Some(cmd) => {
+                            *vip_streak = vip_streak.saturating_add(1);
+                            return Some(cmd);
+                        }
+                        None => return brx.recv().await,
+                    }
+                }
+                opt = brx.recv() => {
+                    match opt {
+                        Some(cmd) => {
+                            *vip_streak = 0;
+                            return Some(cmd);
+                        }
+                        None => {
+                            *bulk_rx = None;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            return vip_rx.recv().await;
+        }
+    }
+}
+
 /// Multiplexer: owns the background reader/writer tasks for one [`Session`].
 pub struct Mux {
-    cmd_tx: mpsc::Sender<Command>,
+    cmd_tx: CommandTx,
     incoming: mpsc::Receiver<Stream>,
     next_id: u32,
     pub negotiated: Negotiated,
@@ -446,14 +577,7 @@ impl Mux {
         R: FrameRead + Send + 'static,
         W: FrameWrite + Send + 'static,
     {
-        Self::start_with_keepalive(
-            reader,
-            writer,
-            local_hello,
-            role,
-            KeepaliveConfig::default(),
-        )
-        .await
+        Self::start_with_options(reader, writer, local_hello, role, MuxOptions::default()).await
     }
 
     /// Start the mux over a completed session:
@@ -464,8 +588,8 @@ impl Mux {
     ///    read by `keepalive.idle_timeout` (a silent peer trips `closed()`), answers
     ///    `Ping` with `Pong`, and a sender task emits a `Ping` every `keepalive.interval`.
     pub async fn start_with_keepalive<R, W>(
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
         local_hello: Hello,
         role: Role,
         keepalive: KeepaliveConfig,
@@ -474,6 +598,50 @@ impl Mux {
         R: FrameRead + Send + 'static,
         W: FrameWrite + Send + 'static,
     {
+        Self::start_with_options(
+            reader,
+            writer,
+            local_hello,
+            role,
+            MuxOptions {
+                keepalive,
+                ..MuxOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Alias for [`Self::start_with_options`], exposing full AEGIS configuration
+    /// (jittered keepalive, bidirectional early padding, and local VIP QoS).
+    pub async fn new_with_options<R, W>(
+        reader: R,
+        writer: W,
+        local_hello: Hello,
+        role: Role,
+        options: MuxOptions,
+    ) -> Result<Mux>
+    where
+        R: FrameRead + Send + 'static,
+        W: FrameWrite + Send + 'static,
+    {
+        Self::start_with_options(reader, writer, local_hello, role, options).await
+    }
+
+    /// Start the mux with explicit [`MuxOptions`] (keepalive timing & jitter, bidirectional
+    /// early padding, and two-tier VIP QoS).
+    pub async fn start_with_options<R, W>(
+        mut reader: R,
+        mut writer: W,
+        local_hello: Hello,
+        role: Role,
+        options: MuxOptions,
+    ) -> Result<Mux>
+    where
+        R: FrameRead + Send + 'static,
+        W: FrameWrite + Send + 'static,
+    {
+        let keepalive = options.keepalive;
+
         // --- HELLO exchange (before spawning tasks) ---
         let peer_frame = tokio::time::timeout(Duration::from_secs(10), async {
             writer
@@ -492,22 +660,49 @@ impl Mux {
         }
         let negotiated = negotiate(&local_hello, &Hello::decode(&peer_frame.payload)?)?;
 
+        let keepalive_on = negotiated.capabilities & CAP_KEEPALIVE != 0;
+        let flowcontrol_on = negotiated.capabilities & CAP_FLOWCONTROL != 0;
+        let early_padding_on =
+            options.early_padding.enabled && (negotiated.capabilities & CAP_EARLY_PADDING != 0);
+        let qos_vip_on = options.qos_vip || (negotiated.capabilities & CAP_QOS_VIP != 0);
+
         // --- shared state ---
         let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(256);
+        let (vip_tx, mut vip_rx) = mpsc::channel::<Command>(256);
+        let (bulk_tx, mut bulk_rx) = if qos_vip_on {
+            let (tx, rx) = mpsc::channel::<Command>(256);
+            (tx, Some(rx))
+        } else {
+            (vip_tx.clone(), None)
+        };
+        let cmd_tx = CommandTx {
+            vip: vip_tx,
+            bulk: bulk_tx,
+        };
         let (inc_tx, incoming) = mpsc::channel::<Stream>(32);
         let (closed_tx, closed_rx) = watch::channel(false);
 
-        // --- writer task: drains cmd_rx, registers streams, sends frames ---
+        // Wall-clock stamps of real outbound/inbound traffic so keepalive suppresses redundant
+        // pings while real bidirectional traffic is actively flowing.
+        let last_real_tx = Arc::new(AtomicU64::new(0));
+        let last_real_rx = Arc::new(AtomicU64::new(0));
+
+        // --- writer task: drains VIP + bulk queues, registers streams, emits early padding ---
         {
             let w_streams = streams.clone();
             let w_closed = closed_tx.clone();
+            let w_last_real_tx = last_real_tx.clone();
             let mut writer_closed = closed_rx.clone();
+            let mut padding_state =
+                early_padding_on.then(|| PaddingState::new(options.early_padding));
             tokio::spawn(async move {
                 // A cancelled frame write retires the transport; it must never be resumed.
                 let write_loop = async {
-                    while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
+                    let mut vip_streak: u8 = 0;
+                    while let Some(cmd) =
+                        recv_next_command(&mut vip_rx, &mut bulk_rx, &mut vip_streak).await
+                    {
+                        let wrote_real_frame = match cmd {
                             Command::Open(id, target, sink) => {
                                 w_streams
                                     .lock()
@@ -524,9 +719,12 @@ impl Mux {
                                 {
                                     break;
                                 }
+                                w_last_real_tx.store(now_millis(), Ordering::Relaxed);
+                                true
                             }
                             Command::Write(f) => {
-                                if base_type(f.ftype) == FrameType::Close as u8
+                                let bt = base_type(f.ftype);
+                                if bt == FrameType::Close as u8
                                     && let Some(sink) = w_streams
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -537,7 +735,22 @@ impl Mux {
                                 if writer.write_frame(&f).await.is_err() {
                                     break;
                                 }
+                                if bt != FrameType::Ping as u8
+                                    && bt != FrameType::Pong as u8
+                                    && bt != FrameType::Padding as u8
+                                {
+                                    w_last_real_tx.store(now_millis(), Ordering::Relaxed);
+                                }
+                                bt != FrameType::Padding as u8
                             }
+                        };
+
+                        if wrote_real_frame
+                            && let Some(ps) = padding_state.as_mut()
+                            && let Some(pad_frame) = ps.next_padding_frame()
+                            && writer.write_frame(&pad_frame).await.is_err()
+                        {
+                            break;
                         }
                     }
                 };
@@ -547,23 +760,29 @@ impl Mux {
                     () = write_loop => {}
                 }
                 // Queued opens have not entered the registry yet, but already expose a
-                // send window to their caller. Close those windows too.
-                cmd_rx.close();
-                while let Some(command) = cmd_rx.recv().await {
+                // send window to their caller. Close those windows too across both queues.
+                vip_rx.close();
+                while let Some(command) = vip_rx.recv().await {
                     if let Command::Open(_, _, sink) = command {
                         sink.close();
                     }
                 }
+                if let Some(mut brx) = bulk_rx.take() {
+                    brx.close();
+                    while let Some(command) = brx.recv().await {
+                        if let Command::Open(_, _, sink) = command {
+                            sink.close();
+                        }
+                    }
+                    drop(brx);
+                }
                 // Release queue waiters as well as send-credit waiters.
-                drop(cmd_rx);
+                drop(vip_rx);
                 drop(writer);
                 close_all_streams(&w_streams);
                 let _ = w_closed.send(true);
             });
         }
-
-        let keepalive_on = negotiated.capabilities & CAP_KEEPALIVE != 0;
-        let flowcontrol_on = negotiated.capabilities & CAP_FLOWCONTROL != 0;
 
         // Idle tolerance (ADR-0031). `KeepaliveConfig::idle_timeout` is the local fallback — the
         // symmetric behaviour used against a peer that can't negotiate — and the negotiated values
@@ -597,6 +816,7 @@ impl Mux {
             let r_cmd_tx = cmd_tx.clone();
             let r_closed = closed_tx.clone();
             let r_last_seen = last_seen.clone();
+            let r_last_real_rx = last_real_rx.clone();
             let idle_timeout = local_idle_timeout;
             let mut reader_closed = closed_rx.clone();
             tokio::spawn(async move {
@@ -621,12 +841,18 @@ impl Mux {
                         };
                         // Any frame proves the link was alive just now. Stamped in wall-clock terms
                         // so `suspend_watchdog` can tell real silence from a frozen monotonic timer.
-                        r_last_seen.store(now_millis(), Ordering::Relaxed);
+                        let now = now_millis();
+                        r_last_seen.store(now, Ordering::Relaxed);
                         let bt = base_type(f.ftype);
-                        if bt == FrameType::Ping as u8 {
+                        if bt == FrameType::Padding as u8 || bt == FrameType::MigrateHint as u8 {
+                            // Non-critical AEGIS shaping / carrier-rotation hint: safely ignore
+                            // without tearing down the session.
+                            continue;
+                        } else if bt == FrameType::Ping as u8 {
                             // Echo a Pong so the peer can confirm our liveness. Best-effort:
                             // if the writer is gone the session is already dying.
                             let _ = r_cmd_tx
+                                .vip
                                 .send(Command::Write(Frame {
                                     stream_id: 0,
                                     ftype: FrameType::Pong as u8,
@@ -639,6 +865,7 @@ impl Mux {
                             r_rtt.note_pong_recv();
                             continue;
                         } else if bt == FrameType::Open as u8 {
+                            r_last_real_rx.store(now, Ordering::Relaxed);
                             let raw = String::from_utf8_lossy(&f.payload).into_owned();
                             let (kind, target) = parse_open_target(raw);
                             let (stream, sink) = new_stream(
@@ -659,6 +886,7 @@ impl Mux {
                                 break;
                             }
                         } else if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
+                            r_last_real_rx.store(now, Ordering::Relaxed);
                             // DATA (stream) and DATAGRAM (one packet) both route to the per-stream
                             // channel. Nonblocking enqueue bounds both message count (including empty
                             // datagrams) and payload bytes, without head-of-line blocking another stream.
@@ -686,6 +914,7 @@ impl Mux {
                                         sink.close();
                                     }
                                     let _ = r_cmd_tx
+                                        .vip
                                         .send(Command::Write(Frame {
                                             stream_id: f.stream_id,
                                             ftype: FrameType::Close as u8,
@@ -695,6 +924,7 @@ impl Mux {
                                 }
                             }
                         } else if bt == FrameType::WindowUpdate as u8 {
+                            r_last_real_rx.store(now, Ordering::Relaxed);
                             // The peer drained `credit` bytes we sent: refill our send window for this
                             // stream so we may send more. Clamp to keep the semaphore from overflowing.
                             if f.payload.len() >= 4 {
@@ -714,6 +944,7 @@ impl Mux {
                                 }
                             }
                         } else if bt == FrameType::Close as u8 {
+                            r_last_real_rx.store(now, Ordering::Relaxed);
                             if let Some(sink) = r_streams
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -738,14 +969,18 @@ impl Mux {
             });
         }
 
-        // --- keepalive sender task: emit a Ping every `interval` so an idle-but-live
-        //     tunnel keeps producing frames (the peer echoes Pong), and stop as soon as
-        //     the connection is observed closed. Only runs when the cap is negotiated. ---
+        // --- keepalive sender task: emit a jittered Ping when the tunnel has been idle so a live
+        //     link stays refreshed without presenting a fixed-period metronome, and suppress pings
+        //     while real bidirectional traffic is actively flowing. Only runs when the cap is
+        //     negotiated. ---
         if keepalive_on {
-            let ka_cmd_tx = cmd_tx.clone();
+            let ka_vip_tx = cmd_tx.vip.clone();
             let mut ka_closed = closed_rx.clone();
-            let interval = keepalive.interval;
+            let base_interval = keepalive.interval;
+            let jitter_pct = keepalive.jitter_pct;
             let ka_rtt = rtt.clone();
+            let ka_last_tx = last_real_tx.clone();
+            let ka_last_rx = last_real_rx.clone();
             tokio::spawn(async move {
                 // Wall clock, not `tokio::time::sleep(interval)`: a monotonic sleep is frozen
                 // mid-count by suspend, so on waking it still wants a full `interval` of *awake*
@@ -754,14 +989,24 @@ impl Mux {
                 // keepalive-through-sleep story (ADR-0031) a no-op. Deciding by wall clock fires
                 // on the first poll after any wake — alarm, screen-on, or laptop resume.
                 let mut last_ping_millis = 0u64; // 0 ⇒ due immediately, so RTT is known at connect
+                let mut next_interval = jittered_interval(base_interval, jitter_pct);
                 loop {
                     if *ka_closed.borrow() {
                         break; // connection already closed
                     }
-                    if wall_clock_stale(last_ping_millis, now_millis(), interval) {
+                    let now = now_millis();
+                    let last_bidir_traffic = ka_last_tx
+                        .load(Ordering::Relaxed)
+                        .min(ka_last_rx.load(Ordering::Relaxed));
+                    let recent_traffic = last_bidir_traffic > 0
+                        && !wall_clock_stale(last_bidir_traffic, now, next_interval);
+                    if last_ping_millis == 0
+                        || (wall_clock_stale(last_ping_millis, now, next_interval)
+                            && !recent_traffic)
+                    {
                         // Stamp the send time; the peer echoes a Pong the reader task times.
                         ka_rtt.note_ping_sent();
-                        if ka_cmd_tx
+                        if ka_vip_tx
                             .send(Command::Write(Frame {
                                 stream_id: 0,
                                 ftype: FrameType::Ping as u8,
@@ -773,9 +1018,10 @@ impl Mux {
                             break; // writer gone
                         }
                         last_ping_millis = now_millis();
+                        next_interval = jittered_interval(base_interval, jitter_pct);
                     }
                     tokio::select! {
-                        _ = tokio::time::sleep(WATCHDOG_POLL.min(interval)) => {}
+                        _ = tokio::time::sleep(WATCHDOG_POLL.min(base_interval)) => {}
                         // The closed flag flipped (or the sender dropped) → re-check at the
                         // top of the loop and exit. `changed()` is Send (unlike `wait_for`).
                         changed = ka_closed.changed() => {
@@ -840,6 +1086,7 @@ impl Mux {
             self.flowcontrol,
         );
         self.cmd_tx
+            .vip
             .send(Command::Open(id, target.to_string(), sink))
             .await
             .map_err(|_| Error::Closed)?;
@@ -863,6 +1110,7 @@ impl Mux {
             self.flowcontrol,
         );
         self.cmd_tx
+            .vip
             .send(Command::Open(id, format!("udp:{target}"), sink))
             .await
             .map_err(|_| Error::Closed)?;
@@ -886,6 +1134,7 @@ impl Mux {
             self.flowcontrol,
         );
         self.cmd_tx
+            .vip
             .send(Command::Open(id, format!("icmp:{target}"), sink))
             .await
             .map_err(|_| Error::Closed)?;
@@ -1208,7 +1457,11 @@ mod tests {
     #[tokio::test]
     async fn cancelled_credit_update_preserves_received_payload() {
         let (tx, mut commands) = mpsc::channel(1);
-        let (stream, sink) = new_stream(1, "target:443".into(), StreamKind::Tcp, tx.clone(), true);
+        let cmd_tx = CommandTx {
+            vip: tx.clone(),
+            bulk: tx.clone(),
+        };
+        let (stream, sink) = new_stream(1, "target:443".into(), StreamKind::Tcp, cmd_tx, true);
         tx.send(Command::Write(window_update_frame(99, 1)))
             .await
             .unwrap();
@@ -1544,6 +1797,7 @@ mod tests {
         let cfg = KeepaliveConfig {
             interval: std::time::Duration::from_millis(20),
             idle_timeout: std::time::Duration::from_millis(80),
+            jitter_pct: 0,
         };
         let mux = Mux::start_with_keepalive(
             reader,
@@ -1582,6 +1836,7 @@ mod tests {
         let cfg = KeepaliveConfig {
             interval: std::time::Duration::from_millis(20),
             idle_timeout: std::time::Duration::from_millis(80),
+            jitter_pct: 0,
         };
         let mux = Mux::start_with_keepalive(
             reader,
@@ -1618,6 +1873,7 @@ mod tests {
         let cfg = KeepaliveConfig {
             interval: std::time::Duration::from_millis(20),
             idle_timeout: std::time::Duration::from_millis(50),
+            jitter_pct: 0,
         };
         let mux = Mux::start_with_keepalive(
             reader,
@@ -1662,6 +1918,7 @@ mod tests {
             // Long timers so neither our own ping nor the idle timeout interfere.
             interval: std::time::Duration::from_secs(30),
             idle_timeout: std::time::Duration::from_secs(30),
+            jitter_pct: 0,
         };
         let _mux = Mux::start_with_keepalive(
             reader,
@@ -1703,6 +1960,7 @@ mod tests {
         let cfg = KeepaliveConfig {
             interval: std::time::Duration::from_millis(20),
             idle_timeout: std::time::Duration::from_secs(30), // don't let idle kill it first
+            jitter_pct: 0,
         };
         let _mux = Mux::start_with_keepalive(
             reader,
@@ -1930,5 +2188,417 @@ mod tests {
         let echoed = s.recv().await.unwrap();
         assert_eq!(echoed.as_ref(), b"ping");
         srv.await.unwrap();
+    }
+
+    // --- Leshiy-AEGIS: VIP QoS, Padding/MigrateHint, Early Padding, Jittered Keepalive ---
+
+    #[test]
+    fn dns_target_classification() {
+        assert!(is_dns_target("1.1.1.1:53"));
+        assert!(is_dns_target("[2606:4700:4700::1111]:53"));
+        assert!(is_dns_target("dns.google:853"));
+        assert!(!is_dns_target("example.com:443"));
+        assert!(!is_dns_target("mdns.local:5353"));
+        assert!(!is_dns_target("example.com:8530"));
+    }
+
+    /// Writer that records all written frames and can pause on demand on the next frame
+    /// matching a predicate, letting tests fill both VIP and bulk queues deterministically.
+    struct GatedWriter {
+        sent: Arc<Mutex<Vec<Frame>>>,
+        arm_pause: Arc<std::sync::atomic::AtomicBool>,
+        paused: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl FrameWrite for GatedWriter {
+        async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+            if self
+                .arm_pause
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.paused.notify_one();
+                self.release.notified().await;
+            }
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn vip_datagram_and_dns_bypass_congested_bulk_queue() {
+        let caps = crate::version::CAP_DATAGRAM | CAP_QOS_VIP;
+        let h = Hello::new(1, 1, caps);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(h)].into(),
+            },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+
+        let bulk_stream = mux.open("download.example:443").await.unwrap();
+        let udp_stream = mux.open_datagram("1.1.1.1:53").await.unwrap();
+        let dot_stream = mux.open("dns.google:853").await.unwrap();
+
+        // Wait until all 3 Open frames (plus Hello) have flushed through the writer.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Pause the writer on the very next frame (bulk #0), then congest the bulk queue
+        // with 40 bulk TCP frames BEFORE submitting the VIP datagram and DNS-over-TLS frame.
+        arm_pause.store(true, Ordering::Release);
+        bulk_stream
+            .send(Bytes::from_static(b"bulk-0"))
+            .await
+            .unwrap();
+        paused.notified().await;
+
+        for i in 1..=40u32 {
+            bulk_stream
+                .send(Bytes::from(format!("bulk-{i}")))
+                .await
+                .unwrap();
+        }
+        // Submit VIP frames AFTER the bulk queue is already congested!
+        udp_stream
+            .send(Bytes::from_static(b"vip-udp-first"))
+            .await
+            .unwrap();
+        dot_stream
+            .send(Bytes::from_static(b"vip-dot-second"))
+            .await
+            .unwrap();
+
+        // Release the writer and wait until all frames drain (4 + 41 bulk + 2 VIP = 47).
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent.lock().unwrap().len() >= 47 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let frames = sent.lock().unwrap();
+        let pos_udp = frames
+            .iter()
+            .position(|f| f.payload.as_ref() == b"vip-udp-first")
+            .expect("vip UDP datagram must be sent");
+        let pos_dot = frames
+            .iter()
+            .position(|f| f.payload.as_ref() == b"vip-dot-second")
+            .expect("vip DNS-over-TLS frame must be sent");
+        let pos_bulk_1 = frames
+            .iter()
+            .position(|f| f.payload.as_ref() == b"bulk-1")
+            .expect("queued bulk-1 must be sent");
+
+        assert!(
+            pos_udp < pos_bulk_1,
+            "VIP datagram (pos {pos_udp}) must overtake congested bulk-1 (pos {pos_bulk_1})"
+        );
+        assert!(
+            pos_dot < pos_bulk_1,
+            "VIP DNS :853 frame (pos {pos_dot}) must overtake congested bulk-1 (pos {pos_bulk_1})"
+        );
+    }
+
+    #[tokio::test]
+    async fn vip_qos_anti_starvation_yields_to_bulk_after_burst_limit() {
+        let caps = crate::version::CAP_DATAGRAM | CAP_QOS_VIP;
+        let h = Hello::new(1, 1, caps);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let arm_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(h)].into(),
+            },
+            GatedWriter {
+                sent: sent.clone(),
+                arm_pause: arm_pause.clone(),
+                paused: paused.clone(),
+                release: release.clone(),
+            },
+            h,
+            Role::Client,
+        )
+        .await
+        .unwrap();
+
+        let bulk_stream = mux.open("download.example:443").await.unwrap();
+        let udp_stream = mux.open_datagram("1.1.1.1:53").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        arm_pause.store(true, Ordering::Release);
+        bulk_stream.send(Bytes::from_static(b"b0")).await.unwrap();
+        paused.notified().await;
+
+        for i in 1..=4 {
+            bulk_stream
+                .send(Bytes::from(format!("b{i}")))
+                .await
+                .unwrap();
+        }
+        for i in 0..16 {
+            udp_stream.send(Bytes::from(format!("v{i}"))).await.unwrap();
+        }
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent.lock().unwrap().len() >= 3 + 1 + 4 + 16 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // After b0 (at index 3), verify the first bulk frame b1 is scheduled no later than
+        // immediately after VIP_BURST_LIMIT (8) consecutive VIP frames.
+        let frames = sent.lock().unwrap();
+        let tail = &frames[4..];
+        let first_bulk_offset = tail
+            .iter()
+            .position(|f| base_type(f.ftype) == FrameType::Data as u8)
+            .expect("queued bulk frames must make progress");
+        assert_eq!(
+            first_bulk_offset,
+            usize::from(VIP_BURST_LIMIT),
+            "bulk must receive a turn right after VIP_BURST_LIMIT ({VIP_BURST_LIMIT}) consecutive VIP frames"
+        );
+    }
+
+    #[tokio::test]
+    async fn padding_and_migrate_hint_frames_are_safely_ignored() {
+        let frames = std::collections::VecDeque::from([
+            hello_frame(hello()),
+            Frame {
+                stream_id: 0,
+                ftype: FrameType::Padding as u8,
+                payload: Bytes::from(vec![0xAA; 128]),
+            },
+            Frame {
+                stream_id: 0,
+                ftype: FrameType::MigrateHint as u8,
+                payload: Bytes::from_static(b"port:8443"),
+            },
+            Frame {
+                stream_id: 1,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"echo:0"),
+            },
+            Frame {
+                stream_id: 0,
+                ftype: FrameType::Padding as u8,
+                payload: Bytes::from(vec![0xBB; 64]),
+            },
+            Frame {
+                stream_id: 1,
+                ftype: FrameType::Data as u8,
+                payload: Bytes::from_static(b"after-padding"),
+            },
+        ]);
+
+        let mut mux = Mux::start(
+            ScriptedThenSilent { frames },
+            RecordingWriter {
+                sent: Arc::new(Mutex::new(Vec::new())),
+            },
+            hello(),
+            Role::Server,
+        )
+        .await
+        .unwrap();
+
+        let s = mux.accept().await.unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(1), s.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.as_ref(), b"after-padding");
+        assert!(!*mux.closed_receiver().borrow());
+    }
+
+    #[tokio::test]
+    async fn early_padding_emits_companion_frames_via_new_with_options() {
+        let h = Hello::new(1, 1, CAP_EARLY_PADDING);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let opts = MuxOptions {
+            keepalive: KeepaliveConfig::default(),
+            early_padding: EarlyPaddingConfig {
+                enabled: true,
+                initial_frames: 4,
+                min_pad: 32,
+                max_pad: 96,
+            },
+            qos_vip: true,
+        };
+
+        let mut mux = Mux::new_with_options(
+            ScriptedThenSilent {
+                frames: vec![hello_frame(h)].into(),
+            },
+            RecordingWriter { sent: sent.clone() },
+            h,
+            Role::Client,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        let s = mux.open("example.com:443").await.unwrap();
+        for _ in 0..6 {
+            s.send(Bytes::from_static(b"payload")).await.unwrap();
+        }
+
+        // Wait for 1 Hello + 1 Open + 6 Data + 4 Padding = 12 frames.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if sent.lock().unwrap().len() >= 12 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let frames = sent.lock().unwrap();
+        let paddings: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| base_type(f.ftype) == FrameType::Padding as u8)
+            .collect();
+        assert_eq!(paddings.len(), 4);
+        for p in paddings {
+            assert_eq!(p.stream_id, 0);
+            assert!(p.payload.len() >= 32 && p.payload.len() <= 96);
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalive_suppresses_redundant_pings_during_active_traffic() {
+        let server = generate_keypair().unwrap();
+        let server_pub = server.public.clone();
+        let server_priv = server.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(32 * 1024);
+
+        let ka_hello = Hello::new(1, 1, CAP_KEEPALIVE);
+        let opts = MuxOptions {
+            keepalive: KeepaliveConfig {
+                interval: Duration::from_millis(40),
+                idle_timeout: Duration::from_secs(5),
+                jitter_pct: 0,
+            },
+            early_padding: EarlyPaddingConfig::disabled(),
+            qos_vip: true,
+        };
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::new_with_options(r, w, ka_hello, Role::Server, opts)
+                .await
+                .unwrap();
+            let stream = mux.accept().await.unwrap();
+            while let Ok(chunk) = stream.recv().await {
+                if stream.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        struct CountingWriter<W> {
+            inner: W,
+            pings: Arc<AtomicUsize>,
+        }
+        impl<W: FrameWrite + Send> FrameWrite for CountingWriter<W> {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if base_type(frame.ftype) == FrameType::Ping as u8 {
+                    self.pings.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.write_frame(frame).await
+            }
+        }
+
+        let client = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (r, w) = sess.into_halves();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let mut mux = Mux::new_with_options(
+            r,
+            CountingWriter {
+                inner: w,
+                pings: pings.clone(),
+            },
+            ka_hello,
+            Role::Client,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        let stream = mux.open("active:443").await.unwrap();
+        // Exchange real bidirectional data every 10ms over 160ms (4x keepalive interval).
+        for _ in 0..16 {
+            stream.send(Bytes::from_static(b"data")).await.unwrap();
+            let echoed = stream.recv().await.unwrap();
+            assert_eq!(echoed.as_ref(), b"data");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Only the initial RTT-discovery ping at connect should have been sent (<= 1).
+        assert!(
+            pings.load(Ordering::Relaxed) <= 1,
+            "expected at most the initial connect ping while real traffic flows, saw {}",
+            pings.load(Ordering::Relaxed)
+        );
+        srv.abort();
     }
 }

@@ -2783,11 +2783,16 @@ dependencies = [
  "bytes",
  "h3",
  "h3-quinn",
+ "hex",
  "leshiy-core",
+ "leshiy-dns",
  "leshiy-quic",
  "leshiy-reality",
+ "leshiy-tls",
+ "rand 0.8.6",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -2800,10 +2805,34 @@ name = "leshiy-core"
 version = "1.17.2"
 dependencies = [
  "bytes",
+ "hmac",
+ "rand 0.8.6",
+ "sha2",
  "snow",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "leshiy-dns"
+version = "1.17.2"
+dependencies = [
+ "bytes",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "hkdf",
+ "leshiy-core",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -2853,15 +2882,19 @@ dependencies = [
 name = "leshiy-quic"
 version = "1.17.2"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "bytes",
  "h3",
  "h3-datagram",
  "h3-quinn",
  "hex",
+ "hkdf",
+ "hmac",
  "http",
  "leshiy-reality",
  "quinn",
+ "quinn-proto",
  "rustls",
  "sha2",
  "socket2 0.5.10",

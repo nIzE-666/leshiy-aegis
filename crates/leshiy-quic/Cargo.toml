@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 quinn.workspace = true
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls.workspace = true
 tokio = { workspace = true, features = ["full"] }
 thiserror.workspace = true
@@ -17,6 +18,9 @@ http.workspace = true
 bytes.workspace = true
 hex.workspace = true
 sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
 webpki-roots.workspace = true
 async-trait.workspace = true
 socket2 = { workspace = true }

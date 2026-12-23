@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use leshiy_reality::config::{QuicEndpoint, format_reality_uri_full};
 use leshiy_reality::control::{UriIssuer, serve_control};
-use leshiy_reality::egress::{DirectEgress, Egress};
+use leshiy_reality::egress::{BlackholeEgress, DirectEgress, Egress};
 use leshiy_reality::handshake::ServerCert;
 use leshiy_reality::server::run_reality_server;
 use leshiy_reality::sqlite_store::SqliteUserStore;
@@ -43,6 +43,8 @@ pub struct InitOptions<'a> {
     pub connector: Option<&'a str>,
     /// Also serve Telegram MTProxy clients on the REALITY listener (ADR-0035).
     pub mtproxy: bool,
+    /// Enforce `Ingress != Egress` (install `BlackholeEgress` if `connector` is absent).
+    pub strict_entry: bool,
 }
 
 /// Ensure a borrowed-site `dest` carries an explicit port, defaulting to 443.
@@ -99,6 +101,7 @@ pub fn init(opts: InitOptions<'_>) -> Result<InitOutput> {
         quic_key,
         connector,
         mtproxy,
+        strict_entry,
     } = opts;
     // Borrowed sites are host:port; default the port so the REALITY server can
     // dial dest even when the operator passed a bare hostname (`--dest host`).
@@ -271,6 +274,11 @@ pub fn init(opts: InitOptions<'_>) -> Result<InitOutput> {
         connector: connector.map(|s| s.to_string()),
         allow_private_egress: false,
         mtproxy_secret: mtproxy_secret.as_ref().map(|s| s.to_hex()),
+        strict_entry,
+        dns_domain: None,
+        dns_listen_udp: None,
+        dns_listen_tcp: None,
+        dns_psk: None,
     };
     let uri = format_reality_uri_full(&pk, host, &sni, &short_id, quic_endpoint.as_ref());
     write_secret_file(out, &toml::to_string_pretty(&cfg)?)?;
@@ -346,6 +354,8 @@ pub struct BootConfig {
     pub connector: Option<String>,
     /// `LESHIY_MTPROXY=1`: enable the Telegram MTProxy on first boot.
     pub mtproxy: bool,
+    /// `LESHIY_STRICT_ENTRY=1`: enforce `Ingress != Egress` (`BlackholeEgress` if no connector).
+    pub strict_entry: bool,
 }
 
 /// Read boot config from an env accessor. `LESHIY_HOST` and `LESHIY_DEST` are
@@ -362,6 +372,8 @@ pub fn resolve_boot_config(get: impl Fn(&str) -> Option<String>) -> Result<BootC
         config: get("LESHIY_CONFIG").unwrap_or_else(|| "/etc/leshiy/server.toml".to_string()),
         connector: get("LESHIY_CONNECTOR"),
         mtproxy: get("LESHIY_MTPROXY").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+        strict_entry: get("LESHIY_STRICT_ENTRY")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
     })
 }
 
@@ -383,12 +395,388 @@ pub async fn boot() -> Result<()> {
             quic_key: None,
             connector: c.connector.as_deref(),
             mtproxy: c.mtproxy,
+            strict_entry: c.strict_entry,
         })?;
     }
-    run(&c.config).await
+    run_with_overrides(
+        &c.config,
+        ServerRunOverrides {
+            strict_entry: c.strict_entry,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
+/// Optional CLI runtime overrides applied on top of `RealityServerConfig`.
+#[derive(Debug, Default, Clone)]
+pub struct ServerRunOverrides {
+    pub strict_entry: bool,
+    pub dns_domain: Option<String>,
+    pub dns_listen_udp: Option<String>,
+    pub dns_listen_tcp: Option<String>,
+    pub dns_psk: Option<String>,
+}
+
+/// Build the shared [`Egress`] for REALITY, QUIC, and Tier-4 DNS fronts.
+///
+/// Enforces the AEGIS `Ingress != Egress` invariant: when `strict_entry` is enabled
+/// (either via TOML or CLI `--strict-entry`) and no upstream `connector` (exit) is
+/// configured, `DirectEgress` is refused and [`BlackholeEgress`] is installed instead.
+pub(crate) async fn build_egress(
+    cfg: &RealityServerConfig,
+    strict_entry_override: bool,
+) -> Result<Arc<dyn Egress>> {
+    let strict_entry = cfg.strict_entry || strict_entry_override;
+    match &cfg.connector {
+        Some(uri) => {
+            let u = leshiy_reality::config::RealityUri::parse(uri)
+                .map_err(|e| anyhow::anyhow!("connector uri: {e}"))?;
+            let q = u
+                .quic
+                .ok_or_else(|| anyhow::anyhow!("connector uri has no quic= endpoint"))?;
+            let v = match q.cert_sha256 {
+                Some(p) => leshiy_quic::endpoint::CertVerification::Pinned(p),
+                None => leshiy_quic::endpoint::CertVerification::Roots,
+            };
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host(&q.addr).await?.collect();
+            if addrs.is_empty() {
+                return Err(anyhow::anyhow!("resolve connector addr {}", q.addr));
+            }
+            tracing::info!(exit = %q.addr, strict_entry, "connector enabled");
+            // Try each resolved address (e.g. AAAA then A) until the exit connects, so a
+            // leading unreachable address doesn't fail the whole connector chain.
+            let mut egress = None;
+            let mut last_err = None;
+            for addr in addrs {
+                match leshiy_quic::connector::ConnectorEgress::connect(
+                    addr,
+                    &q.sni,
+                    u.client.short_id,
+                    v.clone(),
+                )
+                .await
+                {
+                    Ok(c) => {
+                        egress = Some(c);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Ok(Arc::new(egress.ok_or_else(|| {
+                last_err
+                    .map(|e| anyhow::anyhow!("connect to exit: {e}"))
+                    .unwrap_or_else(|| anyhow::anyhow!("connect to exit"))
+            })?) as Arc<dyn Egress>)
+        }
+        None if strict_entry => {
+            tracing::warn!(
+                "strict-entry mode enabled without an upstream connector (exit); \
+                 refusing DirectEgress and installing BlackholeEgress (Ingress != Egress)"
+            );
+            Ok(Arc::new(BlackholeEgress))
+        }
+        None => {
+            if cfg.allow_private_egress {
+                Ok(Arc::new(DirectEgress::allowing_private()))
+            } else {
+                Ok(Arc::new(DirectEgress::new()))
+            }
+        }
+    }
+}
+
+/// Resolve and validate optional Tier-4 DNS tunnel server configuration from CLI overrides
+/// and `RealityServerConfig`.
+pub(crate) fn build_dns_server_config(
+    cfg: &RealityServerConfig,
+    overrides: &ServerRunOverrides,
+) -> Result<Option<leshiy_dns::DnsServerConfig>> {
+    let domain = overrides
+        .dns_domain
+        .as_deref()
+        .or(cfg.dns_domain.as_deref());
+    let udp = overrides
+        .dns_listen_udp
+        .as_deref()
+        .or(cfg.dns_listen_udp.as_deref());
+    let tcp = overrides
+        .dns_listen_tcp
+        .as_deref()
+        .or(cfg.dns_listen_tcp.as_deref());
+    let psk_hex = overrides.dns_psk.as_deref().or(cfg.dns_psk.as_deref());
+
+    if domain.is_none() && udp.is_none() && tcp.is_none() && psk_hex.is_none() {
+        return Ok(None);
+    }
+
+    let domain = domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Tier-4 DNS tunnel requires --dns-domain <DOMAIN>"))?;
+    let psk_hex = psk_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Tier-4 DNS tunnel requires --dns-psk <HEX64> (32-byte hex PSK)")
+        })?;
+    let psk_bytes = hex::decode(psk_hex).context("decode --dns-psk hex")?;
+    if psk_bytes.len() != 32 {
+        anyhow::bail!(
+            "--dns-psk must be 64 hex characters (32 bytes), got {} bytes",
+            psk_bytes.len()
+        );
+    }
+    if udp.is_none() && tcp.is_none() {
+        anyhow::bail!(
+            "Tier-4 DNS tunnel requires at least one of --dns-listen-udp or --dns-listen-tcp"
+        );
+    }
+    let udp_bind = udp
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .with_context(|| format!("parse --dns-listen-udp {s}"))
+        })
+        .transpose()?;
+    let tcp_bind = tcp
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .with_context(|| format!("parse --dns-listen-tcp {s}"))
+        })
+        .transpose()?;
+
+    Ok(Some(leshiy_dns::DnsServerConfig::new(
+        domain.to_string(),
+        psk_bytes,
+        udp_bind,
+        tcp_bind,
+    )))
+}
+
+/// Accept loop bridging incoming Tier-4 [`leshiy_dns::DnsTunnelServer`] sessions into `egress`.
+async fn serve_dns_tunnel_server(
+    mut dns_server: leshiy_dns::DnsTunnelServer,
+    egress: Arc<dyn Egress>,
+) {
+    while let Ok(stream) = dns_server.accept().await {
+        let session_id = stream.session_id();
+        let eg = egress.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_dns_mux_session(stream, eg).await {
+                tracing::debug!(session_id, error = %e, "Tier-4 DNS tunnel session ended");
+            }
+        });
+    }
+}
+
+/// Drive a single Tier-4 DNS `Mux` session, forwarding TCP/UDP/ICMP streams through `egress`.
+async fn serve_dns_mux_session(
+    tunnel_stream: leshiy_dns::DnsTunnelStream,
+    egress: Arc<dyn Egress>,
+) -> Result<()> {
+    let (r, w) = tunnel_stream.split();
+    let hello = leshiy_core::version::Hello {
+        version: leshiy_core::handshake::PROTOCOL_MAJOR,
+        min_supported: 1,
+        capabilities: leshiy_core::version::CAP_DATAGRAM
+            | leshiy_core::version::CAP_KEEPALIVE
+            | leshiy_core::version::CAP_FLOWCONTROL
+            | leshiy_core::version::CAP_ICMP
+            | leshiy_core::version::CAP_IDLE_TOLERANCE
+            | leshiy_core::version::CAP_QOS_VIP,
+        idle_tolerance: leshiy_core::version::DEFAULT_IDLE_TOLERANCE,
+    };
+    let opts = leshiy_core::mux::MuxOptions {
+        keepalive: leshiy_core::mux::KeepaliveConfig::aegis_default(),
+        // Never waste narrow DNS bandwidth on TLS-in-TLS early padding frames.
+        early_padding: leshiy_core::shaping::EarlyPaddingConfig::disabled(),
+        qos_vip: true,
+    };
+    let mut mux = leshiy_core::mux::Mux::start_with_options(
+        r,
+        w,
+        hello,
+        leshiy_core::mux::Role::Server,
+        opts,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("dns mux handshake: {e}"))?;
+
+    loop {
+        let mut stream = mux
+            .accept()
+            .await
+            .map_err(|e| anyhow::anyhow!("dns mux accept: {e}"))?;
+        let eg = egress.clone();
+        tokio::spawn(async move {
+            match stream.kind {
+                leshiy_core::mux::StreamKind::Tcp => {
+                    let _ = relay_dns_tcp_stream(&mut stream, eg).await;
+                }
+                leshiy_core::mux::StreamKind::Udp => {
+                    let _ = relay_dns_udp_stream(&mut stream, eg).await;
+                }
+                leshiy_core::mux::StreamKind::Icmp => {
+                    let _ = relay_dns_icmp_stream(&mut stream, eg).await;
+                }
+            }
+            let _ = stream.close().await;
+        });
+    }
+}
+
+async fn relay_dns_tcp_stream(
+    stream: &mut leshiy_core::mux::Stream,
+    egress: Arc<dyn Egress>,
+) -> Result<()> {
+    let (mut ur, mut uw) = egress
+        .open(&stream.target)
+        .await
+        .map_err(|e| anyhow::anyhow!("dns tcp egress: {e}"))?;
+    let stream = &*stream;
+    let upload = async {
+        while let Ok(b) = stream.recv().await {
+            uw.write_all(&b).await?;
+        }
+        Result::<()>::Ok(())
+    };
+    let download = async {
+        let chunk = 4096.min(leshiy_core::frame::MAX_FRAME_PAYLOAD);
+        loop {
+            let mut b = vec![0u8; chunk];
+            let n = ur.read(&mut b).await?;
+            if n == 0 {
+                break;
+            }
+            b.truncate(n);
+            stream
+                .send(b.into())
+                .await
+                .map_err(|e| anyhow::anyhow!("dns mux send: {e}"))?;
+        }
+        Result::<()>::Ok(())
+    };
+    tokio::select! {
+        r = upload => r,
+        r = download => r,
+    }
+}
+
+async fn relay_dns_udp_stream(
+    stream: &mut leshiy_core::mux::Stream,
+    egress: Arc<dyn Egress>,
+) -> Result<()> {
+    let udp = egress
+        .open_udp(&stream.target)
+        .await
+        .map_err(|e| anyhow::anyhow!("dns udp egress: {e}"))?;
+    let stream = &*stream;
+    let activity = std::sync::Mutex::new(tokio::time::Instant::now());
+    let upload = async {
+        while let Ok(b) = stream.recv().await {
+            *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+            let _ = udp.send(&b).await;
+        }
+        Result::<()>::Ok(())
+    };
+    let download = async {
+        let mut buf = vec![0u8; 65535];
+        while let Ok(n) = udp.recv(&mut buf).await {
+            *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+            stream
+                .send(buf[..n].to_vec().into())
+                .await
+                .map_err(|e| anyhow::anyhow!("dns mux udp send: {e}"))?;
+        }
+        Result::<()>::Ok(())
+    };
+    let idle = std::time::Duration::from_secs(60);
+    let expired = async {
+        loop {
+            let deadline = *activity.lock().unwrap_or_else(|e| e.into_inner()) + idle;
+            tokio::time::sleep_until(deadline).await;
+            if activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= idle {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        r = upload => r,
+        r = download => r,
+        () = expired => Ok(()),
+    }
+}
+
+async fn relay_dns_icmp_stream(
+    stream: &mut leshiy_core::mux::Stream,
+    egress: Arc<dyn Egress>,
+) -> Result<()> {
+    let v6 = stream
+        .target
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv6())
+        .unwrap_or(false);
+    let icmp = egress
+        .open_icmp(&stream.target)
+        .await
+        .map_err(|e| anyhow::anyhow!("dns icmp egress: {e}"))?;
+    let stream = &*stream;
+    let activity = std::sync::Mutex::new(tokio::time::Instant::now());
+    let last_id = std::sync::Mutex::new(None);
+    let upload = async {
+        while let Ok(b) = stream.recv().await {
+            let Some(echo) = leshiy_core::icmp::parse_echo_request(&b, v6) else {
+                continue;
+            };
+            *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+            *last_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(echo.id);
+            let _ = icmp.send(&b).await;
+        }
+        Result::<()>::Ok(())
+    };
+    let download = async {
+        let mut buf = vec![0u8; 65535];
+        while let Ok(n) = icmp.recv(&mut buf).await {
+            *activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+            let mut msg = buf[..n].to_vec();
+            if let Some(id) = *last_id.lock().unwrap_or_else(|e| e.into_inner())
+                && leshiy_core::icmp::set_id(&mut msg, id)
+                && !v6
+            {
+                let _ = leshiy_core::icmp::set_v4_checksum(&mut msg);
+            }
+            stream
+                .send(msg.into())
+                .await
+                .map_err(|e| anyhow::anyhow!("dns mux icmp send: {e}"))?;
+        }
+        Result::<()>::Ok(())
+    };
+    let idle = std::time::Duration::from_secs(30);
+    let expired = async {
+        loop {
+            let deadline = *activity.lock().unwrap_or_else(|e| e.into_inner()) + idle;
+            tokio::time::sleep_until(deadline).await;
+            if activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= idle {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        r = upload => r,
+        r = download => r,
+        () = expired => Ok(()),
+    }
+}
+
+#[allow(dead_code)]
 pub async fn run(config: &str) -> Result<()> {
+    run_with_overrides(config, ServerRunOverrides::default()).await
+}
+
+pub async fn run_with_overrides(config: &str, overrides: ServerRunOverrides) -> Result<()> {
     let toml_str = std::fs::read_to_string(config).with_context(|| format!("read {config}"))?;
     let cfg: RealityServerConfig = toml::from_str(&toml_str).context("parse config")?;
     let auth = Arc::new(cfg.to_auth_config()?);
@@ -431,58 +819,26 @@ pub async fn run(config: &str) -> Result<()> {
         (store.clone(), store)
     };
 
-    // --- Build the egress (shared by REALITY and QUIC fronts) ---
-    let egress: Arc<dyn Egress> = match &cfg.connector {
-        Some(uri) => {
-            let u = leshiy_reality::config::RealityUri::parse(uri)
-                .map_err(|e| anyhow::anyhow!("connector uri: {e}"))?;
-            let q = u
-                .quic
-                .ok_or_else(|| anyhow::anyhow!("connector uri has no quic= endpoint"))?;
-            let v = match q.cert_sha256 {
-                Some(p) => leshiy_quic::endpoint::CertVerification::Pinned(p),
-                None => leshiy_quic::endpoint::CertVerification::Roots,
-            };
-            let addrs: Vec<std::net::SocketAddr> =
-                tokio::net::lookup_host(&q.addr).await?.collect();
-            if addrs.is_empty() {
-                return Err(anyhow::anyhow!("resolve connector addr {}", q.addr));
-            }
-            tracing::info!(exit = %q.addr, "connector enabled");
-            // Try each resolved address (e.g. AAAA then A) until the exit connects, so a
-            // leading unreachable address doesn't fail the whole connector chain.
-            let mut egress = None;
-            let mut last_err = None;
-            for addr in addrs {
-                match leshiy_quic::connector::ConnectorEgress::connect(
-                    addr,
-                    &q.sni,
-                    u.client.short_id,
-                    v.clone(),
-                )
-                .await
-                {
-                    Ok(c) => {
-                        egress = Some(c);
-                        break;
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Arc::new(egress.ok_or_else(|| {
-                last_err
-                    .map(|e| anyhow::anyhow!("connect to exit: {e}"))
-                    .unwrap_or_else(|| anyhow::anyhow!("connect to exit"))
-            })?) as Arc<dyn Egress>
-        }
-        None => {
-            if cfg.allow_private_egress {
-                Arc::new(DirectEgress::allowing_private())
-            } else {
-                Arc::new(DirectEgress::new())
-            }
-        }
-    };
+    // --- Build the egress (shared by REALITY, QUIC, and Tier-4 DNS fronts) ---
+    let egress = build_egress(&cfg, overrides.strict_entry).await?;
+
+    // --- Optional Tier-4 DNS tunnel server (shares the SAME egress) ---
+    if let Some(dns_cfg) = build_dns_server_config(&cfg, &overrides)? {
+        let domain = dns_cfg.base_domain.clone();
+        let dns_server = leshiy_dns::DnsTunnelServer::bind(dns_cfg)
+            .await
+            .context("bind Tier-4 DNS tunnel server")?;
+        tracing::info!(
+            domain = %domain,
+            udp = ?dns_server.udp_local_addr(),
+            tcp = ?dns_server.tcp_local_addr(),
+            "leshiy Tier-4 DNS tunnel server up"
+        );
+        let dns_egress = egress.clone();
+        tokio::spawn(async move {
+            serve_dns_tunnel_server(dns_server, dns_egress).await;
+        });
+    }
 
     // --- Optional QUIC server (shares the SAME UserStore) ---
     let quic_endpoint_cfg: Option<QuicEndpoint> = if let Some(ref ql) = cfg.quic_listen {
@@ -717,6 +1073,7 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            strict_entry: false,
         })
         .unwrap();
         assert!(res.uri.starts_with("leshiy://"));
@@ -742,6 +1099,7 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: true,
+            strict_entry: false,
         })
         .unwrap();
         let cfg: RealityServerConfig =
@@ -824,6 +1182,7 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            strict_entry: false,
         })
         .unwrap();
         // The client URI must advertise the PUBLIC host, never the all-interfaces bind addr.
@@ -869,6 +1228,7 @@ mod tests {
             quic_key: None,
             connector: None,
             mtproxy: false,
+            strict_entry: false,
         })
         .unwrap();
         assert!(
@@ -893,5 +1253,197 @@ mod tests {
         assert!(write_secret_file(ps, "key=other").is_err());
 
         std::fs::remove_file(&p).unwrap();
+    }
+
+    fn minimal_server_cfg() -> RealityServerConfig {
+        RealityServerConfig {
+            listen: "127.0.0.1:443".into(),
+            dest: "www.microsoft.com:443".into(),
+            dest_by_sni: Default::default(),
+            server_names: vec!["www.microsoft.com".into()],
+            static_private_key_b64: URL_SAFE_NO_PAD.encode([7u8; 32]),
+            short_ids: vec![],
+            max_time_diff_secs: 120,
+            host: "127.0.0.1:443".into(),
+            control_socket: None,
+            user_db: None,
+            quic_listen: None,
+            quic_cert_path: None,
+            quic_key_path: None,
+            quic_domain: None,
+            quic_cert_sha256: None,
+            connector: None,
+            allow_private_egress: true,
+            masquerade_origin: None,
+            mtproxy_secret: None,
+            strict_entry: false,
+            dns_domain: None,
+            dns_listen_udp: None,
+            dns_listen_tcp: None,
+            dns_psk: None,
+        }
+    }
+
+    /// AEGIS invariant (`Ingress != Egress`): `--strict-entry` (or TOML `strict_entry = true`)
+    /// without a configured `connector` must install `BlackholeEgress` and refuse all direct
+    /// TCP/UDP/ICMP outbound connections — even when `allow_private_egress = true`.
+    #[tokio::test]
+    async fn strict_entry_without_connector_installs_blackhole_egress() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+
+        // 1. CLI override `--strict-entry`
+        let cfg_cli = minimal_server_cfg();
+        let egress_cli = build_egress(&cfg_cli, true).await.unwrap();
+        let err = match egress_cli.open(&target).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("strict-entry CLI override must refuse direct TCP egress"),
+        };
+        assert!(
+            err.contains(leshiy_reality::egress::BLACKHOLE_EGRESS_ERROR),
+            "expected BlackholeEgress error, got: {err}"
+        );
+        assert!(egress_cli.open_udp(&target).await.is_err());
+        assert!(egress_cli.open_icmp("127.0.0.1").await.is_err());
+
+        // 2. TOML `strict_entry = true`
+        let mut cfg_toml = minimal_server_cfg();
+        cfg_toml.strict_entry = true;
+        let egress_toml = build_egress(&cfg_toml, false).await.unwrap();
+        let err = match egress_toml.open(&target).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("strict_entry = true in TOML must refuse direct TCP egress"),
+        };
+        assert!(
+            err.contains(leshiy_reality::egress::BLACKHOLE_EGRESS_ERROR),
+            "expected BlackholeEgress error, got: {err}"
+        );
+
+        // 3. Control: without strict_entry, direct egress works when allowed.
+        let egress_direct = build_egress(&cfg_cli, false).await.unwrap();
+        assert!(egress_direct.open(&target).await.is_ok());
+    }
+
+    #[test]
+    fn build_dns_server_config_validates_and_merges_overrides() {
+        let cfg = minimal_server_cfg();
+        assert!(
+            build_dns_server_config(&cfg, &ServerRunOverrides::default())
+                .unwrap()
+                .is_none()
+        );
+
+        let psk = "11".repeat(32);
+        let overrides = ServerRunOverrides {
+            strict_entry: false,
+            dns_domain: Some("t.example.com".into()),
+            dns_listen_udp: Some("127.0.0.1:5353".into()),
+            dns_listen_tcp: Some("127.0.0.1:5354".into()),
+            dns_psk: Some(psk.clone()),
+        };
+        let built = build_dns_server_config(&cfg, &overrides)
+            .unwrap()
+            .expect("valid DNS config");
+        assert_eq!(built.base_domain, "t.example.com");
+        assert_eq!(built.psk, vec![0x11u8; 32]);
+        assert_eq!(built.udp_bind, Some("127.0.0.1:5353".parse().unwrap()));
+        assert_eq!(built.tcp_bind, Some("127.0.0.1:5354".parse().unwrap()));
+
+        // Partial config (missing PSK or missing bind addr) must fail explicitly.
+        assert!(
+            build_dns_server_config(
+                &cfg,
+                &ServerRunOverrides {
+                    dns_domain: Some("t.example.com".into()),
+                    dns_listen_udp: Some("127.0.0.1:5353".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            build_dns_server_config(
+                &cfg,
+                &ServerRunOverrides {
+                    dns_domain: Some("t.example.com".into()),
+                    dns_psk: Some(psk),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        // Short PSK must fail.
+        assert!(
+            build_dns_server_config(
+                &cfg,
+                &ServerRunOverrides {
+                    dns_domain: Some("t.example.com".into()),
+                    dns_listen_udp: Some("127.0.0.1:5353".into()),
+                    dns_psk: Some("deadbeef".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_tunnel_server_bridges_mux_streams_into_shared_egress() {
+        use leshiy_client::Tunnel as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Spawn local TCP echo server.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let psk = [0x42u8; 32];
+        let dns_cfg = leshiy_dns::DnsServerConfig::new(
+            "t.unit.test",
+            psk.to_vec(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+        );
+        let dns_server = leshiy_dns::DnsTunnelServer::bind(dns_cfg).await.unwrap();
+        let udp_addr = dns_server.udp_local_addr().unwrap();
+
+        let egress: Arc<dyn Egress> = Arc::new(DirectEgress::allowing_private());
+        let srv_task = tokio::spawn(serve_dns_tunnel_server(dns_server, egress));
+
+        let client_cfg = leshiy_dns::DnsClientConfig::new(
+            "t.unit.test",
+            psk.to_vec(),
+            leshiy_dns::DnsTransportMode::Udp(udp_addr),
+        );
+        let tunnel = leshiy_client::DnsTunnel::connect_config(client_cfg)
+            .await
+            .expect("DNS tunnel client should connect");
+        let stream = tunnel.open(&echo_addr).await.unwrap();
+        stream
+            .send(b"dns-tier4-ping".to_vec().into())
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv())
+            .await
+            .expect("echo timed out")
+            .expect("echo recv failed");
+        assert_eq!(got.as_ref(), b"dns-tier4-ping");
+
+        srv_task.abort();
     }
 }

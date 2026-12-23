@@ -64,8 +64,18 @@ fun parseRuleEntries(lines: Sequence<String>): Pair<Set<String>, Set<String>> {
     return cidrs to domains
 }
 
-/** The DNS server the VPN interface hands to apps. */
-const val VPN_DNS = "1.1.1.1"
+/**
+ * Primary DNS server the VPN interface hands to apps inside the tunnel (Quad9).
+ * Avoids relying solely on `8.8.8.8`/`1.1.1.1` when a single resolver experiences throttling or
+ * routing anomalies on the exit path.
+ */
+const val VPN_DNS = "9.9.9.9"
+
+/** Secondary in-tunnel DNS fallback so lookups remain resilient without leaking outside the VPN. */
+const val VPN_DNS_FALLBACK = "1.1.1.1"
+
+/** Ordered in-tunnel DNS resolvers configured on the TUN interface and kept inside tunnel routes. */
+val VPN_DNS_SERVERS: List<String> = listOf(VPN_DNS, VPN_DNS_FALLBACK)
 
 /** What network-mode split tunnelling puts on the VPN interface. */
 data class NetRoutePlan(
@@ -78,8 +88,9 @@ data class NetRoutePlan(
 /**
  * Routes for network-mode split tunnelling. Pure — unit-tested.
  *
- * - INCLUDE with ranges: only those ranges — plus [VPN_DNS], or every app's lookups would leave
- *   in plaintext beside the tunnel — are tunneled. Without any, it falls back to full tunnel.
+ * - INCLUDE with ranges: only those ranges — plus [dnsServers] (defaulting to [VPN_DNS]), or every
+ *   app's lookups would leave in plaintext beside the tunnel — are tunneled. Without any, it falls
+ *   back to full tunnel.
  * - EXCLUDE: full tunnel minus the ranges ([canExclude] = `excludeRoute`, Android 13+). A v6 range
  *   is only excluded when v6 is captured at all ([blockV6]); otherwise it already goes direct.
  * - OFF: full tunnel. [blockV6] additionally routes `::/0` in, so v6 cannot leak around it.
@@ -89,9 +100,10 @@ fun netRoutePlan(
     cidrs: List<Pair<String, Int>>,
     blockV6: Boolean,
     canExclude: Boolean,
+    dnsServers: List<String> = listOf(VPN_DNS),
 ): NetRoutePlan {
     if (mode == PerAppMode.INCLUDE && cidrs.isNotEmpty()) {
-        val routes = cidrs + (VPN_DNS to 32)
+        val routes = cidrs + dnsServers.map { it to 32 }
         return NetRoutePlan(routes.distinct(), emptyList(), v6Address = cidrs.any { ':' in it.first })
     }
     val full = if (blockV6) listOf("0.0.0.0" to 0, "::" to 0) else listOf("0.0.0.0" to 0)

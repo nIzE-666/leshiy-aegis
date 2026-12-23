@@ -5,7 +5,9 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.VpnService
 import android.content.Context
 import android.net.ConnectivityManager
@@ -18,6 +20,7 @@ import android.os.PowerManager
 import android.graphics.drawable.Icon
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import dev.leshiy.data.AppPrefs
 import dev.leshiy.data.PerAppMode
 import dev.leshiy.data.PerAppStore
@@ -25,7 +28,7 @@ import dev.leshiy.data.SplitKind
 import dev.leshiy.data.SplitStore
 import dev.leshiy.data.TunnelRepository
 import dev.leshiy.data.UiEvents
-import dev.leshiy.data.VPN_DNS
+import dev.leshiy.data.VPN_DNS_SERVERS
 import dev.leshiy.data.UiMessage
 import dev.leshiy.data.UiMessageKind
 import dev.leshiy.data.cidrParts
@@ -151,6 +154,10 @@ class LeshiyVpnService : VpnService() {
     /** Registered default-network watch; see [startNetworkWatch]. Main-confined. */
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** Dynamic screen on/off receiver for immediate wake re-check; see [startScreenWatch]. */
+    private var screenReceiver: BroadcastReceiver? = null
+    private var screenOffAtElapsedMs = 0L
+
     private suspend fun buildAndStart(uri: String) {
         try {
             // Domain rules resolve through the tunnel, so there is nothing to resolve them with
@@ -171,8 +178,10 @@ class LeshiyVpnService : VpnService() {
         TunnelRepository.setRunning(true)
         LeshiyTileService.requestUpdate(applicationContext)
         LeshiyWidgetProvider.requestUpdate(applicationContext)
+        KeepalivePingReceiver.resetIdleState()
         startDomainRefresh()
         startNetworkWatch()
+        startScreenWatch()
         startNotificationUpdates()
         scheduleKeepaliveAlarm(applicationContext)
     }
@@ -233,8 +242,8 @@ class LeshiyVpnService : VpnService() {
         val builder = Builder()
             .setSession("leshiy")
             .addAddress("10.71.0.2", 32)
-            .addDnsServer(VPN_DNS)
-            .setMtu(1400)
+            .setMtu(AppPrefs.tunnelMtu(applicationContext))
+        VPN_DNS_SERVERS.forEach { builder.addDnsServer(it) }
         configureSplit(builder, applicationContext, routes)
         return builder.establish()
     }
@@ -359,6 +368,8 @@ class LeshiyVpnService : VpnService() {
                 // Skip only initial registration and duplicates, not availability after a loss.
                 if (recovery.available(network)) {
                     Log.i(TAG, "default network changed; forcing reconnect")
+                    KeepalivePingReceiver.resetIdleState()
+                    scheduleKeepaliveAlarm(applicationContext)
                     runCatching { bridge.networkChanged() }
                         .onFailure { Log.w(TAG, "networkChanged failed: $it") }
                 }
@@ -379,6 +390,65 @@ class LeshiyVpnService : VpnService() {
         runCatching {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         }
+    }
+
+    /**
+     * Watch screen sleep/wake transitions so Doze-backed-off keepalives don't leave a stale socket
+     * behind when the user wakes the phone.
+     *
+     * `ACTION_SCREEN_ON` / `ACTION_SCREEN_OFF` can only be received by dynamically registered
+     * receivers. On screen-off we record the timestamp and re-arm the Doze-aware alarm; on
+     * screen-on we reset idle backoff and immediately kick the tunnel if a Doze wake was skipped,
+     * the screen slept past the NAT-expiry threshold, or the tunnel is not connected.
+     */
+    private fun startScreenWatch() {
+        stopScreenWatch()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!TunnelRepository.running.value) return
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOffAtElapsedMs = SystemClock.elapsedRealtime()
+                        scheduleKeepaliveAlarm(applicationContext)
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        val sleptMs = if (screenOffAtElapsedMs > 0L) {
+                            (SystemClock.elapsedRealtime() - screenOffAtElapsedMs).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        screenOffAtElapsedMs = 0L
+                        val hadSkipped = KeepalivePingReceiver.consumeSkippedDozeWake()
+                        KeepalivePingReceiver.resetIdleState()
+                        scheduleKeepaliveAlarm(applicationContext)
+                        val connected = TunnelRepository.status.value?.state == ConnState.CONNECTED
+                        if (KeepalivePolicy.shouldRecheckOnScreenWake(connected, hadSkipped, sleptMs)) {
+                            Log.i(TAG, "screen wake re-check (connected=$connected, skipped=$hadSkipped, sleptMs=$sleptMs)")
+                            runCatching { bridge.networkChanged() }
+                                .onFailure { Log.w(TAG, "screen-wake networkChanged failed: $it") }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.onSuccess {
+            screenReceiver = receiver
+        }.onFailure {
+            Log.w(TAG, "could not watch screen state: $it")
+        }
+    }
+
+    private fun stopScreenWatch() {
+        val receiver = screenReceiver ?: return
+        screenReceiver = null
+        screenOffAtElapsedMs = 0L
+        runCatching { applicationContext.unregisterReceiver(receiver) }
     }
 
     /**
@@ -417,8 +487,10 @@ class LeshiyVpnService : VpnService() {
         notifJob?.cancel()
         notifJob = null
         connectedSince = 0L
+        stopScreenWatch()
         stopNetworkWatch()
         cancelKeepaliveAlarm(applicationContext)
+        KeepalivePingReceiver.resetIdleState()
         stopBridge(bridge)
     }
 
@@ -452,6 +524,7 @@ class LeshiyVpnService : VpnService() {
                     cidrs = split.cidrs().mapNotNull { cidrParts(it) } + domainRoutes,
                     blockV6 = blockV6,
                     canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                    dnsServers = VPN_DNS_SERVERS,
                 )
                 if (plan.v6Address) enableV6Routing(b)
                 plan.routes.forEach { (a, p) -> runCatching { b.addRoute(a, p) } }
@@ -494,8 +567,10 @@ class LeshiyVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopScreenWatch()
         stopNetworkWatch()
         cancelKeepaliveAlarm(applicationContext)
+        KeepalivePingReceiver.resetIdleState()
         stopBridge(bridge)
         TunnelRepository.setRunning(false)
         LeshiyTileService.requestUpdate(applicationContext)
@@ -613,14 +688,6 @@ class LeshiyVpnService : VpnService() {
         private const val MAX_IPS_PER_DOMAIN = 8
 
         /**
-         * Gap between sleep-keepalive wakes. Doze floors allow-while-idle alarms at ~9 minutes per
-         * app, so this is the fastest that is actually achievable — which is why the server's
-         * tolerance had to be negotiated to 10 minutes (ADR-0031) before the alarm could work at
-         * all. The 90s of headroom absorbs the jitter of an inexact alarm.
-         */
-        private const val KEEPALIVE_ALARM_MS = 9 * 60 * 1000L
-
-        /**
          * Serialises every bridge start/stop, process-wide. Stop must stay off the main thread,
          * and a connect issued right after a disconnect must not overtake the stop — including
          * across service instances, since the native TUN-fd slot is process-global.
@@ -634,27 +701,44 @@ class LeshiyVpnService : VpnService() {
         }
 
         /**
-         * Schedule the next sleep-keepalive wake, if the user opted in (ADR-0031).
+         * Schedule the next sleep-keepalive alarm, if the user opted in (ADR-0031 + Doze hardening).
          *
          * The receiver sends nothing: waking the CPU is the whole job, because the mux's keepalive
          * is driven by the wall clock and fires on its first poll after any wake.
          *
-         * `setAndAllowWhileIdle`, not the exact variant: `SCHEDULE_EXACT_ALARM` is meant for
-         * user-visible scheduled events and Google rejects it for keepalives. Inexact needs no
-         * permission, and a keepalive does not care about a few minutes of jitter.
+         * When [allowWhileIdleWakeup] is true (short screen-off before overnight cap), uses
+         * inexact `setAndAllowWhileIdle(ELAPSED_REALTIME_WAKEUP)` — no `SCHEDULE_EXACT_ALARM`
+         * permission needed. When false (screen interactive, Deep Doze, Battery Saver, or overnight
+         * idle), uses non-wakeup `AlarmManager.ELAPSED_REALTIME` so Android batches it into
+         * maintenance windows without causing an overnight cellular-modem wake storm.
          *
-         * Static so [KeepalivePingReceiver] can re-arm — allow-while-idle alarms are one-shot, and
-         * a missed re-arm would silently end the keepalive.
+         * Static so [KeepalivePingReceiver] can re-arm — allow-while-idle alarms are one-shot.
          */
-        fun scheduleKeepaliveAlarm(context: Context) {
+        fun scheduleKeepaliveAlarm(
+            context: Context,
+            delayMs: Long? = null,
+            allowWhileIdleWakeup: Boolean? = null,
+        ) {
             if (!AppPrefs.sleepKeepalive(context)) return
             val am = context.getSystemService(AlarmManager::class.java) ?: return
-            runCatching {
-                am.setAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + KEEPALIVE_ALARM_MS,
-                    keepalivePendingIntent(context),
+            val (defaultDelay, defaultWakeup) = run {
+                val pm = context.getSystemService(PowerManager::class.java)
+                KeepalivePolicy.initialSchedule(
+                    isInteractive = pm?.isInteractive ?: true,
+                    isDeviceIdleMode = pm?.isDeviceIdleMode ?: false,
+                    isPowerSaveMode = pm?.isPowerSaveMode ?: false,
                 )
+            }
+            val effectiveDelay = (delayMs ?: defaultDelay).coerceAtLeast(KeepalivePolicy.INTERACTIVE_INTERVAL_MS)
+            val effectiveWakeup = allowWhileIdleWakeup ?: defaultWakeup
+            val triggerAt = SystemClock.elapsedRealtime() + effectiveDelay
+            val pi = keepalivePendingIntent(context)
+            runCatching {
+                if (effectiveWakeup) {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME, triggerAt, pi)
+                }
             }.onFailure { Log.w(TAG, "could not schedule the keepalive alarm: $it") }
         }
 

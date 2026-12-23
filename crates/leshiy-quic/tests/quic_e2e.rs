@@ -874,3 +874,184 @@ async fn wrong_pin_rejected() {
     assert!(!ok, "wrong cert pin must not tunnel");
     let _ = client_up;
 }
+
+// ---------------------------------------------------------------------------
+// Test 7: QUICv2 default negotiation + RTT telemetry
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn quicv2_default_negotiation_and_rtt_telemetry() {
+    let sid = [77; 8];
+    let echo = spawn_echo().await;
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let server = ep.local_addr().unwrap();
+    let srv_task = tokio::spawn(serve_quic_on_endpoint(
+        ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+    ));
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("QUICv2 connect");
+    assert_eq!(
+        conn.quic_version(),
+        leshiy_quic::endpoint::QUIC_VERSION_V2,
+        "client must negotiate QUICv2 (0x6b3343cf) by default"
+    );
+    let rtt = conn
+        .rtt_micros()
+        .expect("live QUIC connection must report RTT in microseconds");
+    assert!(
+        rtt < 5_000_000,
+        "loopback RTT should be bounded, got {rtt}us"
+    );
+
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, &echo)
+        .await
+        .expect("H3 CONNECT with Authorization Bearer header");
+    send.send_data(Bytes::from_static(b"quicv2-bearer-e2e"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let got = chunk.copy_to_bytes(chunk.remaining());
+    assert_eq!(got.as_ref(), b"quicv2-bearer-e2e");
+
+    // Closing the server endpoint makes rtt_micros() transition to None once closed.
+    ep.close(0u32.into(), b"done");
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("connection should observe close");
+    assert_eq!(conn.rtt_micros(), None);
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: transparent QUICv2 -> QUICv1 fallback against a legacy QUICv1-only server
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn connect_quic_transparent_fallback_to_quicv1_against_legacy_server() {
+    let sid = [78; 8];
+    let echo = spawn_echo().await;
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+
+    // Build a stock quinn QUICv1-only server endpoint (rejects 0x6b3343cf with Version Negotiation).
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
+    let mut tls = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let legacy_ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = legacy_ep.local_addr().unwrap();
+
+    let srv_task = tokio::spawn(serve_quic_on_endpoint(
+        legacy_ep.clone(),
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        Masquerade::default(),
+        Arc::new(DirectEgress::allowing_private()),
+    ));
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect_quic must transparently fall back to QUICv1");
+    assert_eq!(
+        conn.quic_version(),
+        leshiy_quic::endpoint::QUIC_VERSION_V1,
+        "fallback connection must report QUICv1 (0x00000001)"
+    );
+
+    let (mut send, mut recv) = leshiy_quic::client::open_connect(&conn, &echo)
+        .await
+        .expect("H3 CONNECT over fallback QUICv1");
+    send.send_data(Bytes::from_static(b"v1-fallback-echo"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let got = chunk.copy_to_bytes(chunk.remaining());
+    assert_eq!(got.as_ref(), b"v1-fallback-echo");
+
+    legacy_ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: legacy `leshiy-auth` header over QUICv1 stays backwards-compatible
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_leshiy_auth_header_and_quicv1_remain_compatible() {
+    let sid = [79; 8];
+    let echo = spawn_echo().await;
+    let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+    let (server, pin) = start_server(store).await;
+
+    let ep = leshiy_quic::endpoint::client_endpoint(CertVerification::Pinned(pin), server).unwrap();
+    let v1_cfg = leshiy_quic::endpoint::client_config_with_version(
+        CertVerification::Pinned(pin),
+        leshiy_quic::endpoint::QuicTransportProfile::Balanced,
+        leshiy_quic::endpoint::QUIC_VERSION_V1,
+    )
+    .unwrap();
+    let conn = ep
+        .connect_with(v1_cfg, server, "example.test")
+        .unwrap()
+        .await
+        .expect("QUICv1 client connects to dual-version server");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let req = http::Request::builder()
+        .method("CONNECT")
+        .uri(&echo)
+        .header("leshiy-auth", hex::encode(sid))
+        .body(())
+        .unwrap();
+    let mut stream = send_req.send_request(req).await.unwrap();
+    let resp = stream.recv_response().await.unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "legacy leshiy-auth header must still work"
+    );
+    stream
+        .send_data(Bytes::from_static(b"legacy-ok"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), stream.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chunk.copy_to_bytes(chunk.remaining()).as_ref(),
+        b"legacy-ok"
+    );
+}

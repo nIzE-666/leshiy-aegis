@@ -1446,3 +1446,500 @@ async fn reality_cli_user_add_qr_flag() {
         "should render a QR on stderr for --qr; stderr was:\n{err}"
     );
 }
+
+/// Attempt a SOCKS5 CONNECT authenticated with RFC 1929 username/password (`0x02`) and assert
+/// the fixed payload round-trips from `echo`.
+async fn try_socks_with_auth(
+    socks: &str,
+    echo: &str,
+    user: &str,
+    pass: &str,
+) -> Result<(), String> {
+    let mut c = TcpStream::connect(socks).await.map_err(|e| e.to_string())?;
+
+    // Offer both no-auth (0x00) and user/pass (0x02); server must select 0x02.
+    c.write_all(&[0x05, 0x02, 0x00, 0x02])
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut sel = [0u8; 2];
+    c.read_exact(&mut sel).await.map_err(|e| e.to_string())?;
+    if sel != [0x05, 0x02] {
+        return Err(format!("expected method 0x02, got {sel:?}"));
+    }
+
+    // RFC 1929 subnegotiation: VER=1, ULEN, UNAME, PLEN, PASSWD.
+    let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+    auth.push(0x01);
+    auth.push(user.len() as u8);
+    auth.extend_from_slice(user.as_bytes());
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass.as_bytes());
+    c.write_all(&auth).await.map_err(|e| e.to_string())?;
+
+    let mut auth_rep = [0u8; 2];
+    c.read_exact(&mut auth_rep)
+        .await
+        .map_err(|e| e.to_string())?;
+    if auth_rep != [0x01, 0x00] {
+        return Err(format!("rfc1929 auth failed: {auth_rep:?}"));
+    }
+
+    // CONNECT request: domain ATYP (0x03)
+    let (h, p) = echo.rsplit_once(':').unwrap();
+    let host = h.as_bytes();
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host);
+    req.extend_from_slice(&p.parse::<u16>().unwrap().to_be_bytes());
+    c.write_all(&req).await.map_err(|e| e.to_string())?;
+
+    let mut rep = [0u8; 10];
+    c.read_exact(&mut rep).await.map_err(|e| e.to_string())?;
+    if rep[1] != 0 {
+        return Err(format!("socks reply={}", rep[1]));
+    }
+
+    c.write_all(b"leshiy-cli-smoke")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut got = [0u8; 16];
+    c.read_exact(&mut got).await.map_err(|e| e.to_string())?;
+    if &got == b"leshiy-cli-smoke" {
+        Ok(())
+    } else {
+        Err("echo payload mismatch".into())
+    }
+}
+
+/// AEGIS smoke: `leshiy server --strict-entry` without a `connector` installs `BlackholeEgress`
+/// and rejects direct outbound connections (`Ingress != Egress`), even when `allow_private_egress = true`.
+#[tokio::test]
+async fn strict_entry_cli_blocks_direct_egress() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bin = env!("CARGO_BIN_EXE_leshiy");
+    let dest = spawn_rustls_dest().await;
+
+    // Echo server that counts accepted connections — MUST remain 0 under --strict-entry.
+    let echo_hits = Arc::new(AtomicUsize::new(0));
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo = echo_listener.local_addr().unwrap().to_string();
+    {
+        let hits = echo_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    loop {
+                        let n = s.read(&mut b).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+    }
+
+    let (server_l, server_port) = reserve_port();
+    let (socks_l, socks_port) = reserve_port();
+
+    let cfg_dir = make_temp_dir("strict-entry");
+    let cfg_path = cfg_dir.join("server.toml");
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "server-init",
+            "--host",
+            &format!("127.0.0.1:{server_port}"),
+            "--dest",
+            &dest,
+            "--listen",
+            &format!("127.0.0.1:{server_port}"),
+            "--out",
+            cfg_str,
+        ])
+        .output()
+        .expect("failed to run server-init");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let uri = stdout
+        .lines()
+        .find(|l| l.starts_with("leshiy://"))
+        .expect("uri")
+        .to_string();
+
+    drop(server_l);
+    append_allow_private_egress(cfg_str);
+    let _server = Kill(
+        std::process::Command::new(bin)
+            .args(["server", "--config", cfg_str, "--strict-entry"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn strict-entry server"),
+    );
+
+    let server_addr = format!("127.0.0.1:{server_port}");
+    for i in 0..50 {
+        if TcpStream::connect(&server_addr).await.is_ok() {
+            break;
+        }
+        assert!(i < 49, "server never came up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    drop(socks_l);
+    let _client = Kill(
+        std::process::Command::new(bin)
+            .args([
+                "connect",
+                &uri,
+                "--transport",
+                "tcp",
+                "--socks",
+                &format!("127.0.0.1:{socks_port}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn connect client"),
+    );
+
+    // Wait for the client's SOCKS5 listener to bind and connect to the server.
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+    for i in 0..50 {
+        if TcpStream::connect(&socks_addr).await.is_ok() {
+            break;
+        }
+        assert!(i < 49, "client SOCKS5 listener never came up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Attempt direct outbound connection through the tunnel -> must be refused by BlackholeEgress.
+    let res = tokio::time::timeout(Duration::from_secs(5), try_socks(&socks_addr, &echo))
+        .await
+        .expect("SOCKS5 request should fail promptly rather than hang");
+    assert!(
+        res.is_err(),
+        "--strict-entry without connector must reject direct egress to echo server"
+    );
+    assert_eq!(
+        echo_hits.load(Ordering::SeqCst),
+        0,
+        "echo server must never receive a direct connection from a strict-entry node"
+    );
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// AEGIS smoke: `leshiy connect --socks-auth user:pass` and `--socks-auth-random` enforce RFC 1929
+/// authentication on the local SOCKS5 listener, rejecting unauthenticated scanners and bad creds.
+#[tokio::test]
+async fn connect_socks_auth_and_random_enforce_rfc1929() {
+    use std::io::{BufRead, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_leshiy");
+    let dest = spawn_rustls_dest().await;
+    let echo = spawn_echo().await;
+
+    let (server_l, server_port) = reserve_port();
+    let (socks_l1, socks_port1) = reserve_port();
+    let (socks_l2, socks_port2) = reserve_port();
+
+    let cfg_dir = make_temp_dir("socks-auth");
+    let cfg_path = cfg_dir.join("server.toml");
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "server-init",
+            "--host",
+            &format!("127.0.0.1:{server_port}"),
+            "--dest",
+            &dest,
+            "--listen",
+            &format!("127.0.0.1:{server_port}"),
+            "--out",
+            cfg_str,
+        ])
+        .output()
+        .expect("server-init");
+    assert!(out.status.success());
+    let uri = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| l.starts_with("leshiy://"))
+        .expect("uri")
+        .to_string();
+
+    drop(server_l);
+    append_allow_private_egress(cfg_str);
+    let _server = Kill(
+        std::process::Command::new(bin)
+            .args(["server", "--config", cfg_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server"),
+    );
+
+    let server_addr = format!("127.0.0.1:{server_port}");
+    for i in 0..50 {
+        if TcpStream::connect(&server_addr).await.is_ok() {
+            break;
+        }
+        assert!(i < 49, "server never came up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // ── A. Explicit --socks-auth alice:secret42 ──────────────────────────
+    drop(socks_l1);
+    let socks_addr1 = format!("127.0.0.1:{socks_port1}");
+    let _client1 = Kill(
+        std::process::Command::new(bin)
+            .args([
+                "connect",
+                &uri,
+                "--transport",
+                "tcp",
+                "--socks",
+                &socks_addr1,
+                "--socks-auth",
+                "alice:secret42",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn connect --socks-auth"),
+    );
+
+    let mut ok = false;
+    let mut last_err = String::new();
+    for _ in 0..60 {
+        match try_socks_with_auth(&socks_addr1, &echo, "alice", "secret42").await {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert!(ok, "valid --socks-auth failed: {last_err}");
+
+    // Unauthenticated scanner offering only 0x00 must receive [0x05, 0xFF].
+    {
+        let mut scanner = TcpStream::connect(&socks_addr1).await.unwrap();
+        scanner.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut sel = [0u8; 2];
+        scanner.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel, [0x05, 0xFF], "unauth scanner must be rejected");
+    }
+    // Wrong password must fail RFC 1929 auth.
+    assert!(
+        try_socks_with_auth(&socks_addr1, &echo, "alice", "wrongpass")
+            .await
+            .is_err()
+    );
+
+    // ── B. Random --socks-auth-random ────────────────────────────────────
+    drop(socks_l2);
+    let socks_addr2 = format!("127.0.0.1:{socks_port2}");
+    let mut child2 = std::process::Command::new(bin)
+        .args([
+            "connect",
+            &uri,
+            "--transport",
+            "tcp",
+            "--socks",
+            &socks_addr2,
+            "--socks-auth-random",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn connect --socks-auth-random");
+    let stderr = child2.stderr.take().expect("piped stderr");
+    let _client2 = Kill(child2);
+
+    // Read lines from stderr in a blocking task until we capture `leshiy-<hex>:<hex>`.
+    let creds = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(pos) = line.find("leshiy-") {
+                    let rest = &line[pos..];
+                    let token = rest.split_whitespace().next().unwrap_or("");
+                    if let Some((u, p)) = token.split_once(':')
+                        && !p.is_empty()
+                    {
+                        return Some((u.to_string(), p.to_string()));
+                    }
+                }
+            }
+            None
+        }),
+    )
+    .await
+    .expect("timed out reading --socks-auth-random credentials")
+    .unwrap()
+    .expect("expected generated leshiy-... credentials on stderr");
+
+    try_socks_with_auth(&socks_addr2, &echo, &creds.0, &creds.1)
+        .await
+        .expect("generated random SOCKS5 credentials must authenticate");
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+/// AEGIS smoke: Tier-3 `--transport micropool` and Tier-4 DNS server (`--dns-domain`,
+/// `--dns-listen-udp`, `--dns-psk`) + `--transport dns` round-trip SOCKS5 -> echo end-to-end.
+#[tokio::test]
+async fn aegis_micropool_and_dns_cli_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_leshiy");
+    let dest = spawn_rustls_dest().await;
+    let echo = spawn_echo().await;
+
+    let (server_l, server_port) = reserve_port();
+    let (dns_udp_sock, dns_udp_port) = reserve_udp_port();
+    let (socks_mp_l, socks_mp_port) = reserve_port();
+    let (socks_dns_l, socks_dns_port) = reserve_port();
+
+    let cfg_dir = make_temp_dir("aegis-mp-dns");
+    let cfg_path = cfg_dir.join("server.toml");
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "server-init",
+            "--host",
+            &format!("127.0.0.1:{server_port}"),
+            "--dest",
+            &dest,
+            "--listen",
+            &format!("127.0.0.1:{server_port}"),
+            "--out",
+            cfg_str,
+        ])
+        .output()
+        .expect("server-init");
+    assert!(out.status.success());
+    let base_uri = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| l.starts_with("leshiy://"))
+        .expect("uri")
+        .to_string();
+
+    let dns_psk = "5a".repeat(32);
+    let dns_domain = "t.smoke.test";
+    let dns_bind = format!("127.0.0.1:{dns_udp_port}");
+
+    drop(server_l);
+    drop(dns_udp_sock);
+    append_allow_private_egress(cfg_str);
+    let _server = Kill(
+        std::process::Command::new(bin)
+            .args([
+                "server",
+                "--config",
+                cfg_str,
+                "--dns-domain",
+                dns_domain,
+                "--dns-listen-udp",
+                &dns_bind,
+                "--dns-psk",
+                &dns_psk,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn server with Tier-4 DNS"),
+    );
+
+    let server_addr = format!("127.0.0.1:{server_port}");
+    for i in 0..50 {
+        if TcpStream::connect(&server_addr).await.is_ok() {
+            break;
+        }
+        assert!(i < 49, "server never came up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // ── 1. Tier-3 MicroPool client ───────────────────────────────────────
+    drop(socks_mp_l);
+    let socks_mp_addr = format!("127.0.0.1:{socks_mp_port}");
+    let _mp_client = Kill(
+        std::process::Command::new(bin)
+            .args([
+                "connect",
+                &base_uri,
+                "--transport",
+                "micropool",
+                "--socks",
+                &socks_mp_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn micropool client"),
+    );
+
+    let mut mp_ok = false;
+    let mut last_err = String::new();
+    for _ in 0..60 {
+        match try_socks(&socks_mp_addr, &echo).await {
+            Ok(()) => {
+                mp_ok = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+    assert!(mp_ok, "--transport micropool failed: {last_err}");
+
+    // ── 2. Tier-4 DNS client ─────────────────────────────────────────────
+    let dns_uri = format!("{base_uri}&dns={dns_domain}&dnsr={dns_bind}&dnsk={dns_psk}");
+    drop(socks_dns_l);
+    let socks_dns_addr = format!("127.0.0.1:{socks_dns_port}");
+    let _dns_client = Kill(
+        std::process::Command::new(bin)
+            .args([
+                "connect",
+                &dns_uri,
+                "--transport",
+                "dns",
+                "--socks",
+                &socks_dns_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dns client"),
+    );
+
+    let mut dns_ok = false;
+    let mut last_err = String::new();
+    for _ in 0..60 {
+        match try_socks(&socks_dns_addr, &echo).await {
+            Ok(()) => {
+                dns_ok = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+    assert!(dns_ok, "--transport dns failed: {last_err}");
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}

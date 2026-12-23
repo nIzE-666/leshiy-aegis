@@ -22,6 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/gui/src-tauri -> target
       - uses: pnpm/action-setup@v4
         with: { version: 9 }
       - uses: actions/setup-node@v4
@@ -96,6 +101,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
           # Signing posture:
           # Windows Authenticode — ENABLED when the WINDOWS_CERTIFICATE/_PASSWORD secrets are
           #   set: the step above imports the .pfx and writes the thumbprint overlay that
@@ -107,8 +113,8 @@ jobs:
         with:
           projectPath: apps/gui
           tagName: ${{ github.ref_name }}
-          releaseName: Leshiy Desktop ${{ github.ref_name }}
-          releaseBody: Desktop client bundles for ${{ github.ref_name }}.
+          releaseName: Leshiy-AEGIS Desktop ${{ github.ref_name }}
+          releaseBody: Desktop client bundles for ${{ github.ref_name }} (${{ github.repository }}).
           releaseDraft: true
           prerelease: false
 

@@ -84,7 +84,11 @@ private fun ColumnScope.AppSplit(vm: AppsViewModel) {
     }
 
     val s = LocalStrings.current
-    ModeSelector(mode) { vm.setMode(it) }
+    var presetMsg by remember { mutableStateOf<String?>(null) }
+    ModeSelector(mode) {
+        presetMsg = null
+        vm.setMode(it)
+    }
     Spacer(Modifier.size(8.dp))
     Hint(
         when (mode) {
@@ -93,6 +97,34 @@ private fun ColumnScope.AppSplit(vm: AppsViewModel) {
             PerAppMode.EXCLUDE -> s.hintAppExclude
         },
     )
+    Spacer(Modifier.size(10.dp))
+    androidx.compose.material3.OutlinedButton(
+        onClick = {
+            val res = vm.applyRuAntiBanPreset()
+            presetMsg = if (res.totalPresetExcluded > 0) {
+                s.ruPresetAppliedFmt.format(res.totalPresetExcluded)
+            } else {
+                s.ruPresetNoneFound
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Icon(LeshiyIcons.Shield, null, tint = Wisp, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            s.ruPresetBtn,
+            color = Wisp,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    presetMsg?.let {
+        Spacer(Modifier.size(4.dp))
+        Text(it, style = MaterialTheme.typography.labelSmall, color = Wisp)
+    }
     Spacer(Modifier.size(10.dp))
     Field(query, { query = it }, s.searchApps, trailing = { Icon(LeshiyIcons.Search, null, tint = Dim, modifier = Modifier.size(18.dp)) })
     SectionLabel("${s.apps}${if (query.isNotBlank()) " · ${shown.size}" else ""}")

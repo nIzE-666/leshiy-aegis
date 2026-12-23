@@ -30,6 +30,28 @@ pub fn extract_ed25519_pubkey(der: &[u8]) -> Option<[u8; 32]> {
         })
 }
 
+/// RFC 6962 SignedCertificateTimestampList non-critical extension OID (`1.3.6.1.4.1.11129.2.4.2`).
+const SCT_LIST_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 2];
+
+/// Encode `payload` as a DER OCTET STRING (RFC 5280 extension value content).
+fn der_octet_string(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push(0x04); // OCTET STRING tag
+    let len = payload.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
 /// The server's process-lifetime ed25519 identity + a self-signed DER cert template.
 pub struct ServerCert {
     der_template: Vec<u8>,
@@ -38,6 +60,13 @@ pub struct ServerCert {
 
 impl ServerCert {
     /// Generate a fresh ed25519 identity and a self-signed DER cert via rcgen.
+    ///
+    /// To resist Aparecium / certificate-size anomaly detection (a bare Ed25519 cert is
+    /// only ~300–400 bytes, far smaller than genuine Let's Encrypt / DigiCert web chains),
+    /// the template includes realistic X.509 subject/SAN/usage metadata plus a randomized
+    /// non-critical SCT-style DER extension so `der_template.len()` lands naturally in
+    /// **1 800–2 600 bytes** while preserving the Ed25519 SPKI and trailing 64-byte
+    /// signature slot.
     ///
     /// Approach (b): let rcgen generate the Ed25519 KeyPair, build the self-signed cert,
     /// then recover the 32-byte seed from the PKCS#8 DER (`serialize_der()[16..48]`)
@@ -52,6 +81,8 @@ impl ServerCert {
     ///   [48..51] 81 21 00          [1] IMPLICIT BIT STRING header
     ///   [51..83] <pubkey>          32-byte public key
     pub fn generate() -> ServerCert {
+        use rand::{Rng, RngCore};
+
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("rcgen keygen");
 
         // Recover the 32-byte seed from the PKCS#8 v2 DER at offset 16..48.
@@ -73,14 +104,56 @@ impl ServerCert {
             "PKCS#8 seed recovery mismatch: dalek pubkey != rcgen pubkey"
         );
 
-        let params =
-            rcgen::CertificateParams::new(vec!["leshiy".to_string()]).expect("cert params");
+        let mut params = rcgen::CertificateParams::new(vec![
+            "cdn.edge-content.net".to_string(),
+            "*.edge-content.net".to_string(),
+            "static.cloud-assets.org".to_string(),
+        ])
+        .expect("cert params");
+
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CountryName, "US");
+        dn.push(rcgen::DnType::StateOrProvinceName, "California");
+        dn.push(rcgen::DnType::LocalityName, "San Francisco");
+        dn.push(rcgen::DnType::OrganizationName, "Cloud Edge Services Inc.");
+        dn.push(rcgen::DnType::CommonName, "cdn.edge-content.net");
+        params.distinguished_name = dn;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+
+        // Add a non-critical RFC 6962 SCT-style DER extension padded to a randomized length
+        // so the full DER certificate sits realistically in 1 800–2 600 bytes (matching
+        // typical Let's Encrypt / DigiCert leaf + SCT / chain sizes).
+        let pad_len: usize = rand::rngs::OsRng.gen_range(1550..=1950);
+        let mut sct_payload = vec![0u8; pad_len];
+        rand::rngs::OsRng.fill_bytes(&mut sct_payload);
+        // Prefix with a plausible 2-byte big-endian SignedCertificateTimestampList length.
+        let inner_len = (pad_len - 2) as u16;
+        sct_payload[0..2].copy_from_slice(&inner_len.to_be_bytes());
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                SCT_LIST_OID,
+                der_octet_string(&sct_payload),
+            ));
+
         let cert = params.self_signed(&key_pair).expect("self-signed cert");
+        let der_template = cert.der().to_vec();
+        debug_assert!(
+            (1800..=2600).contains(&der_template.len()),
+            "ServerCert DER length {} outside realistic 1800..=2600 range",
+            der_template.len()
+        );
 
         ServerCert {
-            der_template: cert.der().to_vec(),
+            der_template,
             signing_key,
         }
+    }
+
+    /// Return the length in bytes of the DER certificate template.
+    pub fn der_len(&self) -> usize {
+        self.der_template.len()
     }
 
     /// Return the server's 32-byte ed25519 public key.
@@ -490,5 +563,20 @@ mod tests {
         let sig = &der[der.len() - 64..];
         assert_eq!(sig, hmac_sha512(&auth_key, &pubkey).as_slice());
         assert_eq!(pubkey, cert.public_key_bytes());
+    }
+
+    #[test]
+    fn cert_der_has_realistic_web_size() {
+        for _ in 0..8 {
+            let cert = ServerCert::generate();
+            let der = cert.signed_for(&[0x99u8; 32]);
+            assert_eq!(der.len(), cert.der_len());
+            assert!(
+                (1800..=2600).contains(&der.len()),
+                "expected realistic DER size 1800..=2600, got {}",
+                der.len()
+            );
+            assert_eq!(extract_ed25519_pubkey(&der), Some(cert.public_key_bytes()));
+        }
     }
 }

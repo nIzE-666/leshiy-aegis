@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import dev.leshiy.LeshiyVpnService
 import dev.leshiy.data.PerAppMode
 import dev.leshiy.data.PerAppStore
+import dev.leshiy.data.RuPresetApps
 import dev.leshiy.data.SplitKind
 import dev.leshiy.data.SplitStore
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class AppRow(val pkg: String, val label: String, val checked: Boolean)
+
+/** Summary returned by [AppsViewModel.applyRuAntiBanPreset] for UI feedback. */
+data class RuPresetResult(val added: Int, val totalPresetExcluded: Int)
 
 class AppsViewModel(app: Application) : AndroidViewModel(app) {
     private val store = PerAppStore(app)
@@ -72,6 +76,27 @@ class AppsViewModel(app: Application) : AndroidViewModel(app) {
         val checked = pkg in store.packages()
         _apps.update { rows -> rows.map { if (it.pkg == pkg) it.copy(checked = checked) else it } }
         if (store.mode() != PerAppMode.OFF) applyLive()
+    }
+
+    /**
+     * One-tap RU anti-ban preset: switch per-app split tunneling to [PerAppMode.EXCLUDE] and
+     * merge installed Russian banks, gov portals, marketplaces, and domestic apps into the
+     * exclusion set so `VpnService.Builder.addDisallowedApplication` keeps them off `tun0`.
+     *
+     * When switching from [PerAppMode.INCLUDE], previously-included packages are NOT carried over
+     * as exclusions (otherwise tunnelled foreign apps would suddenly bypass the VPN).
+     */
+    fun applyRuAntiBanPreset(): RuPresetResult {
+        val installed = _apps.value.mapTo(HashSet()) { it.pkg }.takeIf { it.isNotEmpty() }
+        val existing = if (store.mode() == PerAppMode.INCLUDE) emptySet() else store.packages()
+        val next = RuPresetApps.mergeIntoExclusions(existing, installed)
+        store.setRules(PerAppMode.EXCLUDE, next)
+        _mode.value = PerAppMode.EXCLUDE
+        _apps.update { rows -> rows.map { it.copy(checked = it.pkg in next) } }
+        applyLive()
+        val added = (next - existing).size
+        val totalPresetExcluded = next.count { it in RuPresetApps.allPackages }
+        return RuPresetResult(added = added, totalPresetExcluded = totalPresetExcluded)
     }
 
     /** App rules only shape the tunnel while the app scheme is the active one. */

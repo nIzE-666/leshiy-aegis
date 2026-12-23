@@ -14,6 +14,7 @@ anstream = "0.6"
 leshiy-core = { path = "../leshiy-core" }
 leshiy-reality = { path = "../leshiy-reality" }
 leshiy-quic = { path = "../leshiy-quic" }
+leshiy-dns = { path = "../leshiy-dns" }
 leshiy-client = { path = "../leshiy-client" }
 leshiy-tun = { path = "../leshiy-tun" }
 leshiy-helper = { path = "../leshiy-helper" }

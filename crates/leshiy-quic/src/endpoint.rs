@@ -1,32 +1,69 @@
-//! quinn endpoint construction: BBR server + a client with SHA-256 cert pinning or webpki roots.
+//! quinn endpoint construction: BBR server + client with RFC 9369 QUICv2 (`0x6b3343cf`) default,
+//! transparent QUICv1 (`0x00000001`) fallback, adaptive transport profiles, and SHA-256 cert pinning
+//! or webpki roots.
+
 use crate::Result;
+use crate::quicv2::{QuicV2ClientConfig, QuicV2ServerConfig, QuicV2UdpSocket};
 use sha2::{Digest, Sha256};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
-use quinn::{Endpoint, ServerConfig, TransportConfig};
+use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-/// Tear down a QUIC connection after this long with no activity. Keepalive PINGs (below) refresh
-/// it, so this only fires when the path is genuinely dead.
-const QUIC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Keepalive PING cadence — comfortably inside [`QUIC_IDLE_TIMEOUT`] so an otherwise-idle tunnel
-/// (or one whose UDP path briefly rebinds on sleep/resume) stays alive and a real break is detected
-/// promptly. Must stay well below the idle timeout.
-const QUIC_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+pub use crate::quicv2::{QUIC_VERSION_V1, QUIC_VERSION_V2, SUPPORTED_QUIC_VERSIONS};
 
-fn bbr_transport() -> Arc<TransportConfig> {
+/// Adaptive QUIC transport profile controlling idle timeout and keepalive cadence (all using BBR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuicTransportProfile {
+    /// General browsing and streaming: BBR, 45s idle timeout, 25s keepalive.
+    #[default]
+    Balanced,
+    /// Low-latency real-time calls and gaming: BBR, 30s idle timeout, 15s keepalive.
+    Interactive,
+    /// Mobile battery-saving doze mode: BBR, 120s idle timeout, keepalive disabled so the radio
+    /// modem is not woken periodically while idle.
+    MobileDoze,
+}
+
+impl QuicTransportProfile {
+    /// Maximum idle duration before tearing down a quiet QUIC connection.
+    pub const fn idle_timeout(self) -> Duration {
+        match self {
+            Self::Balanced => Duration::from_secs(45),
+            Self::Interactive => Duration::from_secs(30),
+            Self::MobileDoze => Duration::from_secs(120),
+        }
+    }
+
+    /// Periodic PING keepalive cadence (`None` disables keepalive PINGs, e.g. in [`Self::MobileDoze`]).
+    pub const fn keep_alive_interval(self) -> Option<Duration> {
+        match self {
+            Self::Balanced => Some(Duration::from_secs(25)),
+            Self::Interactive => Some(Duration::from_secs(15)),
+            Self::MobileDoze => None,
+        }
+    }
+}
+
+fn bbr_transport_for(profile: QuicTransportProfile) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    // `try_from` only fails for a duration exceeding quinn's varint ceiling — impossible for a
-    // fixed 30s const, so the expect is unreachable in practice.
+    // `try_from` only fails for a duration exceeding quinn's varint ceiling — impossible for our
+    // bounded profile constants (30s..120s).
     transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(QUIC_IDLE_TIMEOUT).expect("30s is a valid QUIC idle timeout"),
+        quinn::IdleTimeout::try_from(profile.idle_timeout())
+            .expect("profile idle timeout is a valid QUIC idle timeout"),
     ));
-    // Quinn disables keepalive by default; without it an idle QUIC tunnel is torn down on idle
-    // timeout even when both ends are healthy.
-    transport.keep_alive_interval(Some(QUIC_KEEPALIVE_INTERVAL));
+    transport.keep_alive_interval(profile.keep_alive_interval());
     Arc::new(transport)
+}
+
+fn quic_endpoint_config() -> EndpointConfig {
+    let mut ep_cfg = EndpointConfig::default();
+    ep_cfg.supported_versions(SUPPORTED_QUIC_VERSIONS.to_vec());
+    ep_cfg
 }
 
 /// How the client verifies the server's TLS certificate.
@@ -45,11 +82,23 @@ pub fn cert_sha256(der: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Server endpoint with BBR congestion control.
+/// Server endpoint with BBR congestion control accepting both QUICv2 (`0x6b3343cf`) and
+/// QUICv1 (`0x00000001`), using [`QuicTransportProfile::Balanced`].
 pub fn server_endpoint(
     listen: std::net::SocketAddr,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+) -> Result<Endpoint> {
+    server_endpoint_with_profile(listen, certs, key, QuicTransportProfile::default())
+}
+
+/// Server endpoint with BBR congestion control accepting both QUICv2 (`0x6b3343cf`) and
+/// QUICv1 (`0x00000001`), configured with the specified [`QuicTransportProfile`].
+pub fn server_endpoint_with_profile(
+    listen: std::net::SocketAddr,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    profile: QuicTransportProfile,
 ) -> Result<Endpoint> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -70,16 +119,19 @@ pub fn server_endpoint(
     // adversary replay a victim's flight to burn their data cap — both without any crypto break
     // (H4). Enabling it later requires gating non-idempotent requests behind a replay cache.
     tls.max_early_data_size = 0;
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|e| crate::QuicError::Conn(format!("quic server cfg: {e}")))?;
+    let quic_crypto = QuicV2ServerConfig::try_from_rustls(tls)?;
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    cfg.transport_config(bbr_transport());
+    cfg.transport_config(bbr_transport_for(profile));
     // Build the UDP socket ourselves so a v6 wildcard is dual-stack (accepts
-    // IPv4 clients as v4-mapped), then hand it to quinn via Endpoint::new.
+    // IPv4 clients as v4-mapped), wrap it for RFC 9369 QUICv2 inbound type translation,
+    // then hand it to quinn via Endpoint::new_with_abstract_socket.
     let socket = server_udp_socket(listen)?;
     let runtime = quinn::default_runtime()
         .ok_or_else(|| crate::QuicError::Conn("no async runtime".into()))?;
-    Endpoint::new(quinn::EndpointConfig::default(), Some(cfg), socket, runtime).map_err(Into::into)
+    let async_socket = runtime.wrap_udp_socket(socket)?;
+    let v2_socket = Arc::new(QuicV2UdpSocket::new(async_socket));
+    Endpoint::new_with_abstract_socket(quic_endpoint_config(), Some(cfg), v2_socket, runtime)
+        .map_err(Into::into)
 }
 
 /// Bind the QUIC/UDP server socket. For a v6 wildcard/literal (`[::]`), enable
@@ -114,33 +166,84 @@ fn client_bind_wildcard(target: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Client endpoint using the specified certificate verification strategy, its UDP
-/// socket bound in the same address family as `target`.
-pub fn client_endpoint(verification: CertVerification, target: SocketAddr) -> Result<Endpoint> {
+fn client_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let domain = if bind_addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(|e| crate::QuicError::Conn(format!("client udp socket: {e}")))?;
+    if bind_addr.is_ipv6() {
+        sock.set_only_v6(false).ok();
+    }
+    sock.bind(&bind_addr.into())
+        .map_err(|e| crate::QuicError::Conn(format!("client bind {bind_addr}: {e}")))?;
+    Ok(sock.into())
+}
+
+/// Build a [`quinn::ClientConfig`] targeting an explicit QUIC protocol `version`
+/// ([`QUIC_VERSION_V2`] or [`QUIC_VERSION_V1`]) and [`QuicTransportProfile`].
+///
+/// Useful with [`Endpoint::connect_with`] when falling back from QUICv2 to QUICv1 on a legacy
+/// server.
+pub fn client_config_with_version(
+    verification: CertVerification,
+    profile: QuicTransportProfile,
+    version: u32,
+) -> Result<quinn::ClientConfig> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
-    let mut ep = Endpoint::client(client_bind_wildcard(target))?;
+    let builder = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|e| crate::QuicError::Conn(format!("client tls: {e}")))?;
     let mut crypto = match verification {
         CertVerification::Roots => {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            builder.with_root_certificates(roots).with_no_client_auth()
         }
-        CertVerification::Pinned(pin) => rustls::ClientConfig::builder()
+        CertVerification::Pinned(pin) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedVerifier { pin }))
             .with_no_client_auth(),
     };
     crypto.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-        .map_err(|e| crate::QuicError::Conn(format!("{e}")))?;
+    let quic_crypto = QuicV2ClientConfig::try_from_rustls(crypto)?;
     let mut ccfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    ccfg.transport_config(bbr_transport());
+    ccfg.transport_config(bbr_transport_for(profile));
+    ccfg.version(version);
+    Ok(ccfg)
+}
+
+/// Client endpoint using the specified certificate verification strategy and transport profile,
+/// defaulting to QUICv2 (`0x6b3343cf`) while supporting QUICv1 (`0x00000001`) fallback on the
+/// same endpoint via [`client_config_with_version`].
+pub fn client_endpoint_with_profile(
+    verification: CertVerification,
+    target: SocketAddr,
+    profile: QuicTransportProfile,
+) -> Result<Endpoint> {
+    let socket = client_udp_socket(client_bind_wildcard(target))?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| crate::QuicError::Conn("no async runtime".into()))?;
+    let async_socket = runtime.wrap_udp_socket(socket)?;
+    let v2_socket = Arc::new(QuicV2UdpSocket::new(async_socket));
+    let mut ep =
+        Endpoint::new_with_abstract_socket(quic_endpoint_config(), None, v2_socket, runtime)?;
+    let ccfg = client_config_with_version(verification, profile, QUIC_VERSION_V2)?;
     ep.set_default_client_config(ccfg);
     Ok(ep)
+}
+
+/// Client endpoint using the specified certificate verification strategy and default
+/// [`QuicTransportProfile::Balanced`], preferring QUICv2 (`0x6b3343cf`), with its UDP
+/// socket bound in the same address family as `target`.
+pub fn client_endpoint(verification: CertVerification, target: SocketAddr) -> Result<Endpoint> {
+    client_endpoint_with_profile(verification, target, QuicTransportProfile::default())
 }
 
 /// A [`rustls::client::danger::ServerCertVerifier`] that accepts exactly the cert whose
@@ -214,6 +317,117 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    fn test_self_signed() -> (
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+        [u8; 32],
+    ) {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let pin = cert_sha256(cert_der.as_ref());
+        let key_der = PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+        (vec![cert_der], key_der, pin)
+    }
+
+    /// Spawn a transparent UDP forwarder that records the first byte and 4-byte QUIC version of
+    /// every Long Header packet observed on the wire in both directions.
+    async fn spawn_wire_capture_proxy(
+        upstream: SocketAddr,
+    ) -> (SocketAddr, Arc<Mutex<Vec<(bool, u8, u32)>>>) {
+        let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(bool, u8, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+
+        tokio::spawn(async move {
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, from)) = proxy.recv_from(&mut buf).await else {
+                    break;
+                };
+                let from_client = from != upstream;
+                if from_client {
+                    client_addr = Some(from);
+                }
+                if n >= 5 && (buf[0] & 0x80) != 0 {
+                    let ver = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                    captured_clone
+                        .lock()
+                        .unwrap()
+                        .push((from_client, buf[0], ver));
+                }
+                let dst = if from_client {
+                    upstream
+                } else if let Some(cli) = client_addr {
+                    cli
+                } else {
+                    continue;
+                };
+                let _ = proxy.send_to(&buf[..n], dst).await;
+            }
+        });
+
+        (proxy_addr, captured)
+    }
+
+    /// Build a legacy QUICv1-only quinn server using quinn's stock `QuicServerConfig` (does NOT
+    /// support `0x6b3343cf`), simulating an un-upgraded peer to test transparent v2 -> v1 fallback.
+    fn legacy_v1_only_server_endpoint(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Endpoint {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        let mut tls = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
+        Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn transport_profile_timings_match_spec() {
+        assert_eq!(
+            QuicTransportProfile::default(),
+            QuicTransportProfile::Balanced
+        );
+
+        assert_eq!(
+            QuicTransportProfile::Balanced.idle_timeout(),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            QuicTransportProfile::Balanced.keep_alive_interval(),
+            Some(Duration::from_secs(25))
+        );
+
+        assert_eq!(
+            QuicTransportProfile::Interactive.idle_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            QuicTransportProfile::Interactive.keep_alive_interval(),
+            Some(Duration::from_secs(15))
+        );
+
+        assert_eq!(
+            QuicTransportProfile::MobileDoze.idle_timeout(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(QuicTransportProfile::MobileDoze.keep_alive_interval(), None);
+    }
 
     #[test]
     fn client_bind_wildcard_matches_target_family() {
@@ -242,5 +456,176 @@ mod tests {
         let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let ep6 = client_endpoint(CertVerification::Roots, v6).unwrap();
         assert!(ep6.local_addr().unwrap().is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn real_quicv2_handshake_uses_rfc9369_wire_format() {
+        let (certs, key, pin) = test_self_signed();
+        let srv = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let (proxy_addr, captured) = spawn_wire_capture_proxy(srv_addr).await;
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv.accept().await.expect("server incoming");
+            let conn = incoming.await.expect("server QUICv2 handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let msg = recv.read_to_end(1024).await.expect("read_to_end");
+            send.write_all(&msg).await.expect("echo write");
+            send.finish().expect("finish");
+            // Keep connection alive briefly until client reads echo.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let cli = client_endpoint_with_profile(
+            CertVerification::Pinned(pin),
+            proxy_addr,
+            QuicTransportProfile::Interactive,
+        )
+        .unwrap();
+        let conn = cli
+            .connect(proxy_addr, "example.test")
+            .unwrap()
+            .await
+            .expect("client QUICv2 handshake");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"rfc9369-quicv2-ping").await.unwrap();
+        send.finish().unwrap();
+        let echoed = recv.read_to_end(1024).await.unwrap();
+        assert_eq!(echoed, b"rfc9369-quicv2-ping");
+        accept_task.await.unwrap();
+
+        let packets = captured.lock().unwrap().clone();
+        assert!(
+            !packets.is_empty(),
+            "expected captured QUIC long-header packets on wire"
+        );
+        // Client Initial must carry version 0x6b3343cf and RFC 9369 Initial packet type 0b01.
+        let client_initial = packets
+            .iter()
+            .find(|(from_client, _, _)| *from_client)
+            .expect("captured client long-header packet");
+        assert_eq!(client_initial.2, QUIC_VERSION_V2);
+        assert_eq!(
+            (client_initial.1 & 0x30) >> 4,
+            0b01,
+            "RFC 9369 QUICv2 Initial packet type bits must be 0b01"
+        );
+
+        // Server Initial must also carry version 0x6b3343cf and RFC 9369 Initial type 0b01.
+        let server_initial = packets
+            .iter()
+            .find(|(from_client, _, _)| !*from_client)
+            .expect("captured server long-header packet");
+        assert_eq!(server_initial.2, QUIC_VERSION_V2);
+        assert_eq!(
+            (server_initial.1 & 0x30) >> 4,
+            0b01,
+            "RFC 9369 QUICv2 Server Initial packet type bits must be 0b01"
+        );
+        // Every long-header packet in this connection must be QUICv2.
+        assert!(packets.iter().all(|(_, _, ver)| *ver == QUIC_VERSION_V2));
+    }
+
+    #[tokio::test]
+    async fn server_also_accepts_quicv1_clients() {
+        let (certs, key, pin) = test_self_signed();
+        let srv = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let (proxy_addr, captured) = spawn_wire_capture_proxy(srv_addr).await;
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv.accept().await.expect("server incoming");
+            let conn = incoming.await.expect("server QUICv1 handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let msg = recv.read_to_end(1024).await.unwrap();
+            send.write_all(&msg).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let cli = client_endpoint(CertVerification::Pinned(pin), proxy_addr).unwrap();
+        let v1_cfg = client_config_with_version(
+            CertVerification::Pinned(pin),
+            QuicTransportProfile::MobileDoze,
+            QUIC_VERSION_V1,
+        )
+        .unwrap();
+        let conn = cli
+            .connect_with(v1_cfg, proxy_addr, "example.test")
+            .unwrap()
+            .await
+            .expect("QUICv1 client handshake to dual-version server");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"quicv1-compat").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), b"quicv1-compat");
+        accept_task.await.unwrap();
+
+        let packets = captured.lock().unwrap().clone();
+        assert!(!packets.is_empty());
+        assert!(packets.iter().all(|(_, _, ver)| *ver == QUIC_VERSION_V1));
+        let client_initial = packets
+            .iter()
+            .find(|(from_client, _, _)| *from_client)
+            .unwrap();
+        assert_eq!(
+            (client_initial.1 & 0x30) >> 4,
+            0b00,
+            "RFC 9000 QUICv1 Initial packet type bits must be 0b00"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_falls_back_from_quicv2_to_quicv1_on_legacy_server() {
+        let (certs, key, pin) = test_self_signed();
+        let legacy_srv = legacy_v1_only_server_endpoint(certs, key);
+        let srv_addr = legacy_srv.local_addr().unwrap();
+        let (proxy_addr, captured) = spawn_wire_capture_proxy(srv_addr).await;
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = legacy_srv.accept().await.expect("legacy server incoming");
+            let conn = incoming.await.expect("legacy server QUICv1 handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let msg = recv.read_to_end(1024).await.unwrap();
+            send.write_all(&msg).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let cli = client_endpoint(CertVerification::Pinned(pin), proxy_addr).unwrap();
+        // Default attempt is QUICv2 -> legacy v1-only server sends Version Negotiation -> VersionMismatch.
+        let v2_err = cli
+            .connect(proxy_addr, "example.test")
+            .unwrap()
+            .await
+            .expect_err("legacy v1-only server must reject QUICv2 with VersionMismatch");
+        assert!(
+            matches!(v2_err, quinn::ConnectionError::VersionMismatch),
+            "expected VersionMismatch, got {v2_err:?}"
+        );
+
+        // Transparent fallback to QUICv1 on the exact same Endpoint succeeds.
+        let v1_cfg = client_config_with_version(
+            CertVerification::Pinned(pin),
+            QuicTransportProfile::Balanced,
+            QUIC_VERSION_V1,
+        )
+        .unwrap();
+        let conn = cli
+            .connect_with(v1_cfg, proxy_addr, "example.test")
+            .unwrap()
+            .await
+            .expect("QUICv1 fallback handshake must succeed");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"fallback-v1-ok").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), b"fallback-v1-ok");
+        accept_task.await.unwrap();
+
+        // Confirm wire sequence saw QUICv2 attempt, Version Negotiation (0), then QUICv1 handshake.
+        let packets = captured.lock().unwrap().clone();
+        assert!(packets.iter().any(|(c, _, v)| *c && *v == QUIC_VERSION_V2));
+        assert!(packets.iter().any(|(c, _, v)| !*c && *v == 0));
+        assert!(packets.iter().any(|(c, _, v)| *c && *v == QUIC_VERSION_V1));
     }
 }

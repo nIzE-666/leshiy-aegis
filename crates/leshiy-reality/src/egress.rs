@@ -56,6 +56,41 @@ pub trait Egress: Send + Sync {
     }
 }
 
+/// Error message returned by [`BlackholeEgress`] for every direct egress attempt.
+pub const BLACKHOLE_EGRESS_ERROR: &str =
+    "strict entry-only mode: direct egress forbidden (Ingress != Egress)";
+
+/// Strict entry-only egress guard enforcing the architectural `Ingress != Egress` invariant.
+///
+/// Always refuses TCP, UDP, and ICMP egress attempts so an Entry node can never accidentally
+/// leak user traffic directly to the public internet from its own IP address.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BlackholeEgress;
+
+impl BlackholeEgress {
+    fn forbidden_err() -> crate::RealityError {
+        crate::RealityError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            BLACKHOLE_EGRESS_ERROR,
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl Egress for BlackholeEgress {
+    async fn open(&self, _target: &str) -> Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+        Err(Self::forbidden_err())
+    }
+
+    async fn open_udp(&self, _target: &str) -> Result<Box<dyn UdpEgress>> {
+        Err(Self::forbidden_err())
+    }
+
+    async fn open_icmp(&self, _target: &str) -> Result<Box<dyn IcmpEgress>> {
+        Err(Self::forbidden_err())
+    }
+}
+
 /// Dial the target directly (the exit / today's behavior), netguard-gated.
 ///
 /// By default loopback / private targets are refused (SSRF guard). Construct
@@ -493,5 +528,38 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = eg.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping-udp6");
+    }
+
+    #[tokio::test]
+    async fn blackhole_egress_refuses_tcp_udp_and_icmp() {
+        let bh = BlackholeEgress;
+        let expected = "strict entry-only mode: direct egress forbidden (Ingress != Egress)";
+
+        let tcp_err = match bh.open("1.1.1.1:443").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("BlackholeEgress::open must always fail"),
+        };
+        assert!(
+            tcp_err.contains(expected),
+            "unexpected TCP error: {tcp_err}"
+        );
+
+        let udp_err = match bh.open_udp("1.1.1.1:53").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("BlackholeEgress::open_udp must always fail"),
+        };
+        assert!(
+            udp_err.contains(expected),
+            "unexpected UDP error: {udp_err}"
+        );
+
+        let icmp_err = match bh.open_icmp("1.1.1.1").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("BlackholeEgress::open_icmp must always fail"),
+        };
+        assert!(
+            icmp_err.contains(expected),
+            "unexpected ICMP error: {icmp_err}"
+        );
     }
 }

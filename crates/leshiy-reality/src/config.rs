@@ -7,11 +7,41 @@ use zeroize::Zeroizing;
 use crate::error::{RealityError, Result};
 
 /// Optional QUIC endpoint carried in a `leshiy://` URI.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicEndpoint {
     pub addr: String,
     pub sni: String,
     pub cert_sha256: Option<[u8; 32]>,
+}
+
+/// Optional DNS-tunnel fallback endpoint carried in a `leshiy://` URI
+/// (`&dns=<domain>&dnsr=<r1,r2>&dnsk=<64hex>`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DnsEndpoint {
+    pub domain: String,
+    pub resolvers: Vec<String>,
+    pub psk: [u8; 32],
+}
+
+impl std::fmt::Debug for DnsEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsEndpoint")
+            .field("domain", &self.domain)
+            .field("resolvers", &self.resolvers)
+            .field("psk", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Optional AEGIS URI extensions appended by [`format_reality_uri_aegis`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AegisUriOptions<'a> {
+    pub quic: Option<&'a QuicEndpoint>,
+    pub sni_pool: &'a [String],
+    pub fingerprint: Option<&'a str>,
+    pub desync: Option<&'a str>,
+    pub quic_hop_range: Option<(u16, u16)>,
+    pub dns: Option<&'a DnsEndpoint>,
 }
 
 pub struct ServerAuthConfig {
@@ -90,10 +120,86 @@ pub fn format_reality_uri_full(
     s
 }
 
+/// Format a `leshiy://` URI including optional AEGIS parameters
+/// (`&quic=`, `&qsni=`, `&qcert=`, `&snis=`, `&fp=`, `&desync=`, `&qhop=`,
+/// `&dns=`, `&dnsr=`, `&dnsk=`).
+pub fn format_reality_uri_aegis(
+    server_public: &[u8; 32],
+    host_port: &str,
+    sni: &str,
+    short_id: &[u8; 8],
+    opts: &AegisUriOptions<'_>,
+) -> String {
+    let mut s = format_reality_uri_full(server_public, host_port, sni, short_id, opts.quic);
+    let snis: Vec<&str> = opts
+        .sni_pool
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if !snis.is_empty() {
+        s.push_str("&snis=");
+        s.push_str(&snis.join(","));
+    }
+    if let Some(fp) = opts.fingerprint.map(str::trim).filter(|v| !v.is_empty()) {
+        s.push_str("&fp=");
+        s.push_str(fp);
+    }
+    if let Some(desync) = opts.desync.map(str::trim).filter(|v| !v.is_empty()) {
+        s.push_str("&desync=");
+        s.push_str(desync);
+    }
+    if let Some((start, end)) = opts.quic_hop_range {
+        s.push_str(&format!("&qhop={start}-{end}"));
+    }
+    if let Some(dns) = opts.dns {
+        s.push_str(&format!("&dns={}", dns.domain));
+        let resolvers: Vec<&str> = dns
+            .resolvers
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if !resolvers.is_empty() {
+            s.push_str("&dnsr=");
+            s.push_str(&resolvers.join(","));
+        }
+        s.push_str(&format!("&dnsk={}", hex::encode(dns.psk)));
+    }
+    s
+}
+
 pub struct RealityUri {
     pub server_addr: String,
     pub client: ClientAuthConfig,
     pub quic: Option<QuicEndpoint>,
+    /// Multi-SNI rotation pool (`&snis=a.example.com,b.example.com`).
+    /// Defaults to `[client.sni]` when absent or empty.
+    pub sni_pool: Vec<String>,
+    /// Optional TLS fingerprint profile name (`&fp=firefox_pq`).
+    pub fingerprint: Option<String>,
+    /// Optional ClientHello DPI desync mode (`&desync=record|tcp|combined|off`).
+    pub desync: Option<String>,
+    /// Optional QUIC UDP port-hopping range (`&qhop=20000-40000`).
+    pub quic_hop_range: Option<(u16, u16)>,
+    /// Optional DNS-tunnel fallback endpoint (`&dns=...&dnsr=...&dnsk=<64hex>`).
+    pub dns: Option<DnsEndpoint>,
+}
+
+fn parse_port_range(raw: &str) -> Result<(u16, u16)> {
+    let (a, b) = raw
+        .split_once('-')
+        .ok_or_else(|| RealityError::Malformed("qhop must be <start>-<end>".into()))?;
+    let start: u16 = a
+        .parse()
+        .map_err(|_| RealityError::Malformed("bad qhop start port".into()))?;
+    let end: u16 = b
+        .parse()
+        .map_err(|_| RealityError::Malformed("bad qhop end port".into()))?;
+    if start == 0 || start > end {
+        return Err(RealityError::Malformed("invalid qhop port range".into()));
+    }
+    Ok((start, end))
 }
 
 impl RealityUri {
@@ -119,6 +225,13 @@ impl RealityUri {
         let mut quic_addr = None;
         let mut quic_sni = None;
         let mut quic_cert = None;
+        let mut snis_raw = None;
+        let mut fingerprint = None;
+        let mut desync = None;
+        let mut qhop_raw = None;
+        let mut dns_domain = None;
+        let mut dns_resolvers_raw = None;
+        let mut dns_psk_raw = None;
         for kv in query.split('&') {
             match kv.split_once('=') {
                 Some(("sni", v)) => sni = Some(v.to_string()),
@@ -126,6 +239,13 @@ impl RealityUri {
                 Some(("quic", v)) => quic_addr = Some(v.to_string()),
                 Some(("qsni", v)) => quic_sni = Some(v.to_string()),
                 Some(("qcert", v)) => quic_cert = Some(v.to_string()),
+                Some(("snis", v)) => snis_raw = Some(v.to_string()),
+                Some(("fp", v)) if !v.trim().is_empty() => fingerprint = Some(v.trim().to_string()),
+                Some(("desync", v)) if !v.trim().is_empty() => desync = Some(v.trim().to_string()),
+                Some(("qhop", v)) if !v.trim().is_empty() => qhop_raw = Some(v.trim().to_string()),
+                Some(("dns", v)) if !v.trim().is_empty() => dns_domain = Some(v.trim().to_string()),
+                Some(("dnsr", v)) => dns_resolvers_raw = Some(v.to_string()),
+                Some(("dnsk", v)) => dns_psk_raw = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -162,6 +282,51 @@ impl RealityUri {
             None
         };
 
+        let mut sni_pool: Vec<String> = snis_raw
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sni_pool.is_empty() {
+            sni_pool.push(sni.clone());
+        }
+
+        let quic_hop_range = match qhop_raw {
+            None => None,
+            Some(raw) => Some(parse_port_range(&raw)?),
+        };
+
+        let dns = if let Some(domain) = dns_domain {
+            let psk_hex =
+                dns_psk_raw.ok_or_else(|| RealityError::Malformed("dns= requires dnsk=".into()))?;
+            let psk_bytes = hex::decode(psk_hex.trim())
+                .map_err(|_| RealityError::Malformed("bad dnsk hex".into()))?;
+            let psk: [u8; 32] = psk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| RealityError::Malformed("dnsk must be 32 bytes".into()))?;
+            let resolvers = dns_resolvers_raw
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(DnsEndpoint {
+                domain,
+                resolvers,
+                psk,
+            })
+        } else {
+            None
+        };
+
         Ok(RealityUri {
             server_addr: host_port.to_string(),
             client: ClientAuthConfig {
@@ -170,6 +335,11 @@ impl RealityUri {
                 sni,
             },
             quic,
+            sni_pool,
+            fingerprint,
+            desync,
+            quic_hop_range,
+            dns,
         })
     }
 }
@@ -275,5 +445,87 @@ mod tests {
         assert_eq!(q.addr, "h:2");
         assert_eq!(q.sni, "y");
         assert!(q.cert_sha256.is_none());
+    }
+
+    #[test]
+    fn reality_uri_legacy_defaults_sni_pool_to_client_sni() {
+        let uri = format_reality_uri(
+            &[7u8; 32],
+            "vps:443",
+            "www.example.com",
+            &[1, 2, 3, 4, 0, 0, 0, 0],
+        );
+        let parsed = RealityUri::parse(&uri).unwrap();
+        assert_eq!(parsed.sni_pool, vec!["www.example.com".to_string()]);
+        assert!(parsed.fingerprint.is_none());
+        assert!(parsed.desync.is_none());
+        assert!(parsed.quic_hop_range.is_none());
+        assert!(parsed.dns.is_none());
+    }
+
+    #[test]
+    fn reality_uri_aegis_full_roundtrip() {
+        let pk = [0x11u8; 32];
+        let sid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let quic = QuicEndpoint {
+            addr: "vps.example.com:8443".into(),
+            sni: "a.example.com".into(),
+            cert_sha256: Some([0x22u8; 32]),
+        };
+        let dns = DnsEndpoint {
+            domain: "t.example.org".into(),
+            resolvers: vec!["1.1.1.1:53".into(), "8.8.8.8:53".into()],
+            psk: [0xabu8; 32],
+        };
+        let snis = vec!["a.example.com".to_string(), "b.example.com".to_string()];
+        let opts = AegisUriOptions {
+            quic: Some(&quic),
+            sni_pool: &snis,
+            fingerprint: Some("firefox_pq"),
+            desync: Some("combined"),
+            quic_hop_range: Some((20000, 40000)),
+            dns: Some(&dns),
+        };
+        let uri =
+            format_reality_uri_aegis(&pk, "vps.example.com:443", "a.example.com", &sid, &opts);
+        let parsed = RealityUri::parse(&uri).unwrap();
+        assert_eq!(parsed.server_addr, "vps.example.com:443");
+        assert_eq!(parsed.client.server_public, pk);
+        assert_eq!(parsed.client.short_id, sid);
+        assert_eq!(parsed.client.sni, "a.example.com");
+        assert_eq!(parsed.quic, Some(quic));
+        assert_eq!(parsed.sni_pool, snis);
+        assert_eq!(parsed.fingerprint.as_deref(), Some("firefox_pq"));
+        assert_eq!(parsed.desync.as_deref(), Some("combined"));
+        assert_eq!(parsed.quic_hop_range, Some((20000, 40000)));
+        assert_eq!(parsed.dns, Some(dns));
+    }
+
+    #[test]
+    fn reality_uri_rejects_bad_qhop_and_bad_dns() {
+        let pk = URL_SAFE_NO_PAD.encode([0u8; 32]);
+        let base = format!("leshiy://{pk}@h:443?sni=x.example&sid=0102030400000000");
+
+        // Bad qhop formats / inverted range / zero port
+        for bad in ["20000", "40000-20000", "0-100", "abc-200"] {
+            assert!(
+                RealityUri::parse(&format!("{base}&qhop={bad}")).is_err(),
+                "expected qhop={bad} to fail"
+            );
+        }
+
+        // dns= without dnsk= or wrong dnsk length/hex
+        assert!(RealityUri::parse(&format!("{base}&dns=t.example")).is_err());
+        assert!(RealityUri::parse(&format!("{base}&dns=t.example&dnsk=deadbeef")).is_err());
+        assert!(RealityUri::parse(&format!("{base}&dns=t.example&dnsk=zzzz")).is_err());
+
+        // Valid dns= without dnsr= succeeds with empty resolvers
+        let valid_psk = hex::encode([0x5au8; 32]);
+        let p = RealityUri::parse(&format!("{base}&dns=t.example&dnsk={valid_psk}")).unwrap();
+        let d = p.dns.unwrap();
+        assert_eq!(d.domain, "t.example");
+        assert!(d.resolvers.is_empty());
+        assert_eq!(d.psk, [0x5au8; 32]);
+        assert!(format!("{d:?}").contains("<redacted>"));
     }
 }

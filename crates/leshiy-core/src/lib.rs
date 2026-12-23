@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Leshiy core protocol: handshake, framing, version negotiation, mux.
 
+pub mod continuity;
 pub mod error;
 pub mod frame;
 pub mod handshake;
@@ -12,6 +13,7 @@ pub mod mux;
 #[cfg(target_os = "android")]
 pub mod protect;
 pub mod session;
+pub mod shaping;
 pub mod transport;
 pub mod version;
 

@@ -1,7 +1,7 @@
 name: ci
 on:
   # branches (and NOT tags): a release round pushes v*, android-v* and desktop-v* at the same
-  # tree, and each tag push would otherwise re-run this workflow on code master already tested.
+  # tree, and each tag push would otherwise re-run this workflow on code main/master already tested.
   # Tag pushes are the release workflows' job.
   #
   # `branches: ["**"]` is what excludes tags, and it must be spelled this way round: GitHub skips
@@ -10,6 +10,10 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 # One run per ref: a follow-up push cancels the run it superseded.
 concurrency:
@@ -35,6 +39,7 @@ jobs:
       # the server container gets; it affects only the runner.
       - name: Allow unprivileged ICMP sockets (for the ADR-0030 echo tests)
         run: sudo sysctl -w 'net.ipv4.ping_group_range=0 2147483647'
+      # Runs the full workspace suite, including leshiy-dns, leshiy-tspu-lab, and leshiy-tun.
       - run: cargo test --all
 
   # macOS: no /proc, no systemd, BSD socket semantics.
@@ -49,14 +54,15 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
 
-  # Shell unit tests (no network): the release-pointer invariant lives in pure sh logic,
-  # so guard it on every push/PR alongside the Rust suite.
+  # Shell unit tests + AEGIS hardening script syntax checks (no network).
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/test/check_latest_pointer_test.sh
+      - name: Check AEGIS server-hardening bash scripts syntax
+        run: bash -n scripts/server-hardening/*.sh
 
   # Supply-chain / advisory gate (L7): RustSec advisories, no git/unknown
   # sources. Config in deny.toml.

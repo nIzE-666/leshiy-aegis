@@ -119,6 +119,9 @@ interface Strings {
     val hintNetExclude: String
     val searchApps: String
     val apps: String
+    val ruPresetBtn: String
+    val ruPresetAppliedFmt: String
+    val ruPresetNoneFound: String
     val rules: String
     val ipCidrDomain: String
     val addRule: String
@@ -415,6 +418,9 @@ val EnStrings: Strings = object : Strings {
     override val hintNetExclude = "Traffic to these networks and domains bypasses the VPN; everything else is tunneled."
     override val searchApps = "Search apps"
     override val apps = "Apps"
+    override val ruPresetBtn = "Exclude RU banks & apps (Anti-ban)"
+    override val ruPresetAppliedFmt = "Excluded RU apps (Anti-ban): %d"
+    override val ruPresetNoneFound = "Switched to Exclude — no RU preset apps installed on this device"
     override val rules = "Rules"
     override val ipCidrDomain = "IP, CIDR or domain"
     override val addRule = "Add rule"
@@ -693,6 +699,9 @@ val RuStrings: Strings = object : Strings {
     override val hintNetExclude = "Трафик к этим сетям и доменам идёт в обход VPN, остальной — через туннель."
     override val searchApps = "Поиск приложений"
     override val apps = "Приложения"
+    override val ruPresetBtn = "Исключить банки и сервисы РФ (Анти-бан)"
+    override val ruPresetAppliedFmt = "Исключено РФ-приложений (Анти-бан): %d"
+    override val ruPresetNoneFound = "Режим «Исключить» включён — приложений из РФ-пресета не найдено"
     override val rules = "Правила"
     override val ipCidrDomain = "IP, CIDR или домен"
     override val addRule = "Добавить правило"

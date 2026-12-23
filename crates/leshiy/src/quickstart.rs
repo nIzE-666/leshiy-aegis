@@ -119,6 +119,7 @@ pub async fn run(opts: QuickstartOpts<'_>) -> Result<()> {
         quic_key: None,
         connector,
         mtproxy: opts.mtproxy,
+        strict_entry: false,
     })?;
     // 3. Show the QR for phones (or the connector credential for exit role) — humans only.
     if !opts.summary_json {

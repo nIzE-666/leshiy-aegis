@@ -38,6 +38,16 @@ pub enum FrameType {
     /// peer that doesn't understand it ignores it. Only emitted once `CAP_FLOWCONTROL` is
     /// negotiated.
     WindowUpdate = 8,
+    /// Randomized padding frame (stream_id 0). Non-critical: safely discarded on receipt.
+    Padding = 9,
+    /// Session Continuity seamless reconnection request on a new carrier (`ResumeToken` payload).
+    /// Non-critical.
+    Resume = 10,
+    /// Session Continuity migration acknowledgement (`ResumeAckPayload`, including peer's last
+    /// received `seq`). Non-critical.
+    ResumeAck = 11,
+    /// Planned carrier/port/floor rotation hint. Non-critical.
+    MigrateHint = 12,
 }
 
 pub fn is_critical(ftype: u8) -> bool {
@@ -153,6 +163,31 @@ mod tests {
         assert_eq!(got.stream_id, 9);
         assert_eq!(got.ftype, FrameType::Datagram as u8);
         assert_eq!(got.payload.as_ref(), b"udp-payload");
+    }
+
+    #[test]
+    fn roundtrip_aegis_non_critical_frame_types() {
+        let cases = [
+            (FrameType::Padding, 9u8, b"pad-bytes".as_slice()),
+            (FrameType::Resume, 10u8, b"resume-token-payload".as_slice()),
+            (FrameType::ResumeAck, 11u8, b"resume-ack-payload".as_slice()),
+            (FrameType::MigrateHint, 12u8, b"port:8443".as_slice()),
+        ];
+        for (variant, expected_code, payload) in cases {
+            let code = variant as u8;
+            assert_eq!(code, expected_code);
+            assert!(!is_critical(code), "{variant:?} must be non-critical");
+            assert_eq!(base_type(code), expected_code);
+            let f = Frame {
+                stream_id: 0,
+                ftype: code,
+                payload: Bytes::copy_from_slice(payload),
+            };
+            let decoded = Frame::decode(&f.encode()).unwrap();
+            assert_eq!(decoded, f);
+            let zero_copy = Frame::decode_from_bytes(Bytes::from(f.encode())).unwrap();
+            assert_eq!(zero_copy, f);
+        }
     }
 
     use proptest::prelude::*;

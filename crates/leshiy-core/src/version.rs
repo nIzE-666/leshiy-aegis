@@ -34,6 +34,21 @@ pub const CAP_ICMP: u64 = 1 << 3;
 /// or its watchdog would sit on a dead session for minutes.
 pub const CAP_IDLE_TOLERANCE: u64 = 1 << 4;
 
+/// Capability bit: bidirectional early padding against TLS-in-TLS / size-sequence fingerprinting.
+/// Both peers may emit non-critical [`crate::frame::FrameType::Padding`] frames during the early
+/// frames of a session/carrier once negotiated.
+pub const CAP_EARLY_PADDING: u64 = 1 << 5;
+
+/// Capability bit: two-tier VIP QoS queue in the mux writer for UDP/ICMP/DNS/control traffic.
+pub const CAP_QOS_VIP: u64 = 1 << 6;
+
+/// Capability bit: Session Continuity (`SessionId` + monotonic `epoch` + `RetransmitRing` +
+/// seamless carrier migration via `Resume` / `ResumeAck`).
+pub const CAP_SESSION_RESUME: u64 = 1 << 7;
+
+/// Capability bit: short (<14 KiB) micro-session carrier rotation layered over Session Continuity.
+pub const CAP_MICRO_POOL: u64 = 1 << 8;
+
 /// Seconds of peer silence tolerated when [`CAP_IDLE_TOLERANCE`] is not negotiated — the historic
 /// symmetric behaviour, and what an always-awake peer asks for.
 pub const DEFAULT_IDLE_TOLERANCE: u32 = 45;
@@ -250,12 +265,32 @@ mod tests {
             ("CAP_KEEPALIVE", CAP_KEEPALIVE),
             ("CAP_FLOWCONTROL", CAP_FLOWCONTROL),
             ("CAP_ICMP", CAP_ICMP),
+            ("CAP_IDLE_TOLERANCE", CAP_IDLE_TOLERANCE),
+            ("CAP_EARLY_PADDING", CAP_EARLY_PADDING),
+            ("CAP_QOS_VIP", CAP_QOS_VIP),
+            ("CAP_SESSION_RESUME", CAP_SESSION_RESUME),
+            ("CAP_MICRO_POOL", CAP_MICRO_POOL),
         ];
         for (i, (a_name, a)) in caps.iter().enumerate() {
             assert_eq!(a.count_ones(), 1, "{a_name} must be a single bit");
             for (b_name, b) in &caps[i + 1..] {
                 assert_eq!(a & b, 0, "{a_name} and {b_name} share a bit");
             }
+        }
+    }
+
+    #[test]
+    fn aegis_caps_negotiated_only_when_both_advertise() {
+        for cap in [
+            CAP_EARLY_PADDING,
+            CAP_QOS_VIP,
+            CAP_SESSION_RESUME,
+            CAP_MICRO_POOL,
+        ] {
+            let with = Hello::new(1, 1, cap);
+            let without = Hello::new(1, 1, 0);
+            assert_eq!(negotiate(&with, &with).unwrap().capabilities & cap, cap);
+            assert_eq!(negotiate(&with, &without).unwrap().capabilities & cap, 0);
         }
     }
 

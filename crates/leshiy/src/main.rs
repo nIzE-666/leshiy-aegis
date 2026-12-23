@@ -113,7 +113,14 @@ async fn run_client_plan(
     use client_wizard::Mode;
     match mode {
         Mode::Proxy | Mode::Connect => {
-            client::run(&plan.uri, &plan.socks_or_default(), plan.transport).await?
+            client::run(
+                &plan.uri,
+                &plan.socks_or_default(),
+                plan.transport,
+                plan.socks_auth.as_deref(),
+                plan.socks_auth_random,
+            )
+            .await?
         }
         Mode::Tun => {
             // Elevate before anything touches the network, so a password prompt cannot
@@ -131,6 +138,7 @@ async fn run_client_plan(
                 &plan.dns,
                 plan.ipv6,
                 plan.socks.as_deref(),
+                plan.suppress_aaaa,
             )
             .await?
         }
@@ -143,15 +151,19 @@ async fn run_client_plan(
                 &plan.dns,
                 &plan.socket,
                 plan.ipv6,
+                plan.suppress_aaaa,
             )
             .await?
         }
         Mode::Service { tun } => {
             // Interactively the wizard already warned and asked to confirm.
-            if tun && plan.transport != cli::Transport::Tcp && !interactive {
+            if tun
+                && matches!(plan.transport, cli::Transport::Quic | cli::Transport::Auto)
+                && !interactive
+            {
                 ui::warn(
-                    "a full tunnel needs UDP and ICMP, which only --transport tcp \
-                     carries today; DNS and ping will not work inside the tunnel",
+                    "a full tunnel needs UDP and ICMP, which QUIC does not fully carry today; \
+                     ping may not work inside the tunnel",
                 );
             }
             // A system unit writes to /etc and drives `systemctl` without --user, so it
@@ -171,6 +183,7 @@ async fn run_client_plan(
                 dns: &plan.dns,
                 mtu: plan.mtu,
                 ipv6: plan.ipv6,
+                suppress_aaaa: plan.suppress_aaaa,
             })?
         }
     }
@@ -223,6 +236,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             quic_key,
             connector,
             mtproxy,
+            strict_entry,
         } => {
             let plan = server_plan(
                 server_wizard::ServerFlags {
@@ -259,6 +273,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 quic_key: plan.quic_key.as_deref(),
                 connector: plan.exit_uri.as_deref(),
                 mtproxy,
+                strict_entry,
             })?;
         }
         cli::Cmd::Quickstart {
@@ -310,7 +325,26 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             })
             .await?
         }
-        cli::Cmd::Server { config } => server::run(&config).await?,
+        cli::Cmd::Server {
+            config,
+            strict_entry,
+            dns_domain,
+            dns_listen_udp,
+            dns_listen_tcp,
+            dns_psk,
+        } => {
+            server::run_with_overrides(
+                &config,
+                server::ServerRunOverrides {
+                    strict_entry,
+                    dns_domain,
+                    dns_listen_udp,
+                    dns_listen_tcp,
+                    dns_psk,
+                },
+            )
+            .await?
+        }
         cli::Cmd::Mtproxy { config, enable } => {
             println!("{}", mtproxy_cli::link(&config, enable)?);
         }
@@ -318,6 +352,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             uri,
             uri_file,
             socks,
+            socks_auth,
+            socks_auth_random,
             transport,
             interactive,
         } => {
@@ -326,6 +362,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     uri,
                     uri_file,
                     socks,
+                    socks_auth,
+                    socks_auth_random,
                     transport,
                     ..Default::default()
                 },
@@ -346,6 +384,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         cli::Cmd::Connect {
             uri,
             socks,
+            socks_auth,
+            socks_auth_random,
             transport,
             interactive,
         } => {
@@ -362,6 +402,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 client_wizard::ClientFlags {
                     uri,
                     socks,
+                    socks_auth,
+                    socks_auth_random,
                     transport,
                     ..Default::default()
                 },
@@ -380,6 +422,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             tun_name,
             dns,
             ipv6,
+            suppress_aaaa,
             socks,
             interactive,
         } => {
@@ -393,6 +436,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     tun_name,
                     dns,
                     ipv6,
+                    suppress_aaaa,
                     ..Default::default()
                 },
                 client_wizard::Mode::Tun,
@@ -417,6 +461,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             dns,
             socket,
             ipv6,
+            suppress_aaaa,
             interactive,
         } => {
             let plan = client_plan(
@@ -428,6 +473,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     dns,
                     socket,
                     ipv6,
+                    suppress_aaaa,
                     ..Default::default()
                 },
                 client_wizard::Mode::Vpn,
@@ -484,6 +530,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                     dns,
                     mtu,
                     ipv6,
+                    suppress_aaaa,
                     no_socks,
                 } => {
                     if interactive {
@@ -509,6 +556,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                             tun_name,
                             dns,
                             ipv6,
+                            suppress_aaaa,
                             ..Default::default()
                         },
                         mode,

@@ -1906,6 +1906,7 @@ dependencies = [
  "hex",
  "leshiy-client",
  "leshiy-core",
+ "leshiy-dns",
  "leshiy-helper",
  "leshiy-provision",
  "leshiy-quic",
@@ -1941,13 +1942,18 @@ dependencies = [
  "bytes",
  "h3",
  "h3-quinn",
+ "hex",
  "leshiy-core",
+ "leshiy-dns",
  "leshiy-quic",
  "leshiy-reality",
+ "leshiy-tls",
+ "rand 0.8.6",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
@@ -1963,11 +1969,36 @@ name = "leshiy-core"
 version = "1.17.2"
 dependencies = [
  "bytes",
+ "hmac 0.12.1",
  "proptest",
+ "rand 0.8.6",
+ "sha2 0.10.9",
  "snow",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "leshiy-dns"
+version = "1.17.2"
+dependencies = [
+ "bytes",
+ "chacha20poly1305",
+ "ed25519-dalek 2.2.0",
+ "hkdf 0.12.4",
+ "leshiy-core",
+ "proptest",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -2034,15 +2065,19 @@ dependencies = [
 name = "leshiy-quic"
 version = "1.17.2"
 dependencies = [
+ "aes-gcm 0.10.3",
  "async-trait",
  "bytes",
  "h3",
  "h3-datagram",
  "h3-quinn",
  "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "http",
  "leshiy-reality",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "sha2 0.10.9",
@@ -2108,6 +2143,36 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "leshiy-tspu-lab"
+version = "1.17.2"
+dependencies = [
+ "bytes",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "leshiy-client",
+ "leshiy-core",
+ "leshiy-dns",
+ "leshiy-quic",
+ "leshiy-reality",
+ "leshiy-tls",
+ "quinn",
+ "rand 0.8.6",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -15,17 +15,23 @@ use rand::RngCore;
 ///
 /// - `sni`: inserted as the `server_name` extension body.
 /// - `x25519_pub`: 32-byte x25519 public key, inserted in the `key_share` extension.
-/// - `mlkem_ek`: 1184-byte ML-KEM-768 encapsulation key, included in the 0x11EC key_share entry.
+/// - `mlkem_ek`: 1184-byte ML-KEM-768 encapsulation key, included in the 0x11EC key_share
+///   entry ONLY when `profile.supports_mlkem()` is true.
 /// - `random`: 32-byte client random (pass fresh entropy in production; deterministic in tests).
 ///
-/// The `legacy_session_id` is set to 32 bytes (mirrors current Chromium behaviour).
-/// The two GREASE extension placeholders are emitted leading (empty body) and
-/// trailing (single 0x00 byte), as Chromium does.
+/// The `legacy_session_id` is set to 32 bytes (mirrors modern browsers and provides
+/// the 32-byte REALITY auth slot at offset 39).
 ///
-/// The key_share (0x0033) extension emits three entries in order:
-///   1. GREASE (group = per-connection GREASE value, 1-byte key 0x00) — matches browser CH
-///   2. X25519MLKEM768 (0x11EC): mlkem_ek(1184) ‖ x25519_pub(32) = 1216 bytes
-///   3. X25519 (0x001D): x25519_pub(32) bytes
+/// For GREASE-enabled Chromium profiles (`yandex`, `chrome_pq`, `chrome_classic`),
+/// GREASE placeholders are randomized per connection and non-GREASE extensions are
+/// shuffled like Chromium's `ShuffleChromeTLSExtensions`. Non-GREASE profiles
+/// (`firefox_pq`, `firefox_classic`) emit no GREASE values and preserve their
+/// deterministic NSS wire extension order.
+///
+/// The `key_share` (`0x0033`) extension emits only the entries advertised by `profile`:
+///   1. GREASE (1-byte key `0x00`) — only if `profile.supported_groups` contains GREASE
+///   2. X25519MLKEM768 (`0x11EC`, 1216 B) — only if `profile.supports_mlkem()`
+///   3. X25519 (`0x001D`, 32 B) — always emitted
 pub fn build_client_hello(
     profile: &Profile,
     sni: &str,
@@ -61,12 +67,12 @@ pub fn build_client_hello_with_entropy(
     // random (32 bytes)
     body.extend_from_slice(&random);
 
-    // legacy_session_id: 32 bytes (mirrors Chromium — all-zeros or random)
+    // legacy_session_id: 32 bytes (mirrors Chromium/Firefox — all-zeros or random)
     body.push(32u8);
     body.extend_from_slice(&random);
 
     // cipher_suites: u16 length-prefixed list; substitute the per-connection cipher
-    // GREASE value into the GREASE placeholder.
+    // GREASE value into any GREASE placeholder.
     let cs_bytes: Vec<u8> = profile
         .cipher_suites
         .iter()
@@ -79,33 +85,48 @@ pub fn build_client_hello_with_entropy(
     // compression methods: 1 method = null (0x00)
     body.extend_from_slice(&[0x01, 0x00]);
 
-    // extensions: the non-GREASE extensions are shuffled per connection (Chromium's
-    // ShuffleChromeTLSExtensions); one GREASE extension is pinned first (empty body)
-    // and one last (single 0x00 byte), carrying the per-connection ext1/ext2 values.
+    // extensions:
+    // - Chromium/GREASE profiles shuffle non-GREASE extensions per connection
+    //   (ShuffleChromeTLSExtensions) and pin leading/trailing GREASE extensions.
+    // - Non-GREASE profiles (e.g. Firefox/NSS) emit zero GREASE extensions and
+    //   preserve their authentic fixed wire extension order.
+    let has_leading_grease = profile.extensions.first().is_some_and(|&t| is_grease(t));
+    let has_trailing_grease =
+        profile.extensions.len() > 1 && profile.extensions.last().is_some_and(|&t| is_grease(t));
+    let has_any_grease = profile.extensions.iter().any(|&t| is_grease(t));
+
     let middle: Vec<u16> = profile
         .extensions
         .iter()
         .copied()
         .filter(|t| !is_grease(*t))
         .collect();
-    let perm = chrome_ext_permutation(&entropy, middle.len());
+    let order: Vec<usize> = if has_any_grease {
+        chrome_ext_permutation(&entropy, middle.len())
+    } else {
+        (0..middle.len()).collect()
+    };
 
     let mut ext_bytes = Vec::new();
-    // leading GREASE extension (empty body)
-    ext_bytes.extend_from_slice(&grease.ext1.to_be_bytes());
-    ext_bytes.extend_from_slice(&0u16.to_be_bytes());
-    // real extensions in shuffled order
-    for &idx in &perm {
+    if has_leading_grease {
+        // leading GREASE extension (empty body)
+        ext_bytes.extend_from_slice(&grease.ext1.to_be_bytes());
+        ext_bytes.extend_from_slice(&0u16.to_be_bytes());
+    }
+    // real extensions in profile-appropriate order
+    for idx in order {
         let etype = middle[idx];
         let ebody = build_extension(etype, profile, sni, x25519_pub, mlkem_ek, &grease, &entropy);
         ext_bytes.extend_from_slice(&etype.to_be_bytes());
         ext_bytes.extend_from_slice(&(ebody.len() as u16).to_be_bytes());
         ext_bytes.extend_from_slice(&ebody);
     }
-    // trailing GREASE extension (single 0x00 byte)
-    ext_bytes.extend_from_slice(&grease.ext2.to_be_bytes());
-    ext_bytes.extend_from_slice(&1u16.to_be_bytes());
-    ext_bytes.push(0x00);
+    if has_trailing_grease {
+        // trailing GREASE extension (single 0x00 byte)
+        ext_bytes.extend_from_slice(&grease.ext2.to_be_bytes());
+        ext_bytes.extend_from_slice(&1u16.to_be_bytes());
+        ext_bytes.push(0x00);
+    }
 
     body.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
     body.extend_from_slice(&ext_bytes);
@@ -203,22 +224,26 @@ fn build_extension(
 
         // key_share — RFC 8446 §4.2.8
         // In ClientHello: [client_shares_len u16][group u16][key_exchange_len u16][key_exchange bytes]
-        // We emit three entries in browser order:
-        //   1. GREASE (group = per-connection GREASE value, 1-byte key 0x00)
-        //   2. X25519MLKEM768 (0x11EC): mlkem_ek(1184) || x25519_pub(32) = 1216 bytes
-        //   3. X25519 (0x001D): x25519_pub(32) bytes
+        // Entries are gated strictly on what `profile` advertises:
+        //   1. GREASE (1-byte key 0x00) — only if `profile.supported_groups` has GREASE
+        //   2. X25519MLKEM768 (0x11EC, 1216 B) — only if `profile.supports_mlkem()`
+        //   3. X25519 (0x001D, 32 B) — always emitted
         0x0033 => {
             let mut entries = Vec::new();
             // GREASE key_share — group equals the per-connection supported_groups
             // GREASE value (BoringSSL uses one index for both), 1-byte key.
-            entries.extend_from_slice(&grease.group.to_be_bytes());
-            entries.extend_from_slice(&1u16.to_be_bytes());
-            entries.push(0x00);
+            if profile.supported_groups.iter().any(|&g| is_grease(g)) {
+                entries.extend_from_slice(&grease.group.to_be_bytes());
+                entries.extend_from_slice(&1u16.to_be_bytes());
+                entries.push(0x00);
+            }
             // X25519MLKEM768 (0x11ec): ek(1184) || x25519(32) = 1216
-            entries.extend_from_slice(&0x11ecu16.to_be_bytes());
-            entries.extend_from_slice(&1216u16.to_be_bytes());
-            entries.extend_from_slice(mlkem_ek);
-            entries.extend_from_slice(x25519_pub);
+            if profile.supports_mlkem() {
+                entries.extend_from_slice(&0x11ecu16.to_be_bytes());
+                entries.extend_from_slice(&1216u16.to_be_bytes());
+                entries.extend_from_slice(mlkem_ek);
+                entries.extend_from_slice(x25519_pub);
+            }
             // X25519 (0x001d): 32
             entries.extend_from_slice(&0x001du16.to_be_bytes());
             entries.extend_from_slice(&32u16.to_be_bytes());
@@ -244,21 +269,36 @@ fn build_extension(
         0x0005 => vec![0x01, 0x00, 0x00, 0x00, 0x00],
 
         // compress_certificate (0x001b) — RFC 8879 §3.
-        // Body: [algorithms_len u8 = 0x02][algorithm brotli = 0x00 0x02].
+        // Firefox 130+ advertises zlib(1), brotli(2), zstd(3); Chromium advertises brotli(2).
         // rustls validates the algorithm list; an empty body is a decode_error.
-        0x001b => vec![0x02, 0x00, 0x02],
+        0x001b => {
+            if profile.name.starts_with("firefox") {
+                vec![0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03]
+            } else {
+                vec![0x02, 0x00, 0x02]
+            }
+        }
+
+        // record_size_limit (0x001c) — RFC 8449.
+        // Authentic Firefox/NSS sends 16385 (0x4001 = 16384 plaintext + 1 TLS 1.3 content type).
+        0x001c => vec![0x40, 0x01],
+
+        // delegated_credentials (0x0022) — RFC 9345.
+        // Authentic Firefox/NSS advertises ECDSA signature schemes:
+        // ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, ecdsa_sha1.
+        0x0022 => vec![0x00, 0x08, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x02, 0x03],
 
         // encrypted_client_hello (0xfe0d) — draft-ietf-tls-esni §5.
         // Emit a realistic GREASE-ECH OUTER (config_id + 32-byte enc + ~176-byte
-        // payload), exactly as Chromium does when it has no real ECH config. A
-        // server without a matching config_id ignores it (rustls accepts it).
+        // payload), as modern Chromium and Firefox do when they have no real ECH config.
+        // A server without a matching config_id ignores it (rustls accepts it).
         0xfe0d => grease_ech_outer(entropy),
 
-        // application_settings / ALPS (0x44cd) — draft-vvv-tls-alps.
+        // application_settings / ALPS (0x44cd Chrome 133+, 0x4469 Chrome 120) — draft-vvv-tls-alps.
         // Body: [supported_protocols_list_len u16][proto_len u8][proto bytes].
         // Authentic Yandex/Chromium advertises only "h2" here (the protocol that
         // negotiates application settings), distinct from the ALPN list.
-        0x44cd => vec![0x00, 0x03, 0x02, b'h', b'2'],
+        0x4469 | 0x44cd => vec![0x00, 0x03, 0x02, b'h', b'2'],
 
         // Flag-style / request extensions whose ClientHello body is legitimately empty:
         //   session_ticket (0x0023): no session ticket to offer
@@ -536,5 +576,112 @@ mod tests {
         );
         let view = ClientHelloView::parse(&ch).expect("parse");
         assert_eq!(ja4(&view), fixture_str("yandex.ja4"));
+    }
+
+    /// Parse all group IDs from a `key_share` (0x0033) extension body.
+    fn key_share_groups(ks_body: &[u8]) -> Vec<u16> {
+        let total = u16::from_be_bytes([ks_body[0], ks_body[1]]) as usize;
+        let mut pos = 2;
+        let end = 2 + total;
+        let mut groups = Vec::new();
+        while pos + 4 <= end {
+            let group = u16::from_be_bytes([ks_body[pos], ks_body[pos + 1]]);
+            let klen = u16::from_be_bytes([ks_body[pos + 2], ks_body[pos + 3]]) as usize;
+            groups.push(group);
+            pos += 4 + klen;
+        }
+        assert_eq!(
+            pos, end,
+            "key_share entries must exactly fill client_shares"
+        );
+        groups
+    }
+
+    /// Non-PQ profiles (`chrome_classic` and `firefox_classic`) must NEVER include
+    /// 0x11EC in key_share and must produce compact (< 650 B) ClientHellos.
+    #[test]
+    fn classic_profiles_omit_mlkem_key_share() {
+        use crate::ja::extract_client_hello_fields;
+
+        let ks = [0x33u8; 32];
+        let ek = [0x77u8; 1184];
+        let rnd = [0x44u8; 32];
+
+        // Chrome 120 classic: GREASE + x25519 only (no 0x11EC)
+        let ch_chrome =
+            build_client_hello(&Profile::chrome_classic(), "www.example.com", &ks, &ek, rnd);
+        assert!(
+            ch_chrome.len() < 650,
+            "chrome_classic len = {}",
+            ch_chrome.len()
+        );
+        let ks_groups = key_share_groups(&ext_body(&ch_chrome, 0x0033).unwrap());
+        assert_eq!(
+            ks_groups.len(),
+            2,
+            "chrome_classic key_share = [GREASE, x25519]"
+        );
+        assert!(is_grease(ks_groups[0]));
+        assert_eq!(ks_groups[1], 0x001d);
+        let f_chrome = extract_client_hello_fields(&ch_chrome).unwrap();
+        assert_eq!(f_chrome.key_share_x25519, Some(ks));
+        assert!(f_chrome.key_share_mlkem.is_none());
+
+        // Firefox 120 classic: x25519 only (no GREASE, no 0x11EC)
+        let ch_ff = build_client_hello(
+            &Profile::firefox_classic(),
+            "www.example.com",
+            &ks,
+            &ek,
+            rnd,
+        );
+        assert!(ch_ff.len() < 650, "firefox_classic len = {}", ch_ff.len());
+        let ks_groups = key_share_groups(&ext_body(&ch_ff, 0x0033).unwrap());
+        assert_eq!(
+            ks_groups,
+            vec![0x001d],
+            "firefox_classic key_share = [x25519]"
+        );
+        let f_ff = extract_client_hello_fields(&ch_ff).unwrap();
+        assert_eq!(f_ff.key_share_x25519, Some(ks));
+        assert!(f_ff.key_share_mlkem.is_none());
+    }
+
+    /// Firefox PQ must emit zero GREASE values anywhere (ciphers, extensions, groups,
+    /// versions, key_share), preserve its fixed NSS extension order across connections,
+    /// and advertise both 0x11EC and 0x001D key shares.
+    #[test]
+    fn firefox_pq_has_no_grease_and_preserves_extension_order() {
+        use crate::ja::extract_client_hello_fields;
+
+        let p = Profile::firefox_pq();
+        let ks = [0x55u8; 32];
+        let ek = [0x66u8; 1184];
+        let rnd = [0x88u8; 32];
+
+        let ch1 = build_client_hello_with_entropy(&p, "example.org", &ks, &ek, rnd, [0x11; 32]);
+        let ch2 = build_client_hello_with_entropy(&p, "example.org", &ks, &ek, rnd, [0x22; 32]);
+
+        let v1 = ClientHelloView::parse(&ch1).expect("parse ff1");
+        let v2 = ClientHelloView::parse(&ch2).expect("parse ff2");
+
+        // No GREASE anywhere on the wire.
+        assert!(!v1.cipher_suites.iter().any(|&c| is_grease(c)));
+        assert!(!v1.extensions.iter().any(|&e| is_grease(e)));
+        assert!(!v1.supported_groups.iter().any(|&g| is_grease(g)));
+        assert!(!v1.supported_versions.iter().any(|&v| is_grease(v)));
+
+        // Deterministic NSS extension order matches the profile verbatim.
+        assert_eq!(v1.extensions, p.extensions);
+        assert_eq!(v1.extensions, v2.extensions);
+
+        // key_share has [0x11EC, 0x001D] with no GREASE.
+        let ks_groups = key_share_groups(&ext_body(&ch1, 0x0033).unwrap());
+        assert_eq!(ks_groups, vec![0x11ec, 0x001d]);
+
+        let fields = extract_client_hello_fields(&ch1).unwrap();
+        assert_eq!(fields.key_share_x25519, Some(ks));
+        assert!(fields.key_share_mlkem.is_some());
+        assert_eq!(fields.sni.as_deref(), Some("example.org"));
     }
 }

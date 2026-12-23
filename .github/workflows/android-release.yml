@@ -26,7 +26,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
       - uses: actions/setup-java@v4
         with:
@@ -86,8 +86,8 @@ jobs:
 
   # Signing + publishing run in their own job: the build above executes Gradle plugins and cargo
   # build scripts, and none of that may share a runner with MINISIGN_SECRET_KEY (the same split as
-  # release.yml — see scripts/RELEASE.md). The in-app updater refuses a SHA256SUMS this key did
-  # not sign.
+  # release.yml — see scripts/RELEASE.md). Signing is opt-in so forks without MINISIGN_SECRET_KEY
+  # can still publish draft releases.
   publish:
     needs: apk
     runs-on: ubuntu-latest
@@ -99,17 +99,27 @@ jobs:
         with:
           name: android-dist
           path: dist
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Sign checksums (minisign)
+      - name: Sign checksums (minisign, optional)
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
         run: |
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
-          trap 'rm -f minisign.key' EXIT   # never leave the secret key around
-          echo "$MINISIGN_PASSWORD" | minisign -S -s minisign.key -m dist/SHA256SUMS
-          minisign -Vm dist/SHA256SUMS -p scripts/minisign.pub
+          if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
+            sudo apt-get update && sudo apt-get install -y minisign
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
+            trap 'rm -f minisign.key minisign.pub.tmp' EXIT   # never leave the secret key around
+            echo "$MINISIGN_PASSWORD" | minisign -S -s minisign.key -m dist/SHA256SUMS
+            if [ -n "${MINISIGN_PUBLIC_KEY:-}" ]; then
+              printf '%s\n' "$MINISIGN_PUBLIC_KEY" > minisign.pub.tmp
+              minisign -Vm dist/SHA256SUMS -p minisign.pub.tmp
+            else
+              minisign -Vm dist/SHA256SUMS -p scripts/minisign.pub || \
+                echo "Note: signed with fork key that differs from scripts/minisign.pub"
+            fi
+          else
+            echo "No MINISIGN_SECRET_KEY secret — publishing draft release without SHA256SUMS.minisig."
+          fi
 
       - name: Publish draft release
         uses: softprops/action-gh-release@v2
@@ -119,9 +129,6 @@ jobs:
           # (the only one shipping install.sh/install-client.sh/leshiyctl), else the README's
           # releases/latest install URLs 404 once an Android release is published.
           make_latest: false
-          name: Leshiy Android ${{ github.ref_name }}
-          body: "Native Android APKs for ${{ github.ref_name }}: one per ABI (arm64-v8a for most phones, armeabi-v7a, x86_64) and a universal leshiy_vX.Y.Z.apk. Kotlin/Compose app."
-          files: |
-            dist/*.apk
-            dist/SHA256SUMS
-            dist/SHA256SUMS.minisig
+          name: Leshiy-AEGIS Android ${{ github.ref_name }}
+          body: "Native Android APKs for ${{ github.ref_name }} (${{ github.repository }}): one per ABI (arm64-v8a for most phones, armeabi-v7a, x86_64) and a universal leshiy_vX.Y.Z.apk. Kotlin/Compose app."
+          files: dist/*
