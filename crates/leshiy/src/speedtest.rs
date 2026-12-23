@@ -46,6 +46,7 @@ const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_HTTP_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 const NOTE_2XX_WITHOUT_ATTESTED_BYTES: &str = "2xx without server-attested byte count";
+const NOTE_EARLY_2XX_BEFORE_BODY_COMPLETE: &str = "early 2xx response before upload body completed";
 
 /// Dual timeout budget: per-phase idle timeout prevents stalls while overall transfer deadline
 /// prevents infinite slow-drip transfers without prematurely killing large healthy transfers.
@@ -180,6 +181,14 @@ pub enum UploadMbpsSource {
     EchoConfirmed,
 }
 
+impl UploadMbpsSource {
+    /// Explicit allowlist of confirmed upload throughput sources. Excludes unverified
+    /// `HttpResponse` estimates and unknown (`None`) provenance from legacy JSON reports.
+    pub fn is_confirmed_source(source: Option<Self>) -> bool {
+        matches!(source, Some(Self::ServerConfirmed | Self::EchoConfirmed))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeedtestReport {
     pub schema_version: u32,
@@ -236,7 +245,7 @@ impl SpeedtestReport {
     pub fn is_upload_server_confirmed(&self) -> bool {
         self.upload_outcome.is_ok()
             && self.confirmed_upload_bytes == Some(self.payload_bytes as u64)
-            && self.upload_mbps_source != Some(UploadMbpsSource::HttpResponse)
+            && UploadMbpsSource::is_confirmed_source(self.upload_mbps_source)
     }
 }
 
@@ -321,7 +330,7 @@ pub fn confirmed_connection_median_mbps(
             c.outcome.is_ok()
                 && c.confirmed_bytes > 0
                 && expected_bytes.is_none_or(|exp| c.confirmed_bytes == exp)
-                && c.mbps_source != Some(UploadMbpsSource::HttpResponse)
+                && UploadMbpsSource::is_confirmed_source(c.mbps_source)
         })
         .filter_map(|c| c.mbps.filter(|v| v.is_finite() && *v >= 0.0))
         .collect();
@@ -376,6 +385,16 @@ impl MeasurementReportV2 {
         cancelled: bool,
         stopped: bool,
     ) -> RunStatus {
+        Self::classify_status_with_route(groups, cancelled, stopped, false)
+    }
+
+    /// Derive honest [`RunStatus`] while also taking mid-run `route_changed` into account.
+    pub fn classify_status_with_route(
+        groups: &[MeasurementGroupV2],
+        cancelled: bool,
+        stopped: bool,
+        route_changed: bool,
+    ) -> RunStatus {
         if cancelled {
             return RunStatus::Cancelled;
         }
@@ -387,21 +406,123 @@ impl MeasurementReportV2 {
         if stopped || rate_limited {
             return RunStatus::Stopped;
         }
-        if groups.is_empty() {
+        if route_changed || groups.is_empty() {
             return RunStatus::CompletedWithErrors;
         }
-        let all_clean = groups.iter().all(|g| {
-            g.planned_connections > 0
-                && g.started_connections == g.planned_connections
-                && g.succeeded_connections == g.planned_connections
-                && g.connections.len() == g.planned_connections
-                && g.connections.iter().all(|c| c.outcome.is_ok())
-        });
+        let all_clean = groups.iter().all(Self::group_is_clean);
         if all_clean {
             RunStatus::Complete
         } else {
             RunStatus::CompletedWithErrors
         }
+    }
+
+    /// Derive honest [`RunStatus`] for this report using its groups and `route_changed` flag.
+    pub fn derive_status(&self, cancelled: bool, stopped: bool) -> RunStatus {
+        Self::classify_status_with_route(&self.groups, cancelled, stopped, self.route_changed)
+    }
+
+    fn group_is_clean(g: &MeasurementGroupV2) -> bool {
+        if g.planned_connections == 0
+            || g.started_connections != g.planned_connections
+            || g.succeeded_connections != g.planned_connections
+            || g.connections.len() != g.planned_connections
+        {
+            return false;
+        }
+        let mut seen_indices = std::collections::HashSet::with_capacity(g.connections.len());
+        let mut ok_bytes_sum = 0u64;
+        for c in &g.connections {
+            if !seen_indices.insert(c.conn_index) {
+                return false;
+            }
+            if !c.outcome.is_ok() {
+                return false;
+            }
+            if c.confirmed_bytes == 0 {
+                return false;
+            }
+            if !c.mbps.is_some_and(|v| v.is_finite() && v >= 0.0) {
+                return false;
+            }
+            let Some(sum) = ok_bytes_sum.checked_add(c.confirmed_bytes) else {
+                return false;
+            };
+            ok_bytes_sum = sum;
+        }
+        g.confirmed_total_bytes == ok_bytes_sum && g.confirmed_total_bytes > 0
+    }
+
+    /// Validate structural, `route_changed`, unique `conn_index`, and non-ok connection byte
+    /// invariants across the entire report.
+    pub fn validate_invariants(&self) -> Result<()> {
+        for g in &self.groups {
+            let mut seen_indices = std::collections::HashSet::with_capacity(g.connections.len());
+            let mut ok_count = 0usize;
+            let mut ok_bytes_sum = 0u64;
+            for c in &g.connections {
+                anyhow::ensure!(
+                    seen_indices.insert(c.conn_index),
+                    "group '{}' contains duplicate conn_index {}",
+                    g.name,
+                    c.conn_index
+                );
+                if c.outcome.is_ok() {
+                    ok_count += 1;
+                    anyhow::ensure!(
+                        c.confirmed_bytes > 0,
+                        "group '{}' ok connection {} has zero confirmed_bytes",
+                        g.name,
+                        c.conn_index
+                    );
+                    anyhow::ensure!(
+                        c.mbps.is_some_and(|v| v.is_finite() && v >= 0.0),
+                        "group '{}' ok connection {} has missing/invalid mbps",
+                        g.name,
+                        c.conn_index
+                    );
+                    ok_bytes_sum = ok_bytes_sum
+                        .checked_add(c.confirmed_bytes)
+                        .ok_or_else(|| anyhow!("group '{}' confirmed_bytes overflow", g.name))?;
+                } else {
+                    anyhow::ensure!(
+                        c.mbps.is_none(),
+                        "group '{}' non-ok connection {} must have mbps=None",
+                        g.name,
+                        c.conn_index
+                    );
+                    anyhow::ensure!(
+                        c.confirmed_bytes == 0,
+                        "group '{}' non-ok connection {} must have confirmed_bytes=0",
+                        g.name,
+                        c.conn_index
+                    );
+                }
+            }
+            anyhow::ensure!(
+                g.succeeded_connections == ok_count,
+                "group '{}' succeeded_connections ({}) != ok connection count ({ok_count})",
+                g.name,
+                g.succeeded_connections
+            );
+            anyhow::ensure!(
+                g.confirmed_total_bytes == ok_bytes_sum,
+                "group '{}' confirmed_total_bytes ({}) != sum of ok connection bytes ({ok_bytes_sum})",
+                g.name,
+                g.confirmed_total_bytes
+            );
+        }
+        if self.status == RunStatus::Complete {
+            anyhow::ensure!(
+                !self.route_changed,
+                "report with route_changed=true cannot have status Complete"
+            );
+            anyhow::ensure!(
+                !self.groups.is_empty() && self.groups.iter().all(Self::group_is_clean),
+                "report with status Complete failed group cleanliness invariants"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -2447,6 +2568,9 @@ impl SpeedtestStream {
         io_timeout: Duration,
         cancel: &mut watch::Receiver<bool>,
     ) -> std::result::Result<(), DirectionOutcome> {
+        if *cancel.borrow() {
+            return Err(DirectionOutcome::Cancelled);
+        }
         let step = tokio::select! {
             biased;
             _ = cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
@@ -2941,7 +3065,7 @@ async fn execute_http_post_upload_with_timeouts(
     let t0 = Instant::now();
 
     let mut write_done: Option<std::result::Result<Duration, DirectionOutcome>> = None;
-    let mut response_done: Option<(ParsedHttpResponse, Duration)> = None;
+    let mut response_done: Option<(ParsedHttpResponse, Duration, u64)> = None;
 
     {
         let write_progress = Arc::clone(&upload_progress);
@@ -3048,8 +3172,9 @@ async fn execute_http_post_upload_with_timeouts(
                 biased;
                 resp = &mut read_fut, if response_done.is_none() => {
                     let resp_elapsed = t0.elapsed();
+                    let written_before_response = written_body.load(Ordering::SeqCst);
                     let is_ok = resp.outcome.is_ok();
-                    response_done = Some((resp, resp_elapsed));
+                    response_done = Some((resp, resp_elapsed, written_before_response));
                     if !is_ok || write_done.is_some() {
                         // Early terminal refusal (413/429/4xx/5xx), transport error, or cancel:
                         // STOP sending the remaining POST body immediately!
@@ -3067,7 +3192,8 @@ async fn execute_http_post_upload_with_timeouts(
                         if response_done.is_none() && !cancelled {
                             let drain_grace = timeouts.idle_timeout.min(Duration::from_millis(500));
                             if let Ok(resp) = tokio::time::timeout(drain_grace, &mut read_fut).await {
-                                response_done = Some((resp, t0.elapsed()));
+                                let written_before_response = written_body.load(Ordering::SeqCst);
+                                response_done = Some((resp, t0.elapsed(), written_before_response));
                             }
                         }
                         break;
@@ -3084,7 +3210,8 @@ async fn execute_http_post_upload_with_timeouts(
                     write_done = Some(Err(DirectionOutcome::IoError { reason: msg }));
                     let drain_grace = timeouts.idle_timeout.min(Duration::from_millis(500));
                     if let Ok(resp) = tokio::time::timeout(drain_grace, &mut read_fut).await {
-                        response_done = Some((resp, t0.elapsed()));
+                        let written_before_response = written_body.load(Ordering::SeqCst);
+                        response_done = Some((resp, t0.elapsed(), written_before_response));
                     }
                     break;
                 }
@@ -3104,7 +3231,7 @@ async fn execute_http_post_upload_with_timeouts(
     let result = match (write_done, response_done) {
         // Explicit HTTP status (e.g. early 413/429/4xx/5xx) ALWAYS takes precedence over a
         // concurrent write EPIPE/ECONNRESET caused by the server closing after rejecting!
-        (_, Some((resp, _))) if matches!(resp.outcome, DirectionOutcome::HttpStatus { .. }) => {
+        (_, Some((resp, _, _))) if matches!(resp.outcome, DirectionOutcome::HttpStatus { .. }) => {
             HttpPostResult {
                 outcome: resp.outcome,
                 mbps: None,
@@ -3117,14 +3244,32 @@ async fn execute_http_post_upload_with_timeouts(
                 confirmed_bytes: None,
             }
         }
-        // Clean complete body write + 2xx HTTP response: strictly classify X-Confirmed-Bytes!
-        (Some(Ok(_)), Some((resp, resp_elapsed))) if resp.outcome.is_ok() => {
+        // Clean complete body write + 2xx HTTP response: strictly classify X-Confirmed-Bytes and
+        // refuse ServerConfirmed / premature-duration inflation on early 2xx before body finish!
+        (Some(Ok(write_elapsed)), Some((resp, resp_elapsed, written_before_response)))
+            if resp.outcome.is_ok() =>
+        {
+            let early_2xx = written_before_response < bytes as u64;
+            let effective_elapsed = resp_elapsed.max(write_elapsed);
             match parse_confirmed_upload_bytes(resp.header_all("x-confirmed-bytes"), bytes as u64) {
+                ConfirmedBytesHeader::Exact(_) | ConfirmedBytesHeader::Missing if early_2xx => {
+                    HttpPostResult {
+                        outcome: DirectionOutcome::Ok,
+                        mbps: Some(compute_mbps(bytes as u64, effective_elapsed)),
+                        transport_mbps,
+                        duration_ms: Some(effective_elapsed.as_secs_f64() * 1000.0),
+                        written_bytes,
+                        mbps_source: Some(UploadMbpsSource::HttpResponse),
+                        attestation_note: Some(NOTE_EARLY_2XX_BEFORE_BODY_COMPLETE.into()),
+                        stage: Some("complete".into()),
+                        confirmed_bytes: None,
+                    }
+                }
                 ConfirmedBytesHeader::Exact(confirmed) => HttpPostResult {
                     outcome: DirectionOutcome::Ok,
-                    mbps: Some(compute_mbps(confirmed, resp_elapsed)),
+                    mbps: Some(compute_mbps(confirmed, effective_elapsed)),
                     transport_mbps,
-                    duration_ms: Some(resp_elapsed.as_secs_f64() * 1000.0),
+                    duration_ms: Some(effective_elapsed.as_secs_f64() * 1000.0),
                     written_bytes,
                     mbps_source: Some(UploadMbpsSource::ServerConfirmed),
                     attestation_note: None,
@@ -3133,9 +3278,9 @@ async fn execute_http_post_upload_with_timeouts(
                 },
                 ConfirmedBytesHeader::Missing => HttpPostResult {
                     outcome: DirectionOutcome::Ok,
-                    mbps: Some(compute_mbps(bytes as u64, resp_elapsed)),
+                    mbps: Some(compute_mbps(bytes as u64, effective_elapsed)),
                     transport_mbps,
-                    duration_ms: Some(resp_elapsed.as_secs_f64() * 1000.0),
+                    duration_ms: Some(effective_elapsed.as_secs_f64() * 1000.0),
                     written_bytes,
                     mbps_source: Some(UploadMbpsSource::HttpResponse),
                     attestation_note: Some(NOTE_2XX_WITHOUT_ATTESTED_BYTES.into()),
@@ -3210,7 +3355,7 @@ async fn execute_http_post_upload_with_timeouts(
         }
         // Writer failed (mid-body TCP reset, tunnel send error, timeout, cancel) without any HTTP
         // status refusal from server: preserve exact write error (NEVER guess an HTTP code!).
-        (Some(Err(write_err)), Some((resp, _))) => {
+        (Some(Err(write_err)), Some((resp, _, _))) => {
             let outcome = if resp.outcome.is_ok() {
                 match parse_confirmed_upload_bytes(
                     resp.header_all("x-confirmed-bytes"),
@@ -3268,7 +3413,7 @@ async fn execute_http_post_upload_with_timeouts(
         },
         // Reader terminated with error/cancel/timeout (either after write succeeded or while
         // streaming body, e.g. mid-body TCP reset seen by recv first).
-        (_, Some((resp, _))) => HttpPostResult {
+        (_, Some((resp, _, _))) => HttpPostResult {
             outcome: resp.outcome,
             mbps: None,
             transport_mbps,
@@ -3353,7 +3498,11 @@ pub(crate) async fn benchmark_over_http_endpoint(
             rtt_fatal_outcome = Some(outcome);
             break;
         }
-        let _ = conn.flush_bounded(io_timeout, cancel).await;
+        if let Err(outcome) = conn.flush_bounded(io_timeout, cancel).await {
+            conn.finish(false).await;
+            rtt_fatal_outcome = Some(outcome);
+            break;
+        }
         let resp = conn
             .read_http(ExpectedBodyLen::Exact(1), io_timeout, cancel)
             .await;
@@ -3424,8 +3573,10 @@ pub(crate) async fn benchmark_over_http_endpoint(
                 if let Err(outcome) = write_res {
                     conn.finish(false).await;
                     (outcome, None, None, 0u64)
+                } else if let Err(outcome) = conn.flush_bounded(io_timeout, cancel).await {
+                    conn.finish(false).await;
+                    (outcome, None, None, 0u64)
                 } else {
-                    let _ = conn.flush_bounded(io_timeout, cancel).await;
                     let resp = conn
                         .read_http(ExpectedBodyLen::Exact(bytes as u64), io_timeout, cancel)
                         .await;
@@ -3644,7 +3795,7 @@ pub fn render_table(report: &SpeedtestReport) -> String {
                     .unwrap_or(NOTE_2XX_WITHOUT_ATTESTED_BYTES),
                 Some(UploadMbpsSource::EchoConfirmed) => "echo_confirmed",
                 Some(UploadMbpsSource::ServerConfirmed) => "server_confirmed",
-                None if report.confirmed_upload_bytes.is_some() => "confirmed",
+                None if report.confirmed_upload_bytes.is_some() => "unknown_source",
                 None => "unconfirmed",
             };
             let _ = writeln!(out, "  upload:     {mbps:.2} Mbps ({ms:.2} ms, {label})");
@@ -6898,5 +7049,604 @@ mod tests {
                 payload_rejected: true,
             }
         );
+    }
+
+    /// Medium #9: Early 2xx completing BEFORE the full POST body was written MUST NOT be
+    /// classified as `ServerConfirmed`, MUST NOT set `confirmed_upload_bytes`, and MUST NOT
+    /// divide full `bytes` by the prematurely short `resp_elapsed`.
+    #[tokio::test]
+    async fn early_2xx_before_body_completion_is_not_server_confirmed_or_inflated() {
+        const PAYLOAD_BYTES: usize = 256 * 1024; // 16 chunks * 20ms = ~320ms write duration
+        let timeouts = TransferTimeouts {
+            idle_timeout: Duration::from_secs(2),
+            overall_deadline: Duration::from_secs(5),
+        };
+        let paced_tunnel = PacedLoopbackTunnel {
+            pace_per_send: Duration::from_millis(20),
+            stall_after_bytes: None,
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+
+        for with_spoofed_confirmed_header in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let _ = sock.set_nodelay(true);
+                    tokio::spawn(async move {
+                        let mut req = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 4096];
+                        let hend = loop {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            req.extend_from_slice(&tmp[..n]);
+                        };
+                        // Reply 200 OK IMMEDIATELY before the body has finished arriving!
+                        let resp = if with_spoofed_confirmed_header {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: {PAYLOAD_BYTES}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        // Keep draining the request body so client write_fut completes cleanly.
+                        let mut got = req.len().saturating_sub(hend);
+                        let mut drain = vec![0u8; 32 * 1024];
+                        while got < PAYLOAD_BYTES {
+                            let n = sock.read(&mut drain).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            got += n;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+
+            let conn = SpeedtestStream::open(
+                &paced_tunnel,
+                "127.0.0.1",
+                port,
+                false,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let res = execute_http_post_upload_with_timeouts(
+                conn,
+                "127.0.0.1",
+                PAYLOAD_BYTES,
+                timeouts,
+                &mut cancel,
+            )
+            .await;
+            srv.abort();
+
+            assert_eq!(res.outcome, DirectionOutcome::Ok);
+            assert_eq!(
+                res.confirmed_bytes, None,
+                "early 2xx before body completion (spoofed_hdr={with_spoofed_confirmed_header}) MUST leave confirmed_bytes=None"
+            );
+            assert_eq!(
+                res.mbps_source,
+                Some(UploadMbpsSource::HttpResponse),
+                "early 2xx before body completion MUST NOT be ServerConfirmed"
+            );
+            let note = res
+                .attestation_note
+                .as_deref()
+                .expect("early 2xx must record an explicit attestation_note");
+            assert!(
+                note.to_ascii_lowercase().contains("early 2xx"),
+                "attestation note should explain early 2xx, got {note:?}"
+            );
+            assert!(
+                res.duration_ms.unwrap() >= 200.0,
+                "early 2xx duration must reflect full completion time (>=200ms), not premature response arrival ({:?} ms)",
+                res.duration_ms
+            );
+        }
+    }
+
+    /// Medium #9: Legacy JSON reports with `upload_mbps_source == None` remain readable,
+    /// NEVER qualify as server-confirmed, NEVER enter confirmed medians, and NEVER render as
+    /// `"confirmed"` in table output.
+    #[test]
+    fn legacy_json_source_none_is_readable_but_excluded_from_confirmed_medians() {
+        let old_cli_json = r#"{
+            "schema_version": 2,
+            "status": "complete",
+            "target_uri_redacted": "leshiy://old#<redacted>",
+            "requested_transport": "auto",
+            "transport": "tcp",
+            "transport_source": "negotiated",
+            "payload_bytes": 1024,
+            "handshake_ms": 5.0,
+            "rtt_min_ms": 1.0,
+            "rtt_avg_ms": 2.0,
+            "rtt_max_ms": 3.0,
+            "jitter_ms": 0.5,
+            "upload_mbps": 999.0,
+            "upload_transport_mbps": 50.0,
+            "download_mbps": 60.0,
+            "upload_duration_ms": 10.0,
+            "download_duration_ms": 5.0,
+            "confirmed_upload_bytes": 1024,
+            "confirmed_download_bytes": 1024,
+            "upload_outcome": {"kind": "ok"},
+            "download_outcome": {"kind": "ok"},
+            "estimated_wire_bytes": 1100,
+            "overhead_percent": 7.4
+        }"#;
+        let legacy_report = match parse_measurement_report(old_cli_json).unwrap() {
+            ParsedMeasurementReport::CliV2(r) => *r,
+            other => panic!("expected CliV2, got {other:?}"),
+        };
+        assert_eq!(legacy_report.upload_mbps_source, None);
+        assert_eq!(legacy_report.confirmed_upload_bytes, Some(1024));
+        assert!(
+            !legacy_report.is_upload_server_confirmed(),
+            "legacy JSON with upload_mbps_source=None must NOT pass is_upload_server_confirmed()"
+        );
+        assert_eq!(
+            confirmed_upload_median_mbps(std::slice::from_ref(&legacy_report)),
+            None,
+            "legacy JSON with upload_mbps_source=None must NEVER enter confirmed_upload_median_mbps"
+        );
+        let tbl = render_table(&legacy_report);
+        assert!(
+            !tbl.contains(", confirmed)"),
+            "legacy JSON with unknown source must NOT render as confirmed:\n{tbl}"
+        );
+
+        let mut confirmed_a = legacy_report.clone();
+        confirmed_a.upload_mbps = Some(40.0);
+        confirmed_a.upload_mbps_source = Some(UploadMbpsSource::ServerConfirmed);
+        let mut confirmed_b = legacy_report.clone();
+        confirmed_b.upload_mbps = Some(60.0);
+        confirmed_b.upload_mbps_source = Some(UploadMbpsSource::EchoConfirmed);
+        assert_eq!(
+            confirmed_upload_median_mbps(&[confirmed_a, confirmed_b, legacy_report]),
+            Some(50.0)
+        );
+
+        let conns = vec![
+            ConnectionMeasurement {
+                conn_index: 0,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(30.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+            },
+            ConnectionMeasurement {
+                conn_index: 1,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(50.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: Some(UploadMbpsSource::EchoConfirmed),
+            },
+            ConnectionMeasurement {
+                conn_index: 2,
+                confirmed_bytes: 1024,
+                duration_ms: 10.0,
+                mbps: Some(999.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(1024),
+                mbps_source: None,
+            },
+        ];
+        assert_eq!(
+            confirmed_connection_median_mbps(&conns, Some(1024)),
+            Some(40.0),
+            "connection entries with mbps_source=None must be excluded from confirmed median"
+        );
+        assert_eq!(
+            confirmed_connection_median_mbps(&conns[2..], Some(1024)),
+            None
+        );
+    }
+
+    /// M9: GET and RTT probe paths MUST check and propagate `flush_bounded` errors instead of
+    /// silently ignoring them via `let _ = ...`.
+    #[tokio::test]
+    async fn get_and_rtt_probe_propagate_flush_errors() {
+        struct FlushFailStream {
+            fail_send: bool,
+            stall_send: bool,
+            canned_resp: Bytes,
+            sent_resp: AtomicBool,
+        }
+        impl ProxyStream for FlushFailStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.stall_send {
+                        std::future::pending::<()>().await;
+                    }
+                    if self.fail_send {
+                        return Err(ClientError::ConnectFailed);
+                    }
+                    Ok(())
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let resp = self.canned_resp.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if self.sent_resp.swap(true, Ordering::SeqCst) {
+                        Ok(Bytes::new())
+                    } else {
+                        Ok(resp)
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+        struct SeqTunnel {
+            calls: AtomicUsize,
+            fail_on_call: usize,
+            stall_on_call: Option<usize>,
+        }
+        impl Tunnel for SeqTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let fail_send = idx == self.fail_on_call;
+                let stall_send = self.stall_on_call == Some(idx);
+                let canned = if idx == 0 {
+                    Bytes::from_static(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                    )
+                } else {
+                    let mut v =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+                            .to_vec();
+                    v.extend_from_slice(&[0x55u8; 64]);
+                    Bytes::from(v)
+                };
+                Box::pin(async move {
+                    Ok(Box::new(FlushFailStream {
+                        fail_send,
+                        stall_send,
+                        canned_resp: canned,
+                        sent_resp: AtomicBool::new(false),
+                    }) as Box<dyn ProxyStream>)
+                })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. RTT probe flush failure (call 0) MUST fail with IoError instead of reading canned 200!
+        let rtt_fail_tunnel = SeqTunnel {
+            calls: AtomicUsize::new(0),
+            fail_on_call: 0,
+            stall_on_call: None,
+        };
+        let r_rtt = benchmark_over_http_endpoint(
+            &rtt_fail_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            64,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_millis(500),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_rtt.status, RunStatus::CompletedWithErrors);
+        assert_eq!(r_rtt.upload_stage.as_deref(), Some("rtt_probe"));
+        assert!(
+            matches!(r_rtt.download_outcome, DirectionOutcome::IoError { .. }),
+            "RTT probe flush error must propagate as IoError, got {:?}",
+            r_rtt.download_outcome
+        );
+
+        // 2. GET download flush failure (call 1) MUST fail with IoError instead of reading canned 200!
+        let get_fail_tunnel = SeqTunnel {
+            calls: AtomicUsize::new(0),
+            fail_on_call: 1,
+            stall_on_call: None,
+        };
+        let r_get = benchmark_over_http_endpoint(
+            &get_fail_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            64,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_millis(500),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_get.status, RunStatus::CompletedWithErrors);
+        assert!(
+            matches!(r_get.download_outcome, DirectionOutcome::IoError { .. }),
+            "GET flush error must propagate as IoError, got {:?}",
+            r_get.download_outcome
+        );
+        assert!(r_get.download_mbps.is_none());
+
+        // 3. GET download flush timeout (call 1 stalls in send) MUST propagate Timeout { phase: "flush" }!
+        let get_stall_tunnel = SeqTunnel {
+            calls: AtomicUsize::new(0),
+            fail_on_call: usize::MAX,
+            stall_on_call: Some(1),
+        };
+        let r_stall = benchmark_over_http_endpoint(
+            &get_stall_tunnel,
+            "127.0.0.1",
+            80,
+            false,
+            None,
+            64,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://127.0.0.1:443#<redacted>",
+            Duration::from_millis(120),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r_stall.download_outcome,
+            DirectionOutcome::Timeout {
+                phase: "flush".into()
+            },
+            "stalled GET flush must propagate Timeout(flush), got {:?}",
+            r_stall.download_outcome
+        );
+    }
+
+    /// M8: `classify_status` MUST enforce unique `conn_index` values and byte invariants.
+    #[test]
+    fn classify_status_enforces_unique_conn_index_and_byte_invariants() {
+        let mk_conn = |idx: usize, bytes: u64, outcome: DirectionOutcome| ConnectionMeasurement {
+            conn_index: idx,
+            confirmed_bytes: bytes,
+            duration_ms: 10.0,
+            mbps: if outcome.is_ok() { Some(10.0) } else { None },
+            outcome,
+            written_bytes: Some(bytes),
+            mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+        };
+        let dup_idx = MeasurementGroupV2 {
+            name: "dup-idx".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 2,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(20.0),
+            confirmed_total_bytes: 2048,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![
+                mk_conn(0, 1024, DirectionOutcome::Ok),
+                mk_conn(0, 1024, DirectionOutcome::Ok),
+            ],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[dup_idx], false, false),
+            RunStatus::CompletedWithErrors,
+            "duplicate conn_index in group.connections must NOT classify as Complete"
+        );
+
+        let zero_bytes_ok = MeasurementGroupV2 {
+            name: "zero-bytes".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 1,
+            started_connections: 1,
+            succeeded_connections: 1,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(10.0),
+            confirmed_total_bytes: 0,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![mk_conn(0, 0, DirectionOutcome::Ok)],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[zero_bytes_ok], false, false),
+            RunStatus::CompletedWithErrors,
+            "Ok connection with 0 confirmed_bytes must NOT classify as Complete"
+        );
+
+        let total_mismatch = MeasurementGroupV2 {
+            name: "total-mismatch".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 2,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(20.0),
+            confirmed_total_bytes: 9999,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![
+                mk_conn(0, 1024, DirectionOutcome::Ok),
+                mk_conn(1, 1024, DirectionOutcome::Ok),
+            ],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status(&[total_mismatch], false, false),
+            RunStatus::CompletedWithErrors,
+            "confirmed_total_bytes mismatching sum of ok connections must NOT classify as Complete"
+        );
+
+        let clean_group = MeasurementGroupV2 {
+            name: "clean".into(),
+            direction: "up".into(),
+            volume_mode: GroupVolumeMode::SameTotalVolume,
+            planned_connections: 2,
+            started_connections: 2,
+            succeeded_connections: 2,
+            group_duration_ms: 10.0,
+            aggregate_mbps: Some(20.0),
+            confirmed_total_bytes: 2048,
+            probe_started_ms: None,
+            probe_finished_ms: None,
+            connections: vec![
+                mk_conn(0, 1024, DirectionOutcome::Ok),
+                mk_conn(1, 1024, DirectionOutcome::Ok),
+            ],
+        };
+        assert_eq!(
+            MeasurementReportV2::classify_status_with_route(
+                std::slice::from_ref(&clean_group),
+                false,
+                false,
+                false
+            ),
+            RunStatus::Complete
+        );
+        assert_eq!(
+            MeasurementReportV2::classify_status_with_route(
+                std::slice::from_ref(&clean_group),
+                false,
+                false,
+                true
+            ),
+            RunStatus::CompletedWithErrors,
+            "route_changed=true must prevent Complete status"
+        );
+        assert_eq!(
+            MeasurementReportV2::classify_status_with_route(
+                std::slice::from_ref(&clean_group),
+                true,
+                false,
+                true
+            ),
+            RunStatus::Cancelled
+        );
+        assert_eq!(
+            MeasurementReportV2::classify_status_with_route(
+                std::slice::from_ref(&clean_group),
+                false,
+                true,
+                true
+            ),
+            RunStatus::Stopped
+        );
+
+        let mut report = MeasurementReportV2 {
+            schema_version: 2,
+            report_kind: REPORT_KIND_SERIES_MEASUREMENT.into(),
+            status: RunStatus::Complete,
+            build_version: "2.0.0".into(),
+            mode: "lab".into(),
+            node_label: "vps".into(),
+            network_label: "isp".into(),
+            transport_label: "tcp".into(),
+            transport_source: TransportLabelSource::Negotiated,
+            applied_mtu: 1340,
+            reconnect_count: 0,
+            route_changed: false,
+            groups: vec![clean_group.clone()],
+        };
+        assert_eq!(report.derive_status(false, false), RunStatus::Complete);
+        assert!(report.validate_invariants().is_ok());
+
+        // route_changed=true fails Complete invariant and derives CompletedWithErrors.
+        report.route_changed = true;
+        assert_eq!(
+            report.derive_status(false, false),
+            RunStatus::CompletedWithErrors
+        );
+        assert!(report.validate_invariants().is_err());
+
+        // Non-ok connection carrying confirmed_bytes or mbps violates byte invariants!
+        let mut bad_non_ok_bytes = report.clone();
+        bad_non_ok_bytes.route_changed = false;
+        bad_non_ok_bytes.status = RunStatus::CompletedWithErrors;
+        bad_non_ok_bytes.groups[0].succeeded_connections = 1;
+        bad_non_ok_bytes.groups[0].confirmed_total_bytes = 1024;
+        bad_non_ok_bytes.groups[0].connections[1] = ConnectionMeasurement {
+            conn_index: 1,
+            confirmed_bytes: 512,
+            duration_ms: 10.0,
+            mbps: None,
+            outcome: DirectionOutcome::HttpStatus {
+                code: 413,
+                retry_after_secs: None,
+                payload_rejected: true,
+            },
+            written_bytes: Some(512),
+            mbps_source: None,
+        };
+        assert!(bad_non_ok_bytes.validate_invariants().is_err());
+
+        let mut bad_non_ok_mbps = bad_non_ok_bytes.clone();
+        bad_non_ok_mbps.groups[0].connections[1].confirmed_bytes = 0;
+        bad_non_ok_mbps.groups[0].connections[1].mbps = Some(10.0);
+        assert!(bad_non_ok_mbps.validate_invariants().is_err());
+
+        let mut valid_partial = bad_non_ok_mbps;
+        valid_partial.groups[0].connections[1].mbps = None;
+        assert!(valid_partial.validate_invariants().is_ok());
     }
 }
