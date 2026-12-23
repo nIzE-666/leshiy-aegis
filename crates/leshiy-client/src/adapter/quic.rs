@@ -63,6 +63,9 @@ struct QuicProxyStream {
     recv: tokio::sync::Mutex<RecvHalf>,
     aborted: AtomicBool,
     abort_tx: tokio::sync::watch::Sender<bool>,
+    /// Kept alive inside `QuicProxyStream` so `abort_tx` always has at least one active receiver
+    /// and abort signals persist even when zero operations are currently awaiting.
+    abort_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl QuicProxyStream {
@@ -70,7 +73,7 @@ impl QuicProxyStream {
         send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
         recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     ) -> Self {
-        let (abort_tx, _abort_rx) = tokio::sync::watch::channel(false);
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
         Self {
             send: tokio::sync::Mutex::new(SendHalf {
                 stream: Some(send),
@@ -84,6 +87,7 @@ impl QuicProxyStream {
             }),
             aborted: AtomicBool::new(false),
             abort_tx,
+            abort_rx,
         }
     }
 }
@@ -104,8 +108,8 @@ impl ProxyStream for QuicProxyStream {
         if data.is_empty() {
             return Ok(());
         }
-        let mut abort_rx = self.abort_tx.subscribe();
-        if *abort_rx.borrow_and_update() {
+        let mut abort_rx = self.abort_rx.clone();
+        if self.aborted.load(Ordering::Acquire) || *abort_rx.borrow_and_update() {
             guard.abort();
             return Err(ClientError::ConnectFailed);
         }
@@ -143,13 +147,17 @@ impl ProxyStream for QuicProxyStream {
         if guard.eof {
             return Ok(Bytes::new());
         }
-        let mut abort_rx = self.abort_tx.subscribe();
-        if *abort_rx.borrow_and_update() {
+        let mut abort_rx = self.abort_rx.clone();
+        if self.aborted.load(Ordering::Acquire) || *abort_rx.borrow_and_update() {
             guard.abort();
             return Err(ClientError::ConnectFailed);
         }
         let mut empty_chunks = 0usize;
         loop {
+            if self.aborted.load(Ordering::Acquire) {
+                guard.abort();
+                return Err(ClientError::ConnectFailed);
+            }
             let recv_res = {
                 let Some(stream) = guard.stream.as_mut() else {
                     return if guard.eof && !guard.reset {
@@ -210,8 +218,8 @@ impl ProxyStream for QuicProxyStream {
         if guard.write_finished {
             return Ok(());
         }
-        let mut abort_rx = self.abort_tx.subscribe();
-        if *abort_rx.borrow_and_update() {
+        let mut abort_rx = self.abort_rx.clone();
+        if self.aborted.load(Ordering::Acquire) || *abort_rx.borrow_and_update() {
             guard.abort();
             return Err(ClientError::ConnectFailed);
         }
@@ -244,10 +252,13 @@ impl ProxyStream for QuicProxyStream {
         }
         let mut guard = self.send.lock().await;
         if guard.reset || guard.write_finished || self.aborted.load(Ordering::Acquire) {
+            if self.aborted.load(Ordering::Acquire) && !guard.reset {
+                guard.abort();
+            }
             return Ok(());
         }
-        let mut abort_rx = self.abort_tx.subscribe();
-        if *abort_rx.borrow_and_update() {
+        let mut abort_rx = self.abort_rx.clone();
+        if self.aborted.load(Ordering::Acquire) || *abort_rx.borrow_and_update() {
             guard.abort();
             return Ok(());
         }
@@ -264,35 +275,46 @@ impl ProxyStream for QuicProxyStream {
         match finish_res {
             None => {
                 guard.abort();
+                Ok(())
             }
             Some(Ok(())) => {
                 guard.write_finished = true;
+                Ok(())
             }
-            Some(Err(_)) => {}
+            Some(Err(_)) => Err(ClientError::ConnectFailed),
         }
-        Ok(())
     }
 
     async fn reset(&self) -> Result<()> {
         self.aborted.store(true, Ordering::Release);
-        let _ = self.abort_tx.send(true);
+        let _ = self.abort_tx.send_replace(true);
 
         // Abort both directions concurrently with bounded lock acquisition so in-flight
         // blocked writes/reads unwind immediately via `abort_tx` and never call `finish()`.
         let abort_send = async {
-            if let Ok(mut guard) = tokio::time::timeout(RESET_LOCK_TIMEOUT, self.send.lock()).await
-            {
-                guard.abort();
+            match tokio::time::timeout(RESET_LOCK_TIMEOUT, self.send.lock()).await {
+                Ok(mut guard) => {
+                    guard.abort();
+                    true
+                }
+                Err(_) => false,
             }
         };
         let abort_recv = async {
-            if let Ok(mut guard) = tokio::time::timeout(RESET_LOCK_TIMEOUT, self.recv.lock()).await
-            {
-                guard.abort();
+            match tokio::time::timeout(RESET_LOCK_TIMEOUT, self.recv.lock()).await {
+                Ok(mut guard) => {
+                    guard.abort();
+                    true
+                }
+                Err(_) => false,
             }
         };
-        tokio::join!(abort_send, abort_recv);
-        Ok(())
+        let (send_aborted, recv_aborted) = tokio::join!(abort_send, abort_recv);
+        if send_aborted && recv_aborted {
+            Ok(())
+        } else {
+            Err(ClientError::ConnectFailed)
+        }
     }
 
     fn supports_half_close(&self) -> bool {
@@ -564,6 +586,11 @@ mod tests {
                                     break;
                                 }
                             }
+                            let _ = send.finish().await;
+                        }
+                        "stop-sending-before-close:443" => {
+                            recv.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                            let _ = send.send_data(Bytes::from_static(b"stopped")).await;
                             let _ = send.finish().await;
                         }
                         _ => {
@@ -864,6 +891,122 @@ mod tests {
         drop(busy_stream);
         drop(rx_fail);
         drop(sibling);
+        drop(tunnel);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reset_with_zero_subscribers_persists_abort_for_subsequent_subscribers() {
+        let (tunnel, _ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+        let (send, recv) = open_connect(tunnel.conn(), "sibling-echo:443")
+            .await
+            .expect("open h3 connect stream");
+        let stream = QuicProxyStream::new(send, recv);
+
+        // Invoke reset() when zero in-flight operations are subscribed to abort notifications.
+        stream
+            .reset()
+            .await
+            .expect("uncontended reset must succeed");
+
+        let mut sub = stream.abort_tx.subscribe();
+        assert!(
+            *sub.borrow_and_update(),
+            "reset() with zero active operations must still persist `true` in abort watch channel"
+        );
+
+        drop(stream);
+        drop(tunnel);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reset_returns_err_when_directional_lock_times_out() {
+        let (tunnel, _ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+
+        // 1. Send half lock held across reset() -> must return Err(ConnectFailed), not Ok(()).
+        let (send_a, recv_a) = open_connect(tunnel.conn(), "sibling-echo:443")
+            .await
+            .expect("open stream A");
+        let stream_a = QuicProxyStream::new(send_a, recv_a);
+        let send_guard = stream_a.send.lock().await;
+        let res_a = stream_a.reset().await;
+        assert!(
+            matches!(res_a, Err(ClientError::ConnectFailed)),
+            "reset() must fail when send lock times out, got {res_a:?}"
+        );
+        drop(send_guard);
+        stream_a
+            .reset()
+            .await
+            .expect("subsequent reset after releasing send lock must succeed");
+
+        // 2. Recv half lock held across reset() -> must return Err(ConnectFailed), not Ok(()).
+        let (send_b, recv_b) = open_connect(tunnel.conn(), "sibling-echo:443")
+            .await
+            .expect("open stream B");
+        let stream_b = QuicProxyStream::new(send_b, recv_b);
+        let recv_guard = stream_b.recv.lock().await;
+        let res_b = stream_b.reset().await;
+        assert!(
+            matches!(res_b, Err(ClientError::ConnectFailed)),
+            "reset() must fail when recv lock times out, got {res_b:?}"
+        );
+        drop(recv_guard);
+        stream_b
+            .reset()
+            .await
+            .expect("subsequent reset after releasing recv lock must succeed");
+
+        drop((stream_a, stream_b));
+        drop(tunnel);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn close_surfaces_finish_error_and_preserves_idempotency() {
+        let (tunnel, _ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+
+        // 1. Server sends STOP_SENDING on the stream's receive half before client calls close(),
+        //    so un-aborted stream.finish() fails and close() MUST surface Err(ConnectFailed).
+        let (send, recv) = open_connect(tunnel.conn(), "stop-sending-before-close:443")
+            .await
+            .expect("open stream");
+        let stream = QuicProxyStream::new(send, recv);
+        let marker = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("marker chunk")
+            .unwrap();
+        assert_eq!(marker.as_ref(), b"stopped");
+        // Drain server FIN so the peer's STOP_SENDING frame has definitely been processed.
+        let eof = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("server eof")
+            .unwrap();
+        assert!(eof.is_empty());
+
+        let close_res = stream.close().await;
+        assert!(
+            matches!(close_res, Err(ClientError::ConnectFailed)),
+            "close() must surface finish() error when un-aborted write finish fails, got {close_res:?}"
+        );
+
+        // 2. Idempotency: close() after reset() must still return Ok(()).
+        stream.reset().await.unwrap();
+        stream
+            .close()
+            .await
+            .expect("close() after reset() must remain idempotent Ok(())");
+
+        // 3. Idempotency: close() after successful shutdown_write() must still return Ok(()).
+        let healthy = tunnel.open("sibling-echo:443").await.unwrap();
+        healthy.shutdown_write().await.unwrap();
+        healthy
+            .close()
+            .await
+            .expect("close() after shutdown_write() must remain idempotent Ok(())");
+
+        drop((stream, healthy));
         drop(tunnel);
         srv_task.abort();
     }
