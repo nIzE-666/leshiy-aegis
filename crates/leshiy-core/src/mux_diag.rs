@@ -36,6 +36,7 @@ pub const WU_SIZE_BUCKET_LABELS: [&str; 5] = [
 #[serde(rename_all = "snake_case")]
 pub enum MuxEventKind {
     OpenQueued,
+    OpenRejectedCapacity,
     DataQueued,
     DataWritten,
     DataReceived,
@@ -102,6 +103,7 @@ pub struct MuxDiagSnapshot {
     pub last_tx_offset_us: u64,
     pub last_rx_offset_us: u64,
     pub active_streams_peak: usize,
+    pub open_rejected_capacity: u64,
     pub data_size_buckets: [u64; 6],
     pub wu_size_buckets: [u64; 5],
     pub events: Vec<MuxDiagEvent>,
@@ -142,6 +144,7 @@ pub struct MuxDiagnostics {
     last_tx_offset_us: AtomicU64,
     last_rx_offset_us: AtomicU64,
     active_streams_peak: AtomicUsize,
+    open_rejected_capacity: AtomicU64,
     data_size_buckets: [AtomicU64; 6],
     wu_size_buckets: [AtomicU64; 5],
 }
@@ -192,6 +195,7 @@ impl MuxDiagnostics {
             last_tx_offset_us: AtomicU64::new(0),
             last_rx_offset_us: AtomicU64::new(0),
             active_streams_peak: AtomicUsize::new(0),
+            open_rejected_capacity: AtomicU64::new(0),
             data_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             wu_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -266,6 +270,12 @@ impl MuxDiagnostics {
     #[inline]
     pub fn note_open_queued(&self, stream_id: u32) {
         self.record_event(stream_id, MuxEventKind::OpenQueued, 0, 0, 0);
+    }
+
+    #[inline]
+    pub fn note_open_rejected_capacity(&self, stream_id: u32) {
+        self.open_rejected_capacity.fetch_add(1, Ordering::Relaxed);
+        self.record_event(stream_id, MuxEventKind::OpenRejectedCapacity, 0, 0, 0);
     }
 
     #[inline]
@@ -528,6 +538,7 @@ impl MuxDiagnostics {
             last_tx_offset_us: self.last_tx_offset_us.load(Ordering::Relaxed),
             last_rx_offset_us: self.last_rx_offset_us.load(Ordering::Relaxed),
             active_streams_peak: self.active_streams_peak.load(Ordering::Relaxed),
+            open_rejected_capacity: self.open_rejected_capacity.load(Ordering::Relaxed),
             data_size_buckets: std::array::from_fn(|i| {
                 self.data_size_buckets[i].load(Ordering::Relaxed)
             }),

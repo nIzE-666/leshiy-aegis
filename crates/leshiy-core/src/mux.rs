@@ -12,19 +12,18 @@ use crate::version::{
     CAP_QOS_VIP, Hello, Negotiated, negotiate,
 };
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// Maximum consecutive VIP frames sent before yielding one slot to a pending bulk frame
 /// (prevents bulk TCP starvation under heavy VIP/UDP/DNS load).
 const VIP_BURST_LIMIT: u8 = 8;
 
-/// Upper bound on concurrently-open peer-initiated streams. A peer that exceeds
-/// it is aborting the session via resource exhaustion, so we tear the session
-/// down rather than grow the stream map without bound. (L3)
+/// Upper bound on concurrently-open peer-initiated streams. Incoming `OPEN` frames beyond this
+/// cap are rejected individually with a bounded `CLOSE` without tearing down active streams.
 pub const MAX_CONCURRENT_PEER_STREAMS: usize = 1024;
 
 /// Legacy initial per-stream receive window granted by pre-Phase-06 peers (256 KiB).
@@ -447,23 +446,137 @@ impl Drop for AccountedChunk {
     }
 }
 
+/// Outcome of pushing an inbound payload chunk into [`RxBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushOutcome {
+    Pushed,
+    Closed,
+    Full,
+}
+
+/// Result of popping one item from [`RxBuffer`].
+enum RxPop {
+    Chunk(AccountedChunk),
+    CleanEof,
+    Reset,
+    Wait,
+}
+
+struct RxQueue {
+    items: VecDeque<AccountedChunk>,
+    max_slots: usize,
+    remote_fin: bool,
+    closed: bool,
+    clean_eof: bool,
+}
+
+/// Lock-protected bounded inbound queue paired with a [`Notify`] so `DATA`, `FIN`, `CLOSE`, and
+/// fair session-cap eviction compose atomically without missed wakeups.
+struct RxBuffer {
+    state: Mutex<RxQueue>,
+    notify: Notify,
+}
+
+impl RxBuffer {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            state: Mutex::new(RxQueue {
+                items: VecDeque::new(),
+                max_slots,
+                remote_fin: false,
+                closed: false,
+                clean_eof: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push_data(&self, chunk: AccountedChunk) -> PushOutcome {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            drop(q);
+            drop(chunk);
+            return PushOutcome::Closed;
+        }
+        if q.items.len() >= q.max_slots {
+            drop(q);
+            drop(chunk);
+            return PushOutcome::Full;
+        }
+        q.items.push_back(chunk);
+        drop(q);
+        self.notify.notify_waiters();
+        PushOutcome::Pushed
+    }
+
+    fn mark_remote_fin(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.closed {
+            q.remote_fin = true;
+            q.clean_eof = true;
+        }
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    fn close_clean(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.clean_eof = true;
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    fn close_peer_close(&self, half_close_on: bool) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        if !half_close_on {
+            q.clean_eof = true;
+        }
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    fn close_abort(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.clean_eof = false;
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    fn close_transport(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        drop(q);
+        self.notify.notify_waiters();
+    }
+
+    /// Evict all buffered chunks immediately to reclaim session RX buffer budget under global
+    /// `max_session_buffered` pressure, and mark the stream reset.
+    fn evict_and_abort(&self) {
+        let drained: Vec<AccountedChunk> = {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            q.clean_eof = false;
+            q.items.drain(..).collect()
+        };
+        drop(drained);
+        self.notify.notify_waiters();
+    }
+}
+
 /// The receiver-side handle to a stream, stored in the shared [`Streams`] map. The reader pushes
-/// inbound payloads into `data_tx` without waiting (overflow resets only that stream),
+/// inbound payloads into `rx` without waiting (overflow resets only the offending/heaviest stream),
 /// tracks queued bytes in `buffered` + `session_buffered`, and credits `send_window` when a
 /// `WindowUpdate` for this stream arrives.
 #[derive(Clone)]
 struct StreamSink {
-    /// Inbound items: `Some(chunk)` = accounted payload bytes, `None` = clean remote FIN sentinel.
-    data_tx: mpsc::Sender<Option<AccountedChunk>>,
+    rx: Arc<RxBuffer>,
     buffered: Arc<AtomicUsize>,
     session_buffered: Arc<AtomicUsize>,
     /// Our credit to *send* on this stream (bytes), or `None` when flow control isn't negotiated.
     send_window: Option<Arc<Semaphore>>,
-    /// Set when the peer ended its sending side cleanly (`Fin`, or `Close` on legacy peers).
-    remote_eof_clean: Arc<AtomicBool>,
-    /// Set if `Fin` arrived while `data_tx` was completely full so `recv_chunk` yields clean EOF
-    /// right after draining all buffered chunks without losing data.
-    remote_fin_pending: Arc<AtomicBool>,
     /// True once our writer emitted `FrameType::Fin` for this stream.
     local_fin_sent: Arc<AtomicBool>,
     /// True once our reader observed `FrameType::Fin` from the peer for this stream.
@@ -473,10 +586,35 @@ struct StreamSink {
 impl StreamSink {
     /// Closing the send window wakes any sender blocked acquiring credit (it errors out) when the
     /// stream is torn down, so a blocked `Stream::send` can never hang after the peer closes.
-    fn close(&self) {
+    fn close_send_window(&self) {
         if let Some(sem) = &self.send_window {
             sem.close();
         }
+    }
+
+    fn close(&self) {
+        self.close_send_window();
+        self.rx.close_transport();
+    }
+
+    fn close_clean(&self) {
+        self.close_send_window();
+        self.rx.close_clean();
+    }
+
+    fn close_peer_close(&self, half_close_on: bool) {
+        self.close_send_window();
+        self.rx.close_peer_close(half_close_on);
+    }
+
+    fn close_abort(&self) {
+        self.close_send_window();
+        self.rx.close_abort();
+    }
+
+    fn evict_for_session_cap(&self) {
+        self.close_send_window();
+        self.rx.evict_and_abort();
     }
 }
 
@@ -505,20 +643,16 @@ fn new_stream(
     session_buffered: Arc<AtomicUsize>,
     diag: Arc<MuxDiagnostics>,
 ) -> (Stream, StreamSink) {
-    let (data_tx, rx) = mpsc::channel::<Option<AccountedChunk>>(fc.rx_channel_slots);
+    let rx = Arc::new(RxBuffer::new(fc.rx_channel_slots));
     let buffered = Arc::new(AtomicUsize::new(0));
     let send_window = flowcontrol.then(|| Arc::new(Semaphore::new(fc.init_window)));
-    let remote_eof_clean = Arc::new(AtomicBool::new(false));
-    let remote_fin_pending = Arc::new(AtomicBool::new(false));
     let local_fin_sent = Arc::new(AtomicBool::new(false));
     let remote_fin_received = Arc::new(AtomicBool::new(false));
     let sink = StreamSink {
-        data_tx,
+        rx: rx.clone(),
         buffered: buffered.clone(),
         session_buffered: session_buffered.clone(),
         send_window: send_window.clone(),
-        remote_eof_clean: remote_eof_clean.clone(),
-        remote_fin_pending: remote_fin_pending.clone(),
         local_fin_sent: local_fin_sent.clone(),
         remote_fin_received: remote_fin_received.clone(),
     };
@@ -538,15 +672,13 @@ fn new_stream(
         }),
         aborted: AtomicBool::new(false),
         receive: tokio::sync::Mutex::new(ReceiveState {
-            rx,
             consumed: 0,
             pending: None,
             eof_seen: false,
         }),
+        rx,
         buffered,
         send_window,
-        remote_eof_clean,
-        remote_fin_pending,
         local_fin_sent,
         remote_fin_received,
         diag,
@@ -586,21 +718,19 @@ pub struct Stream {
     /// Set immediately by urgent [`Stream::reset`] so abort never waits on `send_gate`.
     aborted: AtomicBool,
     receive: tokio::sync::Mutex<ReceiveState>,
+    rx: Arc<RxBuffer>,
     /// Bytes queued for this stream but not yet `recv`'d. Decremented on consume; shared with the
     /// reader, which increments it and enforces `fc.max_buffered`.
     buffered: Arc<AtomicUsize>,
     /// Our send credit (flow control on), or `None`. Drained by `send`, refilled by inbound
     /// `WindowUpdate`s (applied by the reader).
     send_window: Option<Arc<Semaphore>>,
-    remote_eof_clean: Arc<AtomicBool>,
-    remote_fin_pending: Arc<AtomicBool>,
     local_fin_sent: Arc<AtomicBool>,
     remote_fin_received: Arc<AtomicBool>,
     diag: Arc<MuxDiagnostics>,
 }
 
 struct ReceiveState {
-    rx: mpsc::Receiver<Option<AccountedChunk>>,
     consumed: usize,
     // Retain a dequeued chunk if recv is cancelled while waiting for command capacity.
     pending: Option<Bytes>,
@@ -760,44 +890,42 @@ impl Stream {
             return Ok(None);
         }
         if receive.pending.is_none() {
-            let next_item = if self.remote_fin_pending.load(Ordering::Acquire) {
-                match receive.rx.try_recv() {
-                    Ok(item) => Some(item),
-                    Err(mpsc::error::TryRecvError::Empty)
-                    | Err(mpsc::error::TryRecvError::Disconnected) => {
+            let accounted = loop {
+                let notified = self.rx.notify.notified();
+                tokio::pin!(notified);
+                // Register waiter BEFORE inspecting state so no wakeup can ever be missed.
+                notified.as_mut().enable();
+                let next = {
+                    let mut q = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(chunk) = q.items.pop_front() {
+                        RxPop::Chunk(chunk)
+                    } else if self.aborted.load(Ordering::Acquire) || (q.closed && !q.clean_eof) {
+                        RxPop::Reset
+                    } else if q.remote_fin || (q.closed && q.clean_eof) {
+                        RxPop::CleanEof
+                    } else {
+                        RxPop::Wait
+                    }
+                };
+                match next {
+                    RxPop::Chunk(chunk) => break chunk,
+                    RxPop::CleanEof => {
                         receive.eof_seen = true;
                         return Ok(None);
                     }
+                    RxPop::Reset => return Err(Error::Closed),
+                    RxPop::Wait => notified.await,
                 }
-            } else {
-                receive.rx.recv().await
             };
-            match next_item {
-                Some(Some(accounted)) => {
-                    let chunk = accounted.bytes.clone();
-                    let n = chunk.len();
-                    drop(accounted);
-                    let after = self.buffered.load(Ordering::SeqCst);
-                    self.diag.note_app_read(self.id, n, after);
-                    if self.send_window.is_some() {
-                        receive.consumed += n;
-                    }
-                    receive.pending = Some(chunk);
-                }
-                Some(None) => {
-                    receive.eof_seen = true;
-                    return Ok(None);
-                }
-                None => {
-                    if self.remote_eof_clean.load(Ordering::Acquire)
-                        && !self.aborted.load(Ordering::Acquire)
-                    {
-                        receive.eof_seen = true;
-                        return Ok(None);
-                    }
-                    return Err(Error::Closed);
-                }
+            let chunk = accounted.bytes.clone();
+            let n = chunk.len();
+            drop(accounted);
+            let after = self.buffered.load(Ordering::SeqCst);
+            self.diag.note_app_read(self.id, n, after);
+            if self.send_window.is_some() {
+                receive.consumed += n;
             }
+            receive.pending = Some(chunk);
         }
         if receive.consumed >= self.fc.window_threshold {
             let max_step = self
@@ -924,6 +1052,28 @@ impl Stream {
             }))
             .await
             .map_err(|_| Error::Closed)
+    }
+}
+
+/// Enqueue a `CLOSE` frame onto the bounded VIP control channel without allowing unbounded memory
+/// growth or indefinite reader head-of-line blocking under flood. Returns `false` iff the writer
+/// channel is closed.
+async fn send_bounded_vip_close(vip: &mpsc::Sender<Command>, stream_id: u32) -> bool {
+    let cmd = Command::Write(Frame {
+        stream_id,
+        ftype: FrameType::Close as u8,
+        payload: Bytes::new(),
+    });
+    match vip.try_send(cmd) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(cmd)) => {
+            // Yield once so a healthy writer on a single-threaded scheduler can drain queued
+            // control frames; if still full (e.g. a peer flooding OPENs without reading), drop
+            // this reject rather than stalling active streams or growing memory without bound.
+            tokio::task::yield_now().await;
+            !matches!(vip.try_send(cmd), Err(mpsc::error::TrySendError::Closed(_)))
+        }
     }
 }
 
@@ -1091,6 +1241,9 @@ pub struct Mux {
     rtt: RttHandle,
     /// Lightweight diagnostic counters and optional bounded ring event log.
     diag: Arc<MuxDiagnostics>,
+    /// Shared active-stream map handle (for diagnostics/test verification of map cleanup).
+    #[cfg(test)]
+    streams: Streams,
 }
 
 impl Mux {
@@ -1288,7 +1441,7 @@ impl Mux {
                                         if sink.remote_fin_received.load(Ordering::Acquire)
                                             && let Some(removed) = map.remove(&f.stream_id)
                                         {
-                                            removed.close();
+                                            removed.close_clean();
                                             w_diag.note_stream_removed(f.stream_id);
                                         }
                                     }
@@ -1439,6 +1592,28 @@ impl Mux {
                             continue;
                         } else if bt == FrameType::Open as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
+                            if f.stream_id == 0 {
+                                break; // malformed OPEN targeting control stream 0 → abort session
+                            }
+                            let precheck = {
+                                let map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
+                                if map.contains_key(&f.stream_id) {
+                                    Err(()) // duplicate active stream_id → protocol violation
+                                } else {
+                                    Ok(map.len() >= max_peer_streams)
+                                }
+                            };
+                            match precheck {
+                                Err(()) => break,
+                                Ok(true) => {
+                                    r_diag.note_open_rejected_capacity(f.stream_id);
+                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(false) => {}
+                            }
                             let raw = String::from_utf8_lossy(&f.payload).into_owned();
                             let (kind, target) = parse_open_target(raw);
                             let (stream, sink) = new_stream(
@@ -1452,13 +1627,29 @@ impl Mux {
                                 r_session_buffered.clone(),
                                 r_diag.clone(),
                             );
-                            {
+                            let insert_outcome = {
                                 let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
-                                if map.len() >= max_peer_streams {
-                                    break; // peer opened too many concurrent streams → abort (L3)
+                                if map.contains_key(&f.stream_id) {
+                                    Err(())
+                                } else if map.len() >= max_peer_streams {
+                                    Ok(false)
+                                } else {
+                                    map.insert(f.stream_id, sink);
+                                    r_diag.note_active_streams(map.len());
+                                    Ok(true)
                                 }
-                                map.insert(f.stream_id, sink);
-                                r_diag.note_active_streams(map.len());
+                            };
+                            match insert_outcome {
+                                Err(()) => break,
+                                Ok(false) => {
+                                    drop(stream);
+                                    r_diag.note_open_rejected_capacity(f.stream_id);
+                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(true) => {}
                             }
                             if inc_tx.send(stream).await.is_err() {
                                 break;
@@ -1466,7 +1657,7 @@ impl Mux {
                         } else if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
                             // DATA (stream) and DATAGRAM (one packet) both route to the per-stream
-                            // channel. Nonblocking enqueue bounds message count, per-stream bytes,
+                            // buffer. Nonblocking enqueue bounds message count, per-stream bytes,
                             // and aggregate session bytes without head-of-line blocking other
                             // streams. Clone the sink out of the map first so we never hold the
                             // Mutex guard across an .await.
@@ -1477,20 +1668,69 @@ impl Mux {
                                 .cloned();
                             if let Some(sink) = sink {
                                 let n = f.payload.len();
-                                let (accounted, buffered, sess_buffered) = AccountedChunk::new(
+                                let (accounted, buffered, mut sess_buffered) = AccountedChunk::new(
                                     f.payload,
                                     sink.buffered.clone(),
                                     sink.session_buffered.clone(),
                                 );
+                                // Fairness under tight session caps (e.g. SmallVps 4 MiB): if this
+                                // stream is within its own per-stream cap, prefer evicting a
+                                // heavier stalled/slow sibling stream (reclaiming its buffered
+                                // bytes immediately) rather than unfairly dropping an innocent
+                                // short stream.
+                                if buffered <= flow_control.max_buffered
+                                    && sess_buffered > flow_control.max_session_buffered
+                                {
+                                    let mut writer_dead = false;
+                                    while sess_buffered > flow_control.max_session_buffered {
+                                        let victim = {
+                                            let mut map =
+                                                r_streams.lock().unwrap_or_else(|e| e.into_inner());
+                                            let chosen = map
+                                                .iter()
+                                                .filter(|(id, _)| **id != f.stream_id)
+                                                .map(|(id, s)| {
+                                                    (*id, s.buffered.load(Ordering::Acquire))
+                                                })
+                                                .filter(|(_, b)| *b > buffered && *b > 0)
+                                                .max_by(|(id_a, b_a), (id_b, b_b)| {
+                                                    b_a.cmp(b_b).then_with(|| id_b.cmp(id_a))
+                                                });
+                                            chosen.and_then(|(vid, vbuf)| {
+                                                map.remove(&vid).map(|vsink| (vid, vbuf, vsink))
+                                            })
+                                        };
+                                        let Some((vid, vbuf, vsink)) = victim else {
+                                            break;
+                                        };
+                                        vsink.evict_for_session_cap();
+                                        r_diag.note_rx_buffer_overflow_reset(
+                                            vid,
+                                            vbuf,
+                                            sess_buffered,
+                                        );
+                                        r_diag.note_stream_removed(vid);
+                                        if !send_bounded_vip_close(&r_cmd_tx.vip, vid).await {
+                                            writer_dead = true;
+                                            break;
+                                        }
+                                        sess_buffered =
+                                            sink.session_buffered.load(Ordering::SeqCst);
+                                    }
+                                    if writer_dead {
+                                        drop(accounted);
+                                        break;
+                                    }
+                                }
                                 let overflow = buffered > flow_control.max_buffered
                                     || sess_buffered > flow_control.max_session_buffered;
-                                let try_send_err = if overflow {
+                                let push_outcome = if overflow {
                                     drop(accounted);
-                                    false
+                                    PushOutcome::Full
                                 } else {
-                                    sink.data_tx.try_send(Some(accounted)).is_err()
+                                    sink.rx.push_data(accounted)
                                 };
-                                if overflow || try_send_err {
+                                if overflow || push_outcome == PushOutcome::Full {
                                     // `accounted` already dropped (auto-decremented both counters).
                                     // Reset just this stream instead of buffering without bound or
                                     // stalling the mux.
@@ -1508,17 +1748,14 @@ impl Mux {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&f.stream_id)
                                     {
-                                        sink.close();
+                                        sink.close_abort();
                                         r_diag.note_stream_removed(f.stream_id);
                                     }
-                                    let _ = r_cmd_tx
-                                        .vip
-                                        .send(Command::Write(Frame {
-                                            stream_id: f.stream_id,
-                                            ftype: FrameType::Close as u8,
-                                            payload: Bytes::new(),
-                                        }))
-                                        .await;
+                                    if !send_bounded_vip_close(&r_cmd_tx.vip, f.stream_id).await {
+                                        break;
+                                    }
+                                } else if push_outcome == PushOutcome::Closed {
+                                    r_diag.note_late_data_dropped(f.stream_id, n);
                                 } else {
                                     r_diag.note_data_received(f.stream_id, n, buffered);
                                 }
@@ -1556,15 +1793,12 @@ impl Mux {
                             r_diag.note_fin_received(f.stream_id);
                             let mut map = r_streams.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(sink) = map.get(&f.stream_id).cloned() {
-                                sink.remote_eof_clean.store(true, Ordering::Release);
                                 sink.remote_fin_received.store(true, Ordering::Release);
-                                if sink.data_tx.try_send(None).is_err() {
-                                    sink.remote_fin_pending.store(true, Ordering::Release);
-                                }
+                                sink.rx.mark_remote_fin();
                                 if sink.local_fin_sent.load(Ordering::Acquire)
                                     && let Some(removed) = map.remove(&f.stream_id)
                                 {
-                                    removed.close();
+                                    removed.close_clean();
                                     r_diag.note_stream_removed(f.stream_id);
                                 }
                             }
@@ -1576,13 +1810,7 @@ impl Mux {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&f.stream_id)
                             {
-                                // Legacy peers without CAP_HALF_CLOSE use Close as their normal
-                                // EOF signal; CAP_HALF_CLOSE peers use Fin for clean EOF and Close
-                                // for full abort/reset unless Fin was already received.
-                                if !half_close_on {
-                                    sink.remote_eof_clean.store(true, Ordering::Release);
-                                }
-                                sink.close();
+                                sink.close_peer_close(half_close_on);
                                 r_diag.note_stream_removed(f.stream_id);
                             }
                         } else if is_critical(f.ftype) {
@@ -1697,7 +1925,22 @@ impl Mux {
             half_close: half_close_on,
             rtt: rtt_handle,
             diag,
+            #[cfg(test)]
+            streams,
         })
+    }
+
+    #[cfg(test)]
+    fn active_stream_count(&self) -> usize {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    fn contains_stream(&self, id: u32) -> bool {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
     }
 
     /// Effective per-stream flow-control configuration used by this mux.
@@ -2146,7 +2389,7 @@ mod tests {
         let payload = Bytes::from(vec![42; WINDOW_THRESHOLD]);
         let (accounted, _, _) =
             AccountedChunk::new(payload.clone(), sink.buffered.clone(), session_buf);
-        sink.data_tx.try_send(Some(accounted)).unwrap();
+        assert_eq!(sink.rx.push_data(accounted), PushOutcome::Pushed);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), stream.recv())
                 .await
@@ -2670,15 +2913,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborts_when_peer_opens_too_many_streams() {
+    async fn rejects_excess_opens_without_aborting_session() {
         use crate::frame::{Frame, FrameType};
-        use crate::transport::{FrameRead, FrameWrite};
+        use crate::transport::FrameRead;
         use core::future::Future;
 
-        // Reader: HELLO, then an unbounded stream of OPEN frames with fresh ids
-        // (never closed), then pends forever. A correct mux must abort the
-        // session once the concurrent-stream cap is exceeded rather than grow
-        // its stream map without bound. (L3)
+        // Reader: HELLO, then MAX_CONCURRENT_PEER_STREAMS + 3 OPEN frames with fresh ids,
+        // then pends forever. Excess OPENs must be rejected individually with CLOSE while
+        // keeping the stream map bounded at MAX_CONCURRENT_PEER_STREAMS and keeping the
+        // session alive.
         struct FloodReader {
             next: u32,
         }
@@ -2693,7 +2936,7 @@ mod tests {
                             ftype: FrameType::Hello as u8,
                             payload: Bytes::from(hello().encode()),
                         })
-                    } else if id <= (MAX_CONCURRENT_PEER_STREAMS as u32 + 1) {
+                    } else if id <= (MAX_CONCURRENT_PEER_STREAMS as u32 + 3) {
                         Ok(Frame {
                             stream_id: id,
                             ftype: FrameType::Open as u8,
@@ -2706,27 +2949,128 @@ mod tests {
                 }
             }
         }
-        struct SinkWriter;
-        impl FrameWrite for SinkWriter {
-            async fn write_frame(&mut self, _frame: &Frame) -> crate::Result<()> {
-                Ok(())
-            }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut mux = Mux::start(
+            FloodReader { next: 0 },
+            RecordingWriter { sent: sent.clone() },
+            hello(),
+            Role::Server,
+        )
+        .await
+        .unwrap();
+
+        let closed = mux.closed_receiver();
+        let mut accepted = Vec::with_capacity(MAX_CONCURRENT_PEER_STREAMS);
+        for _ in 0..MAX_CONCURRENT_PEER_STREAMS {
+            accepted.push(
+                tokio::time::timeout(Duration::from_secs(5), mux.accept())
+                    .await
+                    .expect("must accept streams up to MAX_CONCURRENT_PEER_STREAMS")
+                    .expect("session must stay alive up to cap"),
+            );
         }
 
-        let mut mux = Mux::start(FloodReader { next: 0 }, SinkWriter, hello(), Role::Server)
+        // Wait until all 3 excess OPENs have been rejected with CLOSE frames.
+        let excess_ids = [
+            MAX_CONCURRENT_PEER_STREAMS as u32 + 1,
+            MAX_CONCURRENT_PEER_STREAMS as u32 + 2,
+            MAX_CONCURRENT_PEER_STREAMS as u32 + 3,
+        ];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let closes: Vec<u32> = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| base_type(f.ftype) == FrameType::Close as u8)
+                    .map(|f| f.stream_id)
+                    .collect();
+                if excess_ids.iter().all(|id| closes.contains(id)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("excess OPENs must receive CLOSE rejection frames");
+
+        assert!(
+            !*closed.borrow(),
+            "normal capacity exhaustion must not tear down the mux session"
+        );
+        assert_eq!(mux.active_stream_count(), MAX_CONCURRENT_PEER_STREAMS);
+        assert_eq!(mux.diagnostics().snapshot().open_rejected_capacity, 3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), mux.accept())
+                .await
+                .is_err(),
+            "rejected OPENs must never be delivered to accept()"
+        );
+        drop(accepted);
+    }
+
+    #[tokio::test]
+    async fn malformed_open_still_aborts_session() {
+        // Case 1: OPEN with stream_id == 0 (reserved for control) must tear down session.
+        {
+            let frames = VecDeque::from([
+                hello_frame(hello()),
+                Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"bad:0"),
+                },
+            ]);
+            let mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                hello(),
+                Role::Server,
+            )
             .await
             .unwrap();
+            let mut closed = mux.closed_receiver();
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+                .await
+                .expect("OPEN with stream_id 0 must abort session")
+                .unwrap();
+        }
 
-        // Drain accepted streams (dropping them, so the map keeps growing) until
-        // the session is torn down.
-        let mut closed = mux.closed_receiver();
-        let drain = tokio::spawn(async move { while mux.accept().await.is_ok() {} });
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), closed.wait_for(|v| *v))
+        // Case 2: Duplicate OPEN for an already-active stream_id must tear down session.
+        {
+            let frames = VecDeque::from([
+                hello_frame(hello()),
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"ok:443"),
+                },
+                Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"dup:443"),
+                },
+            ]);
+            let mut mux = Mux::start(
+                ScriptedThenSilent { frames },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                hello(),
+                Role::Server,
+            )
             .await
-            .expect("session must abort once the peer exceeds the stream cap")
             .unwrap();
-        drain.abort();
+            let _first = mux.accept().await.unwrap();
+            let mut closed = mux.closed_receiver();
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+                .await
+                .expect("duplicate active OPEN must abort session")
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3925,6 +4269,395 @@ mod tests {
                 .iter()
                 .any(|f| base_type(f.ftype) == FrameType::Fin as u8),
             "must never emit FrameType::Fin to a peer that did not advertise CAP_HALF_CLOSE"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_streams_limit_two_preserves_active_streams_and_reopens_after_close() {
+        let h = Hello::new(
+            1,
+            1,
+            CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW,
+        );
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+
+        let srv_opts = MuxOptions::default().with_max_concurrent_peer_streams(2);
+        let release_s1 = Arc::new(tokio::sync::Notify::new());
+        let release_s2 = Arc::new(tokio::sync::Notify::new());
+        let rel_s1_srv = release_s1.clone();
+        let rel_s2_srv = release_s2.clone();
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::start_with_options(r, w, h, Role::Server, srv_opts)
+                .await
+                .unwrap();
+            let s_closed = mux.closed_receiver();
+
+            let s1 = mux.accept().await.unwrap();
+            let s2 = mux.accept().await.unwrap();
+
+            let t1 = tokio::spawn(async move {
+                let first = s1.recv_chunk().await.unwrap().unwrap();
+                assert_eq!(first.as_ref(), b"s1-req-1");
+                s1.send(Bytes::from_static(b"s1-resp-1")).await.unwrap();
+                rel_s1_srv.notified().await;
+                let second = s1.recv_chunk().await.unwrap().unwrap();
+                assert_eq!(second.as_ref(), b"s1-req-2");
+                assert!(s1.recv_chunk().await.unwrap().is_none());
+                s1.send(Bytes::from_static(b"s1-resp-2")).await.unwrap();
+                s1.shutdown_write().await.unwrap();
+                s1.close().await.unwrap();
+            });
+
+            let t2 = tokio::spawn(async move {
+                let first = s2.recv_chunk().await.unwrap().unwrap();
+                assert_eq!(first.as_ref(), b"s2-req-1");
+                s2.send(Bytes::from_static(b"s2-resp-1")).await.unwrap();
+                rel_s2_srv.notified().await;
+                let second = s2.recv_chunk().await.unwrap().unwrap();
+                assert_eq!(second.as_ref(), b"s2-req-2");
+                assert!(s2.recv_chunk().await.unwrap().is_none());
+                s2.send(Bytes::from_static(b"s2-resp-2")).await.unwrap();
+                s2.shutdown_write().await.unwrap();
+                s2.close().await.unwrap();
+            });
+
+            // Wait for the 4th stream (after s1 closes); the rejected 3rd stream must never arrive.
+            let s4 = tokio::time::timeout(Duration::from_secs(5), mux.accept())
+                .await
+                .expect("s4 must be accepted after s1 frees a slot")
+                .expect("server mux must stay open");
+            assert_eq!(
+                s4.target, "after-free.test:443",
+                "rejected 3rd stream must never be delivered to accept()"
+            );
+            let msg = s4.recv_chunk().await.unwrap().unwrap();
+            assert_eq!(msg.as_ref(), b"s4-hello");
+            assert!(s4.recv_chunk().await.unwrap().is_none());
+            s4.send(Bytes::from_static(b"s4-world")).await.unwrap();
+            s4.shutdown_write().await.unwrap();
+            s4.close().await.unwrap();
+
+            t1.await.unwrap();
+            t2.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while mux.active_stream_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all server stream map entries must clean up after close");
+            assert!(!*s_closed.borrow(), "server mux must never tear down");
+            assert_eq!(mux.session_buffered_bytes(), 0);
+            mux.diagnostics().snapshot()
+        });
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (r, w) = sess.into_halves();
+        let mut mux = Mux::start(r, w, h, Role::Client).await.unwrap();
+        let c_closed = mux.closed_receiver();
+
+        let s1 = mux.open("stream1.test:443").await.unwrap();
+        let s2 = mux.open("stream2.test:443").await.unwrap();
+
+        s1.send(Bytes::from_static(b"s1-req-1")).await.unwrap();
+        s2.send(Bytes::from_static(b"s2-req-1")).await.unwrap();
+        assert_eq!(
+            s1.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"s1-resp-1"
+        );
+        assert_eq!(
+            s2.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"s2-resp-1"
+        );
+
+        // Open a 3rd stream while limit=2 is full: must be cleanly rejected with CLOSE while
+        // keeping the mux session and streams 1 & 2 completely alive!
+        let s3 = mux.open("rejected3.test:443").await.unwrap();
+        let s3_id = s3.id();
+        let s3_res = tokio::time::timeout(Duration::from_secs(2), s3.recv_chunk())
+            .await
+            .expect("rejected 3rd stream must receive CLOSE promptly");
+        assert!(
+            s3_res.is_err(),
+            "rejected 3rd stream must fail with Closed, got {s3_res:?}"
+        );
+        assert!(
+            !mux.contains_stream(s3_id),
+            "rejected 3rd stream must be cleaned up from client stream map"
+        );
+        assert!(
+            !*c_closed.borrow(),
+            "client mux must remain open after 3rd stream rejection"
+        );
+
+        // Complete s1 cleanly so a slot frees up, while s2 stays open.
+        release_s1.notify_one();
+        s1.send(Bytes::from_static(b"s1-req-2")).await.unwrap();
+        s1.shutdown_write().await.unwrap();
+        assert_eq!(
+            s1.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"s1-resp-2"
+        );
+        assert!(s1.recv_chunk().await.unwrap().is_none());
+        s1.close().await.unwrap();
+        // Give server a brief moment to remove s1 on FIN+FIN.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Open a new stream s4 now that 1 slot is free: must succeed!
+        let s4 = mux.open("after-free.test:443").await.unwrap();
+        s4.send(Bytes::from_static(b"s4-hello")).await.unwrap();
+        s4.shutdown_write().await.unwrap();
+        assert_eq!(
+            s4.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"s4-world"
+        );
+        assert!(s4.recv_chunk().await.unwrap().is_none());
+        s4.close().await.unwrap();
+
+        // Finish s2 cleanly with 100% intact data.
+        release_s2.notify_one();
+        s2.send(Bytes::from_static(b"s2-req-2")).await.unwrap();
+        s2.shutdown_write().await.unwrap();
+        assert_eq!(
+            s2.recv_chunk().await.unwrap().unwrap().as_ref(),
+            b"s2-resp-2"
+        );
+        assert!(s2.recv_chunk().await.unwrap().is_none());
+        s2.close().await.unwrap();
+
+        let s_snap = tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("server must finish cleanly")
+            .unwrap();
+        assert_eq!(s_snap.active_streams_peak, 2);
+        assert_eq!(s_snap.open_rejected_capacity, 1);
+        assert!(!*c_closed.borrow());
+    }
+
+    #[tokio::test]
+    async fn small_vps_profile_127_128_129_preserves_all_128_streams() {
+        let h = Hello::new(
+            1,
+            1,
+            CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW,
+        );
+        let server_kp = generate_keypair().unwrap();
+        let server_pub = server_kp.public.clone();
+        let server_priv = server_kp.private.clone();
+        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+
+        let srv_opts = MuxOptions::aegis_for_resource_profile(ResourceProfile::SmallVps);
+        assert_eq!(srv_opts.max_concurrent_peer_streams, 128);
+
+        let srv = tokio::spawn(async move {
+            let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
+                .await
+                .unwrap();
+            let (r, w) = sess.into_halves();
+            let mut mux = Mux::start_with_options(r, w, h, Role::Server, srv_opts)
+                .await
+                .unwrap();
+            let s_closed = mux.closed_receiver();
+
+            let mut handles = Vec::with_capacity(128);
+            for i in 0..128usize {
+                let s = tokio::time::timeout(Duration::from_secs(5), mux.accept())
+                    .await
+                    .unwrap_or_else(|_| panic!("accept stream {i} timed out"))
+                    .unwrap_or_else(|e| panic!("accept stream {i} failed: {e}"));
+                handles.push(tokio::spawn(async move {
+                    let req = s.recv_chunk().await.unwrap().unwrap();
+                    let expected = format!("req-{i}");
+                    assert_eq!(req.as_ref(), expected.as_bytes());
+                    assert!(s.recv_chunk().await.unwrap().is_none());
+                    s.send(Bytes::from(format!("resp-{i}"))).await.unwrap();
+                    s.shutdown_write().await.unwrap();
+                    s.close().await.unwrap();
+                }));
+            }
+            for hnd in handles {
+                hnd.await.unwrap();
+            }
+            assert!(!*s_closed.borrow(), "server mux must remain open");
+            mux.diagnostics().snapshot()
+        });
+
+        let client_kp = generate_keypair().unwrap();
+        let sess = Session::connect(c_io, &server_pub, &client_kp.private, PROTOCOL_MAJOR)
+            .await
+            .unwrap();
+        let (r, w) = sess.into_halves();
+        let mut mux = Mux::start(r, w, h, Role::Client).await.unwrap();
+        let c_closed = mux.closed_receiver();
+
+        // Open 127 streams, then the 128th stream (exact SmallVps ceiling).
+        let mut streams = Vec::with_capacity(128);
+        for i in 0..127usize {
+            streams.push(mux.open(&format!("s-{i}.test:443")).await.unwrap());
+        }
+        streams.push(mux.open("s-127.test:443").await.unwrap());
+
+        // Open the 129th stream: must be rejected cleanly with CLOSE while keeping all 128 intact.
+        let s129 = mux.open("s-128-overflow.test:443").await.unwrap();
+        let s129_res = tokio::time::timeout(Duration::from_secs(3), s129.recv_chunk())
+            .await
+            .expect("129th stream must be rejected promptly");
+        assert!(
+            s129_res.is_err(),
+            "129th stream must fail with Closed, got {s129_res:?}"
+        );
+        assert!(
+            !*c_closed.borrow(),
+            "client mux must stay alive after 129th stream rejection"
+        );
+
+        // Exchange data on all 128 active streams and verify 100% integrity.
+        let mut client_tasks = Vec::with_capacity(128);
+        for (i, s) in streams.into_iter().enumerate() {
+            client_tasks.push(tokio::spawn(async move {
+                s.send(Bytes::from(format!("req-{i}"))).await.unwrap();
+                s.shutdown_write().await.unwrap();
+                let resp = s.recv_chunk().await.unwrap().unwrap();
+                assert_eq!(resp.as_ref(), format!("resp-{i}").as_bytes());
+                assert!(s.recv_chunk().await.unwrap().is_none());
+                s.close().await.unwrap();
+            }));
+        }
+        for t in client_tasks {
+            t.await.unwrap();
+        }
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), srv)
+            .await
+            .expect("server must finish all 128 streams")
+            .unwrap();
+        assert_eq!(snap.active_streams_peak, 128);
+        assert_eq!(snap.open_rejected_capacity, 1);
+        assert!(!*c_closed.borrow());
+    }
+
+    #[tokio::test]
+    async fn small_vps_4mib_cap_preserves_short_stream_over_four_full_slow_streams() {
+        let h = Hello::new(
+            1,
+            1,
+            CAP_QOS_VIP | CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW,
+        );
+        let srv_opts = MuxOptions::aegis_for_resource_profile(ResourceProfile::SmallVps);
+        assert_eq!(
+            srv_opts.flow_control.max_session_buffered,
+            SMALL_VPS_MAX_SESSION_BUFFERED
+        );
+
+        let mut frames = std::collections::VecDeque::from([hello_frame(h)]);
+        for id in [1u32, 3, 5, 7, 9] {
+            frames.push_back(Frame {
+                stream_id: id,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from(format!("stream-{id}.test:443")),
+            });
+        }
+        // Fill 4 slow streams (1, 3, 5, 7) to 1 MiB each = exact 4 MiB SmallVps session cap.
+        for id in [1u32, 3, 5, 7] {
+            let mut remaining = EXTENDED_INIT_WINDOW;
+            while remaining > 0 {
+                let n = remaining.min(MAX_FRAME_PAYLOAD);
+                frames.push_back(Frame {
+                    stream_id: id,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::from(vec![id as u8; n]),
+                });
+                remaining -= n;
+            }
+        }
+        // Now a 5th innocent short stream (id=9) sends 1 KiB + FIN.
+        let short_payload = vec![0xABu8; 1024];
+        frames.push_back(Frame {
+            stream_id: 9,
+            ftype: FrameType::Data as u8,
+            payload: Bytes::from(short_payload.clone()),
+        });
+        frames.push_back(Frame {
+            stream_id: 9,
+            ftype: FrameType::Fin as u8,
+            payload: Bytes::new(),
+        });
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut mux = Mux::start_with_options(
+            ScriptedThenSilent { frames },
+            RecordingWriter { sent: sent.clone() },
+            h,
+            Role::Server,
+            srv_opts,
+        )
+        .await
+        .unwrap();
+
+        let s1 = mux.accept().await.unwrap();
+        let s3 = mux.accept().await.unwrap();
+        let s5 = mux.accept().await.unwrap();
+        let s7 = mux.accept().await.unwrap();
+        let s9 = mux.accept().await.unwrap();
+
+        // Short 5th stream MUST survive and receive 100% of its payload + clean EOF!
+        let got_short = tokio::time::timeout(Duration::from_secs(2), s9.recv_chunk())
+            .await
+            .expect("short 5th stream must not stall")
+            .expect("short 5th stream must not be unfairly dropped before full slow streams")
+            .expect("short 5th stream must receive payload");
+        assert_eq!(got_short.as_ref(), short_payload.as_slice());
+        assert!(
+            s9.recv_chunk().await.unwrap().is_none(),
+            "short 5th stream must observe clean FIN"
+        );
+
+        // Session buffer must never exceed the 4 MiB SmallVps cap.
+        assert!(
+            mux.session_buffered_bytes() <= SMALL_VPS_MAX_SESSION_BUFFERED,
+            "session_buffered={} exceeded 4 MiB cap",
+            mux.session_buffered_bytes()
+        );
+
+        // One of the full slow streams (stream 1, oldest full hogger) was evicted with CLOSE,
+        // while the other 3 slow streams remain intact and readable.
+        assert!(
+            s1.recv_chunk().await.is_err(),
+            "evicted full slow stream must observe reset error"
+        );
+        for (stream, expected_byte) in [(&s3, 3u8), (&s5, 5u8), (&s7, 7u8)] {
+            let chunk = stream
+                .recv_chunk()
+                .await
+                .expect("non-evicted slow stream must remain intact")
+                .expect("slow stream must still have its buffered data");
+            assert!(chunk.iter().all(|&b| b == expected_byte));
+        }
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.stream_id == 1 && base_type(f.ftype) == FrameType::Close as u8),
+            "evicted slow stream must be notified with CLOSE"
+        );
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.stream_id == 9 && base_type(f.ftype) == FrameType::Close as u8),
+            "short 5th stream must NOT be sent CLOSE"
         );
     }
 }
