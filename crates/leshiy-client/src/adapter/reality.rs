@@ -22,6 +22,13 @@ impl DatagramFlow for MuxDatagramFlow {
     async fn recv(&mut self) -> Result<bytes::Bytes> {
         self.0.recv().await.map_err(|_| ClientError::ConnectFailed)
     }
+    async fn recv_datagram(&mut self) -> Result<Option<bytes::Bytes>> {
+        match self.0.recv_chunk().await {
+            Ok(Some(b)) => Ok(Some(b)),
+            Ok(None) => Ok(None),
+            Err(_) => Err(ClientError::ConnectFailed),
+        }
+    }
     async fn close(&mut self) -> Result<()> {
         self.0.close().await.map_err(|_| ClientError::ConnectFailed)
     }
@@ -132,6 +139,12 @@ impl Tunnel for RealityTunnel {
     }
     async fn probe_liveness(&self, timeout: std::time::Duration) -> Option<bool> {
         Some(self.conn.probe_liveness(timeout).await)
+    }
+    async fn probe_liveness_detailed(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<crate::transport::LivenessProbeOutcome> {
+        Some(self.conn.probe_liveness_detailed(timeout).await)
     }
 }
 

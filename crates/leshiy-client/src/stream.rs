@@ -54,6 +54,14 @@ pub trait ProxyStream: Send + Sync {
 pub trait DatagramFlow: Send {
     async fn send(&mut self, data: Bytes) -> Result<()>;
     async fn recv(&mut self) -> Result<Bytes>;
+    /// Receive one datagram with typed EOF distinction:
+    /// - `Ok(Some(b))` is a received datagram (including a valid zero-length UDP packet when
+    ///   `b.is_empty()`),
+    /// - `Ok(None)` is clean end-of-association,
+    /// - `Err(e)` is an abnormal reset/transport error.
+    async fn recv_datagram(&mut self) -> Result<Option<Bytes>> {
+        self.recv().await.map(Some)
+    }
     async fn close(&mut self) -> Result<()>;
 }
 

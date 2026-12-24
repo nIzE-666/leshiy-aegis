@@ -337,6 +337,15 @@ impl RealityConn {
         self.liveness.probe_liveness(timeout).await
     }
 
+    /// Detailed variant of [`Self::probe_liveness`] distinguishing `Alive`, `Dead`, and
+    /// `EnqueueCongested`.
+    pub async fn probe_liveness_detailed(
+        &self,
+        timeout: std::time::Duration,
+    ) -> leshiy_core::mux::LivenessProbeOutcome {
+        self.liveness.probe_liveness_detailed(timeout).await
+    }
+
     /// Open a tunneled stream to `target` ("host:port") over the mux.
     pub async fn open(&self, target: &str) -> crate::Result<leshiy_core::mux::Stream> {
         self.mux

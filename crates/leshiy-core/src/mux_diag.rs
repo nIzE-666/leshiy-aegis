@@ -40,6 +40,7 @@ pub enum MuxEventKind {
     RejectCloseOverflowDropped,
     PendingCloseBackpressureWait,
     PendingCloseBackpressureTimeout,
+    PendingCloseUrgentFailClosed,
     MalformedControlFrameDropped,
     DataQueued,
     DataWritten,
@@ -124,6 +125,8 @@ pub struct MuxDiagSnapshot {
     pub pending_close_backpressure_waits: u64,
     #[serde(default)]
     pub pending_close_backpressure_timeouts: u64,
+    #[serde(default)]
+    pub pending_close_urgent_fail_closed: u64,
     pub malformed_control_frames_dropped: u64,
     pub data_size_buckets: [u64; 6],
     pub wu_size_buckets: [u64; 5],
@@ -177,6 +180,7 @@ pub struct MuxDiagnostics {
     pending_close_max_age_us: AtomicU64,
     pending_close_backpressure_waits: AtomicU64,
     pending_close_backpressure_timeouts: AtomicU64,
+    pending_close_urgent_fail_closed: AtomicU64,
     malformed_control_frames_dropped: AtomicU64,
     data_size_buckets: [AtomicU64; 6],
     wu_size_buckets: [AtomicU64; 5],
@@ -238,6 +242,7 @@ impl MuxDiagnostics {
             pending_close_max_age_us: AtomicU64::new(0),
             pending_close_backpressure_waits: AtomicU64::new(0),
             pending_close_backpressure_timeouts: AtomicU64::new(0),
+            pending_close_urgent_fail_closed: AtomicU64::new(0),
             malformed_control_frames_dropped: AtomicU64::new(0),
             data_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             wu_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -387,6 +392,19 @@ impl MuxDiagnostics {
         self.record_event(
             stream_id,
             MuxEventKind::PendingCloseBackpressureTimeout,
+            0,
+            depth,
+            0,
+        );
+    }
+
+    #[inline]
+    pub fn note_pending_close_urgent_fail_closed(&self, stream_id: u32, depth: usize) {
+        self.pending_close_urgent_fail_closed
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_event(
+            stream_id,
+            MuxEventKind::PendingCloseUrgentFailClosed,
             0,
             depth,
             0,
@@ -715,6 +733,9 @@ impl MuxDiagnostics {
             pending_close_backpressure_timeouts: self
                 .pending_close_backpressure_timeouts
                 .load(Ordering::Relaxed),
+            pending_close_urgent_fail_closed: self
+                .pending_close_urgent_fail_closed
+                .load(Ordering::Relaxed),
             malformed_control_frames_dropped: self
                 .malformed_control_frames_dropped
                 .load(Ordering::Relaxed),
@@ -820,6 +841,7 @@ mod tests {
 
         d.note_pending_close_backpressure_wait(515, 256);
         d.note_pending_close_backpressure_timeout(515, 256);
+        d.note_pending_close_urgent_fail_closed(517, 448);
         d.note_pending_close_popped(0, None, 42_000);
         let snap_after = d.snapshot();
         assert_eq!(snap_after.pending_close_depth, 0);
@@ -828,7 +850,8 @@ mod tests {
         assert!(snap_after.max_pending_close_age_us >= 42_000);
         assert_eq!(snap_after.pending_close_backpressure_waits, 1);
         assert_eq!(snap_after.pending_close_backpressure_timeouts, 1);
-        assert_eq!(snap_after.events.len(), 2);
+        assert_eq!(snap_after.pending_close_urgent_fail_closed, 1);
+        assert_eq!(snap_after.events.len(), 3);
         assert_eq!(
             snap_after.events[0].kind,
             MuxEventKind::PendingCloseBackpressureWait
@@ -837,5 +860,11 @@ mod tests {
             snap_after.events[1].kind,
             MuxEventKind::PendingCloseBackpressureTimeout
         );
+        assert_eq!(
+            snap_after.events[2].kind,
+            MuxEventKind::PendingCloseUrgentFailClosed
+        );
+        assert_eq!(snap_after.events[2].stream_id, 517);
+        assert_eq!(snap_after.events[2].queued_data_approx, 448);
     }
 }

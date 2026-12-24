@@ -33,10 +33,31 @@ const PENDING_CLOSE_BURST_LIMIT: u8 = 4;
 /// silently dropping any unique rejected stream ID.
 const PENDING_CLOSE_QUEUE_CAP: usize = 256;
 
-/// Strictly bounded extra headroom for synchronous `StreamDropGuard::drop()` calls so a peer
-/// `OPEN` flood holding the reader at [`PENDING_CLOSE_QUEUE_CAP`] can never crowd out an
-/// already-active local stream's drop `CLOSE`.
-const PENDING_CLOSE_URGENT_HARD_CAP: usize = PENDING_CLOSE_QUEUE_CAP + 64;
+/// Strictly bounded minimum extra headroom for synchronous `StreamDropGuard::drop()` calls so a
+/// peer `OPEN` flood holding the reader at [`PENDING_CLOSE_QUEUE_CAP`] can never crowd out
+/// already-active stream drops. Sized dynamically per session from `max_concurrent_peer_streams`
+/// (clamped to `[PENDING_CLOSE_MIN_URGENT_HEADROOM, PENDING_CLOSE_MAX_URGENT_HEADROOM]`) plus
+/// [`PENDING_CLOSE_LOCAL_URGENT_HEADROOM`] for locally initiated streams.
+const PENDING_CLOSE_MIN_URGENT_HEADROOM: usize = 128;
+const PENDING_CLOSE_LOCAL_URGENT_HEADROOM: usize = 64;
+const PENDING_CLOSE_MAX_URGENT_HEADROOM: usize = 4096;
+
+/// Compute the dynamic synchronous urgent `PendingCloses` hard cap for a session with the given
+/// concurrent peer-stream limit so every admitted peer stream (plus local stream headroom) has
+/// guaranteed terminal-`CLOSE` space even when the normal rejection queue is 100% full.
+#[inline]
+fn urgent_hard_cap_for_peer_limit(max_peer_streams: usize) -> usize {
+    PENDING_CLOSE_QUEUE_CAP
+        + max_peer_streams.clamp(
+            PENDING_CLOSE_MIN_URGENT_HEADROOM,
+            PENDING_CLOSE_MAX_URGENT_HEADROOM,
+        )
+        + PENDING_CLOSE_LOCAL_URGENT_HEADROOM
+}
+
+/// Maximum `Ping` payload length echoed verbatim in `Pong` frames (carries 8-byte monotonic
+/// liveness-probe nonces intact while preventing amplification on arbitrary oversized pings).
+const MAX_PING_ECHO_PAYLOAD: usize = 64;
 
 /// Maximum time the reader waits for the writer to drain at least one slot from a saturated
 /// [`PendingCloses`] queue before declaring the underlying transport writer wedged and tearing
@@ -373,6 +394,197 @@ impl RttState {
     }
 }
 
+struct PendingProbe {
+    nonce: u64,
+    wire_sent: bool,
+    matched: bool,
+    notify: Arc<Notify>,
+}
+
+struct PongTrackerState {
+    next_nonce: u64,
+    /// Number of empty keepalive `Ping`s currently awaiting an empty `Pong`.
+    /// Consumed FIFO before any legacy empty-`Pong` fallback can match an active probe,
+    /// ensuring a stale keepalive `Pong` never falsely satisfies `probe_liveness_detailed`.
+    keepalive_pings_in_flight: usize,
+    /// Number of timed-out probes sent on the wire to a legacy peer that has not echoed nonces.
+    /// Consumed FIFO on empty `Pong` so a late reply to an expired probe cannot satisfy a new one.
+    expired_probe_pings_in_flight: usize,
+    /// Latched `true` once the peer has echoed at least one 8-byte nonce `Pong` on this session.
+    /// Once confirmed, empty `Pong` frames are NEVER accepted for nonced liveness probes.
+    peer_echoes_nonce: bool,
+    probes: VecDeque<PendingProbe>,
+}
+
+/// Correlates active `probe_liveness_detailed` 8-byte monotonic `Ping` nonces against inbound
+/// `Pong` frames while maintaining safe backwards compatibility with legacy peers that strip
+/// `Ping` payloads and echo empty `Pong` frames.
+struct PongTracker {
+    state: Mutex<PongTrackerState>,
+}
+
+impl Default for PongTracker {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PongTrackerState {
+                next_nonce: 1,
+                keepalive_pings_in_flight: 0,
+                expired_probe_pings_in_flight: 0,
+                peer_echoes_nonce: false,
+                probes: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+struct KeepalivePingGuard {
+    tracker: Arc<PongTracker>,
+    committed: bool,
+}
+
+impl KeepalivePingGuard {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for KeepalivePingGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.keepalive_pings_in_flight = st.keepalive_pings_in_flight.saturating_sub(1);
+        }
+    }
+}
+
+struct ProbeRegistrationGuard {
+    tracker: Arc<PongTracker>,
+    nonce: u64,
+}
+
+impl Drop for ProbeRegistrationGuard {
+    fn drop(&mut self) {
+        self.tracker.unregister_probe(self.nonce);
+    }
+}
+
+impl PongTracker {
+    fn begin_keepalive_ping(self: &Arc<Self>) -> KeepalivePingGuard {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.keepalive_pings_in_flight = st.keepalive_pings_in_flight.saturating_add(1);
+        drop(st);
+        KeepalivePingGuard {
+            tracker: self.clone(),
+            committed: false,
+        }
+    }
+
+    fn register_probe(&self) -> (u64, Arc<Notify>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = st.next_nonce;
+        let next = st.next_nonce.wrapping_add(1);
+        st.next_nonce = if next == 0 { 1 } else { next };
+        let notify = Arc::new(Notify::new());
+        st.probes.push_back(PendingProbe {
+            nonce,
+            wire_sent: false,
+            matched: false,
+            notify: notify.clone(),
+        });
+        (nonce, notify)
+    }
+
+    fn note_probe_ping_writing(&self, nonce: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = st.probes.iter_mut().find(|p| p.nonce == nonce) {
+            p.wire_sent = true;
+        }
+    }
+
+    fn is_probe_matched(&self, nonce: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.probes
+            .iter()
+            .find(|p| p.nonce == nonce)
+            .is_some_and(|p| p.matched)
+    }
+
+    fn unregister_probe(&self, nonce: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.probes.iter().position(|p| p.nonce == nonce)
+            && let Some(removed) = st.probes.remove(pos)
+            && removed.wire_sent
+            && !removed.matched
+            && !st.peer_echoes_nonce
+        {
+            st.expired_probe_pings_in_flight = st.expired_probe_pings_in_flight.saturating_add(1);
+        }
+    }
+
+    fn on_pong(&self, payload: &[u8]) {
+        let to_notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if payload.len() == 8 {
+                let nonce = u64::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ]);
+                st.peer_echoes_nonce = true;
+                st.expired_probe_pings_in_flight = 0;
+                st.probes
+                    .iter_mut()
+                    .find(|p| p.nonce == nonce && !p.matched)
+                    .map(|p| {
+                        p.matched = true;
+                        p.notify.clone()
+                    })
+            } else if payload.is_empty() {
+                if st.keepalive_pings_in_flight > 0 {
+                    st.keepalive_pings_in_flight -= 1;
+                    None
+                } else if !st.peer_echoes_nonce {
+                    if st.expired_probe_pings_in_flight > 0 {
+                        st.expired_probe_pings_in_flight -= 1;
+                        None
+                    } else {
+                        // Legacy peer compatibility: peer strips Ping payload and echoes empty
+                        // Pong. Only match the oldest active probe whose Ping has already been
+                        // handed to the transport writer (rejecting any stale/unsolicited empty
+                        // Pong that arrived before our probe Ping hit the wire).
+                        st.probes
+                            .iter_mut()
+                            .find(|p| p.wire_sent && !p.matched)
+                            .map(|p| {
+                                p.matched = true;
+                                p.notify.clone()
+                            })
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = to_notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+/// Detailed outcome of an active `Ping` → `Pong` outer-carrier liveness probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivenessProbeOutcome {
+    /// Peer answered the probe `Ping` with a matching `Pong` before timeout.
+    Alive,
+    /// Probe `Ping` was accepted into the VIP queue (or connection already closed), and either
+    /// the mux closed or the timeout elapsed without a matching `Pong`.
+    Dead,
+    /// Local VIP queue stayed full until the probe deadline, so the `Ping` could not even be
+    /// enqueued — congestion on the local writer must not be misclassified as a network blackout.
+    EnqueueCongested,
+}
+
 /// Lock-free handle for active outer-tunnel liveness verification via MUX `Ping` → `Pong`.
 ///
 /// Used by freeze detectors to distinguish a genuine TSPU ~16 KiB blackhole (outer TCP dead,
@@ -383,7 +595,7 @@ impl RttState {
 pub struct MuxLivenessHandle {
     vip_tx: mpsc::Sender<Command>,
     rtt: Arc<RttState>,
-    pong_rx: watch::Receiver<u64>,
+    pong: Arc<PongTracker>,
     closed_rx: watch::Receiver<bool>,
 }
 
@@ -394,11 +606,23 @@ impl MuxLivenessHandle {
     /// carrier is alive), or `false` if the mux is already closed, the write channel failed, or
     /// `timeout` elapsed without a `Pong`.
     pub async fn probe_liveness(&self, timeout: Duration) -> bool {
+        self.probe_liveness_detailed(timeout).await == LivenessProbeOutcome::Alive
+    }
+
+    /// Detailed variant of [`Self::probe_liveness`] distinguishing `Alive`, `Dead`, and
+    /// `EnqueueCongested` (local VIP backpressure preventing probe enqueue).
+    ///
+    /// Stamps a unique 8-byte monotonic nonce in the `Ping` payload so stale keepalive `Pong`s
+    /// (empty or carrying an older probe's nonce) can never falsely satisfy a fresh probe.
+    pub async fn probe_liveness_detailed(&self, timeout: Duration) -> LivenessProbeOutcome {
         if *self.closed_rx.borrow() {
-            return false;
+            return LivenessProbeOutcome::Dead;
         }
-        let mut pong_rx = self.pong_rx.clone();
-        let before = *pong_rx.borrow_and_update();
+        let (nonce, notify) = self.pong.register_probe();
+        let _probe_guard = ProbeRegistrationGuard {
+            tracker: self.pong.clone(),
+            nonce,
+        };
         let mut closed_rx = self.closed_rx.clone();
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -408,28 +632,37 @@ impl MuxLivenessHandle {
             self.vip_tx.send(Command::write_control(Frame {
                 stream_id: 0,
                 ftype: FrameType::Ping as u8,
-                payload: Bytes::new(),
+                payload: Bytes::copy_from_slice(&nonce.to_be_bytes()),
             })),
         )
         .await;
-        if !matches!(send_res, Ok(Ok(()))) {
-            return false;
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return LivenessProbeOutcome::Dead,
+            Err(_) => return LivenessProbeOutcome::EnqueueCongested,
         }
 
         let wait_pong = async {
             loop {
-                if *pong_rx.borrow_and_update() > before {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.pong.is_probe_matched(nonce) {
                     return true;
                 }
-                if pong_rx.changed().await.is_err() {
-                    return false;
-                }
+                notified.await;
             }
         };
         tokio::select! {
             biased;
-            () = wait_watch_true(&mut closed_rx) => false,
-            alive = tokio::time::timeout_at(deadline, wait_pong) => alive.unwrap_or(false),
+            () = wait_watch_true(&mut closed_rx) => LivenessProbeOutcome::Dead,
+            alive = tokio::time::timeout_at(deadline, wait_pong) => {
+                if alive.unwrap_or(false) {
+                    LivenessProbeOutcome::Alive
+                } else {
+                    LivenessProbeOutcome::Dead
+                }
+            }
         }
     }
 }
@@ -497,6 +730,9 @@ enum Command {
     Write {
         frame: Frame,
         lifecycle: Option<Arc<StreamLifecycle>>,
+        /// Held across `writer.write_frame` for `CLOSE` frames popped from [`PendingCloses`] so
+        /// oldest-age tracking and the session watchdog cover post-pop write I/O until completion.
+        pending_close: Option<InFlightPendingCloseGuard>,
     },
 }
 
@@ -506,6 +742,7 @@ impl Command {
         Self::Write {
             frame,
             lifecycle: None,
+            pending_close: None,
         }
     }
 
@@ -514,6 +751,7 @@ impl Command {
         Self::Write {
             frame,
             lifecycle: Some(lifecycle),
+            pending_close: None,
         }
     }
 }
@@ -551,10 +789,27 @@ impl PendingOpens {
         }
     }
 
-    /// Insert a pending outgoing `OPEN`. Returns `false` (and closes `entry.sink`) if closed.
+    /// Insert a pending outgoing `OPEN`. Returns `false` (and suppresses/closes `entry.sink`)
+    /// if closed.
     fn insert(&self, id: u32, entry: PendingOpen) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
+            entry
+                .sink
+                .lifecycle
+                .open_state
+                .store(OPEN_SUPPRESSED, Ordering::Release);
+            entry.sink.lifecycle.aborted.store(true, Ordering::Release);
+            entry
+                .sink
+                .lifecycle
+                .wire_closed
+                .store(true, Ordering::Release);
+            entry
+                .sink
+                .lifecycle
+                .terminal_close_enqueued
+                .store(true, Ordering::Release);
             drop(st);
             entry.sink.close();
             return false;
@@ -573,7 +828,33 @@ impl PendingOpens {
         let drained: Vec<PendingOpen> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
-            let items = st.map.drain().map(|(_, p)| p).collect();
+            let items: Vec<PendingOpen> = st.map.drain().map(|(_, p)| p).collect();
+            // Mark every drained PendingOpen suppressed/closed UNDER the same mutex BEFORE
+            // storing `count = 0` (Release) and closing RX, so any concurrent writer polling on a
+            // half-closed transport that sees `is_empty_fast()` or `AlreadyHandled` is guaranteed
+            // to observe `OPEN_SUPPRESSED` and `wire_closed == true` and drop all queued frames.
+            for pending in &items {
+                pending
+                    .sink
+                    .lifecycle
+                    .open_state
+                    .store(OPEN_SUPPRESSED, Ordering::Release);
+                pending
+                    .sink
+                    .lifecycle
+                    .aborted
+                    .store(true, Ordering::Release);
+                pending
+                    .sink
+                    .lifecycle
+                    .wire_closed
+                    .store(true, Ordering::Release);
+                pending
+                    .sink
+                    .lifecycle
+                    .terminal_close_enqueued
+                    .store(true, Ordering::Release);
+            }
             self.count.store(0, Ordering::Release);
             items
         };
@@ -1150,7 +1431,7 @@ impl Drop for StreamDropGuard {
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             self.lifecycle.aborted.store(true, Ordering::Release);
-                            let _ = enqueue_bounded_close_urgent(
+                            let _ = enqueue_reliable_close_sync(
                                 &self.tx.vip,
                                 &self.pending_closes,
                                 self.id,
@@ -1161,7 +1442,7 @@ impl Drop for StreamDropGuard {
                         Err(mpsc::error::TrySendError::Closed(_)) => {}
                     }
                 } else {
-                    let _ = enqueue_bounded_close_urgent(
+                    let _ = enqueue_reliable_close_sync(
                         &self.tx.vip,
                         &self.pending_closes,
                         self.id,
@@ -1200,6 +1481,27 @@ impl Stream {
     /// Inbound bytes currently queued for this stream awaiting `recv`.
     pub fn buffered_bytes(&self) -> usize {
         self.buffered.load(Ordering::Relaxed)
+    }
+
+    /// True if the peer has aborted/reset this stream (or closed it without clean half-close FIN).
+    pub fn is_remote_reset(&self) -> bool {
+        self.remote_reset.load(Ordering::Acquire)
+    }
+
+    /// Wait without consuming buffered inbound payload until the peer resets/aborts this stream.
+    ///
+    /// Used by server egress open guards to cancel hung dials when a single client stream is
+    /// reset/closed even after client `FIN` or after pre-open buffering has reached its limit.
+    pub async fn wait_remote_reset(&self) {
+        loop {
+            let notified = self.rx.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_remote_reset() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Single source of truth for this stream's ordered FIFO writer queue.
@@ -1625,13 +1927,77 @@ struct PendingCloseEntry {
     stream_id: u32,
     lifecycle: Option<Arc<StreamLifecycle>>,
     enqueued_at: Instant,
+    enqueued_at_tokio: tokio::time::Instant,
     enqueued_offset_us: u64,
+}
+
+struct InFlightPendingClose {
+    seq: u64,
+    stream_id: u32,
+    enqueued_at: Instant,
+    enqueued_at_tokio: tokio::time::Instant,
+    enqueued_offset_us: u64,
+}
+
+/// RAII guard for a `PendingCloseEntry` popped by the writer task and currently undergoing
+/// transport write I/O. Keeps oldest-age telemetry and the session watchdog active until the
+/// `CLOSE` frame write actually finishes (or is dropped on skip/cancellation).
+struct InFlightPendingCloseGuard {
+    pending_closes: PendingCloses,
+    seq: u64,
+}
+
+impl Drop for InFlightPendingCloseGuard {
+    fn drop(&mut self) {
+        self.pending_closes.complete_in_flight(self.seq);
+    }
+}
+
+struct PoppedPendingClose {
+    stream_id: u32,
+    lifecycle: Option<Arc<StreamLifecycle>>,
+    guard: InFlightPendingCloseGuard,
 }
 
 struct PendingCloseState {
     queue: VecDeque<PendingCloseEntry>,
     queued_ids: HashSet<u32>,
+    in_flight: VecDeque<InFlightPendingClose>,
+    next_seq: u64,
     closed: bool,
+}
+
+impl PendingCloseState {
+    fn oldest_active(&self) -> Option<(u32, Instant, tokio::time::Instant, u64)> {
+        let inf = self.in_flight.front().map(|e| {
+            (
+                e.stream_id,
+                e.enqueued_at,
+                e.enqueued_at_tokio,
+                e.enqueued_offset_us,
+            )
+        });
+        let queued = self.queue.front().map(|e| {
+            (
+                e.stream_id,
+                e.enqueued_at,
+                e.enqueued_at_tokio,
+                e.enqueued_offset_us,
+            )
+        });
+        match (inf, queued) {
+            (Some(a), Some(b)) => {
+                if a.2 <= b.2 {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1646,38 +2012,78 @@ enum PushCloseOutcome {
 /// and the writer task so urgent `CLOSE` frames are never silently dropped when the VIP channel
 /// is transiently saturated, while remaining strictly bounded in memory under sustained flood.
 ///
-/// Tracks per-entry enqueue timestamps to expose oldest pending close age, and signals
-/// `space_notify` whenever the writer drains below [`PENDING_CLOSE_QUEUE_CAP`] so backpressured
-/// reader rejections resume promptly without losing any unique rejected stream ID.
+/// Tracks per-entry enqueue timestamps through actual I/O completion (`in_flight`) to expose
+/// oldest pending close age and drive the writer's session-wide oldest-age / post-pop I/O
+/// watchdog, dynamically sizes synchronous urgent headroom from the session's stream limits, and
+/// fails closed (`closed_tx.send(true)`) if synchronous urgent headroom is ever exhausted.
 #[derive(Clone)]
 struct PendingCloses {
     state: Arc<Mutex<PendingCloseState>>,
     notify: Arc<Notify>,
     space_notify: Arc<Notify>,
+    watchdog_notify: Arc<Notify>,
+    watchdog_timed_out: Arc<AtomicBool>,
+    urgent_hard_cap: Arc<AtomicUsize>,
+    closed_tx: Option<watch::Sender<bool>>,
     diag: Option<Arc<MuxDiagnostics>>,
 }
 
 impl PendingCloses {
     #[cfg(test)]
     fn new() -> Self {
-        Self::new_inner(None)
+        Self::new_inner(
+            None,
+            urgent_hard_cap_for_peer_limit(PENDING_CLOSE_MIN_URGENT_HEADROOM),
+            None,
+        )
     }
 
-    fn with_diag(diag: Arc<MuxDiagnostics>) -> Self {
-        Self::new_inner(Some(diag))
+    fn with_session(
+        diag: Arc<MuxDiagnostics>,
+        max_peer_streams: usize,
+        closed_tx: watch::Sender<bool>,
+    ) -> Self {
+        Self::new_inner(
+            Some(diag),
+            urgent_hard_cap_for_peer_limit(max_peer_streams),
+            Some(closed_tx),
+        )
     }
 
-    fn new_inner(diag: Option<Arc<MuxDiagnostics>>) -> Self {
+    fn new_inner(
+        diag: Option<Arc<MuxDiagnostics>>,
+        urgent_hard_cap: usize,
+        closed_tx: Option<watch::Sender<bool>>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(PendingCloseState {
                 queue: VecDeque::new(),
                 queued_ids: HashSet::new(),
+                in_flight: VecDeque::new(),
+                next_seq: 0,
                 closed: false,
             })),
             notify: Arc::new(Notify::new()),
             space_notify: Arc::new(Notify::new()),
+            watchdog_notify: Arc::new(Notify::new()),
+            watchdog_timed_out: Arc::new(AtomicBool::new(false)),
+            urgent_hard_cap: Arc::new(AtomicUsize::new(
+                urgent_hard_cap.max(PENDING_CLOSE_QUEUE_CAP),
+            )),
+            closed_tx,
             diag,
         }
+    }
+
+    #[inline]
+    fn urgent_hard_cap(&self) -> usize {
+        self.urgent_hard_cap.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_urgent_hard_cap_for_test(&self, cap: usize) {
+        self.urgent_hard_cap
+            .store(cap.max(PENDING_CLOSE_QUEUE_CAP), Ordering::Relaxed);
     }
 
     fn push_with_cap(
@@ -1696,22 +2102,28 @@ impl PendingCloses {
         if st.queue.len() >= cap {
             return PushCloseOutcome::Full;
         }
+        let was_empty = st.queue.is_empty() && st.in_flight.is_empty();
         let enqueued_at = Instant::now();
+        let enqueued_at_tokio = tokio::time::Instant::now();
         let enqueued_offset_us = self.diag.as_ref().map_or(0, |d| d.elapsed_us());
         st.queued_ids.insert(stream_id);
         st.queue.push_back(PendingCloseEntry {
             stream_id,
             lifecycle,
             enqueued_at,
+            enqueued_at_tokio,
             enqueued_offset_us,
         });
         if let Some(diag) = &self.diag
-            && let Some(front) = st.queue.front()
+            && let Some(oldest) = st.oldest_active()
         {
-            diag.note_pending_close_pushed(st.queue.len(), front.enqueued_offset_us);
+            diag.note_pending_close_pushed(st.queue.len() + st.in_flight.len(), oldest.3);
         }
         drop(st);
         self.notify.notify_one();
+        if was_empty {
+            self.watchdog_notify.notify_one();
+        }
         PushCloseOutcome::Queued
     }
 
@@ -1724,41 +2136,92 @@ impl PendingCloses {
         stream_id: u32,
         lifecycle: Option<Arc<StreamLifecycle>>,
     ) -> PushCloseOutcome {
-        self.push_with_cap(stream_id, lifecycle, PENDING_CLOSE_URGENT_HARD_CAP)
+        self.push_with_cap(stream_id, lifecycle, self.urgent_hard_cap())
     }
 
-    fn pop(&self) -> Option<PendingCloseEntry> {
+    fn pop(&self) -> Option<PoppedPendingClose> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st.queue.pop_front()?;
         st.queued_ids.remove(&entry.stream_id);
-        let remaining = st.queue.len();
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.wrapping_add(1);
+        st.in_flight.push_back(InFlightPendingClose {
+            seq,
+            stream_id: entry.stream_id,
+            enqueued_at: entry.enqueued_at,
+            enqueued_at_tokio: entry.enqueued_at_tokio,
+            enqueued_offset_us: entry.enqueued_offset_us,
+        });
+        let remaining_queued = st.queue.len();
+        drop(st);
+        if remaining_queued < PENDING_CLOSE_QUEUE_CAP {
+            self.space_notify.notify_waiters();
+        }
+        Some(PoppedPendingClose {
+            stream_id: entry.stream_id,
+            lifecycle: entry.lifecycle,
+            guard: InFlightPendingCloseGuard {
+                pending_closes: self.clone(),
+                seq,
+            },
+        })
+    }
+
+    fn complete_in_flight(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = st.in_flight.iter().position(|e| e.seq == seq) else {
+            return;
+        };
+        let Some(entry) = st.in_flight.remove(pos) else {
+            return;
+        };
+        let remaining_active = st.queue.len() + st.in_flight.len();
         if let Some(diag) = &self.diag {
-            let popped_age_us = entry
+            let completed_age_us = entry
                 .enqueued_at
                 .elapsed()
                 .as_micros()
                 .min(u64::MAX as u128) as u64;
-            let next_oldest = st.queue.front().map(|e| e.enqueued_offset_us);
-            diag.note_pending_close_popped(remaining, next_oldest, popped_age_us);
+            let next_oldest = st.oldest_active().map(|o| o.3);
+            diag.note_pending_close_popped(remaining_active, next_oldest, completed_age_us);
         }
+        let now_empty = remaining_active == 0;
         drop(st);
-        if remaining < PENDING_CLOSE_QUEUE_CAP {
-            self.space_notify.notify_waiters();
+        if now_empty {
+            self.watchdog_notify.notify_one();
         }
-        Some(entry)
     }
 
     fn oldest_age(&self) -> Option<Duration> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.queue.front().map(|e| e.enqueued_at.elapsed())
+        st.oldest_active().map(|o| o.1.elapsed())
+    }
+
+    fn oldest_active_deadline_info(&self) -> Option<(u32, tokio::time::Instant, usize)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = st.queue.len() + st.in_flight.len();
+        let oldest = st.oldest_active()?;
+        Some((oldest.0, oldest.2, total))
     }
 
     fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .len()
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.queue.len() + st.in_flight.len()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    fn mark_watchdog_timeout_once(&self) -> bool {
+        !self.watchdog_timed_out.swap(true, Ordering::AcqRel)
+    }
+
+    fn fail_closed(&self) {
+        self.close();
+        if let Some(closed_tx) = &self.closed_tx {
+            let _ = closed_tx.send(true);
+        }
     }
 
     fn close(&self) {
@@ -1767,6 +2230,7 @@ impl PendingCloses {
         drop(st);
         self.notify.notify_waiters();
         self.space_notify.notify_waiters();
+        self.watchdog_notify.notify_waiters();
     }
 
     fn close_and_clear(&self) {
@@ -1774,19 +2238,24 @@ impl PendingCloses {
         st.closed = true;
         st.queue.clear();
         st.queued_ids.clear();
+        st.in_flight.clear();
         if let Some(diag) = &self.diag {
             diag.note_pending_close_cleared();
         }
         drop(st);
         self.notify.notify_waiters();
         self.space_notify.notify_waiters();
+        self.watchdog_notify.notify_waiters();
     }
 }
 
-/// Non-blocking urgent `CLOSE` enqueue for synchronous [`StreamDropGuard::drop`]. Uses bounded
-/// [`PENDING_CLOSE_URGENT_HARD_CAP`] headroom so a peer `OPEN` flood holding the reader at
-/// [`PENDING_CLOSE_QUEUE_CAP`] never crowds out active local stream drops.
-fn enqueue_bounded_close_urgent(
+/// Non-blocking urgent `CLOSE` enqueue for synchronous [`StreamDropGuard::drop`].
+///
+/// Uses dynamically sized urgent headroom so a peer `OPEN` flood holding the reader at
+/// [`PENDING_CLOSE_QUEUE_CAP`] can never crowd out active local/peer stream drops. If the hard
+/// cap is ever exceeded, fails closed (`closed_tx.send(true)`) so NO remote peer stream can ever
+/// remain hung without either a terminal `CLOSE` or session teardown.
+fn enqueue_reliable_close_sync(
     vip: &mpsc::Sender<Command>,
     pending_closes: &PendingCloses,
     stream_id: u32,
@@ -1800,6 +2269,7 @@ fn enqueue_bounded_close_urgent(
             payload: Bytes::new(),
         },
         lifecycle: lifecycle.clone(),
+        pending_close: None,
     };
     match vip.try_send(cmd) {
         Ok(()) => {
@@ -1815,8 +2285,16 @@ fn enqueue_bounded_close_urgent(
                 }
                 PushCloseOutcome::Deduplicated => true,
                 PushCloseOutcome::Full => {
-                    diag.note_reject_close_overflow_dropped(stream_id);
-                    true
+                    let depth = pending_closes.len();
+                    diag.note_pending_close_urgent_fail_closed(stream_id, depth);
+                    tracing::warn!(
+                        stream_id,
+                        pending_close_depth = depth,
+                        urgent_hard_cap = pending_closes.urgent_hard_cap(),
+                        "synchronous urgent PendingCloses overflowed dynamic hard cap; failing closed to prevent hung peer stream"
+                    );
+                    pending_closes.fail_closed();
+                    false
                 }
                 PushCloseOutcome::Closed => false,
             }
@@ -1847,6 +2325,7 @@ async fn enqueue_reliable_close_async(
             payload: Bytes::new(),
         },
         lifecycle: lifecycle.clone(),
+        pending_close: None,
     };
     match vip.try_send(cmd) {
         Ok(()) => {
@@ -1885,7 +2364,9 @@ async fn enqueue_reliable_close_async(
                     .is_err()
                 {
                     let depth = pending_closes.len();
-                    diag.note_pending_close_backpressure_timeout(stream_id, depth);
+                    if pending_closes.mark_watchdog_timeout_once() {
+                        diag.note_pending_close_backpressure_timeout(stream_id, depth);
+                    }
                     tracing::warn!(
                         stream_id,
                         pending_close_depth = depth,
@@ -1901,6 +2382,9 @@ async fn enqueue_reliable_close_async(
 
 /// Shared map of active streams: stream_id → receiver-side handle.
 type Streams = Arc<Mutex<HashMap<u32, StreamSink>>>;
+
+#[cfg(test)]
+type TestBarrierSlot = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 
 /// Maximum time the writer spends flushing already-queued frames after the public [`Mux`] handle
 /// is dropped before forcibly closing a wedged transport writer.
@@ -2234,6 +2718,7 @@ async fn recv_next_command(
                     payload: Bytes::new(),
                 },
                 lifecycle: entry.lifecycle,
+                pending_close: Some(entry.guard),
             });
         }
         match (vip_rx.as_mut(), bulk_rx.as_mut()) {
@@ -2314,7 +2799,7 @@ async fn recv_next_command(
 pub struct Mux {
     cmd_tx: CommandTx,
     incoming: mpsc::Receiver<Stream>,
-    next_id: u32,
+    next_id: Option<u32>,
     pub negotiated: Negotiated,
     closed_rx: watch::Receiver<bool>,
     /// Whether per-stream flow control was negotiated; controls whether outgoing streams get a
@@ -2343,6 +2828,8 @@ pub struct Mux {
     _owner_drop: MuxOwnerDrop,
     #[cfg(test)]
     bg_tasks_alive: Arc<AtomicUsize>,
+    #[cfg(test)]
+    reader_post_pending_drain_barrier: TestBarrierSlot,
 }
 
 impl Mux {
@@ -2447,12 +2934,36 @@ impl Mux {
         let flow_control = options.flow_control.negotiate_effective(extended_window_on);
         let max_peer_streams = options.max_concurrent_peer_streams.max(1);
 
+        // Idle tolerance (ADR-0031). `KeepaliveConfig::idle_timeout` is the local fallback — the
+        // symmetric behaviour used against a peer that can't negotiate — and the negotiated values
+        // refine it when both sides can. Keeping the fallback rather than hardcoding the default
+        // is what lets a caller (a test, a tuned deployment) still pick its own timing.
+        let (local_idle_timeout, peer_idle_tolerance) =
+            if negotiated.capabilities & crate::version::CAP_IDLE_TOLERANCE != 0 {
+                (
+                    // What we tolerate of *their* silence: the value they asked for.
+                    Duration::from_secs(negotiated.local_idle_tolerance as u64),
+                    // What they tolerate of *ours*: the value we asked for. Only they can answer
+                    // "have you given up on me?", which is what the suspend watchdog asks.
+                    Duration::from_secs(negotiated.peer_idle_tolerance as u64),
+                )
+            } else {
+                (keepalive.idle_timeout, keepalive.idle_timeout)
+            };
+        let pending_close_timeout = if keepalive_on {
+            DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT.min(local_idle_timeout)
+        } else {
+            DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT
+        };
+
         // --- shared state ---
         let diag = Arc::new(MuxDiagnostics::new(options.enable_diag_events));
         let session_buffered = Arc::new(AtomicUsize::new(0));
         let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
         let pending_opens = PendingOpens::new();
-        let pending_closes = PendingCloses::with_diag(diag.clone());
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let pending_closes =
+            PendingCloses::with_session(diag.clone(), max_peer_streams, closed_tx.clone());
         let (vip_tx, vip_rx) = mpsc::channel::<Command>(256);
         let mut vip_rx = Some(vip_rx);
         let (bulk_tx, mut bulk_rx) = if qos_vip_on {
@@ -2466,10 +2977,22 @@ impl Mux {
             bulk: bulk_tx,
         };
         let (inc_tx, incoming) = mpsc::channel::<Stream>(32);
-        let (closed_tx, closed_rx) = watch::channel(false);
         let (owner_dropped_tx, owner_dropped_rx) = watch::channel(false);
         #[cfg(test)]
         let bg_tasks_alive = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let reader_post_pending_drain_barrier: TestBarrierSlot = Arc::new(Mutex::new(None));
+
+        // Correlates keepalive/probe Pings with echoed Pongs → RTT + nonce-checked liveness.
+        let rtt = Arc::new(RttState::default());
+        let rtt_handle = rtt.handle();
+        let pong_tracker = Arc::new(PongTracker::default());
+        let liveness = MuxLivenessHandle {
+            vip_tx: cmd_tx.vip.clone(),
+            rtt: rtt.clone(),
+            pong: pong_tracker.clone(),
+            closed_rx: closed_rx.clone(),
+        };
 
         // Wall-clock stamps of real outbound/inbound traffic so keepalive suppresses redundant
         // pings while real bidirectional traffic is actively flowing.
@@ -2481,12 +3004,16 @@ impl Mux {
             let w_streams = streams.clone();
             let w_pending_opens = pending_opens.clone();
             let w_pending_closes = pending_closes.clone();
+            let wd_pending_closes = pending_closes.clone();
+            let w_pong = pong_tracker.clone();
             let w_closed = closed_tx.clone();
             let w_last_real_tx = last_real_tx.clone();
             let w_diag = diag.clone();
+            let wd_diag = diag.clone();
             let mut writer_closed = closed_rx.clone();
             let mut writer_owner_dropped = owner_dropped_rx.clone();
             let mut deadline_owner_dropped = owner_dropped_rx.clone();
+            let wd_owner_dropped = owner_dropped_rx.clone();
             let mut padding_state =
                 early_padding_on.then(|| PaddingState::new(options.early_padding));
             #[cfg(test)]
@@ -2571,6 +3098,7 @@ impl Mux {
                             Command::Write {
                                 frame: f,
                                 lifecycle,
+                                pending_close,
                             } => {
                                 let bt = base_type(f.ftype);
                                 if draining
@@ -2583,35 +3111,40 @@ impl Mux {
                                 }
                                 if let Some(lc) = &lifecycle {
                                     let open_st = lc.open_state.load(Ordering::Acquire);
-                                    if open_st == OPEN_SUPPRESSED {
-                                        continue;
-                                    }
-                                    if open_st == OPEN_PENDING {
-                                        match flush_pending_open(
-                                            f.stream_id,
-                                            draining,
-                                            true,
-                                            &mut writer,
-                                            &w_streams,
-                                            &w_pending_opens,
-                                            &w_diag,
-                                            &w_last_real_tx,
-                                            &mut padding_state,
-                                        )
-                                        .await
-                                        {
-                                            OpenFlushResult::Written => {}
-                                            OpenFlushResult::Suppressed => continue,
-                                            OpenFlushResult::AlreadyHandled => {
-                                                if lc.open_state.load(Ordering::Acquire)
-                                                    == OPEN_SUPPRESSED
-                                                {
-                                                    continue;
+                                    if open_st != OPEN_EMITTED {
+                                        if open_st == OPEN_PENDING {
+                                            match flush_pending_open(
+                                                f.stream_id,
+                                                draining,
+                                                true,
+                                                &mut writer,
+                                                &w_streams,
+                                                &w_pending_opens,
+                                                &w_diag,
+                                                &w_last_real_tx,
+                                                &mut padding_state,
+                                            )
+                                            .await
+                                            {
+                                                OpenFlushResult::Written => {}
+                                                OpenFlushResult::Suppressed => continue,
+                                                OpenFlushResult::AlreadyHandled => {
+                                                    // Only permit frame emission if OPEN was
+                                                    // explicitly confirmed emitted; any drained or
+                                                    // suppressed pending open is dropped.
+                                                    if lc.open_state.load(Ordering::Acquire)
+                                                        != OPEN_EMITTED
+                                                    {
+                                                        continue;
+                                                    }
+                                                }
+                                                OpenFlushResult::WriteError => {
+                                                    return draining
+                                                        || *writer_owner_dropped.borrow();
                                                 }
                                             }
-                                            OpenFlushResult::WriteError => {
-                                                return draining || *writer_owner_dropped.borrow();
-                                            }
+                                        } else {
+                                            continue;
                                         }
                                     }
                                     if bt == FrameType::Close as u8 {
@@ -2631,10 +3164,27 @@ impl Mux {
                                     sink.close();
                                     w_diag.note_stream_removed(f.stream_id);
                                 }
+                                if bt == FrameType::Ping as u8 && f.payload.len() == 8 {
+                                    let nonce = u64::from_be_bytes([
+                                        f.payload[0],
+                                        f.payload[1],
+                                        f.payload[2],
+                                        f.payload[3],
+                                        f.payload[4],
+                                        f.payload[5],
+                                        f.payload[6],
+                                        f.payload[7],
+                                    ]);
+                                    w_pong.note_probe_ping_writing(nonce);
+                                }
                                 let write_t0 = Instant::now();
                                 if writer.write_frame(&f).await.is_err() {
                                     return draining || *writer_owner_dropped.borrow();
                                 }
+                                // Release any popped pending-CLOSE in-flight guard immediately once
+                                // transport write I/O finishes so end-to-end age and watchdog
+                                // deadlines accurately cover enqueue -> write completion.
+                                drop(pending_close);
                                 let write_us =
                                     write_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
                                 if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
@@ -2690,6 +3240,51 @@ impl Mux {
                         }
                     }
                 };
+                // Session-wide oldest-age + post-pop I/O watchdog for PendingCloses: enforces
+                // `pending_close_timeout` even with 1..=256 entries (no subsequent 257th push) and
+                // even when the writer stalls inside `write_frame` AFTER popping a pending close.
+                let pending_close_watchdog = async {
+                    loop {
+                        let wd_notified = wd_pending_closes.watchdog_notify.notified();
+                        tokio::pin!(wd_notified);
+                        wd_notified.as_mut().enable();
+                        let Some((_, oldest_enqueued_tokio, _)) =
+                            wd_pending_closes.oldest_active_deadline_info()
+                        else {
+                            if wd_pending_closes.is_closed() {
+                                std::future::pending::<()>().await;
+                            }
+                            wd_notified.await;
+                            continue;
+                        };
+                        let deadline = oldest_enqueued_tokio + pending_close_timeout;
+                        tokio::select! {
+                            biased;
+                            () = tokio::time::sleep_until(deadline) => {
+                                if let Some((cur_stream_id, cur_enqueued_tokio, cur_depth)) =
+                                    wd_pending_closes.oldest_active_deadline_info()
+                                    && cur_enqueued_tokio + pending_close_timeout
+                                        <= tokio::time::Instant::now()
+                                {
+                                    if wd_pending_closes.mark_watchdog_timeout_once() {
+                                        wd_diag.note_pending_close_backpressure_timeout(
+                                            cur_stream_id,
+                                            cur_depth,
+                                        );
+                                    }
+                                    tracing::warn!(
+                                        stream_id = cur_stream_id,
+                                        pending_close_depth = cur_depth,
+                                        timeout_ms = pending_close_timeout.as_millis() as u64,
+                                        "pending CLOSE exceeded oldest-age / post-pop I/O watchdog deadline; closing wedged session"
+                                    );
+                                    return;
+                                }
+                            }
+                            () = wd_notified => {}
+                        }
+                    }
+                };
                 let owner_drop_deadline = async {
                     wait_watch_true(&mut deadline_owner_dropped).await;
                     tokio::time::sleep(OWNER_DROP_DRAIN_TIMEOUT).await;
@@ -2699,6 +3294,7 @@ impl Mux {
                     _ = writer_closed.wait_for(|closed| *closed) => false,
                     draining_exit = write_loop => draining_exit,
                     () = owner_drop_deadline => true,
+                    () = pending_close_watchdog => *wd_owner_dropped.borrow(),
                 };
                 // Queued opens have not entered the registry yet, but already expose a
                 // send window to their caller. Close every pending open and channel receiver.
@@ -2723,34 +3319,6 @@ impl Mux {
             });
         }
 
-        // Idle tolerance (ADR-0031). `KeepaliveConfig::idle_timeout` is the local fallback — the
-        // symmetric behaviour used against a peer that can't negotiate — and the negotiated values
-        // refine it when both sides can. Keeping the fallback rather than hardcoding the default
-        // is what lets a caller (a test, a tuned deployment) still pick its own timing.
-        let (local_idle_timeout, peer_idle_tolerance) =
-            if negotiated.capabilities & crate::version::CAP_IDLE_TOLERANCE != 0 {
-                (
-                    // What we tolerate of *their* silence: the value they asked for.
-                    Duration::from_secs(negotiated.local_idle_tolerance as u64),
-                    // What they tolerate of *ours*: the value we asked for. Only they can answer
-                    // "have you given up on me?", which is what the suspend watchdog asks.
-                    Duration::from_secs(negotiated.peer_idle_tolerance as u64),
-                )
-            } else {
-                (keepalive.idle_timeout, keepalive.idle_timeout)
-            };
-
-        // Correlates our keepalive Pings with the peer's echoed Pongs → round-trip latency.
-        let rtt = Arc::new(RttState::default());
-        let rtt_handle = rtt.handle();
-        let (pong_tx, pong_rx) = watch::channel(0u64);
-        let liveness = MuxLivenessHandle {
-            vip_tx: cmd_tx.vip.clone(),
-            rtt: rtt.clone(),
-            pong_rx,
-            closed_rx: closed_rx.clone(),
-        };
-
         // Wall-clock stamp of the last inbound frame, for `suspend_watchdog`. Seeded at the
         // handshake, which is the last moment we know the link was alive.
         let last_seen = Arc::new(AtomicU64::new(now_millis()));
@@ -2761,7 +3329,7 @@ impl Mux {
             let r_pending_opens = pending_opens.clone();
             let r_pending_closes = pending_closes.clone();
             let r_rtt = rtt.clone();
-            let r_pong_tx = pong_tx.clone();
+            let r_pong = pong_tracker.clone();
             let r_cmd_tx = cmd_tx.clone();
             let r_closed = closed_tx.clone();
             let r_last_seen = last_seen.clone();
@@ -2769,15 +3337,12 @@ impl Mux {
             let r_session_buffered = session_buffered.clone();
             let r_diag = diag.clone();
             let idle_timeout = local_idle_timeout;
-            let pending_close_timeout = if keepalive_on {
-                DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT.min(local_idle_timeout)
-            } else {
-                DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT
-            };
             let mut reader_closed = closed_rx.clone();
             let mut reader_owner_dropped = owner_dropped_rx.clone();
             #[cfg(test)]
             let r_task_guard = TaskAliveGuard::spawn_new(&bg_tasks_alive);
+            #[cfg(test)]
+            let r_post_pending_drain_barrier = reader_post_pending_drain_barrier.clone();
             tokio::spawn(async move {
                 #[cfg(test)]
                 let _guard = r_task_guard;
@@ -2810,23 +3375,29 @@ impl Mux {
                             // without tearing down the session.
                             continue;
                         } else if bt == FrameType::Ping as u8 {
-                            // Echo a Pong so the peer can confirm our liveness. Best-effort:
-                            // if the writer is gone the session is already dying.
+                            // Echo a Pong so the peer can confirm our liveness. Echo bounded
+                            // payload (e.g. 8-byte probe nonces) verbatim while keeping empty
+                            // keepalive Pings empty on the wire. Best-effort: if the writer is
+                            // gone the session is already dying.
+                            let pong_payload = if f.payload.len() <= MAX_PING_ECHO_PAYLOAD {
+                                f.payload
+                            } else {
+                                Bytes::new()
+                            };
                             let _ = r_cmd_tx
                                 .vip
                                 .send(Command::write_control(Frame {
                                     stream_id: 0,
                                     ftype: FrameType::Pong as u8,
-                                    payload: Bytes::new(),
+                                    payload: pong_payload,
                                 }))
                                 .await;
                             continue;
                         } else if bt == FrameType::Pong as u8 {
                             // Receipt already reset the idle timer above; record the round-trip
-                            // and wake any active outer-carrier liveness probe.
+                            // and correlate against any active nonced liveness probes.
                             r_rtt.note_pong_recv();
-                            let next = r_pong_tx.borrow().wrapping_add(1);
-                            let _ = r_pong_tx.send(next);
+                            r_pong.on_pong(&f.payload);
                             continue;
                         } else if bt == FrameType::Open as u8 {
                             r_last_real_rx.store(now, Ordering::Relaxed);
@@ -3154,6 +3725,17 @@ impl Mux {
                 close_all_streams(&r_streams);
                 if !owner_dropped_exit {
                     r_pending_opens.close_all();
+                    #[cfg(test)]
+                    {
+                        let barrier = r_post_pending_drain_barrier
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((entered, release)) = barrier {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    }
                     let _ = r_closed.send(true);
                 }
             });
@@ -3170,6 +3752,7 @@ impl Mux {
             let base_interval = keepalive.interval;
             let jitter_pct = keepalive.jitter_pct;
             let ka_rtt = rtt.clone();
+            let ka_pong = pong_tracker.clone();
             let ka_last_tx = last_real_tx.clone();
             let ka_last_rx = last_real_rx.clone();
             #[cfg(test)]
@@ -3201,6 +3784,7 @@ impl Mux {
                     {
                         // Stamp the send time; the peer echoes a Pong the reader task times.
                         ka_rtt.note_ping_sent();
+                        let ka_ping_guard = ka_pong.begin_keepalive_ping();
                         let send_res = tokio::select! {
                             biased;
                             () = wait_watch_true(&mut ka_owner_dropped) => break,
@@ -3211,8 +3795,9 @@ impl Mux {
                             })) => res,
                         };
                         if send_res.is_err() {
-                            break; // writer gone
+                            break; // writer gone; guard decrements in-flight keepalive count
                         }
+                        ka_ping_guard.commit();
                         last_ping_millis = now_millis();
                         next_interval = jittered_interval(base_interval, jitter_pct);
                     }
@@ -3262,7 +3847,7 @@ impl Mux {
             });
         }
 
-        let next_id = if role == Role::Client { 1 } else { 2 };
+        let next_id = Some(if role == Role::Client { 1 } else { 2 });
         Ok(Mux {
             cmd_tx,
             incoming,
@@ -3282,12 +3867,41 @@ impl Mux {
             _owner_drop: MuxOwnerDrop(owner_dropped_tx),
             #[cfg(test)]
             bg_tasks_alive,
+            #[cfg(test)]
+            reader_post_pending_drain_barrier,
         })
     }
 
     #[cfg(test)]
     fn background_tasks_alive(&self) -> Arc<AtomicUsize> {
         self.bg_tasks_alive.clone()
+    }
+
+    #[cfg(test)]
+    fn install_reader_post_pending_drain_barrier(
+        &self,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    ) {
+        *self
+            .reader_post_pending_drain_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    fn set_next_id_for_test(&mut self, next_id: Option<u32>) {
+        self.next_id = next_id;
+    }
+
+    #[cfg(test)]
+    fn set_pending_close_urgent_hard_cap_for_test(&self, cap: usize) {
+        self.pending_closes.set_urgent_hard_cap_for_test(cap);
+    }
+
+    #[cfg(test)]
+    fn pending_close_urgent_hard_cap(&self) -> usize {
+        self.pending_closes.urgent_hard_cap()
     }
 
     #[cfg(test)]
@@ -3353,12 +3967,23 @@ impl Mux {
         self.rtt.micros()
     }
 
+    /// Allocate the next unique local stream ID without ever wrapping `u32`.
+    /// Once the `u32` parity space is exhausted, returns `Err(Error::Closed)` so the caller
+    /// reconnects on a fresh mux session instead of colliding with existing IDs or stream 0.
+    fn alloc_stream_id(next_id: &mut Option<u32>) -> Result<u32> {
+        let id = (*next_id).ok_or(Error::Closed)?;
+        *next_id = id.checked_add(2);
+        Ok(id)
+    }
+
     /// Open a new outgoing stream to `target`.
     /// Clients get odd ids, servers get even ids.
     pub async fn open(&mut self, target: &str) -> Result<Stream> {
+        if self.next_id.is_none() {
+            return Err(Error::Closed);
+        }
         let permit = self.cmd_tx.vip.reserve().await.map_err(|_| Error::Closed)?;
-        let id = self.next_id;
-        self.next_id += 2;
+        let id = Self::alloc_stream_id(&mut self.next_id)?;
         let (stream, sink) = new_stream(
             id,
             target.to_string(),
@@ -3395,9 +4020,11 @@ impl Mux {
         if self.negotiated.capabilities & crate::version::CAP_DATAGRAM == 0 {
             return Err(Error::Protocol("peer does not support CAP_DATAGRAM".into()));
         }
+        if self.next_id.is_none() {
+            return Err(Error::Closed);
+        }
         let permit = self.cmd_tx.vip.reserve().await.map_err(|_| Error::Closed)?;
-        let id = self.next_id;
-        self.next_id += 2;
+        let id = Self::alloc_stream_id(&mut self.next_id)?;
         let (stream, sink) = new_stream(
             id,
             target.to_string(),
@@ -3434,9 +4061,11 @@ impl Mux {
         if self.negotiated.capabilities & crate::version::CAP_ICMP == 0 {
             return Err(Error::Protocol("peer does not support CAP_ICMP".into()));
         }
+        if self.next_id.is_none() {
+            return Err(Error::Closed);
+        }
         let permit = self.cmd_tx.vip.reserve().await.map_err(|_| Error::Closed)?;
-        let id = self.next_id;
-        self.next_id += 2;
+        let id = Self::alloc_stream_id(&mut self.next_id)?;
         let (stream, sink) = new_stream(
             id,
             target.to_string(),
@@ -9086,6 +9715,1242 @@ mod tests {
                 s1_frames.iter().rposition(|&t| t == FrameType::Close as u8),
                 Some(s1_frames.len() - 1),
                 "ZERO frames may follow terminal CLOSE on wire, got {s1_frames:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Round-4 Deep Audit Regression Suite:
+    // - High N1: Dynamic urgent PendingCloses headroom + fail-closed hard-cap overflow safety net
+    //   + session-wide oldest-age & post-pop I/O watchdog + u32 stream-id wrap safety.
+    // - Medium N3: Concurrent reader `PendingOpens::close_all()` race with writer on half-closed
+    //   transport.
+    // - M9 Ping Nonce: 8-byte monotonic probe nonce echo, stale keepalive/old-nonce rejection,
+    //   legacy empty-Pong compatibility, and VIP congestion detection.
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn n1_sync_drop_boundaries_256_plus_64_65_128_and_neighbor_progress_shared_and_split() {
+        let fc = MuxFlowControlConfig {
+            init_window: 64 * 1024,
+            window_threshold: 16 * 1024,
+            max_window_update: 64 * 1024,
+            max_outbound_window_update: 64 * 1024,
+            max_buffered: 512 * 1024,
+            max_session_buffered: 2 * 1024 * 1024,
+            rx_channel_slots: 256,
+        };
+
+        // Part 1: Boundaries 127/128/129 + 256 rejections + {64, 65} active VIP Drops with a live
+        // neighbor stream making full multi-window progress on BOTH split (qos=true) and shared
+        // (qos=false) writer queues.
+        for &qos_on in &[true, false] {
+            for &drop_vip_count in &[64usize, 65usize] {
+                let caps = CAP_FLOWCONTROL
+                    | CAP_HALF_CLOSE
+                    | crate::version::CAP_DATAGRAM
+                    | if qos_on { CAP_QOS_VIP } else { 0 };
+                let h = Hello::new(1, 1, caps);
+                let cli_opts = MuxOptions {
+                    qos_vip: qos_on,
+                    ..MuxOptions::default()
+                }
+                .with_flow_control(fc);
+                let srv_opts = MuxOptions {
+                    qos_vip: qos_on,
+                    ..MuxOptions::default()
+                }
+                .with_flow_control(fc)
+                .with_max_concurrent_peer_streams(128);
+
+                let (mut client_mux, _cli_ctrl, mut server_mux, srv_ctrl) =
+                    start_mem_mux_pair(h, cli_opts, srv_opts, 2048).await;
+                let cli_closed = client_mux.closed_receiver();
+                let srv_closed = server_mux.closed_receiver();
+                assert!(
+                    server_mux.pending_close_urgent_hard_cap() >= PENDING_CLOSE_QUEUE_CAP + 128,
+                    "SmallVps-scale session must size urgent PendingCloses headroom >= 256+128"
+                );
+
+                // Admit 127 streams first (1 healthy TCP neighbor + 126 VIP UDP streams), verifying
+                // exact 127 boundary, then admit 128th (1 VIP filler) -> 128 active!
+                let s_neighbor = client_mux.open("n1-neighbor.test:443").await.unwrap();
+                let neighbor_id = s_neighbor.id();
+                let srv_neighbor = server_mux.accept().await.unwrap();
+
+                let mut cli_vips = Vec::with_capacity(126);
+                let mut srv_vips = Vec::with_capacity(126);
+                for i in 0..126usize {
+                    let cs = client_mux
+                        .open_datagram(&format!("198.51.100.{}:53", (i % 200) + 1))
+                        .await
+                        .unwrap();
+                    let ss = server_mux.accept().await.unwrap();
+                    cli_vips.push(cs);
+                    srv_vips.push(ss);
+                }
+                assert_eq!(server_mux.active_stream_count(), 127);
+
+                let s_vip_filler = client_mux.open_datagram("198.51.100.250:53").await.unwrap();
+                let srv_vip_filler = server_mux.accept().await.unwrap();
+                assert_eq!(server_mux.active_stream_count(), 128);
+
+                // Pre-deliver 32 KiB on neighbor so srv_neighbor queues a WindowUpdate right into
+                // the saturated VIP/shared queue.
+                let pre_chunk = vec![0x5Au8; 32 * 1024];
+                s_neighbor
+                    .send(Bytes::from(pre_chunk.clone()))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while srv_neighbor.buffered_bytes() < pre_chunk.len() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("neighbor pre_chunk must arrive on server");
+
+                // Pause server writer and saturate all 256 VIP/shared queue slots.
+                srv_ctrl.arm_pause.store(true, Ordering::Release);
+                srv_vip_filler.send(Bytes::from_static(b"p")).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), srv_ctrl.paused.notified())
+                    .await
+                    .expect("server writer must pause on first VIP filler frame");
+                for _ in 0..248 {
+                    srv_vip_filler.send(Bytes::from_static(b"f")).await.unwrap();
+                }
+                let mut pre_got = Vec::with_capacity(pre_chunk.len());
+                while pre_got.len() < pre_chunk.len() {
+                    pre_got.extend_from_slice(&srv_neighbor.recv_chunk().await.unwrap().unwrap());
+                }
+                assert_eq!(pre_got, pre_chunk);
+                for _ in 0..7 {
+                    srv_vip_filler.send(Bytes::from_static(b"f")).await.unwrap();
+                }
+
+                // Send exact 256 excess OPENs (starting at 129th stream) filling normal PendingCloses
+                // to 256/256 WITHOUT any 257th async rejection push!
+                let mut expected_close_ids: HashSet<u32> =
+                    HashSet::with_capacity(PENDING_CLOSE_QUEUE_CAP + drop_vip_count);
+                let mut rejected_cli = Vec::with_capacity(PENDING_CLOSE_QUEUE_CAP);
+                for i in 0..PENDING_CLOSE_QUEUE_CAP {
+                    let s = client_mux
+                        .open(&format!("n1-reject-{i}.test:443"))
+                        .await
+                        .unwrap();
+                    expected_close_ids.insert(s.id());
+                    rejected_cli.push(s);
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while server_mux.pending_close_len() < PENDING_CLOSE_QUEUE_CAP {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("256 excess OPENs (129..=384) must fill PendingCloses to 256");
+                assert_eq!(
+                    server_mux.diagnostics().snapshot().open_rejected_capacity,
+                    PENDING_CLOSE_QUEUE_CAP as u64
+                );
+                assert_eq!(
+                    server_mux
+                        .diagnostics()
+                        .snapshot()
+                        .pending_close_backpressure_waits,
+                    0,
+                    "no 257th async rejection push occurred"
+                );
+
+                // Synchronously drop `drop_vip_count` (64 or 65) active server VIP streams!
+                // With the old 256+64 cap, drop #65 was silently lost while session stayed alive.
+                let mut dropped_cli_vips = Vec::with_capacity(drop_vip_count);
+                for _ in 0..drop_vip_count {
+                    let ss = srv_vips.pop().unwrap();
+                    let cs = cli_vips.pop().unwrap();
+                    assert_eq!(ss.id(), cs.id());
+                    expected_close_ids.insert(ss.id());
+                    drop(ss);
+                    dropped_cli_vips.push(cs);
+                }
+                assert_eq!(
+                    server_mux.pending_close_len(),
+                    PENDING_CLOSE_QUEUE_CAP + drop_vip_count,
+                    "all 256+{drop_vip_count} closes must sit in PendingCloses without silent loss (qos={qos_on})"
+                );
+                assert!(!*srv_closed.borrow());
+
+                // Simultaneously pump 256 KiB (4 full 64 KiB windows) on live neighbor stream while
+                // unpausing the server writer!
+                const NEIGHBOR_BYTES: usize = 256 * 1024;
+                let neighbor_payload: Vec<u8> = (0..NEIGHBOR_BYTES)
+                    .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                    .collect();
+                let expected_neighbor = neighbor_payload.clone();
+
+                let cli_neighbor_task = tokio::spawn(async move {
+                    s_neighbor
+                        .send(Bytes::from(neighbor_payload))
+                        .await
+                        .unwrap();
+                    s_neighbor.shutdown_write().await.unwrap();
+                    let ack = s_neighbor.recv_chunk().await.unwrap().unwrap();
+                    assert_eq!(ack.as_ref(), b"n1-ok");
+                    assert!(s_neighbor.recv_chunk().await.unwrap().is_none());
+                });
+                let srv_neighbor_task = tokio::spawn(async move {
+                    let mut got = Vec::with_capacity(NEIGHBOR_BYTES);
+                    while let Some(chunk) = srv_neighbor.recv_chunk().await.unwrap() {
+                        got.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(got, expected_neighbor);
+                    srv_neighbor
+                        .send(Bytes::from_static(b"n1-ok"))
+                        .await
+                        .unwrap();
+                    srv_neighbor.shutdown_write().await.unwrap();
+                });
+
+                srv_ctrl.release.notify_one();
+
+                // Verify EVERY SINGLE ONE of the 256 rejected + 64/65 dropped VIP streams closes!
+                let mut observed_ids = HashSet::with_capacity(expected_close_ids.len());
+                for s in rejected_cli.into_iter().chain(dropped_cli_vips.into_iter()) {
+                    let sid = s.id();
+                    let res = tokio::time::timeout(Duration::from_secs(5), s.recv_chunk())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "stream_id={sid} hung without terminal CLOSE (qos={qos_on}, drops={drop_vip_count})"
+                            )
+                        });
+                    assert!(res.is_err(), "stream_id={sid} must receive terminal CLOSE");
+                    observed_ids.insert(sid);
+                }
+                assert_eq!(observed_ids, expected_close_ids);
+
+                tokio::time::timeout(Duration::from_secs(5), cli_neighbor_task)
+                    .await
+                    .expect("neighbor client stream must progress without starvation")
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), srv_neighbor_task)
+                    .await
+                    .expect("neighbor server stream must progress without starvation")
+                    .unwrap();
+
+                // Verify exact ID set, ZERO duplicate CLOSEs, and WindowUpdate interleaving!
+                {
+                    let frames = srv_ctrl.sent.lock().unwrap();
+                    let mut close_counts: HashMap<u32, usize> = HashMap::new();
+                    for f in frames.iter() {
+                        if base_type(f.ftype) == FrameType::Close as u8
+                            && expected_close_ids.contains(&f.stream_id)
+                        {
+                            *close_counts.entry(f.stream_id).or_insert(0) += 1;
+                        }
+                    }
+                    assert_eq!(close_counts.len(), expected_close_ids.len());
+                    for (&sid, &cnt) in &close_counts {
+                        assert_eq!(
+                            cnt, 1,
+                            "expected exact 1 CLOSE (0 duplicates) for stream_id={sid} (qos={qos_on}, drops={drop_vip_count})"
+                        );
+                    }
+                    assert!(
+                        frames.iter().any(|f| f.stream_id == neighbor_id
+                            && base_type(f.ftype) == FrameType::WindowUpdate as u8),
+                        "live neighbor must emit WindowUpdates (qos={qos_on}, drops={drop_vip_count})"
+                    );
+                }
+
+                let snap = server_mux.diagnostics().snapshot();
+                assert_eq!(snap.reject_close_overflow_dropped, 0);
+                assert_eq!(snap.pending_close_urgent_fail_closed, 0);
+                assert!(!*cli_closed.borrow());
+                assert!(!*srv_closed.borrow());
+
+                // Clean up surviving streams.
+                drop(srv_vips);
+                drop(cli_vips);
+                drop(srv_vip_filler);
+                drop(s_vip_filler);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while server_mux.active_stream_count() > 0 || server_mux.pending_close_len() > 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("server streams and pending closes must drain to 0");
+            }
+        }
+
+        // Part 2: Full 256 rejections + ALL 128 active VIP streams dropped simultaneously on a
+        // SmallVps-sized session (`max_concurrent_peer_streams = 128`) across split & shared queues!
+        for &qos_on in &[true, false] {
+            let caps = CAP_FLOWCONTROL
+                | CAP_HALF_CLOSE
+                | crate::version::CAP_DATAGRAM
+                | if qos_on { CAP_QOS_VIP } else { 0 };
+            let h = Hello::new(1, 1, caps);
+            let cli_opts = MuxOptions {
+                qos_vip: qos_on,
+                ..MuxOptions::default()
+            }
+            .with_flow_control(fc);
+            let srv_opts = MuxOptions {
+                qos_vip: qos_on,
+                ..MuxOptions::default()
+            }
+            .with_flow_control(fc)
+            .with_max_concurrent_peer_streams(128);
+
+            let (mut client_mux, _cli_ctrl, mut server_mux, srv_ctrl) =
+                start_mem_mux_pair(h, cli_opts, srv_opts, 2048).await;
+            let cli_closed = client_mux.closed_receiver();
+            let srv_closed = server_mux.closed_receiver();
+
+            let mut cli_vips = Vec::with_capacity(128);
+            let mut srv_vips = Vec::with_capacity(128);
+            for i in 0..128usize {
+                let cs = client_mux
+                    .open_datagram(&format!("198.51.101.{}:53", (i % 200) + 1))
+                    .await
+                    .unwrap();
+                let ss = server_mux.accept().await.unwrap();
+                cli_vips.push(cs);
+                srv_vips.push(ss);
+            }
+            assert_eq!(server_mux.active_stream_count(), 128);
+
+            // Pause server writer on the 128th VIP stream and fill all 256 queue slots.
+            srv_ctrl.arm_pause.store(true, Ordering::Release);
+            srv_vips[127].send(Bytes::from_static(b"p")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), srv_ctrl.paused.notified())
+                .await
+                .expect("server writer must pause");
+            for _ in 0..256 {
+                srv_vips[127].send(Bytes::from_static(b"f")).await.unwrap();
+            }
+
+            // Fill normal PendingCloses with 256 excess OPEN rejections (no 257th push).
+            let mut expected_ids: HashSet<u32> = HashSet::with_capacity(256 + 128);
+            let mut rejected_cli = Vec::with_capacity(256);
+            for i in 0..256usize {
+                let s = client_mux
+                    .open(&format!("n1-all128-rej-{i}.test:443"))
+                    .await
+                    .unwrap();
+                expected_ids.insert(s.id());
+                rejected_cli.push(s);
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while server_mux.pending_close_len() < 256 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Synchronously drop ALL 128 active server VIP streams at once -> 256 + 128 = 384!
+            for ss in srv_vips {
+                expected_ids.insert(ss.id());
+                drop(ss);
+            }
+            assert_eq!(server_mux.pending_close_len(), 256 + 128);
+            assert!(!*srv_closed.borrow());
+
+            srv_ctrl.release.notify_one();
+
+            // ALL 384 unique stream IDs must receive terminal CLOSE with zero duplicates!
+            // (The filler stream `srv_vips[127]` wrote its initial pause datagram before its
+            // terminal CLOSE, so drain any pre-CLOSE filler datagrams and verify terminal Err.)
+            let filler_id = cli_vips[127].id();
+            let mut got_ids = HashSet::with_capacity(384);
+            for s in rejected_cli.into_iter().chain(cli_vips.into_iter()) {
+                let sid = s.id();
+                let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match s.recv_chunk().await {
+                            Ok(Some(_)) if sid == filler_id => continue,
+                            other => break other,
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("stream_id={sid} hung in 256+128 drop test (qos={qos_on})")
+                });
+                assert!(
+                    terminal.is_err(),
+                    "stream_id={sid} must terminate with Err(Closed), got {terminal:?}"
+                );
+                got_ids.insert(sid);
+            }
+            assert_eq!(got_ids, expected_ids);
+
+            {
+                let frames = srv_ctrl.sent.lock().unwrap();
+                let mut counts: HashMap<u32, usize> = HashMap::new();
+                for f in frames.iter() {
+                    if base_type(f.ftype) == FrameType::Close as u8 {
+                        *counts.entry(f.stream_id).or_insert(0) += 1;
+                    }
+                }
+                assert_eq!(counts.len(), 384);
+                assert!(counts.values().all(|&c| c == 1));
+            }
+            let snap = server_mux.diagnostics().snapshot();
+            assert_eq!(snap.reject_close_overflow_dropped, 0);
+            assert_eq!(snap.pending_close_urgent_fail_closed, 0);
+            assert!(!*cli_closed.borrow());
+            assert!(!*srv_closed.borrow());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while server_mux.active_stream_count() > 0 || server_mux.pending_close_len() > 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn n1_sync_drop_hard_cap_overflow_fails_closed_preventing_hung_peer() {
+        for &qos_on in &[true, false] {
+            let caps = CAP_FLOWCONTROL
+                | CAP_HALF_CLOSE
+                | crate::version::CAP_DATAGRAM
+                | if qos_on { CAP_QOS_VIP } else { 0 };
+            let h = Hello::new(1, 1, caps);
+            let cli_opts = MuxOptions {
+                qos_vip: qos_on,
+                ..MuxOptions::default()
+            };
+            let srv_opts = MuxOptions {
+                qos_vip: qos_on,
+                ..MuxOptions::default()
+            }
+            .with_max_concurrent_peer_streams(6);
+
+            let (mut client_mux, _cli_ctrl, mut server_mux, srv_ctrl) =
+                start_mem_mux_pair(h, cli_opts, srv_opts, 1024).await;
+            let mut cli_closed = client_mux.closed_receiver();
+            let mut srv_closed = server_mux.closed_receiver();
+
+            // Force a tight urgent hard cap (256 + 4) to exercise the absolute fail-closed safety
+            // net deterministically when synchronous Drops exceed hard cap.
+            server_mux.set_pending_close_urgent_hard_cap_for_test(PENDING_CLOSE_QUEUE_CAP + 4);
+
+            let mut cli_vips = Vec::with_capacity(6);
+            let mut srv_vips = Vec::with_capacity(6);
+            for i in 0..6usize {
+                let cs = client_mux
+                    .open_datagram(&format!("198.51.102.{}:53", i + 1))
+                    .await
+                    .unwrap();
+                let ss = server_mux.accept().await.unwrap();
+                cli_vips.push(cs);
+                srv_vips.push(ss);
+            }
+
+            // Pause server writer and saturate all 256 VIP/shared slots.
+            srv_ctrl.arm_pause.store(true, Ordering::Release);
+            srv_vips[5].send(Bytes::from_static(b"p")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), srv_ctrl.paused.notified())
+                .await
+                .unwrap();
+            for _ in 0..256 {
+                srv_vips[5].send(Bytes::from_static(b"f")).await.unwrap();
+            }
+
+            // Fill normal PendingCloses to 256 with excess OPEN rejections.
+            let mut rejected_cli = Vec::with_capacity(PENDING_CLOSE_QUEUE_CAP);
+            for i in 0..PENDING_CLOSE_QUEUE_CAP {
+                rejected_cli.push(
+                    client_mux
+                        .open(&format!("n1-fc-{i}.test:443"))
+                        .await
+                        .unwrap(),
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while server_mux.pending_close_len() < PENDING_CLOSE_QUEUE_CAP {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // First 4 synchronous VIP drops fit within 256 + 4 -> session stays alive.
+            for ss in srv_vips.drain(0..4) {
+                drop(ss);
+            }
+            assert_eq!(server_mux.pending_close_len(), PENDING_CLOSE_QUEUE_CAP + 4);
+            assert!(!*srv_closed.borrow());
+
+            // 5th synchronous VIP drop hits PushCloseOutcome::Full -> MUST fail closed immediately
+            // (closed_tx.send(true)) so NO remote peer stream can ever hang silently!
+            drop(srv_vips.remove(0));
+
+            tokio::time::timeout(Duration::from_secs(2), srv_closed.wait_for(|v| *v))
+                .await
+                .expect("urgent PendingCloses overflow must fail closed on server immediately")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), cli_closed.wait_for(|v| *v))
+                .await
+                .expect("fail-closed server teardown must propagate to client")
+                .unwrap();
+
+            for s in cli_vips.into_iter().chain(rejected_cli.into_iter()) {
+                let res = tokio::time::timeout(Duration::from_secs(2), s.recv_chunk())
+                    .await
+                    .expect("no client stream may hang after fail-closed teardown");
+                assert!(res.is_err());
+            }
+
+            let snap = server_mux.diagnostics().snapshot();
+            assert_eq!(snap.reject_close_overflow_dropped, 0);
+            assert_eq!(snap.pending_close_urgent_fail_closed, 1);
+            drop(srv_vips);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn n1_single_stuck_pending_close_without_257th_push_hits_watchdog_deadline() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+        struct WedgeAfterArmWriter {
+            arm_wedge: Arc<AtomicBool>,
+            wedged: Arc<Notify>,
+        }
+        impl FrameWrite for WedgeAfterArmWriter {
+            async fn write_frame(&mut self, _frame: &Frame) -> crate::Result<()> {
+                if self.arm_wedge.load(Ordering::Acquire) {
+                    self.wedged.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        for &stuck_count in &[1usize, PENDING_CLOSE_QUEUE_CAP] {
+            let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | crate::version::CAP_DATAGRAM;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(PENDING_CLOSE_QUEUE_CAP + 16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let arm_wedge = Arc::new(AtomicBool::new(false));
+            let wedged = Arc::new(Notify::new());
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                WedgeAfterArmWriter {
+                    arm_wedge: arm_wedge.clone(),
+                    wedged: wedged.clone(),
+                },
+                h,
+                Role::Server,
+                MuxOptions::default().with_max_concurrent_peer_streams(1),
+            )
+            .await
+            .unwrap();
+            let mut closed = mux.closed_receiver();
+
+            in_tx
+                .send(Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: Bytes::from_static(b"udp:198.51.103.1:53"),
+                })
+                .await
+                .unwrap();
+            let s_filler = mux.accept().await.unwrap();
+
+            // Wedge writer on a VIP filler frame, saturate VIP, then push `stuck_count` (1 or 256)
+            // excess OPEN rejections with ZERO subsequent 257th push!
+            arm_wedge.store(true, Ordering::Release);
+            s_filler.send(Bytes::from_static(b"w")).await.unwrap();
+            wedged.notified().await;
+            for _ in 0..256 {
+                s_filler.send(Bytes::from_static(b"f")).await.unwrap();
+            }
+            for i in 0..stuck_count {
+                in_tx
+                    .send(Frame {
+                        stream_id: 3 + (i as u32) * 2,
+                        ftype: FrameType::Open as u8,
+                        payload: Bytes::from_static(b"stuck-no-257th.test:443"),
+                    })
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.pending_close_len() < stuck_count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stuck pending closes must reach PendingCloses");
+            assert_eq!(mux.pending_close_len(), stuck_count);
+
+            // Must NOT fire early before deadline.
+            tokio::time::sleep(DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT - Duration::from_secs(1))
+                .await;
+            assert!(
+                !*closed.borrow(),
+                "watchdog must not fire prematurely before pending_close_timeout (count={stuck_count})"
+            );
+
+            // Must fire cleanly once pending_close_timeout elapses even with NO 257th push!
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+                .await
+                .expect("session-wide oldest-age watchdog must close session without a 257th push")
+                .unwrap();
+
+            let snap = mux.diagnostics().snapshot();
+            assert_eq!(snap.pending_close_backpressure_waits, 0);
+            assert_eq!(snap.pending_close_backpressure_timeouts, 1);
+            assert_eq!(snap.reject_close_overflow_dropped, 0);
+            drop(s_filler);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn n1_writer_stalled_inside_write_frame_after_pop_hits_watchdog_deadline() {
+        struct WedgeOnPendingCloseWriter {
+            target_close_id: u32,
+            wedged: Arc<Notify>,
+        }
+        impl FrameWrite for WedgeOnPendingCloseWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if base_type(frame.ftype) == FrameType::Close as u8
+                    && frame.stream_id == self.target_close_id
+                {
+                    self.wedged.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        const TARGET_ID: u32 = 999;
+        let h = Hello::new(1, 1, CAP_QOS_VIP | CAP_FLOWCONTROL);
+        let wedged = Arc::new(Notify::new());
+        let mux = Mux::start_with_options(
+            ScriptedThenSilent {
+                frames: VecDeque::from([hello_frame(h)]),
+            },
+            WedgeOnPendingCloseWriter {
+                target_close_id: TARGET_ID,
+                wedged: wedged.clone(),
+            },
+            h,
+            Role::Server,
+            MuxOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut closed = mux.closed_receiver();
+
+        // Push a single PendingClose entry: the writer immediately pops it (emptying the FIFO
+        // queue!) and then stalls permanently INSIDE `writer.write_frame(&close_frame)`.
+        assert_eq!(
+            mux.push_pending_close_for_test(TARGET_ID),
+            PushCloseOutcome::Queued
+        );
+        tokio::time::timeout(Duration::from_secs(1), wedged.notified())
+            .await
+            .expect("writer must pop the pending close and enter write_frame");
+
+        // Even AFTER pop(), the in-flight entry stays accounted in pending_close_len() & oldest_age!
+        assert_eq!(mux.pending_close_len(), 1);
+        assert!(mux.oldest_pending_close_age().is_some());
+
+        // Must NOT fire prematurely, and MUST fire once pending_close_timeout elapses!
+        tokio::time::sleep(DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT - Duration::from_secs(1))
+            .await;
+        assert!(!*closed.borrow());
+
+        tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+            .await
+            .expect("post-pop stalled write_frame on pending close must hit watchdog deadline")
+            .unwrap();
+
+        let snap = mux.diagnostics().snapshot();
+        assert_eq!(snap.pending_close_backpressure_timeouts, 1);
+        assert_eq!(snap.reject_close_overflow_dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn u32_stream_id_exhaustion_returns_closed_without_wrapping() {
+        let caps =
+            CAP_QOS_VIP | CAP_FLOWCONTROL | crate::version::CAP_DATAGRAM | crate::version::CAP_ICMP;
+        let h = Hello::new(1, 1, caps);
+
+        // Client allocates odd IDs: u32::MAX - 2, u32::MAX, then Err(Error::Closed) (no wrap to 1!).
+        {
+            let mut mux = Mux::start(
+                ScriptedThenSilent {
+                    frames: VecDeque::from([hello_frame(h)]),
+                },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h,
+                Role::Client,
+            )
+            .await
+            .unwrap();
+            mux.set_next_id_for_test(Some(u32::MAX - 2));
+
+            let s1 = mux.open("wrap-c1.test:443").await.unwrap();
+            assert_eq!(s1.id(), u32::MAX - 2);
+            let s2 = mux.open_datagram("198.51.100.1:53").await.unwrap();
+            assert_eq!(s2.id(), u32::MAX);
+
+            assert!(matches!(
+                mux.open("wrap-c3.test:443").await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(
+                mux.open_datagram("198.51.100.1:53").await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(
+                mux.open_icmp("198.51.100.1").await,
+                Err(Error::Closed)
+            ));
+            drop((s1, s2));
+        }
+
+        // Server allocates even IDs: u32::MAX - 3, u32::MAX - 1, then Err(Error::Closed) (no wrap to 0!).
+        {
+            let mut mux = Mux::start(
+                ScriptedThenSilent {
+                    frames: VecDeque::from([hello_frame(h)]),
+                },
+                RecordingWriter {
+                    sent: Arc::new(Mutex::new(Vec::new())),
+                },
+                h,
+                Role::Server,
+            )
+            .await
+            .unwrap();
+            mux.set_next_id_for_test(Some(u32::MAX - 3));
+
+            let s1 = mux.open("wrap-s1.test:443").await.unwrap();
+            assert_eq!(s1.id(), u32::MAX - 3);
+            let s2 = mux.open_icmp("198.51.100.2").await.unwrap();
+            assert_eq!(s2.id(), u32::MAX - 1);
+
+            assert!(matches!(
+                mux.open("wrap-s3.test:443").await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(
+                mux.open_datagram("198.51.100.2:53").await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(
+                mux.open_icmp("198.51.100.2").await,
+                Err(Error::Closed)
+            ));
+            drop((s1, s2));
+        }
+    }
+
+    #[tokio::test]
+    async fn n3_reader_drain_all_race_on_half_closed_transport_writes_zero_frames_for_pending_opens()
+     {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        for &qos_on in &[true, false] {
+            let caps = CAP_FLOWCONTROL
+                | CAP_HALF_CLOSE
+                | crate::version::CAP_DATAGRAM
+                | if qos_on { CAP_QOS_VIP } else { 0 };
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let arm_pause = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                GatedWriter {
+                    sent: sent.clone(),
+                    arm_pause: arm_pause.clone(),
+                    paused: paused.clone(),
+                    release: release.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: qos_on,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut closed = mux.closed_receiver();
+
+            // Establish two already-emitted streams (one TCP bulk, one UDP VIP) so we can send
+            // post-race sentinels across both queues after reader drains `PendingOpens`.
+            let s_live_tcp = mux.open("n3-live-tcp.test:443").await.unwrap();
+            let s_live_vip = mux.open_datagram("198.51.104.1:53").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(s_live_tcp.id()) || !mux.contains_stream(s_live_vip.id())
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Pause the writer on a live frame while writer half remains fully writable.
+            arm_pause.store(true, Ordering::Release);
+            s_live_vip.send(Bytes::from_static(b"gate")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), paused.notified())
+                .await
+                .expect("writer must pause on gate frame");
+
+            // Queue 3 brand-new OPEN_PENDING streams with immediate DATA, FIN, and CLOSE frames.
+            let s_data = mux.open("n3-pending-data.test:443").await.unwrap();
+            let s_fin = mux.open("n3-pending-fin.test:443").await.unwrap();
+            let s_close = mux.open("n3-pending-close.test:443").await.unwrap();
+            let drained_ids = [s_data.id(), s_fin.id(), s_close.id()];
+
+            s_data
+                .send(Bytes::from_static(b"must-never-hit-wire"))
+                .await
+                .unwrap();
+            s_fin.shutdown_write().await.unwrap();
+            s_close.close().await.unwrap();
+            assert_eq!(mux.pending_open_len(), 3);
+
+            // Queue sentinel frames AFTER the OPEN_PENDING commands on both VIP and bulk queues.
+            s_live_vip
+                .send(Bytes::from_static(b"n3-vip-sentinel"))
+                .await
+                .unwrap();
+            s_live_tcp
+                .send(Bytes::from_static(b"n3-bulk-sentinel"))
+                .await
+                .unwrap();
+
+            // Install deterministic barrier between `r_pending_opens.close_all()` and `r_closed.send(true)`.
+            let barrier_entered = Arc::new(Notify::new());
+            let barrier_release = Arc::new(Notify::new());
+            mux.install_reader_post_pending_drain_barrier(
+                barrier_entered.clone(),
+                barrier_release.clone(),
+            );
+
+            // Half-close the transport: reader gets EOF while writer stays 100% writable!
+            drop(in_tx);
+            tokio::time::timeout(Duration::from_secs(1), barrier_entered.notified())
+                .await
+                .expect("reader must hit post-PendingOpens::close_all barrier");
+
+            // At this exact deterministic instant: PendingOpens has been drained, closed_tx is STILL false!
+            assert_eq!(mux.pending_open_len(), 0);
+            assert!(!*closed.borrow());
+
+            // Let the writer drain every queued command while closed_tx is STILL false!
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let (saw_vip, saw_bulk) = {
+                        let frames = sent.lock().unwrap();
+                        (
+                            frames
+                                .iter()
+                                .any(|f| f.payload.as_ref() == b"n3-vip-sentinel"),
+                            frames
+                                .iter()
+                                .any(|f| f.payload.as_ref() == b"n3-bulk-sentinel"),
+                        )
+                    };
+                    if saw_vip && saw_bulk {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("writer must drain both queues past all drained OPEN_PENDING commands");
+
+            // Assert ZERO frames (OPEN, DATA, FIN, CLOSE) were ever written for drained OPEN_PENDING streams!
+            {
+                let frames = sent.lock().unwrap();
+                let leaked: Vec<_> = frames
+                    .iter()
+                    .filter(|f| drained_ids.contains(&f.stream_id))
+                    .collect();
+                assert!(
+                    leaked.is_empty(),
+                    "ZERO frames may be written for drained OPEN_PENDING streams on half-closed transport (qos={qos_on}), got {leaked:?}"
+                );
+            }
+
+            // Release the reader barrier and confirm clean session closure.
+            barrier_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(1), closed.wait_for(|v| *v))
+                .await
+                .expect("session must close once reader passes barrier")
+                .unwrap();
+            drop((s_data, s_fin, s_close, s_live_tcp, s_live_vip));
+        }
+    }
+
+    #[tokio::test]
+    async fn m9_liveness_probe_nonce_rejects_stale_pongs_accepts_matching_nonce_and_detects_vip_congestion()
+     {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+        struct PingSpyWriter {
+            pings: Arc<Mutex<Vec<Bytes>>>,
+            ping_seen: Arc<Notify>,
+            arm_pause: Arc<AtomicBool>,
+            paused: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl FrameWrite for PingSpyWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                if self
+                    .arm_pause
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.paused.notify_one();
+                    self.release.notified().await;
+                }
+                if base_type(frame.ftype) == FrameType::Ping as u8 {
+                    self.pings.lock().unwrap().push(frame.payload.clone());
+                    self.ping_seen.notify_waiters();
+                }
+                Ok(())
+            }
+        }
+
+        // Part 1 & 2: Stale empty keepalive Pong & stale/mismatched 8-byte Pong MUST NOT satisfy
+        // fresh probe_liveness_detailed; matching echoed nonce returns Alive; full VIP returns
+        // EnqueueCongested.
+        {
+            let caps = CAP_KEEPALIVE | CAP_QOS_VIP | crate::version::CAP_DATAGRAM;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(32);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let pings = Arc::new(Mutex::new(Vec::<Bytes>::new()));
+            let ping_seen = Arc::new(Notify::new());
+            let arm_pause = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                PingSpyWriter {
+                    pings: pings.clone(),
+                    ping_seen: ping_seen.clone(),
+                    arm_pause: arm_pause.clone(),
+                    paused: paused.clone(),
+                    release: release.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    keepalive: KeepaliveConfig {
+                        interval: Duration::from_secs(30),
+                        idle_timeout: Duration::from_secs(60),
+                        jitter_pct: 0,
+                    },
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let liveness = mux.liveness_handle();
+
+            // Wait for the initial empty keepalive Ping (keepalive_pings_in_flight == 1).
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if !pings.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    ping_seen.notified().await;
+                }
+            })
+            .await
+            .expect("initial keepalive Ping must be sent");
+            assert!(
+                pings.lock().unwrap()[0].is_empty(),
+                "keepalive Ping must preserve empty payload"
+            );
+
+            // Start probe #1 while the keepalive Ping is STILL unanswered.
+            let l1 = liveness.clone();
+            let probe1 = tokio::spawn(async move {
+                l1.probe_liveness_detailed(Duration::from_millis(120)).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if pings.lock().unwrap().len() >= 2 {
+                        break;
+                    }
+                    ping_seen.notified().await;
+                }
+            })
+            .await
+            .expect("probe #1 Ping must be written");
+            let nonce1_bytes = pings.lock().unwrap()[1].clone();
+            assert_eq!(nonce1_bytes.len(), 8, "probe Ping must carry 8-byte nonce");
+            let nonce1 = u64::from_be_bytes(nonce1_bytes.as_ref().try_into().unwrap());
+            assert_ne!(nonce1, 0);
+
+            // Inject stale empty keepalive Pong + mismatched 8-byte nonce Pong!
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: Bytes::new(),
+                })
+                .await
+                .unwrap();
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: Bytes::copy_from_slice(&(nonce1 + 777).to_be_bytes()),
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                probe1.await.unwrap(),
+                LivenessProbeOutcome::Dead,
+                "stale empty keepalive Pong and mismatched-nonce Pong MUST NOT satisfy probe #1"
+            );
+
+            // Start probe #2: must stamp a fresh monotonic nonce2 > nonce1; late Pong(nonce1)
+            // and unsolicited empty Pong must NOT satisfy it, while Pong(nonce2) returns Alive!
+            let l2 = liveness.clone();
+            let probe2 =
+                tokio::spawn(
+                    async move { l2.probe_liveness_detailed(Duration::from_secs(2)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if pings.lock().unwrap().len() >= 3 {
+                        break;
+                    }
+                    ping_seen.notified().await;
+                }
+            })
+            .await
+            .expect("probe #2 Ping must be written");
+            let nonce2_bytes = pings.lock().unwrap()[2].clone();
+            assert_eq!(nonce2_bytes.len(), 8);
+            let nonce2 = u64::from_be_bytes(nonce2_bytes.as_ref().try_into().unwrap());
+            assert!(nonce2 > nonce1, "probe nonces must be strictly monotonic");
+
+            // Send stale Pong(nonce1) and an unsolicited empty Pong; probe #2 must remain pending!
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: nonce1_bytes,
+                })
+                .await
+                .unwrap();
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: Bytes::new(),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !probe2.is_finished(),
+                "stale nonce1 Pong and empty Pong must not complete probe #2"
+            );
+
+            // Now send matching Pong(nonce2) -> probe #2 returns Alive immediately!
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: nonce2_bytes,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), probe2)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                LivenessProbeOutcome::Alive
+            );
+
+            // Part 3: Full VIP queue returns LivenessProbeOutcome::EnqueueCongested!
+            let s_vip = mux.open_datagram("198.51.105.1:53").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(s_vip.id()) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            arm_pause.store(true, Ordering::Release);
+            s_vip.send(Bytes::from_static(b"p")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), paused.notified())
+                .await
+                .unwrap();
+            for _ in 0..256 {
+                s_vip.send(Bytes::from_static(b"f")).await.unwrap();
+            }
+            assert_eq!(
+                liveness
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                LivenessProbeOutcome::EnqueueCongested,
+                "saturated VIP queue must report EnqueueCongested rather than Dead"
+            );
+            release.notify_one();
+            drop(s_vip);
+        }
+
+        // Part 4: Real paired Mux <-> Mux echoes exact 8-byte probe nonces while keeping keepalive
+        // Pings/Pongs empty on the wire.
+        {
+            let h = Hello::new(1, 1, CAP_KEEPALIVE | CAP_QOS_VIP);
+            let opts = MuxOptions {
+                keepalive: KeepaliveConfig {
+                    interval: Duration::from_secs(30),
+                    idle_timeout: Duration::from_secs(60),
+                    jitter_pct: 0,
+                },
+                qos_vip: true,
+                ..MuxOptions::default()
+            };
+            let (client_mux, cli_ctrl, _server_mux, srv_ctrl) =
+                start_mem_mux_pair(h, opts, opts, 128).await;
+
+            // Wait for initial empty keepalive Ping -> empty Pong round-trip.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while client_mux.rtt_micros().is_none() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(
+                client_mux
+                    .liveness_handle()
+                    .probe_liveness_detailed(Duration::from_secs(1))
+                    .await,
+                LivenessProbeOutcome::Alive
+            );
+
+            let cli_nonced_ping = cli_ctrl
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|f| base_type(f.ftype) == FrameType::Ping as u8 && f.payload.len() == 8)
+                .map(|f| f.payload.clone())
+                .expect("client probe must emit 8-byte nonce Ping");
+            let srv_echoed_pong = srv_ctrl.sent.lock().unwrap().iter().any(|f| {
+                base_type(f.ftype) == FrameType::Pong as u8 && f.payload == cli_nonced_ping
+            });
+            assert!(
+                srv_echoed_pong,
+                "server reader must echo exact 8-byte probe nonce back in FrameType::Pong"
+            );
+            let cli_empty_ka_ping = cli_ctrl
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| base_type(f.ftype) == FrameType::Ping as u8 && f.payload.is_empty());
+            let srv_empty_ka_pong = srv_ctrl
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| base_type(f.ftype) == FrameType::Pong as u8 && f.payload.is_empty());
+            assert!(cli_empty_ka_ping && srv_empty_ka_pong);
+        }
+
+        // Part 5: Backwards compatibility with legacy peer that strips Ping payload and echoes
+        // empty Pong when no earlier keepalive Ping is outstanding.
+        {
+            struct LegacyPongEchoWriter {
+                peer_in_tx: mpsc::Sender<Frame>,
+            }
+            impl FrameWrite for LegacyPongEchoWriter {
+                async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                    if base_type(frame.ftype) == FrameType::Ping as u8 {
+                        let _ = self.peer_in_tx.try_send(Frame {
+                            stream_id: 0,
+                            ftype: FrameType::Pong as u8,
+                            payload: Bytes::new(),
+                        });
+                    }
+                    Ok(())
+                }
+            }
+
+            let h = Hello::new(1, 1, CAP_QOS_VIP); // keepalive off -> no outstanding keepalive ping
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+            let mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                LegacyPongEchoWriter {
+                    peer_in_tx: in_tx.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mux.liveness_handle()
+                    .probe_liveness_detailed(Duration::from_secs(1))
+                    .await,
+                LivenessProbeOutcome::Alive,
+                "legacy peer stripping Ping nonce and echoing empty Pong must still succeed when no keepalive Ping is outstanding"
             );
         }
     }

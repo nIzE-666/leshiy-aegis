@@ -6,6 +6,8 @@ use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
 use async_trait::async_trait;
 
+pub use leshiy_core::mux::LivenessProbeOutcome;
+
 /// A live tunnel to one server, capable of opening per-target streams.
 #[async_trait]
 pub trait Tunnel: Send + Sync {
@@ -60,6 +62,21 @@ pub trait Tunnel: Send + Sync {
     /// answer (silently blackholed/closed), or `None` if unsupported by this transport.
     async fn probe_liveness(&self, _timeout: std::time::Duration) -> Option<bool> {
         None
+    }
+
+    /// Detailed outer-carrier liveness probe distinguishing `Alive`, `Dead`, and
+    /// `EnqueueCongested` (local VIP backpressure preventing probe enqueue).
+    async fn probe_liveness_detailed(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<LivenessProbeOutcome> {
+        self.probe_liveness(timeout).await.map(|alive| {
+            if alive {
+                LivenessProbeOutcome::Alive
+            } else {
+                LivenessProbeOutcome::Dead
+            }
+        })
     }
 }
 
