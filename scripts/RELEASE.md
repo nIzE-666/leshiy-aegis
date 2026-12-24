@@ -34,60 +34,47 @@ whenever a `v*` tag is pushed to `nIzE-666/leshiy-aegis`.
 
 ---
 
-## 3-Step Guide: Personal AEGIS Keypair & Signed `v2.0.0-rc.1` / `v2.0.0` Releases
+## Preparing the first signed beta
 
-### Step 1 — Generate your personal AEGIS `minisign` keypair
+Use the [draft release notes](../docs/releases/v2.0.0-beta.1.md) for the three release pages. Run the full CI matrix, including the manual long regression suite, on the exact intended commit before tagging. The server tag can publish immediately, including a container image. Desktop and Android release jobs create drafts. Review each package before making a draft public.
 
-Install `minisign` locally (`sudo apt install minisign` or `brew install minisign`) and
-generate a dedicated signing identity for `nIzE-666/leshiy-aegis`:
+### Step 1 — Create and verify a dedicated key
 
-```sh
-# Generates a personal AEGIS keypair. Keep the secret key OUT of git!
-minisign -G -p /tmp/aegis-minisign.pub -s /tmp/aegis-minisign.key
-
-# Inspect your new public key (the second line starting with "RW..." is your AEGIS_MINISIGN_PUBKEY):
-cat /tmp/aegis-minisign.pub
-tail -n 1 /tmp/aegis-minisign.pub
-```
-
-Do **not** commit `/tmp/aegis-minisign.key` or rely on a checked-in `minisign.pub` file in
-git. Both `leshiy upgrade` (`crates/leshiy/src/lifecycle.rs`) and the Android in-app updater
-(`crates/leshiy-mobile/src/release_sig.rs`) read `AEGIS_MINISIGN_PUBKEY` at compile time via
-`option_env!("AEGIS_MINISIGN_PUBKEY")` (and `leshiy upgrade` also accepts
-`AEGIS_MINISIGN_PUBKEY` at runtime). In CI, `android-release.yml` injects
-`AEGIS_MINISIGN_PUBKEY` automatically from `MINISIGN_PUBKEY`; for local signed builds, export
-it before compiling:
+Install [Minisign](https://jedisct1.github.io/minisign/) on a trusted machine. Use an encrypted key in a private directory outside the repository. If a signing identity already exists, use the existing key instead of generating another one.
 
 ```sh
-export AEGIS_MINISIGN_PUBKEY="$(tail -n 1 /tmp/aegis-minisign.pub)"
-
-# Local signed CLI build:
-cargo build --release -p leshiy
-
-# Local signed Android native bridge build:
-./scripts/build-android-jni.sh
+set -eu
+umask 077
+keys="$HOME/.config/leshiy-aegis"
+mkdir -p "$keys"
+chmod 700 "$keys"
+test ! -e "$keys/minisign.key" && test ! -e "$keys/minisign.pub" || exit 1
+minisign -G -p "$keys/minisign.pub" -s "$keys/minisign.key"
+printf '%s\n' 'AEGIS release key check' > "$keys/check.txt"
+minisign -Sm "$keys/check.txt" -s "$keys/minisign.key"
+minisign -Vm "$keys/check.txt" -p "$keys/minisign.pub"
+export AEGIS_MINISIGN_PUBKEY="$(tail -n 1 "$keys/minisign.pub")"
 ```
 
-(For existing Android installs, ship an app build embedding the new key before cutting an APK
-release signed by it.)
+Back up the encrypted key and its passphrase separately. Verify recovery before retiring any key. Share only the public key through a trusted channel independent of the download. Keep private keys, passwords and keystores out of Git, logs, screenshots and chat.
 
-### Step 2 — Add GitHub Actions Secrets (one-time)
+### Step 2 — Configure the repository
 
-In `nIzE-666/leshiy-aegis`: **Settings → Secrets and variables → Actions → New repository secret**, add:
+Under **Settings → Secrets and variables → Actions**, add the following repository secrets. Use the existing signing identity for updates.
 
-| Secret | Value |
-| --- | --- |
-| `MINISIGN_SECRET_KEY` | Full contents of `/tmp/aegis-minisign.key` |
-| `MINISIGN_PASSWORD` | Passphrase chosen during `minisign -G` |
-| `MINISIGN_PUBKEY` | The `RW...` base64 line from `tail -n 1 /tmp/aegis-minisign.pub` (full 2-line file is also accepted; `release.yml` stamps installers/publishes `minisign.pub` and `android-release.yml` injects `AEGIS_MINISIGN_PUBKEY` + verifies `SHA256SUMS.minisig`) |
+| Name | Value |
+|---|---|
+| `MINISIGN_SECRET_KEY` | Complete encrypted `minisign.key` file, with line breaks |
+| `MINISIGN_PASSWORD` | Password used when creating the key |
+| `MINISIGN_PUBKEY` | Second line of `minisign.pub`, beginning with `RW` |
 
-Back up `/tmp/aegis-minisign.key` offline in your password manager if desired, then securely
-erase the local secret copy:
+The workflows embed the public key in installers and supported clients. For a local build, export `AEGIS_MINISIGN_PUBKEY` before compiling the CLI or Android bridge. For an existing installation, confirm that it trusts the new release key before relying on automatic updates.
 
-```sh
-shred -u /tmp/aegis-minisign.key 2>/dev/null || rm -f /tmp/aegis-minisign.key
-rm -f /tmp/aegis-minisign.pub
-```
+**Android.** Set `ANDROID_KEYSTORE_B64` to the base64 encoding of the release keystore. Set `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` separately. Verify each signed APK with `apksigner verify --verbose --print-certs` and compare the certificate digest to your expected signing identity. Minisign authenticates the checksums separately.
+
+**Windows.** The current workflow imports an exportable PFX from `WINDOWS_CERTIFICATE` (base64) and `WINDOWS_CERTIFICATE_PASSWORD`. See [Windows signing](../apps/gui/WINDOWS-SIGNING.md) for supported setups. Verify the expected publisher with `signtool verify /pa /v` on the MSI and NSIS installers. Keep the numeric `bundle.windows.wix.version` in sync with the intended package when changing the application version. Windows Installer compares only the first three fields for upgrade ordering. Test upgrades separately from a clean install.
+
+**Before publishing.** Confirm the release commit, signature verification, upgrade and rollback on test devices. Update the changelog date and release status in the README when the assets are available. Never publish debug packages as release builds.
 
 ### Step 3 — Cut `v2.0.0-rc.1` (prerelease) and `v2.0.0` (Stable) signed releases
 

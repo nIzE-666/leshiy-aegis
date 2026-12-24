@@ -6,9 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [2.0.0-beta.1] - 2026-12-24
+## [2.0.0-beta.1] - Unreleased
 
-First public beta release of **Leshiy-AEGIS**, forked from upstream [`bigunmd/leshiy`](https://github.com/bigunmd/leshiy) `v1.17.2` (`f2bc934`) under `AGPL-3.0-only`.
+Planned first public beta of **Leshiy-AEGIS**, forked from upstream [`bigunmd/leshiy`](https://github.com/bigunmd/leshiy) `v1.17.2` (`f2bc934`) under `AGPL-3.0-only`.
 
 ### Added
 
@@ -40,6 +40,8 @@ First public beta release of **Leshiy-AEGIS**, forked from upstream [`bigunmd/le
 
 ### Fixed
 
+- Updated `etherparse` to `0.19.2` in the workspace and Tauri lockfiles for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
+- Assigned a numeric WiX package version so Windows MSI bundles can retain the beta version in the application.
 - **P0 L2 `DATA`/`CLOSE` VIP Reordering Tail-Loss:** Prevented VIP control frames (`CLOSE`) from overtaking queued `DATA` frames on the same mux stream, eliminating `131,072` B tail-loss drops (`0` lost bytes verified in loopback regression tests).
 - **P0 Negotiated Half-Close (`CAP_HALF_CLOSE` / `FIN`) & EOF/Error/Revocation Propagation:** Implemented capability-negotiated independent write half-close (`FrameType::Fin`) while preserving full wire compatibility with legacy peers, and fixed relay EOF, graceful-close error, and user-revocation propagation.
 - **HTTP/3 Datagram Quarter-Stream-ID Encoding:** Upgraded to `h3 0.0.9`, `h3-quinn 0.0.12`, and `h3-datagram 0.0.3` to fix `h3-datagram 0.0.2` discarding the encoded quarter-stream-id buffer on UDP-over-QUIC datagrams.

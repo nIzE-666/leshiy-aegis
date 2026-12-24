@@ -1,6 +1,7 @@
 name: ci
 on:
   # Branch pushes run the fast CI matrix (`build`, `macos`, `scripts`, `audit`).
+# Include [phase10] in a main commit message to opt into the release matrix before tagging.
   # Release tags (`v*`) trigger ONLY `phase10-release-long-matrix` (fast jobs carry
   # `if: github.ref_type != 'tag'`); `android-v*` and `desktop-v*` tags stay excluded.
   push:
@@ -122,13 +123,15 @@ jobs:
           arguments: --all-features --config ./deny.toml
           command: check advisories bans licenses sources
 
-  # Manual (workflow_dispatch) and release-tag (v*) Phase 10 release long-matrix job (P2):
+  # Manual, opt-in main push or release-tag (v*) Phase 10 long matrix.
   # runs the ignored release 20x L2 @200ms (4/8/12/16 MiB GET/POST) + 16/32/64 MiB bidi +
   # bounded stability loop and records SHA, parameters, per-iteration durations/errors, and
   # summary JSON/log artifacts (cleanly marking unavailable lab environments as skipped).
   phase10-release-long-matrix:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.run_long_matrix != false) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+       contains(github.event.head_commit.message, '[phase10]')) ||
       (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45

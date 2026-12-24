@@ -43,6 +43,7 @@
       "deb": { "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"] }
     },
     "windows": {
+      "wix": { "version": "2.0.0.1" },
       "digestAlgorithm": "sha256",
       "timestampUrl": "http://timestamp.digicert.com"
     }

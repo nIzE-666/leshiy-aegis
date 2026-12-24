@@ -1,7 +1,7 @@
 # Leshiy-AEGIS
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
-[![Release: v2.0.0-beta.1](https://img.shields.io/badge/Release-v2.0.0--beta.1%20(Public%20Beta)-orange.svg)](https://github.com/nIzE-666/leshiy-aegis/releases)
+[![Planned beta: v2.0.0-beta.1](https://img.shields.io/badge/planned-v2.0.0--beta.1-orange.svg)](docs/releases/v2.0.0-beta.1.md)
 [![Language: Pure Rust](https://img.shields.io/badge/Rust-edition%202024-black.svg)](Cargo.toml)
 
 **Pure-Rust censorship-resilient VPN & proxy tunnel engineered for DPI/throttling survival and predictable throughput on constrained `1 vCPU / 2 GiB` VPS nodes.**
@@ -87,36 +87,15 @@ cargo build --release --locked
 ./target/release/leshiy connect -i
 ```
 
-### 2. Beta Release Installers (`v2.0.0-beta.1`)
+### 2. Beta release status
 
-> **Important release-channel rule:** GitHub's `/releases/latest` pointer and GHCR's `:latest` tag are reserved exclusively for **signed Stable `v2.0.0+` releases** (`make_latest: false` on prereleases). To install the `v2.0.0-beta.1` public beta, always specify the explicit tag `v2.0.0-beta.1`.
+The first beta is in preparation. Use the source build above until the signed packages appear on the [releases page](https://github.com/nIzE-666/leshiy-aegis/releases). The [beta notes](docs/releases/v2.0.0-beta.1.md) cover compatibility, verification, installation and rollback. Treat CI downloads as development builds.
 
-Installers verify `SHA256SUMS` against this fork's `AEGIS_MINISIGN_PUBKEY` (and never silently trust upstream `bigunmd/leshiy` keys unless `--upstream-leshiy` is explicitly passed). Stable releases fail closed when unsigned; for an **unsigned** beta prerelease (when maintainer `MINISIGN_*` secrets are not yet configured on the tag), you must explicitly opt in with `--allow-unsigned-prerelease`:
+Install a beta by its exact tag. The stable channel uses GitHub's `/releases/latest` and the container tag `:latest`. Before either is available, a missing stable release is expected.
 
-```bash
-# --- Option A: Signed beta release (when MINISIGN_PUBKEY is published for the tag) ---
-export AEGIS_MINISIGN_PUBKEY="<RW... base64 public key from release minisign.pub>"
+### 3. Container image
 
-# Server install (Linux VPS, root):
-curl -fsSL https://github.com/nIzE-666/leshiy-aegis/releases/download/v2.0.0-beta.1/install.sh -o install.sh
-sudo -E sh install.sh --version v2.0.0-beta.1
-
-# CLI client install (Linux/macOS, non-root -> ~/.local/bin/leshiy):
-curl -fsSL https://github.com/nIzE-666/leshiy-aegis/releases/download/v2.0.0-beta.1/install-client.sh -o install-client.sh
-sh install-client.sh --version v2.0.0-beta.1
-
-# --- Option B: Unsigned beta prerelease testing (explicit opt-in; refused on Stable v2.0.0+) ---
-sudo sh install.sh --version v2.0.0-beta.1 --allow-unsigned-prerelease
-sh install-client.sh --version v2.0.0-beta.1 --allow-unsigned-prerelease
-```
-
-See [`scripts/RELEASE.md`](scripts/RELEASE.md) for signing key generation, private-repo `GITHUB_TOKEN` usage, and offline verification.
-
-### 3. Docker Image (Explicit Beta Tag)
-
-```bash
-docker pull ghcr.io/nize-666/leshiy-aegis:v2.0.0-beta.1
-```
+The planned image is `ghcr.io/nize-666/leshiy-aegis:v2.0.0-beta.1`. Check the release notes for availability and the published digest before using it.
 
 ### 4. Server Quickstart & `Entry → Exit` Chain Overview
 
@@ -190,7 +169,7 @@ cargo test --release --locked -p leshiy-tspu-lab --test phase10_regression_matri
 
 ## Known Limitations (Beta)
 
-- **Live field & soak validation still pending:** `v2.0.0-beta.1` is a public beta. Multi-day real-world residential ISP WAN soak (`72 h` / `7 d`), **Windows 11 live Wintun/WFP sleep-wake and leak validation**, and production Entry/Exit VPS rollout tests have **not** yet completed (tracked explicitly under `not_run_in_sandbox` in [`docs/benchmarks/aegis-lab-results-synthetic.json`](docs/benchmarks/aegis-lab-results-synthetic.json) and §5 of [`docs/FEATURE_READINESS.md`](docs/FEATURE_READINESS.md)).
+- **Live field & soak validation still pending:** `v2.0.0-beta.1` targets public beta testing. Multi-day real-world residential ISP WAN soak (`72 h` / `7 d`), **Windows 11 live Wintun/WFP sleep-wake and leak validation**, and production Entry/Exit VPS rollout tests have **not** yet completed (tracked explicitly under `not_run_in_sandbox` in [`docs/benchmarks/aegis-lab-results-synthetic.json`](docs/benchmarks/aegis-lab-results-synthetic.json) and §5 of [`docs/FEATURE_READINESS.md`](docs/FEATURE_READINESS.md)).
 - **No independent third-party security audit:** While core crates enforce `#![forbid(unsafe_code)]` and build on upstream `bigunmd/leshiy`, Leshiy-AEGIS extensions have **not** undergone an independent cryptographic or security audit. Evaluate your threat model carefully before relying on it in high-risk environments.
 - **No iOS client:** An iOS (`NetworkExtension`) client is not currently implemented.
 - **Recommended daily transport (until live Auto-mode validation passes):** Prefer explicit **QUIC (L1)** where UDP is open, with **REALITY (L2)** as manual/explicit fallback, until live 10/10 Ethernet Auto-mode verification completes on real networks.
