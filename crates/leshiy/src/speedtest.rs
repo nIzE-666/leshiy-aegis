@@ -1074,7 +1074,7 @@ impl UploadProgressSignal {
                 // Conservative load order: load `sent_to_stream` BEFORE `written_to_duplex`.
                 let sent = bridge.sent_to_stream.load(Ordering::SeqCst);
                 let written = bridge.written_to_duplex.load(Ordering::SeqCst);
-                let err = bridge.get_send_err().is_some();
+                let err = bridge.get_write_err_msg().is_some();
                 (sent, written, err, true)
             } else {
                 (0, 0, false, false)
@@ -2164,10 +2164,39 @@ enum BridgeCloseMode {
     Abort,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BridgeErrKind {
+    Io(String),
+    InternalCancel(String),
+}
+
+impl BridgeErrKind {
+    fn sanitized_io(err: &str) -> Self {
+        Self::Io(sanitize_error_text(err))
+    }
+
+    fn sanitized_internal_cancel(err: &str) -> Self {
+        Self::InternalCancel(sanitize_error_text(err))
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Io(msg) | Self::InternalCancel(msg) => msg,
+        }
+    }
+
+    fn io_message(&self) -> Option<&str> {
+        match self {
+            Self::Io(msg) => Some(msg),
+            Self::InternalCancel(_) => None,
+        }
+    }
+}
+
 struct BridgeState {
-    recv_err: std::sync::Mutex<Option<String>>,
-    send_err: std::sync::Mutex<Option<String>>,
-    shutdown_write_err: std::sync::Mutex<Option<String>>,
+    recv_err: std::sync::Mutex<Option<BridgeErrKind>>,
+    send_err: std::sync::Mutex<Option<BridgeErrKind>>,
+    shutdown_write_err: std::sync::Mutex<Option<BridgeErrKind>>,
     write_waker: std::sync::Mutex<Option<std::task::Waker>>,
     flush_waker: std::sync::Mutex<Option<std::task::Waker>>,
     written_to_duplex: AtomicU64,
@@ -2258,28 +2287,7 @@ impl BridgeState {
         }
     }
 
-    fn set_recv_err(&self, err: String) {
-        let mut g = self.recv_err.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            *g = Some(sanitize_error_text(&err));
-        }
-    }
-
-    fn get_recv_err(&self) -> Option<String> {
-        self.recv_err
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_send_err(&self, err: String) {
-        let clean = sanitize_error_text(&err);
-        {
-            let mut g = self.send_err.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_none() {
-                *g = Some(clean.clone());
-            }
-        }
+    fn wake_writers(&self) {
         if let Some(w) = self
             .write_waker
             .lock()
@@ -2289,7 +2297,46 @@ impl BridgeState {
             w.wake();
         }
         self.wake_flush();
-        let _ = self.send_err_tx.send(Some(clean));
+    }
+
+    fn set_recv_err(&self, err: BridgeErrKind) {
+        let mut g = self.recv_err.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(err);
+        }
+    }
+
+    fn get_recv_err_msg(&self) -> Option<String> {
+        self.recv_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.message().to_string())
+    }
+
+    fn get_recv_io_err(&self) -> Option<String> {
+        self.recv_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|e| e.io_message().map(str::to_string))
+    }
+
+    fn set_send_err(&self, err: BridgeErrKind) {
+        let notify_msg = {
+            let mut g = self.send_err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                let notify = err.io_message().map(str::to_string);
+                *g = Some(err);
+                notify
+            } else {
+                None
+            }
+        };
+        self.wake_writers();
+        if let Some(msg) = notify_msg {
+            let _ = self.send_err_tx.send(Some(msg));
+        }
     }
 
     fn register_write_waker(&self, waker: &std::task::Waker) {
@@ -2297,32 +2344,58 @@ impl BridgeState {
         *g = Some(waker.clone());
     }
 
-    fn get_send_err(&self) -> Option<String> {
+    fn get_send_err_msg(&self) -> Option<String> {
         self.send_err
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|e| e.message().to_string())
     }
 
-    fn set_shutdown_write_err(&self, err: String) {
-        let clean = sanitize_error_text(&err);
+    fn get_send_io_err(&self) -> Option<String> {
+        self.send_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|e| e.io_message().map(str::to_string))
+    }
+
+    fn set_shutdown_write_err(&self, err: BridgeErrKind) {
         {
             let mut g = self
                 .shutdown_write_err
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
-                *g = Some(clean.clone());
+                *g = Some(err);
             }
         }
-        self.set_send_err(clean);
+        // Keep `shutdown_write_err` strictly separate from `send_err` so teardown reports each
+        // failure source at most once with its true prefix; still wake blocked AsyncWrite pollers.
+        self.wake_writers();
     }
 
-    fn get_shutdown_write_err(&self) -> Option<String> {
+    fn get_shutdown_write_err_msg(&self) -> Option<String> {
         self.shutdown_write_err
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|e| e.message().to_string())
+    }
+
+    fn get_shutdown_write_io_err(&self) -> Option<String> {
+        self.shutdown_write_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|e| e.io_message().map(str::to_string))
+    }
+
+    /// Combines `send_err` and `shutdown_write_err` ONLY at `AsyncWrite` poll / upload snapshot
+    /// sites without ever duplicating `shutdown_write_err` into `send_err` in state.
+    fn get_write_err_msg(&self) -> Option<String> {
+        self.get_send_err_msg()
+            .or_else(|| self.get_shutdown_write_err_msg())
     }
 
     fn signal_closing(&self) {
@@ -2338,15 +2411,7 @@ impl BridgeState {
 
     fn signal_abort(&self) {
         let _ = self.closing_tx.send(BridgeCloseMode::Abort);
-        if let Some(w) = self
-            .write_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            w.wake();
-        }
-        self.wake_flush();
+        self.wake_writers();
     }
 }
 
@@ -2369,7 +2434,7 @@ impl AsyncRead for BridgeIo {
                 // Deliver any already-buffered bytes first; only once the duplex drains to EOF
                 // do we surface a recorded `ProxyStream::recv` transport error!
                 if buf.filled().len() == before
-                    && let Some(msg) = self.state.get_recv_err()
+                    && let Some(msg) = self.state.get_recv_err_msg()
                 {
                     return std::task::Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
@@ -2389,7 +2454,7 @@ impl AsyncWrite for BridgeIo {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        if let Some(msg) = self.state.get_send_err() {
+        if let Some(msg) = self.state.get_write_err_msg() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 msg,
@@ -2399,7 +2464,7 @@ impl AsyncWrite for BridgeIo {
             std::task::Poll::Pending => {
                 self.state.register_write_waker(cx.waker());
                 // Re-check after registering waker to avoid lost wakeup if set_send_err raced.
-                if let Some(msg) = self.state.get_send_err() {
+                if let Some(msg) = self.state.get_write_err_msg() {
                     return std::task::Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         msg,
@@ -2408,7 +2473,7 @@ impl AsyncWrite for BridgeIo {
                 std::task::Poll::Pending
             }
             std::task::Poll::Ready(Err(e)) => {
-                if let Some(msg) = self.state.get_send_err() {
+                if let Some(msg) = self.state.get_write_err_msg() {
                     std::task::Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         msg,
@@ -2428,7 +2493,7 @@ impl AsyncWrite for BridgeIo {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if let Some(msg) = self.state.get_send_err() {
+        if let Some(msg) = self.state.get_write_err_msg() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 msg,
@@ -2443,7 +2508,7 @@ impl AsyncWrite for BridgeIo {
             return std::task::Poll::Ready(Ok(()));
         }
         self.state.register_flush_waker(cx.waker());
-        if let Some(msg) = self.state.get_send_err() {
+        if let Some(msg) = self.state.get_write_err_msg() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 msg,
@@ -2460,7 +2525,7 @@ impl AsyncWrite for BridgeIo {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if let Some(msg) = self.state.get_send_err() {
+        if let Some(msg) = self.state.get_write_err_msg() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 msg,
@@ -2864,21 +2929,25 @@ impl BridgeTeardown {
             push_unique_cleanup_error(&mut errors, msg);
         }
 
-        // Re-read pump state AFTER join so late `shutdown_write` (FIN) or late pump I/O errors
-        // saved just before task exit are never silently lost. Collect ALL distinct errors.
-        if let Some(fin_err) = self.state.get_shutdown_write_err() {
+        // Re-read pump state AFTER join so late `shutdown_write` (FIN) or genuine concurrent pump
+        // I/O errors saved just before task exit are never silently lost on EITHER clean or abort
+        // teardown paths, while internal teardown cancellations (`BridgeErrKind::InternalCancel`)
+        // are filtered out by type. `shutdown_write_err`, `send_err`, and `recv_err` are kept in
+        // strictly separate slots so a single `shutdown_write` failure is never duplicated as a
+        // `send` error.
+        if let Some(fin_err) = self.state.get_shutdown_write_io_err() {
             let msg = format!("stream shutdown_write failed during cleanup: {fin_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
             push_unique_cleanup_error(&mut errors, msg);
             stream_clean = false;
         }
-        if clean && let Some(send_err) = self.state.get_send_err() {
+        if let Some(send_err) = self.state.get_send_io_err() {
             let msg = format!("bridge send failed during cleanup: {send_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
             push_unique_cleanup_error(&mut errors, msg);
             stream_clean = false;
         }
-        if clean && let Some(recv_err) = self.state.get_recv_err() {
+        if let Some(recv_err) = self.state.get_recv_io_err() {
             let msg = format!("bridge recv failed during cleanup: {recv_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
             push_unique_cleanup_error(&mut errors, msg);
@@ -2930,13 +2999,23 @@ impl TunneledIo {
                     };
                     match read_step {
                         Ok(0) => {
+                            if *closing_rx_up.borrow() == BridgeCloseMode::Abort {
+                                break;
+                            }
                             let shutdown_step = tokio::select! {
                                 biased;
-                                _ = closing_rx_up.wait_for(|m| *m == BridgeCloseMode::Abort) => break,
+                                _ = closing_rx_up.wait_for(|m| *m == BridgeCloseMode::Abort) => {
+                                    state_up.set_shutdown_write_err(
+                                        BridgeErrKind::sanitized_internal_cancel("stream closing"),
+                                    );
+                                    break;
+                                }
                                 r = s_up.shutdown_write() => r,
                             };
                             if let Err(e) = shutdown_step {
-                                state_up.set_shutdown_write_err(e.to_string());
+                                state_up.set_shutdown_write_err(BridgeErrKind::sanitized_io(
+                                    &e.to_string(),
+                                ));
                             }
                             break;
                         }
@@ -2944,19 +3023,26 @@ impl TunneledIo {
                             let send_step = tokio::select! {
                                 biased;
                                 _ = closing_rx_up.wait_for(|m| *m == BridgeCloseMode::Abort) => {
-                                    state_up.set_send_err("stream closing".into());
+                                    state_up.set_send_err(
+                                        BridgeErrKind::sanitized_internal_cancel("stream closing"),
+                                    );
                                     break;
                                 }
                                 r = s_up.send(Bytes::copy_from_slice(&buf[..n])) => r,
                             };
                             if let Err(e) = send_step {
-                                state_up.set_send_err(e.to_string());
+                                state_up.set_send_err(BridgeErrKind::sanitized_io(&e.to_string()));
                                 break;
                             }
                             state_up.record_stream_sent(n as u64);
                         }
                         Err(e) => {
-                            state_up.set_send_err(e.to_string());
+                            let err = if *closing_rx_up.borrow() == BridgeCloseMode::Abort {
+                                BridgeErrKind::sanitized_internal_cancel(&e.to_string())
+                            } else {
+                                BridgeErrKind::sanitized_io(&e.to_string())
+                            };
+                            state_up.set_send_err(err);
                             break;
                         }
                     }
@@ -2967,7 +3053,12 @@ impl TunneledIo {
                 loop {
                     let step = tokio::select! {
                         biased;
-                        _ = closing_rx_down.wait_for(|m| *m != BridgeCloseMode::Open) => break,
+                        _ = closing_rx_down.wait_for(|m| *m != BridgeCloseMode::Open) => {
+                            state_down.set_recv_err(
+                                BridgeErrKind::sanitized_internal_cancel("stream closing"),
+                            );
+                            break;
+                        }
                         r = s_down.recv() => r,
                     };
                     match step {
@@ -2984,7 +3075,7 @@ impl TunneledIo {
                         Err(e) => {
                             // Abnormal stream reset / error: record BEFORE shutting down rw so
                             // BridgeIo::poll_read wakes immediately and returns Err (NOT EOF!).
-                            state_down.set_recv_err(e.to_string());
+                            state_down.set_recv_err(BridgeErrKind::sanitized_io(&e.to_string()));
                             let _ = rw.shutdown().await;
                             break;
                         }
@@ -3073,6 +3164,9 @@ impl TunneledIo {
         for msg in &errors {
             tracing::debug!("speedtest cleanup warning: {msg}");
         }
+        if !clean {
+            self.teardown.state.signal_abort();
+        }
         drop(self.io);
         let teardown_res = self
             .teardown
@@ -3086,6 +3180,7 @@ impl TunneledIo {
     }
 
     async fn abort_and_reset_until(self, deadline: tokio::time::Instant) -> CleanupResult {
+        self.teardown.state.signal_abort();
         drop(self.io);
         self.teardown
             .finish_until_with_cancel(false, deadline, None)
@@ -3431,6 +3526,9 @@ impl SpeedtestStream {
                     for msg in &errors {
                         tracing::debug!("speedtest cleanup warning: {msg}");
                     }
+                }
+                if !teardown_clean {
+                    teardown.state.signal_abort();
                 }
                 drop(tls);
                 let teardown_res = teardown
@@ -4788,6 +4886,9 @@ async fn execute_http_post_upload_with_timeouts(
         for msg in &post_cleanup_errors {
             tracing::debug!("speedtest POST cleanup warning: {msg}");
         }
+    }
+    if !teardown_clean {
+        teardown.state.signal_abort();
     }
     drop(writer);
     drop(reader);
@@ -12387,5 +12488,713 @@ mod tests {
             Some(50.0),
             "median MUST be computed strictly over clean Complete runs with zero cleanup_errors"
         );
+    }
+
+    /// R5 / R4-07 (M7):
+    /// 1. `clean == true` with `shutdown_write` failure MUST emit the `shutdown_write` error
+    ///    EXACTLY ONCE (never duplicated into `send_err` / `bridge send failed`), while still
+    ///    surfacing `shutdown_write_err` through `BridgeIo::poll_shutdown`.
+    /// 2. `clean == false` with simultaneous `FIN`/`shutdown_write` error + genuine concurrent
+    ///    `recv` I/O failure + failing `reset()` MUST preserve ALL THREE distinct errors in
+    ///    `cleanup_errors` (0 duplicates, 0 internal-cancel noise) and exclude the run from
+    ///    confirmed medians.
+    /// 3. `clean == false` with ONLY expected internal cancel on `recv` (and `send`) + clean
+    ///    `reset()` MUST keep `cleanup_errors` completely clean (0 spurious internal-cancel noise).
+    #[tokio::test]
+    async fn r5_r407_distinct_fin_read_io_and_reset_errors_no_duplicates_and_no_dropped_io() {
+        struct R407Tunnel {
+            calls: AtomicUsize,
+            factory: Box<dyn Fn(usize) -> Box<dyn ProxyStream> + Send + Sync>,
+        }
+        impl Tunnel for R407Tunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let s = (self.factory)(idx);
+                Box::pin(async move { Ok(s) })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        struct ScriptedR407Stream {
+            send_hang: bool,
+            send_entered: Arc<tokio::sync::Notify>,
+            body_sent_bytes: Arc<AtomicUsize>,
+            wait_send_bytes_for_resp: usize,
+            send_progress: Arc<tokio::sync::Notify>,
+            resp: Option<Bytes>,
+            recv_calls: AtomicUsize,
+            recv_io_err: Option<&'static str>,
+            recv_hang_after_resp: bool,
+            shutdown_write_err: Option<&'static str>,
+            reset_err: Option<&'static str>,
+            reset_called: Arc<AtomicBool>,
+        }
+        impl ScriptedR407Stream {
+            fn clean_http(resp: Bytes) -> Self {
+                Self {
+                    send_hang: false,
+                    send_entered: Arc::new(tokio::sync::Notify::new()),
+                    body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                    wait_send_bytes_for_resp: 0,
+                    send_progress: Arc::new(tokio::sync::Notify::new()),
+                    resp: Some(resp),
+                    recv_calls: AtomicUsize::new(0),
+                    recv_io_err: None,
+                    recv_hang_after_resp: false,
+                    shutdown_write_err: None,
+                    reset_err: None,
+                    reset_called: Arc::new(AtomicBool::new(false)),
+                }
+            }
+        }
+        impl ProxyStream for ScriptedR407Stream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let hang = self.send_hang;
+                let entered = Arc::clone(&self.send_entered);
+                let sent_bytes = Arc::clone(&self.body_sent_bytes);
+                let progress = Arc::clone(&self.send_progress);
+                Box::pin(async move {
+                    entered.notify_one();
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    sent_bytes.fetch_add(data.len(), Ordering::SeqCst);
+                    progress.notify_waiters();
+                    Ok(())
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let call = self.recv_calls.fetch_add(1, Ordering::SeqCst);
+                let resp = self.resp.clone();
+                let wait_bytes = self.wait_send_bytes_for_resp;
+                let sent_bytes = Arc::clone(&self.body_sent_bytes);
+                let progress = Arc::clone(&self.send_progress);
+                let recv_err = self.recv_io_err;
+                let hang_after = self.recv_hang_after_resp;
+                Box::pin(async move {
+                    if call == 0
+                        && let Some(r) = resp
+                    {
+                        while sent_bytes.load(Ordering::SeqCst) < wait_bytes {
+                            let notified = progress.notified();
+                            if sent_bytes.load(Ordering::SeqCst) >= wait_bytes {
+                                break;
+                            }
+                            notified.await;
+                        }
+                        return Ok(r);
+                    }
+                    if let Some(msg) = recv_err {
+                        return Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            msg,
+                        )));
+                    }
+                    if hang_after {
+                        std::future::pending().await
+                    } else {
+                        Ok(Bytes::new())
+                    }
+                })
+            }
+            fn shutdown_write<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let err = self.shutdown_write_err;
+                Box::pin(async move {
+                    if let Some(msg) = err {
+                        Err(ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            msg,
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn reset<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let err = self.reset_err;
+                let called = Arc::clone(&self.reset_called);
+                Box::pin(async move {
+                    called.store(true, Ordering::SeqCst);
+                    if let Some(msg) = err {
+                        Err(ClientError::Io(std::io::Error::other(msg)))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        let rtt_200 = Bytes::from_static(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        );
+        let get_200 = {
+            let mut v =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n".to_vec();
+            v.extend_from_slice(&[0x55u8; 128]);
+            Bytes::from(v)
+        };
+        let post_200 = Bytes::from_static(
+            b"HTTP/1.1 200 OK\r\nX-Confirmed-Bytes: 128\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let post_413 = Bytes::from_static(
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let expected_post_req_bytes =
+            "POST /__up HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                .len()
+                + 128;
+
+        // 1a. BridgeState separation & BridgeIo::poll_shutdown surfacing without duplicating into send_err:
+        {
+            let (state, _send_err_rx, _closing_rx) = BridgeState::new();
+            let state = Arc::new(state);
+            state.set_shutdown_write_err(BridgeErrKind::sanitized_io("fin_only_error"));
+            assert_eq!(
+                state.get_shutdown_write_io_err().as_deref(),
+                Some("fin_only_error")
+            );
+            assert_eq!(
+                state.get_send_io_err(),
+                None,
+                "set_shutdown_write_err MUST NOT copy into send_err"
+            );
+            assert_eq!(state.get_send_err_msg(), None);
+            let (local, _remote) = tokio::io::duplex(1024);
+            let mut bridge_io = BridgeIo {
+                duplex: local,
+                state: Arc::clone(&state),
+            };
+            let shutdown_err = bridge_io
+                .shutdown()
+                .await
+                .expect_err("BridgeIo::poll_shutdown must still surface shutdown_write_err");
+            assert!(shutdown_err.to_string().contains("fin_only_error"));
+        }
+
+        // 1b. `clean == true` with `shutdown_write` failure (direct + end-to-end HTTP):
+        //     `cleanup_errors` MUST contain the `shutdown_write` error EXACTLY ONCE (no duplicate `send:` entry).
+        {
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let tun_io = TunneledIo::new(Box::new(ScriptedR407Stream {
+                send_hang: false,
+                send_entered: Arc::new(tokio::sync::Notify::new()),
+                body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                wait_send_bytes_for_resp: 0,
+                send_progress: Arc::new(tokio::sync::Notify::new()),
+                resp: None,
+                recv_calls: AtomicUsize::new(0),
+                recv_io_err: None,
+                recv_hang_after_resp: false,
+                shutdown_write_err: Some("fin_clean_only_boom"),
+                reset_err: None,
+                reset_called: Arc::clone(&reset_called),
+            }));
+            let res = tun_io
+                .close_clean_until_with_cancel(tokio::time::Instant::now() + CLEANUP_BUDGET, None)
+                .await;
+            assert!(reset_called.load(Ordering::SeqCst));
+            assert_eq!(
+                res.errors.len(),
+                1,
+                "clean == true with shutdown_write error MUST emit EXACTLY 1 error (no duplicate send error), got {:?}",
+                res.errors
+            );
+            assert!(
+                res.errors[0].contains("shutdown_write")
+                    && res.errors[0].contains("fin_clean_only_boom"),
+                "expected shutdown_write error, got {:?}",
+                res.errors
+            );
+            assert!(!res.errors.iter().any(|e| e.contains("bridge send")));
+        }
+        {
+            let (_tx, mut cancel) = watch::channel(false);
+            let rtt_r = rtt_200.clone();
+            let get_r = get_200.clone();
+            let post_r = post_200.clone();
+            let tunnel = R407Tunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(move |idx| match idx {
+                    0 => Box::new(ScriptedR407Stream::clean_http(rtt_r.clone())),
+                    1 => Box::new(ScriptedR407Stream::clean_http(get_r.clone())),
+                    _ => Box::new(ScriptedR407Stream {
+                        send_hang: false,
+                        send_entered: Arc::new(tokio::sync::Notify::new()),
+                        body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                        wait_send_bytes_for_resp: expected_post_req_bytes,
+                        send_progress: Arc::new(tokio::sync::Notify::new()),
+                        resp: Some(post_r.clone()),
+                        recv_calls: AtomicUsize::new(0),
+                        recv_io_err: None,
+                        recv_hang_after_resp: false,
+                        shutdown_write_err: Some("fin_http_clean_boom"),
+                        reset_err: None,
+                        reset_called: Arc::new(AtomicBool::new(false)),
+                    }),
+                }),
+            };
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "127.0.0.1",
+                80,
+                false,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(report.download_outcome, DirectionOutcome::Ok);
+            assert_eq!(report.upload_outcome, DirectionOutcome::Ok);
+            assert_eq!(
+                report.cleanup_errors.len(),
+                1,
+                "clean == true HTTP POST shutdown_write failure MUST emit EXACTLY 1 cleanup error (no duplicate send:), got {:?}",
+                report.cleanup_errors
+            );
+            assert!(
+                report.cleanup_errors[0].starts_with("upload:")
+                    && report.cleanup_errors[0].contains("shutdown_write")
+                    && report.cleanup_errors[0].contains("fin_http_clean_boom"),
+                "expected single upload shutdown_write error, got {:?}",
+                report.cleanup_errors
+            );
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
+        }
+
+        // 2a. `clean == false` (direct `abort_and_reset_until`) with simultaneous `FIN`/`shutdown_write`
+        //     error + genuine concurrent `recv` I/O failure + failing `reset()`:
+        //     ALL THREE distinct errors MUST appear in `cleanup_errors` with 0 duplicates & 0 cancel noise.
+        {
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let mut tun_io = TunneledIo::new(Box::new(ScriptedR407Stream {
+                send_hang: false,
+                send_entered: Arc::new(tokio::sync::Notify::new()),
+                body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                wait_send_bytes_for_resp: 0,
+                send_progress: Arc::new(tokio::sync::Notify::new()),
+                resp: None,
+                recv_calls: AtomicUsize::new(0),
+                recv_io_err: Some("concurrent_recv_io_boom"),
+                recv_hang_after_resp: false,
+                shutdown_write_err: Some("concurrent_fin_io_boom"),
+                reset_err: Some("concurrent_reset_io_boom"),
+                reset_called: Arc::clone(&reset_called),
+            }));
+            // Trigger `shutdown_write` while `recv` fails concurrently before teardown abort.
+            tun_io.io.shutdown().await.unwrap();
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while tun_io.teardown.state.get_shutdown_write_io_err().is_none()
+                || tun_io.teardown.state.get_recv_io_err().is_none()
+            {
+                assert!(
+                    tokio::time::Instant::now() < wait_deadline,
+                    "timed out waiting for concurrent FIN and recv I/O errors to land in BridgeState"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                tun_io.teardown.state.get_send_io_err(),
+                None,
+                "FIN error must never be duplicated into send_err"
+            );
+
+            let res = tun_io
+                .abort_and_reset_until(tokio::time::Instant::now() + CLEANUP_BUDGET)
+                .await;
+            assert!(reset_called.load(Ordering::SeqCst));
+            assert_eq!(
+                res.errors.len(),
+                3,
+                "clean == false MUST preserve all 3 distinct errors (FIN + recv I/O + reset) with 0 duplicates and 0 internal-cancel noise, got {:?}",
+                res.errors
+            );
+            assert_eq!(
+                res.errors
+                    .iter()
+                    .filter(|e| e.contains("shutdown_write") && e.contains("concurrent_fin_io_boom"))
+                    .count(),
+                1,
+                "expected exact 1 FIN/shutdown_write error, got {:?}",
+                res.errors
+            );
+            assert_eq!(
+                res.errors
+                    .iter()
+                    .filter(|e| e.contains("bridge recv") && e.contains("concurrent_recv_io_boom"))
+                    .count(),
+                1,
+                "expected exact 1 genuine recv I/O error on clean == false, got {:?}",
+                res.errors
+            );
+            assert_eq!(
+                res.errors
+                    .iter()
+                    .filter(|e| e.contains("stream reset") && e.contains("concurrent_reset_io_boom"))
+                    .count(),
+                1,
+                "expected exact 1 reset error, got {:?}",
+                res.errors
+            );
+            assert!(
+                !res.errors
+                    .iter()
+                    .any(|e| e.contains("bridge send") || e.contains("stream closing")),
+                "must contain 0 duplicate send errors and 0 internal-cancel noise, got {:?}",
+                res.errors
+            );
+        }
+
+        // 2b. End-to-end HTTP POST with simultaneous FIN + concurrent recv I/O + failing reset:
+        //     ALL THREE distinct errors MUST surface in `report.cleanup_errors`, with 0 duplicates,
+        //     0 internal-cancel noise, and the run MUST be excluded from confirmed medians!
+        {
+            let (_tx, mut cancel) = watch::channel(false);
+            let rtt_r = rtt_200.clone();
+            let get_r = get_200.clone();
+            let post_r = post_200.clone();
+            let tunnel = R407Tunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(move |idx| match idx {
+                    0 => Box::new(ScriptedR407Stream::clean_http(rtt_r.clone())),
+                    1 => Box::new(ScriptedR407Stream::clean_http(get_r.clone())),
+                    _ => Box::new(ScriptedR407Stream {
+                        send_hang: false,
+                        send_entered: Arc::new(tokio::sync::Notify::new()),
+                        body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                        wait_send_bytes_for_resp: expected_post_req_bytes,
+                        send_progress: Arc::new(tokio::sync::Notify::new()),
+                        resp: Some(post_r.clone()),
+                        recv_calls: AtomicUsize::new(0),
+                        recv_io_err: Some("e2e_recv_io_boom"),
+                        recv_hang_after_resp: false,
+                        shutdown_write_err: Some("e2e_fin_io_boom"),
+                        reset_err: Some("e2e_reset_io_boom"),
+                        reset_called: Arc::new(AtomicBool::new(false)),
+                    }),
+                }),
+            };
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "127.0.0.1",
+                80,
+                false,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(report.upload_outcome, DirectionOutcome::Ok);
+            assert_eq!(report.confirmed_upload_bytes, Some(128));
+            assert_eq!(
+                report.cleanup_errors.len(),
+                3,
+                "expected exactly 3 distinct upload cleanup errors (FIN + recv + reset), got {:?}",
+                report.cleanup_errors
+            );
+            assert_eq!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .filter(|e| e.starts_with("upload:")
+                        && e.contains("shutdown_write")
+                        && e.contains("e2e_fin_io_boom"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .filter(|e| e.starts_with("upload:")
+                        && e.contains("bridge recv")
+                        && e.contains("e2e_recv_io_boom"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .filter(|e| e.starts_with("upload:")
+                        && e.contains("stream reset")
+                        && e.contains("e2e_reset_io_boom"))
+                    .count(),
+                1
+            );
+            assert!(
+                !report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.contains("bridge send") || e.contains("stream closing"))
+            );
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
+        }
+
+        // 2c. End-to-end HTTP POST with primary HTTP 413 (`clean == false`) + genuine concurrent
+        //     `recv` I/O failure + failing `reset()`: BOTH `recv` I/O and `reset` errors MUST be
+        //     preserved (NOT suppressed by `clean == false`) while preserving HTTP 413!
+        {
+            let (_tx, mut cancel) = watch::channel(false);
+            let rtt_r = rtt_200.clone();
+            let get_r = get_200.clone();
+            let post_r = post_413.clone();
+            let tunnel = R407Tunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(move |idx| match idx {
+                    0 => Box::new(ScriptedR407Stream::clean_http(rtt_r.clone())),
+                    1 => Box::new(ScriptedR407Stream::clean_http(get_r.clone())),
+                    _ => Box::new(ScriptedR407Stream {
+                        send_hang: false,
+                        send_entered: Arc::new(tokio::sync::Notify::new()),
+                        body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                        wait_send_bytes_for_resp: 0,
+                        send_progress: Arc::new(tokio::sync::Notify::new()),
+                        resp: Some(post_r.clone()),
+                        recv_calls: AtomicUsize::new(0),
+                        recv_io_err: Some("post413_recv_io_boom"),
+                        recv_hang_after_resp: false,
+                        shutdown_write_err: None,
+                        reset_err: Some("post413_reset_boom"),
+                        reset_called: Arc::new(AtomicBool::new(false)),
+                    }),
+                }),
+            };
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "127.0.0.1",
+                80,
+                false,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(
+                report.upload_outcome,
+                DirectionOutcome::HttpStatus {
+                    code: 413,
+                    retry_after_secs: None,
+                    payload_rejected: true,
+                }
+            );
+            assert_eq!(
+                report.cleanup_errors.len(),
+                2,
+                "clean == false HTTP 413 must preserve BOTH genuine recv I/O and reset errors, got {:?}",
+                report.cleanup_errors
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("upload:")
+                        && e.contains("bridge recv")
+                        && e.contains("post413_recv_io_boom"))
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("upload:")
+                        && e.contains("stream reset")
+                        && e.contains("post413_reset_boom"))
+            );
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
+        }
+
+        // 3a. `clean == false` with ONLY expected internal cancel on `recv` (and `send`) + clean `reset()`:
+        //     `cleanup_errors` MUST stay completely empty (0 spurious internal-cancel noise)!
+        {
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let send_entered = Arc::new(tokio::sync::Notify::new());
+            let mut tun_io = TunneledIo::new(Box::new(ScriptedR407Stream {
+                send_hang: true,
+                send_entered: Arc::clone(&send_entered),
+                body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                wait_send_bytes_for_resp: 0,
+                send_progress: Arc::new(tokio::sync::Notify::new()),
+                resp: None,
+                recv_calls: AtomicUsize::new(0),
+                recv_io_err: None,
+                recv_hang_after_resp: true,
+                shutdown_write_err: Some("must_not_run_on_abort"),
+                reset_err: None,
+                reset_called: Arc::clone(&reset_called),
+            }));
+            // Push 1 byte so `up` enters `s_up.send(...)` while `down` blocks in `s_down.recv()`.
+            tun_io.io.write_all(b"x").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), send_entered.notified())
+                .await
+                .expect("pump upload half should enter send()");
+
+            // Trigger internal abort BEFORE calling `abort_and_reset_until` and verify BOTH
+            // `recv_err` and `send_err` record `BridgeErrKind::InternalCancel` (NOT `Io`)!
+            tun_io.teardown.state.signal_abort();
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while tun_io.teardown.state.get_recv_err_msg().is_none()
+                || tun_io.teardown.state.get_send_err_msg().is_none()
+            {
+                assert!(
+                    tokio::time::Instant::now() < wait_deadline,
+                    "timed out waiting for pump task to record InternalCancel on recv/send"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(tun_io.teardown.state.get_recv_io_err(), None);
+            assert_eq!(tun_io.teardown.state.get_send_io_err(), None);
+            assert_eq!(tun_io.teardown.state.get_shutdown_write_io_err(), None);
+
+            let res = tun_io
+                .abort_and_reset_until(tokio::time::Instant::now() + CLEANUP_BUDGET)
+                .await;
+            assert!(reset_called.load(Ordering::SeqCst));
+            assert!(
+                res.errors.is_empty(),
+                "clean == false with ONLY expected internal cancel + clean reset MUST yield 0 cleanup_errors, got {:?}",
+                res.errors
+            );
+            assert!(!res.cancelled);
+        }
+
+        // 3b. End-to-end HTTP POST with early 413 (`clean == false`), pending `recv`, and clean `reset()`:
+        //     `cleanup_errors` MUST remain empty (no spurious internal-cancel noise)!
+        {
+            let (_tx, mut cancel) = watch::channel(false);
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let reset_c = Arc::clone(&reset_called);
+            let rtt_r = rtt_200.clone();
+            let get_r = get_200.clone();
+            let post_r = post_413.clone();
+            let tunnel = R407Tunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(move |idx| match idx {
+                    0 => Box::new(ScriptedR407Stream::clean_http(rtt_r.clone())),
+                    1 => Box::new(ScriptedR407Stream::clean_http(get_r.clone())),
+                    _ => Box::new(ScriptedR407Stream {
+                        send_hang: false,
+                        send_entered: Arc::new(tokio::sync::Notify::new()),
+                        body_sent_bytes: Arc::new(AtomicUsize::new(0)),
+                        wait_send_bytes_for_resp: 0,
+                        send_progress: Arc::new(tokio::sync::Notify::new()),
+                        resp: Some(post_r.clone()),
+                        recv_calls: AtomicUsize::new(0),
+                        recv_io_err: None,
+                        recv_hang_after_resp: true,
+                        shutdown_write_err: Some("must_not_run_on_abort"),
+                        reset_err: None,
+                        reset_called: Arc::clone(&reset_c),
+                    }),
+                }),
+            };
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "127.0.0.1",
+                80,
+                false,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert!(reset_called.load(Ordering::SeqCst));
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(
+                report.upload_outcome,
+                DirectionOutcome::HttpStatus {
+                    code: 413,
+                    retry_after_secs: None,
+                    payload_rejected: true,
+                }
+            );
+            assert!(
+                report.cleanup_errors.is_empty(),
+                "clean == false HTTP 413 with ONLY expected internal cancel + clean reset MUST stay clean, got {:?}",
+                report.cleanup_errors
+            );
+        }
     }
 }
