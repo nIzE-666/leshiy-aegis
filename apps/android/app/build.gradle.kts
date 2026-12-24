@@ -9,28 +9,65 @@ plugins {
 // with the CLI/desktop/server release instead of drifting.
 val leshiyVersion: String = run {
     val toml = File(rootProject.projectDir, "../../Cargo.toml").readText()
-    val block = toml.substringAfter("[workspace.package]")
-    Regex("""version\s*=\s*"([^"]+)"""").find(block)?.groupValues?.get(1) ?: "0.0.0"
+    val block = toml.substringAfter("[workspace.package]", missingDelimiterValue = "")
+    require(block.isNotEmpty()) { "Missing [workspace.package] section in root Cargo.toml" }
+    Regex("""version\s*=\s*"([^"]+)"""").find(block)?.groupValues?.get(1)
+        ?: error("Missing version field under [workspace.package] in root Cargo.toml")
 }
 
 fun versionToCode(v: String): Int {
     val clean = v.trim().substringBefore("+")
     val core = clean.substringBefore("-")
     val pre = clean.substringAfter("-", missingDelimiterValue = "").lowercase()
-    val p = core.split(".").map { it.trim().toIntOrNull() ?: 0 }
-    val major = p.getOrElse(0) { 0 }
-    val minor = p.getOrElse(1) { 0 }
-    val patch = p.getOrElse(2) { 0 }
+    val parts = core.split(".")
+    require(parts.size == 3) {
+        "Invalid semantic version '$v': expected MAJOR.MINOR.PATCH"
+    }
+    val major = parts[0].trim().toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid major version in '$v'")
+    val minor = parts[1].trim().toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid minor version in '$v'")
+    val patch = parts[2].trim().toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid patch version in '$v'")
+    require(major in 0..2099) {
+        "Android versionCode overflow: major=$major in '$v' must be in 0..2099"
+    }
+    require(minor in 0..99) {
+        "Android versionCode collision risk: minor=$minor in '$v' must be in 0..99"
+    }
+    require(patch in 0..99) {
+        "Android versionCode collision risk: patch=$patch in '$v' must be in 0..99"
+    }
     val stage = if (pre.isEmpty()) {
         99
     } else {
-        val match = Regex("""^(alpha|beta|rc)(?:\.?(\d+))?(?:$|[.\-])""").find(pre)
-        val num = match?.groupValues?.get(2)?.toIntOrNull() ?: 1
-        when (match?.groupValues?.get(1)) {
-            "rc" -> 70 + num.coerceIn(1, 28)
-            "beta" -> 40 + num.coerceIn(1, 29)
-            "alpha" -> 10 + num.coerceIn(1, 29)
-            else -> 1
+        val match = Regex("""^(alpha|beta|rc)\.?(\d+)$""").matchEntire(pre)
+        require(match != null) {
+            "Unsupported prerelease tag '$pre' in '$v': expected alpha.N, beta.N, or rc.N (explicit numeric suffix required to prevent versionCode collisions)"
+        }
+        val channel = match.groupValues[1]
+        val preNum = match.groupValues[2].toIntOrNull()
+            ?: throw IllegalArgumentException("Invalid prerelease number in '$v'")
+        when (channel) {
+            "alpha" -> {
+                require(preNum in 1..29) {
+                    "Android versionCode collision risk: alpha.$preNum in '$v' must be in 1..29 (max 29 before colliding with beta)"
+                }
+                10 + preNum
+            }
+            "beta" -> {
+                require(preNum in 1..29) {
+                    "Android versionCode collision risk: beta.$preNum in '$v' must be in 1..29 (max 29 before colliding with rc)"
+                }
+                40 + preNum
+            }
+            "rc" -> {
+                require(preNum in 1..28) {
+                    "Android versionCode collision risk: rc.$preNum in '$v' must be in 1..28 (max 28 before colliding with stable)"
+                }
+                70 + preNum
+            }
+            else -> throw IllegalArgumentException("Unsupported prerelease channel '$channel' in '$v'")
         }
     }
     return major * 1_000_000 + minor * 10_000 + patch * 100 + stage

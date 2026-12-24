@@ -45,6 +45,9 @@ pub struct ReleaseOptions {
     /// Allow installing an unsigned prerelease (tag containing `-`) when no
     /// `AEGIS_MINISIGN_PUBKEY` is configured. Always refused for stable tags.
     pub allow_unsigned_prerelease: bool,
+    /// Explicit rollback opt-in: allow installing a target version older than the
+    /// currently running version (`--allow-downgrade` / `--force`).
+    pub allow_downgrade: bool,
 }
 
 /// Typed error returned when GitHub returns HTTP `401`, `403`, or `404` on a release API
@@ -473,8 +476,28 @@ pub fn uninstall(config: &str, purge: bool, host: &dyn HostOps) -> Result<()> {
     Ok(())
 }
 
+/// Guard against silent downgrade to an older SemVer release without explicit rollback opt-in.
+pub fn check_version_transition(
+    target: &str,
+    current: &str,
+    allow_downgrade: bool,
+    flag_hint: &str,
+) -> Result<()> {
+    if !allow_downgrade && is_downgrade(target, current) {
+        anyhow::bail!(
+            "{target} is older than the running {current}; every release carries the same \
+             signature, so a valid signature alone cannot stop a rollback to a known-bad \
+             build — pass {flag_hint} if you meant it"
+        );
+    }
+    Ok(())
+}
+
 /// Fetch+verify the release binary for `version` using explicit [`ReleaseOptions`] and restart
 /// the systemd service onto it.
+///
+/// Refuses silent downgrades below the currently running version unless `opts.allow_downgrade`
+/// is explicitly set (matching client `update` semantics).
 pub fn upgrade_with_options(
     repo: &str,
     version: &str,
@@ -483,19 +506,51 @@ pub fn upgrade_with_options(
 ) -> Result<()> {
     validate_repo(repo)?;
     validate_version(version)?;
+    check_version_transition(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        opts.allow_downgrade,
+        "--allow-downgrade",
+    )?;
     let verification = resolve_verification_mode_from_env(repo, version, opts)?;
-    upgrade_with_verification(repo, version, &verification, host)
+    upgrade_with_verification(repo, version, opts.allow_downgrade, &verification, host)
 }
 
 /// Core `upgrade` orchestration with an already-resolved [`VerificationMode`].
 pub fn upgrade_with_verification(
     repo: &str,
     version: &str,
+    allow_downgrade: bool,
+    verification: &VerificationMode,
+    host: &dyn HostOps,
+) -> Result<()> {
+    upgrade_with_verification_from(
+        repo,
+        version,
+        env!("CARGO_PKG_VERSION"),
+        allow_downgrade,
+        verification,
+        host,
+    )
+}
+
+/// Testable core `upgrade` orchestration comparing `version` against an explicit `current_version`.
+pub fn upgrade_with_verification_from(
+    repo: &str,
+    version: &str,
+    current_version: &str,
+    allow_downgrade: bool,
     verification: &VerificationMode,
     host: &dyn HostOps,
 ) -> Result<()> {
     validate_repo(repo)?;
     validate_version(version)?;
+    check_version_transition(
+        version,
+        current_version,
+        allow_downgrade,
+        "--allow-downgrade",
+    )?;
     host.fetch_verified_binary(repo, version, "/usr/local/bin/leshiy", verification)?;
     host.systemctl(&["restart", "leshiy"])?;
     ui::ok(&format!("upgraded to {version} and restarted"));
@@ -517,16 +572,15 @@ pub fn update_with_options(
 ) -> Result<()> {
     validate_repo(repo)?;
     validate_version(version)?;
-    let current = env!("CARGO_PKG_VERSION");
-    if !force && is_downgrade(version, current) {
-        anyhow::bail!(
-            "{version} is older than the running {current}; every release carries the same \
-             signature, so a valid signature alone cannot stop a rollback to a known-bad \
-             build — pass --force if you meant it"
-        );
-    }
+    let allow_downgrade = force || opts.allow_downgrade;
+    check_version_transition(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        allow_downgrade,
+        "--force",
+    )?;
     let verification = resolve_verification_mode_from_env(repo, version, opts)?;
-    update_with_verification(repo, version, dest, force, &verification, host)
+    update_with_verification(repo, version, dest, allow_downgrade, &verification, host)
 }
 
 /// Core `update` orchestration with an already-resolved [`VerificationMode`].
@@ -540,14 +594,7 @@ pub fn update_with_verification(
 ) -> Result<()> {
     validate_repo(repo)?;
     validate_version(version)?;
-    let current = env!("CARGO_PKG_VERSION");
-    if !force && is_downgrade(version, current) {
-        anyhow::bail!(
-            "{version} is older than the running {current}; every release carries the same \
-             signature, so a valid signature alone cannot stop a rollback to a known-bad \
-             build — pass --force if you meant it"
-        );
-    }
+    check_version_transition(version, env!("CARGO_PKG_VERSION"), force, "--force")?;
     ensure_replaceable(dest)?;
     let dest_str = dest
         .to_str()
@@ -973,11 +1020,11 @@ mod tests {
     fn upgrade_fetches_then_restarts_in_order() {
         let host = MockHostOps::new(true);
         let v = test_verification();
-        upgrade_with_verification(DEFAULT_REPO, "v0.2.0", &v, &host).unwrap();
+        upgrade_with_verification(DEFAULT_REPO, "v99.0.0", false, &v, &host).unwrap();
         let c = host.calls();
         let fetch = c
             .iter()
-            .position(|s| s.starts_with("fetch:nIzE-666/leshiy-aegis:v0.2.0:"))
+            .position(|s| s.starts_with("fetch:nIzE-666/leshiy-aegis:v99.0.0:"))
             .unwrap();
         let restart = c
             .iter()
@@ -988,6 +1035,114 @@ mod tests {
             "must fetch+verify before restarting: {c:?}"
         );
         assert!(c[fetch].ends_with(":/usr/local/bin/leshiy"));
+    }
+
+    #[test]
+    fn upgrade_enforces_semver_downgrade_guard_with_explicit_rollback_opt_in() {
+        let v = test_verification();
+
+        // 1. Running 2.0.0-beta.1 -> older 1.x or 0.2.0 MUST be refused by default without
+        //    fetching or restarting, and allowed ONLY with explicit allow_downgrade=true.
+        for old_tag in ["v0.2.0", "v1.17.2"] {
+            let host = MockHostOps::new(true);
+            let err = upgrade_with_verification_from(
+                DEFAULT_REPO,
+                old_tag,
+                "2.0.0-beta.1",
+                false,
+                &v,
+                &host,
+            )
+            .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("older than the running"), "got: {msg}");
+            assert!(msg.contains("--allow-downgrade"), "got: {msg}");
+            assert!(
+                host.calls().is_empty(),
+                "must not fetch or restart on refused downgrade to {old_tag}: {:?}",
+                host.calls()
+            );
+
+            upgrade_with_verification_from(DEFAULT_REPO, old_tag, "2.0.0-beta.1", true, &v, &host)
+                .expect("explicit rollback with allow_downgrade=true must succeed");
+            assert!(
+                host.calls()
+                    .iter()
+                    .any(|s| s.starts_with(&format!("fetch:nIzE-666/leshiy-aegis:{old_tag}:"))),
+                "explicit rollback must fetch target {old_tag}"
+            );
+            assert!(
+                host.calls()
+                    .contains(&"systemctl:restart leshiy".to_string())
+            );
+        }
+
+        // 2. Running stable 2.0.0 -> prerelease 2.0.0-beta.1 is a downgrade and MUST be refused
+        //    unless allow_downgrade=true.
+        {
+            let host = MockHostOps::new(true);
+            let err = upgrade_with_verification_from(
+                DEFAULT_REPO,
+                "v2.0.0-beta.1",
+                "2.0.0",
+                false,
+                &v,
+                &host,
+            )
+            .unwrap_err();
+            assert!(format!("{err}").contains("older than the running"));
+            assert!(host.calls().is_empty());
+
+            upgrade_with_verification_from(DEFAULT_REPO, "v2.0.0-beta.1", "2.0.0", true, &v, &host)
+                .expect("explicit rollback from 2.0.0 to v2.0.0-beta.1 must succeed");
+        }
+
+        // 3. Running 2.0.0-beta.2 -> 2.0.0-beta.1 is a downgrade; refused without opt-in.
+        {
+            let host = MockHostOps::new(true);
+            assert!(
+                upgrade_with_verification_from(
+                    DEFAULT_REPO,
+                    "v2.0.0-beta.1",
+                    "2.0.0-beta.2",
+                    false,
+                    &v,
+                    &host
+                )
+                .is_err()
+            );
+            assert!(host.calls().is_empty());
+        }
+
+        // 4. Equal-version reinstall and forward upgrades succeed without allow_downgrade.
+        for (current, target) in [
+            ("2.0.0-beta.1", "v2.0.0-beta.1"),
+            ("2.0.0", "v2.0.0"),
+            ("2.0.0-beta.1", "v2.0.0-beta.2"),
+            ("2.0.0-beta.1", "v2.0.0-rc.1"),
+            ("2.0.0-beta.1", "v2.0.0"),
+            ("2.0.0", "v2.0.1"),
+        ] {
+            let host = MockHostOps::new(true);
+            upgrade_with_verification_from(DEFAULT_REPO, target, current, false, &v, &host)
+                .unwrap_or_else(|e| {
+                    panic!("transition {current} -> {target} should be allowed without --allow-downgrade: {e}")
+                });
+            assert!(
+                host.calls()
+                    .contains(&"systemctl:restart leshiy".to_string())
+            );
+        }
+
+        // 5. upgrade_with_options against the compiled package version refuses downgrades early
+        //    (before signature resolution or host operations).
+        {
+            let host = MockHostOps::new(true);
+            let opts = ReleaseOptions::default();
+            let err = upgrade_with_options(DEFAULT_REPO, "v0.0.1", &opts, &host).unwrap_err();
+            assert!(format!("{err}").contains("older than the running"));
+            assert!(host.calls().is_empty());
+        }
     }
 
     #[test]
@@ -1065,6 +1220,7 @@ mod tests {
         let pre_opts = ReleaseOptions {
             upstream_leshiy: false,
             allow_unsigned_prerelease: true,
+            allow_downgrade: false,
         };
         assert_eq!(
             resolve_verification_mode(DEFAULT_REPO, "v2.0.0-rc.1", &pre_opts, None, None).unwrap(),
@@ -1082,6 +1238,7 @@ mod tests {
         let upstream_opts = ReleaseOptions {
             upstream_leshiy: true,
             allow_unsigned_prerelease: false,
+            allow_downgrade: false,
         };
         assert_eq!(
             resolve_verification_mode(UPSTREAM_COMPAT_REPO, "v1.17.2", &upstream_opts, None, None)

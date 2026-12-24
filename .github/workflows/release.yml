@@ -7,7 +7,202 @@ permissions:
   contents: read
 
 jobs:
+  # M15: Verify git tag matches workspace Cargo.toml version BEFORE building or publishing.
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify release tag matches Cargo.toml workspace version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+
+          tag = (os.environ.get("TAG_NAME") or "").strip()
+          if not tag.startswith("v") or len(tag) < 2:
+              print(f"::error::Release tag must start with 'v', got {tag!r}", file=sys.stderr)
+              raise SystemExit(1)
+          tag_version = tag[1:]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          cargo_version = cargo.get("workspace", {}).get("package", {}).get("version")
+          if not cargo_version:
+              print("::error::Missing [workspace.package].version in Cargo.toml", file=sys.stderr)
+              raise SystemExit(1)
+          if tag_version != cargo_version:
+              print(
+                  f"::error::Release tag version mismatch: tag '{tag}' normalizes to '{tag_version}', "
+                  f"but Cargo.toml [workspace.package].version is '{cargo_version}'.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          print(f"Verified release tag '{tag}' matches Cargo.toml version '{cargo_version}'.")
+          PY
+
+  # M15: Gate GitHub Release publication and GHCR image promotion on a verified passing
+  # Phase 10 long-matrix artifact for the exact tagged commit SHA (status == 'pass',
+  # stage == 'complete', exact git_sha == github.sha).
+  verify-phase10-matrix:
+    needs: [verify-version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require passing Phase 10 release long-matrix for exact commit SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import io, json, os, sys, time, urllib.error, urllib.request, zipfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          target_sha = os.environ["TARGET_SHA"].strip().lower()
+          token = os.environ["GH_TOKEN"]
+          api_base = f"https://api.github.com/repos/{repo}"
+          required_scenarios = {
+              "L2_GET_4MiB_200ms",
+              "L2_POST_4MiB_200ms",
+              "L2_POST_8MiB_200ms",
+              "L2_GET_12MiB_200ms",
+              "L2_POST_12MiB_200ms",
+              "L2_GET_16MiB_200ms",
+          }
+
+          def gh_get_json(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "leshiy-aegis-release-gate",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def gh_download_bytes(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "leshiy-aegis-release-gate",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp.read()
+
+          def verify_run_artifact(run_id):
+              arts = gh_get_json(f"{api_base}/actions/runs/{run_id}/artifacts?per_page=50")
+              expected_name = f"phase10-release-long-matrix-{target_sha}"
+              for art in arts.get("artifacts", []):
+                  if art.get("expired"):
+                      continue
+                  if art.get("name", "").lower() != expected_name:
+                      continue
+                  zip_bytes = gh_download_bytes(art["archive_download_url"])
+                  with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                      if "phase10-long-matrix-summary.json" not in zf.namelist():
+                          return False, f"run {run_id}: artifact missing phase10-long-matrix-summary.json"
+                      summary = json.loads(zf.read("phase10-long-matrix-summary.json").decode("utf-8"))
+                  if not isinstance(summary, dict):
+                      return False, f"run {run_id}: summary JSON root is not an object"
+                  if summary.get("status") != "pass":
+                      return False, f"run {run_id}: summary status is {summary.get('status')!r} (must be 'pass'; skipped/failed never passes release gate)"
+                  if summary.get("stage") != "complete":
+                      return False, f"run {run_id}: summary stage is {summary.get('stage')!r} (must be 'complete')"
+                  got_sha = str(summary.get("git_sha") or "").lower()
+                  if got_sha != target_sha:
+                      return False, f"run {run_id}: summary git_sha={got_sha!r} != target {target_sha!r}"
+                  if summary.get("errors") != []:
+                      return False, f"run {run_id}: summary errors non-empty: {summary.get('errors')!r}"
+                  scenarios = summary.get("scenarios")
+                  if not isinstance(scenarios, list) or len(scenarios) != len(required_scenarios):
+                      return False, f"run {run_id}: expected 6 scenarios in summary"
+                  labels = {sc.get("label") for sc in scenarios if isinstance(sc, dict)}
+                  if labels != required_scenarios:
+                      return False, f"run {run_id}: scenario labels mismatch: {sorted(labels)}"
+                  for sc in scenarios:
+                      if (
+                          sc.get("passed") != 20
+                          or sc.get("repeats") != 20
+                          or sc.get("lost_bytes_total") != 0
+                          or sc.get("dup_bytes_total") != 0
+                      ):
+                          return False, f"run {run_id}: scenario {sc.get('label')} not cleanly 20/20 with 0 loss"
+                  return True, f"Verified passing Phase 10 matrix artifact from ci.yml run {run_id} (sha={got_sha})"
+              return False, f"run {run_id}: missing non-expired artifact '{expected_name}'"
+
+          deadline = time.monotonic() + 45 * 60
+          grace_until = time.monotonic() + 90
+          last_failure_reasons = []
+
+          while time.monotonic() < deadline:
+              runs_data = gh_get_json(
+                  f"{api_base}/actions/workflows/ci.yml/runs?head_sha={target_sha}&per_page=30"
+              )
+              runs = runs_data.get("workflow_runs", [])
+              active_pending = False
+              last_failure_reasons = []
+
+              for run in runs:
+                  run_id = run["id"]
+                  jobs_data = gh_get_json(f"{api_base}/actions/runs/{run_id}/jobs?per_page=50")
+                  matrix_jobs = [
+                      j for j in jobs_data.get("jobs", [])
+                      if j.get("name") == "phase10-release-long-matrix"
+                  ]
+                  if not matrix_jobs:
+                      if run.get("status") != "completed":
+                          active_pending = True
+                      continue
+                  job = matrix_jobs[0]
+                  if job.get("status") != "completed":
+                      active_pending = True
+                      print(
+                          f"Waiting for ci.yml run {run_id} job phase10-release-long-matrix "
+                          f"(status={job.get('status')})..."
+                      )
+                      continue
+                  if job.get("conclusion") == "success":
+                      ok, msg = verify_run_artifact(run_id)
+                      if ok:
+                          print(msg)
+                          raise SystemExit(0)
+                      last_failure_reasons.append(msg)
+                  else:
+                      last_failure_reasons.append(
+                          f"run {run_id} ({run.get('html_url')}): phase10-release-long-matrix concluded {job.get('conclusion')!r}"
+                      )
+
+              if not active_pending and time.monotonic() >= grace_until:
+                  print(
+                      f"::error::Release gate BLOCKED: no passing Phase 10 long-matrix artifact found for commit {target_sha}.",
+                      file=sys.stderr,
+                  )
+                  for reason in last_failure_reasons or ["no ci.yml phase10-release-long-matrix job executed for this commit"]:
+                      print(f"::error::  - {reason}", file=sys.stderr)
+                  raise SystemExit(1)
+
+              time.sleep(20)
+
+          print(
+              f"::error::Timed out waiting for ci.yml phase10-release-long-matrix on commit {target_sha}.",
+              file=sys.stderr,
+          )
+          raise SystemExit(1)
+          PY
+
   binaries:
+    needs: [verify-version]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,6 +247,7 @@ jobs:
           path: leshiy-*.tar.gz
 
   binaries-macos:
+    needs: [verify-version]
     runs-on: macos-latest
     permissions:
       contents: read
@@ -95,7 +291,7 @@ jobs:
           path: leshiy-*.tar.gz
 
   release:
-    needs: [binaries, binaries-macos]
+    needs: [verify-version, verify-phase10-matrix, binaries, binaries-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write   # create the GitHub Release
@@ -199,6 +395,7 @@ jobs:
           files: release-assets/*
 
   image:
+    needs: [verify-version, verify-phase10-matrix]
     runs-on: ubuntu-latest
     permissions:
       packages: write   # push to GHCR

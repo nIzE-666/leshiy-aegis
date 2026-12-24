@@ -166,6 +166,7 @@ jobs:
           if reasons:
               reason = "; ".join(reasons)
               summary = {
+                  "schema_version": 2,
                   "status": "skipped",
                   "stage": "lab_env_check",
                   "git_sha": os.environ.get("GIT_SHA"),
@@ -221,23 +222,42 @@ jobs:
             phase10_release_20x_l2_200ms_and_64mib_and_stability_soak \
             -- --ignored --nocapture 2>&1 | tee "$PHASE10_LOG_OUT" || rc=$?
           python3 - "$rc" <<'PY'
-          import json, os, re, sys
+          import json, math, os, re, sys
 
           rc = int(sys.argv[1])
           summary_path = os.environ["PHASE10_SUMMARY_OUT"]
           log_path = os.environ["PHASE10_LOG_OUT"]
           expected_sha = (os.environ.get("PHASE10_GIT_SHA") or "").strip()
           test_name = "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak"
-          required_scenarios = [
-              "L2_GET_4MiB_200ms",
-              "L2_POST_4MiB_200ms",
-              "L2_POST_8MiB_200ms",
-              "L2_GET_12MiB_200ms",
-              "L2_POST_12MiB_200ms",
-              "L2_GET_16MiB_200ms",
-          ]
+          expected_schema_version = 2
           mib = 1024 * 1024
+          required_scenario_specs = {
+              "L2_GET_4MiB_200ms": ("GET", 4 * mib),
+              "L2_POST_4MiB_200ms": ("POST", 4 * mib),
+              "L2_POST_8MiB_200ms": ("POST", 8 * mib),
+              "L2_GET_12MiB_200ms": ("GET", 12 * mib),
+              "L2_POST_12MiB_200ms": ("POST", 12 * mib),
+              "L2_GET_16MiB_200ms": ("GET", 16 * mib),
+          }
           required_bidi_sizes = [16 * mib + 137, 32 * mib + 251, 64 * mib + 509]
+          expected_warmup_cycles = 3
+          expected_measured_cycles = 20
+          expected_min_opens = (expected_warmup_cycles + expected_measured_cycles) * 4
+
+          def is_strict_int(v):
+              return isinstance(v, int) and not isinstance(v, bool)
+
+          def is_finite_pos(v):
+              return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+          def calc_median(vals):
+              s = sorted(vals)
+              n = len(s)
+              if n == 0:
+                  return 0.0
+              if n % 2 == 0:
+                  return (s[n // 2 - 1] + s[n // 2]) / 2.0
+              return float(s[n // 2])
 
           log_text = ""
           log_lines = []
@@ -247,154 +267,407 @@ jobs:
                   log_lines = log_text.splitlines()
 
           validation_errors = []
-          if not re.search(rf"(?m)^test\s+{re.escape(test_name)}\s+\.\.\.\s+ok\s*$", log_text):
-              validation_errors.append(
-                  f"log missing passing test line for '{test_name}'"
-              )
-          if not re.search(r"(?m)^test result:\s+ok\.\s+1 passed;\s+0 failed;", log_text):
-              if re.search(r"(?m)^test result:\s+ok\.\s+0 passed;", log_text):
-                  validation_errors.append(
-                      "cargo test matched 0 passed tests (never treated as pass)"
-                  )
-              else:
-                  validation_errors.append(
-                      "log missing 'test result: ok. 1 passed; 0 failed;'"
-                  )
-
           data = None
-          if not os.path.isfile(summary_path):
-              validation_errors.append(
-                  f"Rust test did not write PHASE10_SUMMARY_OUT at {summary_path}"
-              )
-          else:
-              try:
-                  with open(summary_path, encoding="utf-8") as f:
-                      parsed = json.load(f)
-                  if isinstance(parsed, dict):
-                      data = parsed
+
+          try:
+              if not re.search(rf"(?m)^test\s+{re.escape(test_name)}\s+\.\.\.\s+ok\s*$", log_text):
+                  validation_errors.append(
+                      f"log missing passing test line for '{test_name}'"
+                  )
+              if not re.search(r"(?m)^test result:\s+ok\.\s+1 passed;\s+0 failed;", log_text):
+                  if re.search(r"(?m)^test result:\s+ok\.\s+0 passed;", log_text):
+                      validation_errors.append(
+                          "cargo test matched 0 passed tests (never treated as pass)"
+                      )
                   else:
-                      validation_errors.append("summary JSON root must be an object")
-              except Exception as exc:
-                  validation_errors.append(f"failed to parse summary JSON: {exc}")
+                      validation_errors.append(
+                          "log missing 'test result: ok. 1 passed; 0 failed;'"
+                      )
 
-          if data is not None:
-              if data.get("status") != "pass":
+              if not os.path.isfile(summary_path):
                   validation_errors.append(
-                      f"summary status must be 'pass', got {data.get('status')!r}"
+                      f"Rust test did not write PHASE10_SUMMARY_OUT at {summary_path}"
                   )
-              git_sha = data.get("git_sha")
-              if not isinstance(git_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", git_sha):
-                  validation_errors.append(
-                      f"summary git_sha must be a 40-char hex SHA, got {git_sha!r}"
-                  )
-              elif expected_sha and git_sha.lower() != expected_sha.lower():
-                  validation_errors.append(
-                      f"summary git_sha mismatch: expected {expected_sha}, got {git_sha}"
-                  )
-              if data.get("rtt_ms") != 200:
-                  validation_errors.append(f"rtt_ms must be 200, got {data.get('rtt_ms')!r}")
-              if data.get("repeats_per_scenario") != 20:
-                  validation_errors.append(
-                      f"repeats_per_scenario must be 20, got {data.get('repeats_per_scenario')!r}"
-                  )
-              if data.get("errors"):
-                  validation_errors.append(f"summary contains errors: {data.get('errors')!r}")
-
-              scenarios = data.get("scenarios")
-              if not isinstance(scenarios, list) or not scenarios:
-                  validation_errors.append("summary missing non-empty scenarios list")
               else:
-                  by_label = {
-                      sc.get("label"): sc
-                      for sc in scenarios
-                      if isinstance(sc, dict) and isinstance(sc.get("label"), str)
-                  }
-                  for label in required_scenarios:
-                      sc = by_label.get(label)
-                      if sc is None:
-                          validation_errors.append(f"missing required scenario {label}")
-                          continue
-                      if sc.get("repeats") != 20 or sc.get("passed") != 20:
-                          validation_errors.append(
-                              f"scenario {label}: expected 20/20 passed, got {sc.get('passed')}/{sc.get('repeats')}"
-                          )
-                      iters = sc.get("iterations")
-                      if not isinstance(iters, list) or len(iters) != 20:
-                          validation_errors.append(
-                              f"scenario {label}: expected 20 iteration records"
-                          )
+                  try:
+                      with open(summary_path, encoding="utf-8") as f:
+                          parsed = json.load(f)
+                      if isinstance(parsed, dict):
+                          data = parsed
                       else:
-                          bad_iters = [
-                              it.get("iteration")
-                              for it in iters
-                              if not isinstance(it, dict)
-                              or it.get("error") is not None
-                              or it.get("lost_bytes") != 0
-                              or it.get("dup_bytes") != 0
-                          ]
-                          if bad_iters:
+                          validation_errors.append("summary JSON root must be an object")
+                  except Exception as exc:
+                      validation_errors.append(f"failed to parse summary JSON: {exc}")
+
+              if data is not None:
+                  required_top_keys = (
+                      "schema_version",
+                      "status",
+                      "stage",
+                      "git_sha",
+                      "rtt_ms",
+                      "repeats_per_scenario",
+                      "scenarios",
+                      "long_transfers_bidi",
+                      "bounded_stability_loop",
+                      "errors",
+                  )
+                  for key in required_top_keys:
+                      if key not in data:
+                          validation_errors.append(f"summary JSON missing required key '{key}'")
+
+                  schema_ver = data.get("schema_version")
+                  if not is_strict_int(schema_ver) or schema_ver != expected_schema_version:
+                      validation_errors.append(
+                          f"schema_version must be {expected_schema_version}, got {schema_ver!r}"
+                      )
+                  if data.get("status") != "pass":
+                      validation_errors.append(
+                          f"summary status must be 'pass', got {data.get('status')!r}"
+                      )
+                  if data.get("stage") != "complete":
+                      validation_errors.append(
+                          f"summary stage must be 'complete', got {data.get('stage')!r}"
+                      )
+                  git_sha = data.get("git_sha")
+                  if not isinstance(git_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", git_sha):
+                      validation_errors.append(
+                          f"summary git_sha must be a 40-char hex SHA, got {git_sha!r}"
+                      )
+                  elif expected_sha and git_sha.lower() != expected_sha.lower():
+                      validation_errors.append(
+                          f"summary git_sha mismatch: expected {expected_sha}, got {git_sha}"
+                      )
+                  if not is_strict_int(data.get("rtt_ms")) or data.get("rtt_ms") != 200:
+                      validation_errors.append(f"rtt_ms must be 200, got {data.get('rtt_ms')!r}")
+                  if (
+                      not is_strict_int(data.get("repeats_per_scenario"))
+                      or data.get("repeats_per_scenario") != 20
+                  ):
+                      validation_errors.append(
+                          f"repeats_per_scenario must be 20, got {data.get('repeats_per_scenario')!r}"
+                      )
+                  top_errors = data.get("errors")
+                  if not isinstance(top_errors, list) or len(top_errors) != 0:
+                      validation_errors.append(
+                          f"summary errors must be an empty list, got {top_errors!r}"
+                      )
+
+                  # Scenarios: require EXACT 6 unique expected labels (no duplicates, no 7th!).
+                  scenarios = data.get("scenarios")
+                  if not isinstance(scenarios, list):
+                      validation_errors.append("summary scenarios must be a list")
+                  else:
+                      if len(scenarios) != len(required_scenario_specs):
+                          validation_errors.append(
+                              f"scenarios must contain exactly {len(required_scenario_specs)} entries, got {len(scenarios)}"
+                          )
+                      seen_labels = set()
+                      for sc_idx, sc in enumerate(scenarios):
+                          if not isinstance(sc, dict):
                               validation_errors.append(
-                                  f"scenario {label}: failed iterations {bad_iters}"
+                                  f"scenarios[{sc_idx}] must be an object, got {type(sc).__name__}"
                               )
-                      if sc.get("lost_bytes_total") != 0 or sc.get("dup_bytes_total") != 0:
-                          validation_errors.append(
-                              f"scenario {label}: non-zero lost={sc.get('lost_bytes_total')} dup={sc.get('dup_bytes_total')}"
-                          )
-                      probe = sc.get("probe")
-                      if not isinstance(probe, dict):
-                          validation_errors.append(f"scenario {label}: missing probe report")
-                      else:
+                              continue
+                          label = sc.get("label")
+                          if not isinstance(label, str) or not label:
+                              validation_errors.append(
+                                  f"scenarios[{sc_idx}] missing non-empty string label"
+                              )
+                              continue
+                          if label in seen_labels:
+                              validation_errors.append(f"duplicate scenario label '{label}'")
+                              continue
+                          seen_labels.add(label)
+                          if label not in required_scenario_specs:
+                              validation_errors.append(
+                                  f"unexpected extra scenario label '{label}'"
+                              )
+                              continue
+                          exp_method, exp_payload = required_scenario_specs[label]
+                          if sc.get("method") != exp_method:
+                              validation_errors.append(
+                                  f"scenario {label}: expected method {exp_method!r}, got {sc.get('method')!r}"
+                              )
                           if (
-                              (probe.get("ok") or 0) <= 0
-                              or (probe.get("failed") or 0) != 0
-                              or probe.get("max_rtt_ms") is None
-                              or probe.get("errors")
+                              not is_strict_int(sc.get("payload_bytes"))
+                              or sc.get("payload_bytes") != exp_payload
                           ):
                               validation_errors.append(
-                                  f"scenario {label}: unhealthy probe {probe!r}"
+                                  f"scenario {label}: expected payload_bytes={exp_payload}, got {sc.get('payload_bytes')!r}"
+                              )
+                          if (
+                              not is_strict_int(sc.get("repeats"))
+                              or sc.get("repeats") != 20
+                              or not is_strict_int(sc.get("passed"))
+                              or sc.get("passed") != 20
+                          ):
+                              validation_errors.append(
+                                  f"scenario {label}: expected 20/20 passed, got {sc.get('passed')!r}/{sc.get('repeats')!r}"
+                              )
+                          if (
+                              not is_strict_int(sc.get("lost_bytes_total"))
+                              or sc.get("lost_bytes_total") != 0
+                              or not is_strict_int(sc.get("dup_bytes_total"))
+                              or sc.get("dup_bytes_total") != 0
+                          ):
+                              validation_errors.append(
+                                  f"scenario {label}: non-zero/invalid lost={sc.get('lost_bytes_total')!r} dup={sc.get('dup_bytes_total')!r}"
                               )
 
-              long_bidi = data.get("long_transfers_bidi")
-              if not isinstance(long_bidi, list) or not long_bidi:
-                  validation_errors.append("summary missing long_transfers_bidi")
-              else:
-                  bidi_by_size = {
-                      entry.get("bytes_per_dir"): entry
-                      for entry in long_bidi
-                      if isinstance(entry, dict)
-                  }
-                  for sz in required_bidi_sizes:
-                      entry = bidi_by_size.get(sz)
-                      if entry is None:
-                          validation_errors.append(f"missing long_transfers_bidi size={sz}")
-                      elif not (
-                          isinstance(entry.get("duration_ms"), (int, float))
-                          and entry["duration_ms"] > 0
-                          and isinstance(entry.get("agg_mbps"), (int, float))
-                          and entry["agg_mbps"] > 0
+                          iters = sc.get("iterations")
+                          if not isinstance(iters, list) or len(iters) != 20:
+                              validation_errors.append(
+                                  f"scenario {label}: expected 20 iteration records, got {len(iters) if isinstance(iters, list) else type(iters).__name__}"
+                              )
+                          else:
+                              seen_iters = set()
+                              iter_mbps = []
+                              for it_idx, it in enumerate(iters):
+                                  if not isinstance(it, dict):
+                                      validation_errors.append(
+                                          f"scenario {label}: iterations[{it_idx}] must be an object, got {type(it).__name__}"
+                                      )
+                                      continue
+                                  for req_it_key in (
+                                      "iteration",
+                                      "duration_ms",
+                                      "mbps",
+                                      "lost_bytes",
+                                      "dup_bytes",
+                                      "error",
+                                  ):
+                                      if req_it_key not in it:
+                                          validation_errors.append(
+                                              f"scenario {label}: iterations[{it_idx}] missing key '{req_it_key}'"
+                                          )
+                                  it_num = it.get("iteration")
+                                  if not is_strict_int(it_num) or not (1 <= it_num <= 20):
+                                      validation_errors.append(
+                                          f"scenario {label}: iterations[{it_idx}] invalid iteration index {it_num!r}"
+                                      )
+                                  elif it_num in seen_iters:
+                                      validation_errors.append(
+                                          f"scenario {label}: duplicate iteration index {it_num}"
+                                      )
+                                  else:
+                                      seen_iters.add(it_num)
+                                  if not is_finite_pos(it.get("duration_ms")):
+                                      validation_errors.append(
+                                          f"scenario {label}: iteration {it_num!r} invalid duration_ms={it.get('duration_ms')!r}"
+                                      )
+                                  if not is_finite_pos(it.get("mbps")):
+                                      validation_errors.append(
+                                          f"scenario {label}: iteration {it_num!r} invalid mbps={it.get('mbps')!r}"
+                                      )
+                                  else:
+                                      iter_mbps.append(float(it["mbps"]))
+                                  if (
+                                      not is_strict_int(it.get("lost_bytes"))
+                                      or it.get("lost_bytes") != 0
+                                      or not is_strict_int(it.get("dup_bytes"))
+                                      or it.get("dup_bytes") != 0
+                                      or it.get("error") is not None
+                                  ):
+                                      validation_errors.append(
+                                          f"scenario {label}: iteration {it_num!r} failed (lost={it.get('lost_bytes')!r}, dup={it.get('dup_bytes')!r}, error={it.get('error')!r})"
+                                      )
+                              missing_iters = [i for i in range(1, 21) if i not in seen_iters]
+                              if missing_iters:
+                                  validation_errors.append(
+                                      f"scenario {label}: missing iteration indices {missing_iters}"
+                                  )
+                              if len(iter_mbps) == 20:
+                                  recomp_med = calc_median(iter_mbps)
+                                  recomp_min = min(iter_mbps)
+                                  recomp_max = max(iter_mbps)
+                                  med_v = sc.get("median_mbps")
+                                  min_v = sc.get("min_mbps")
+                                  max_v = sc.get("max_mbps")
+                                  if not (
+                                      is_finite_pos(min_v)
+                                      and is_finite_pos(med_v)
+                                      and is_finite_pos(max_v)
+                                      and min_v <= med_v <= max_v
+                                  ):
+                                      validation_errors.append(
+                                          f"scenario {label}: invalid summary speeds min={min_v!r} median={med_v!r} max={max_v!r}"
+                                      )
+                                  else:
+                                      if abs(float(med_v) - recomp_med) > 0.002:
+                                          validation_errors.append(
+                                              f"scenario {label}: median_mbps={med_v} disagrees with recomputed {recomp_med:.4f}"
+                                          )
+                                      if abs(float(min_v) - recomp_min) > 0.002:
+                                          validation_errors.append(
+                                              f"scenario {label}: min_mbps={min_v} disagrees with recomputed {recomp_min:.4f}"
+                                          )
+                                      if abs(float(max_v) - recomp_max) > 0.002:
+                                          validation_errors.append(
+                                              f"scenario {label}: max_mbps={max_v} disagrees with recomputed {recomp_max:.4f}"
+                                          )
+
+                          probe = sc.get("probe")
+                          if not isinstance(probe, dict):
+                              validation_errors.append(f"scenario {label}: missing probe report")
+                          else:
+                              p_total = probe.get("total")
+                              p_ok = probe.get("ok")
+                              p_failed = probe.get("failed")
+                              p_rtt = probe.get("max_rtt_ms")
+                              p_first = probe.get("first_sent_us")
+                              p_last = probe.get("last_done_us")
+                              p_errs = probe.get("errors")
+                              if (
+                                  not is_strict_int(p_total)
+                                  or not is_strict_int(p_ok)
+                                  or not is_strict_int(p_failed)
+                                  or p_total <= 0
+                                  or p_ok <= 0
+                                  or p_failed != 0
+                                  or (p_ok + p_failed) != p_total
+                                  or not is_finite_pos(p_rtt)
+                                  or not is_strict_int(p_first)
+                                  or not is_strict_int(p_last)
+                                  or p_first < 0
+                                  or p_last < p_first
+                                  or not isinstance(p_errs, list)
+                                  or len(p_errs) != 0
+                              ):
+                                  validation_errors.append(
+                                      f"scenario {label}: unhealthy/inconsistent probe {probe!r}"
+                                  )
+
+                      for req_label in required_scenario_specs:
+                          if req_label not in seen_labels:
+                              validation_errors.append(f"missing required scenario {req_label}")
+
+                  # Long bidirectional transfers: require EXACT 3 unique sizes and consistent positive rates.
+                  long_bidi = data.get("long_transfers_bidi")
+                  if not isinstance(long_bidi, list):
+                      validation_errors.append("summary missing long_transfers_bidi list")
+                  else:
+                      if len(long_bidi) != len(required_bidi_sizes):
+                          validation_errors.append(
+                              f"long_transfers_bidi must contain exactly {len(required_bidi_sizes)} entries, got {len(long_bidi)}"
+                          )
+                      seen_bidi = set()
+                      for b_idx, entry in enumerate(long_bidi):
+                          if not isinstance(entry, dict):
+                              validation_errors.append(
+                                  f"long_transfers_bidi[{b_idx}] must be an object, got {type(entry).__name__}"
+                              )
+                              continue
+                          sz = entry.get("bytes_per_dir")
+                          if not is_strict_int(sz):
+                              validation_errors.append(
+                                  f"long_transfers_bidi[{b_idx}] invalid bytes_per_dir={sz!r}"
+                              )
+                              continue
+                          if sz in seen_bidi:
+                              validation_errors.append(
+                                  f"duplicate long_transfers_bidi bytes_per_dir={sz}"
+                              )
+                              continue
+                          seen_bidi.add(sz)
+                          if sz not in required_bidi_sizes:
+                              validation_errors.append(
+                                  f"unexpected long_transfers_bidi bytes_per_dir={sz}"
+                              )
+                              continue
+                          dur_ms = entry.get("duration_ms")
+                          agg = entry.get("agg_mbps")
+                          per_dir = entry.get("per_dir_mbps")
+                          if not (
+                              is_finite_pos(dur_ms)
+                              and is_finite_pos(agg)
+                              and is_finite_pos(per_dir)
+                          ):
+                              validation_errors.append(
+                                  f"invalid long_transfers_bidi metrics for size={sz}: {entry!r}"
+                              )
+                          else:
+                              if abs(float(agg) - 2.0 * float(per_dir)) > 0.05:
+                                  validation_errors.append(
+                                      f"long_transfers_bidi size={sz}: agg_mbps={agg} inconsistent with 2*per_dir_mbps={2.0 * float(per_dir):.2f}"
+                                  )
+                              expected_agg = (sz * 2.0 * 8.0) / (float(dur_ms) * 1000.0)
+                              tol = max(0.05, expected_agg * (0.1 / float(dur_ms) + 0.01))
+                              if abs(float(agg) - expected_agg) > tol:
+                                  validation_errors.append(
+                                      f"long_transfers_bidi size={sz}: agg_mbps={agg} inconsistent with duration_ms={dur_ms} (expected ~{expected_agg:.2f})"
+                                  )
+                      for req_sz in required_bidi_sizes:
+                          if req_sz not in seen_bidi:
+                              validation_errors.append(f"missing long_transfers_bidi size={req_sz}")
+
+                  # Bounded stability loop: cycles, warmup, exact open/close accounting, and RSS/FD bounds.
+                  stability = data.get("bounded_stability_loop")
+                  if not isinstance(stability, dict):
+                      validation_errors.append("summary missing bounded_stability_loop")
+                  else:
+                      cycles = stability.get("cycles")
+                      warmup = stability.get("warmup_cycles")
+                      active_end = stability.get("active_streams_end")
+                      opens = stability.get("total_opens")
+                      closes = stability.get("total_closes")
+                      if not is_strict_int(cycles) or cycles != expected_measured_cycles:
+                          validation_errors.append(
+                              f"bounded_stability_loop.cycles must be {expected_measured_cycles}, got {cycles!r}"
+                          )
+                      if not is_strict_int(warmup) or warmup != expected_warmup_cycles:
+                          validation_errors.append(
+                              f"bounded_stability_loop.warmup_cycles must be {expected_warmup_cycles}, got {warmup!r}"
+                          )
+                      if not is_strict_int(active_end) or active_end != 0:
+                          validation_errors.append(
+                              f"bounded_stability_loop.active_streams_end must be 0, got {active_end!r}"
+                          )
+                      if (
+                          not is_strict_int(opens)
+                          or not is_strict_int(closes)
+                          or opens != closes
+                          or opens < expected_min_opens
                       ):
                           validation_errors.append(
-                              f"invalid long_transfers_bidi entry for size={sz}: {entry!r}"
+                              f"bounded_stability_loop open/close invalid: opens={opens!r} closes={closes!r} (expected == and >= {expected_min_opens})"
                           )
-
-              stability = data.get("bounded_stability_loop")
-              if not isinstance(stability, dict):
-                  validation_errors.append("summary missing bounded_stability_loop")
-              else:
-                  if stability.get("cycles") != 20:
-                      validation_errors.append(
-                          f"bounded_stability_loop.cycles must be 20, got {stability.get('cycles')!r}"
-                      )
-                  if stability.get("active_streams_end") != 0:
-                      validation_errors.append(
-                          f"bounded_stability_loop.active_streams_end must be 0, got {stability.get('active_streams_end')!r}"
-                      )
-                  opens = stability.get("total_opens") or 0
-                  closes = stability.get("total_closes") or 0
-                  if opens <= 0 or opens != closes:
-                      validation_errors.append(
-                          f"bounded_stability_loop open/close mismatch: opens={opens} closes={closes}"
-                      )
+                      rss_base = stability.get("rss_baseline_kib")
+                      rss_end = stability.get("rss_end_kib")
+                      rss_max = stability.get("rss_max_kib")
+                      if (
+                          not is_strict_int(rss_base)
+                          or not is_strict_int(rss_end)
+                          or not is_strict_int(rss_max)
+                          or rss_base <= 0
+                          or rss_end <= 0
+                          or rss_max < rss_base
+                          or rss_max < rss_end
+                          or rss_end > rss_base + 32 * 1024
+                      ):
+                          validation_errors.append(
+                              f"bounded_stability_loop inconsistent RSS: baseline={rss_base!r} end={rss_end!r} max={rss_max!r}"
+                          )
+                      fd_base = stability.get("fd_baseline")
+                      fd_end = stability.get("fd_end")
+                      fd_max = stability.get("fd_max")
+                      if (
+                          not is_strict_int(fd_base)
+                          or not is_strict_int(fd_end)
+                          or not is_strict_int(fd_max)
+                          or fd_base <= 0
+                          or fd_end <= 0
+                          or fd_max < fd_base
+                          or fd_max < fd_end
+                          or fd_end > fd_base + 8
+                      ):
+                          validation_errors.append(
+                              f"bounded_stability_loop inconsistent FD metrics: baseline={fd_base!r} end={fd_end!r} max={fd_max!r}"
+                          )
+          except Exception as exc:
+              validation_errors.append(
+                  f"unexpected validator exception: {type(exc).__name__}: {exc}"
+              )
 
           if rc == 0 and not validation_errors:
               print(
@@ -403,12 +676,14 @@ jobs:
               )
               raise SystemExit(0)
 
-          # Failure or incomplete run: preserve any partial Rust diagnostics, NEVER emit status='pass'.
+          # Failure or validation error: ALWAYS overwrite artifact with status='failed' BEFORE
+          # exiting non-zero so uploaded artifacts can NEVER retain stale status='pass' (M11).
           iter_lines = [l for l in log_lines if "iter=" in l or "SUMMARY [" in l]
           log_error_lines = [
               l for l in log_lines if "panicked" in l or "FAILED" in l or "error:" in l
           ][-25:]
           summary = dict(data) if isinstance(data, dict) else {
+              "schema_version": expected_schema_version,
               "stage": "missing_summary",
               "git_sha": expected_sha or None,
               "rtt_ms": 200,
@@ -417,7 +692,8 @@ jobs:
               "long_transfers_bidi": [],
               "bounded_stability_loop": None,
           }
-          summary["status"] = "failed" if rc != 0 else "incomplete"
+          summary["status"] = "failed"
+          summary["failure_kind"] = "test_exit_nonzero" if rc != 0 else "validation_failed"
           summary["exit_code"] = rc
           summary["git_ref"] = os.environ.get("GIT_REF")
           summary["event"] = os.environ.get("EVENT_NAME")
@@ -479,7 +755,12 @@ jobs:
               lines.append(f"- **Stage:** `{data['stage']}`")
           if data.get("skip_reason"):
               lines.append(f"- **Skip reason:** {data['skip_reason']}")
-          scenarios = data.get("scenarios") or []
+          def fmt_num(val, spec):
+              if isinstance(val, (int, float)) and not isinstance(val, bool):
+                  return format(val, spec)
+              return str(val)
+
+          scenarios = data.get("scenarios") if isinstance(data.get("scenarios"), list) else []
           if scenarios:
               lines += [
                   "",
@@ -487,13 +768,16 @@ jobs:
                   "|---|---:|---:|---:|---:|---:|---:|",
               ]
               for sc in scenarios:
-                  p = sc.get("probe") or {}
+                  if not isinstance(sc, dict):
+                      continue
+                  p = sc.get("probe") if isinstance(sc.get("probe"), dict) else {}
                   lines.append(
-                      f"| `{sc['label']}` | {sc['passed']}/{sc['repeats']} | {sc['lost_bytes_total']} | "
-                      f"{sc['dup_bytes_total']} | {sc['median_mbps']:.3f} | {sc['min_mbps']:.3f}..{sc['max_mbps']:.3f} | "
+                      f"| `{sc.get('label', '?')}` | {sc.get('passed', '?')}/{sc.get('repeats', '?')} | {sc.get('lost_bytes_total', '?')} | "
+                      f"{sc.get('dup_bytes_total', '?')} | {fmt_num(sc.get('median_mbps'), '.3f')} | "
+                      f"{fmt_num(sc.get('min_mbps'), '.3f')}..{fmt_num(sc.get('max_mbps'), '.3f')} | "
                       f"{p.get('ok', 0)} / {p.get('failed', 0)} / {p.get('max_rtt_ms')} |"
                   )
-          long_bidi = data.get("long_transfers_bidi") or []
+          long_bidi = data.get("long_transfers_bidi") if isinstance(data.get("long_transfers_bidi"), list) else []
           if long_bidi:
               lines += [
                   "",
@@ -501,9 +785,11 @@ jobs:
                   "|---:|---:|---:|---:|",
               ]
               for entry in long_bidi:
+                  if not isinstance(entry, dict):
+                      continue
                   lines.append(
-                      f"| `{entry['bytes_per_dir']}` | {entry['duration_ms']:.1f} | "
-                      f"{entry['agg_mbps']:.2f} | {entry['per_dir_mbps']:.2f} |"
+                      f"| `{entry.get('bytes_per_dir', '?')}` | {fmt_num(entry.get('duration_ms'), '.1f')} | "
+                      f"{fmt_num(entry.get('agg_mbps'), '.2f')} | {fmt_num(entry.get('per_dir_mbps'), '.2f')} |"
                   )
           stab = data.get("bounded_stability_loop")
           if isinstance(stab, dict):

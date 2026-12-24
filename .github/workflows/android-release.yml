@@ -12,6 +12,73 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # M15: Verify android-v* git tag matches root Cargo.toml and build.gradle.kts version rules
+      # BEFORE building native JNI libraries or APKs.
+      - name: Verify Android tag matches Cargo.toml and Gradle versionCode bounds
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+
+          tag = (os.environ.get("TAG_NAME") or "").strip()
+          if not tag.startswith("android-v") or len(tag) <= len("android-v"):
+              print(f"::error::Android release tag must start with 'android-v', got {tag!r}", file=sys.stderr)
+              raise SystemExit(1)
+          tag_version = tag[len("android-v"):]
+
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f).get("workspace", {}).get("package", {}).get("version")
+          if cargo_ver != tag_version:
+              print(
+                  f"::error::Android tag version mismatch: tag '{tag}' normalizes to '{tag_version}', "
+                  f"but Cargo.toml [workspace.package].version is '{cargo_ver}'.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          with open("apps/android/app/build.gradle.kts", encoding="utf-8") as f:
+              gradle = f.read()
+          if "../../Cargo.toml" not in gradle or "versionToCode(leshiyVersion)" not in gradle:
+              print(
+                  "::error::apps/android/app/build.gradle.kts must derive versionName/versionCode from ../../Cargo.toml",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          # Mirror Low-4 collision guard from apps/android/app/build.gradle.kts before compiling.
+          clean = tag_version.split("+", 1)[0]
+          core, _, pre = clean.partition("-")
+          parts = core.split(".")
+          if len(parts) != 3 or not all(p.isdigit() for p in parts):
+              print(f"::error::Invalid SemVer core in Android tag '{tag_version}'", file=sys.stderr)
+              raise SystemExit(1)
+          major, minor, patch = (int(p) for p in parts)
+          if not (0 <= major <= 2099 and 0 <= minor <= 99 and 0 <= patch <= 99):
+              print(
+                  f"::error::Android versionCode range violation for '{tag_version}' (major<=2099, minor<=99, patch<=99)",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          if pre:
+              m = re.fullmatch(r"(alpha|beta|rc)\.?(\d+)", pre.lower())
+              if not m:
+                  print(
+                      f"::error::Unsupported Android prerelease suffix '{pre}' in '{tag_version}'",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              ch, num = m.group(1), int(m.group(2))
+              hi = 28 if ch == "rc" else 29
+              if not (1 <= num <= hi):
+                  print(
+                      f"::error::Android versionCode collision risk: {ch}.{num} must be in 1..{hi}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+          print(f"Verified Android tag '{tag}' matches Cargo.toml ({cargo_ver}) and Gradle versionCode bounds.")
+          PY
+
       - name: Validate AEGIS minisign public key (fail-closed on Stable)
         env:
           MINISIGN_PUBKEY: ${{ secrets.MINISIGN_PUBKEY || secrets.MINISIGN_PUBLIC_KEY || vars.MINISIGN_PUBKEY }}
@@ -82,23 +149,53 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
           ./scripts/build-android-jni.sh
 
-      # Release signing is opt-in: set ANDROID_KEYSTORE_B64 (base64 of the .jks) + the password/alias
-      # secrets to produce a signed APK. Absent (e.g. forks) → an unsigned APK (still installable for
-      # testing, but not updatable). Secrets are read via env (never interpolated into run scripts).
-      - name: Decode release keystore
+      # M15: Strict APK release signing policy:
+      # - Stable tags (android-v* without '-') FAIL CLOSED if Android release keystore secrets are
+      #   missing — never build/publish unsigned APKs for a stable release tag.
+      # - Partial keystore configuration ALWAYS fails closed.
+      # - Prerelease tags with zero keystore secrets may produce unsigned draft-only test APKs
+      #   segregated with `-unsigned.apk` suffix and NEVER promoted as auto-updatable signed assets.
+      - name: Decode release keystore (fail-closed on Stable)
+        id: keystore
         env:
           KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$KS" ]; then
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#android-}"
+          case "$ver" in
+            *-*) is_prerelease="true" ;;
+            *)   is_prerelease="false" ;;
+          esac
+
+          set_count=0
+          [ -n "${KS:-}" ] && set_count=$((set_count + 1))
+          [ -n "${KS_PASS:-}" ] && set_count=$((set_count + 1))
+          [ -n "${KEY_ALIAS:-}" ] && set_count=$((set_count + 1))
+          [ -n "${KEY_PASS:-}" ] && set_count=$((set_count + 1))
+
+          if [ "$set_count" -eq 4 ]; then
             (
               umask 077
               printf '%s\n' "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
             )
             # app/build.gradle.kts reads this to enable the release signingConfig.
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "apk_signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$set_count" -gt 0 ]; then
+            echo "::error::Incomplete Android signing keystore secrets ($set_count/4 set). Configure ALL of ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+            exit 1
           else
-            echo "No ANDROID_KEYSTORE_B64 secret — building an UNSIGNED release APK."
+            if [ "$is_prerelease" = "false" ]; then
+              echo "::error::Refusing to build an UNSIGNED Stable Android release ($tag)."
+              echo "::error::Configure ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD before tagging a stable Android release."
+              exit 1
+            fi
+            echo "::warning::No Android keystore secrets — building UNSIGNED draft-only prerelease APK ($tag); segregated from auto-updatable signed assets."
+            echo "apk_signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       # Assemble the release APK. versionName/versionCode derive from the workspace Cargo.toml.
@@ -115,21 +212,55 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Collect APK(s) + checksums
+        env:
+          APK_SIGNED: ${{ steps.keystore.outputs.apk_signed }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           VER="${GITHUB_REF_NAME#android-}"   # android-v1.7.0 → v1.7.0
           # Rename before checksumming so SHA256SUMS lists the published filenames
           # (the in-app updater verifies the APK against its SHA256SUMS entry by name).
           # ABI splits: app-<abi>-release.apk → leshiy_vX.Y.Z-<abi>.apk, and the universal
           # app-universal-release.apk → leshiy_vX.Y.Z.apk (the name pre-split apps update to).
-          # Unsigned (no keystore) builds get an -unsigned suffix the updater never offers.
-          find apps/android/app/build/outputs/apk/release -name "*.apk" | while read -r apk; do
+          # Unsigned (no keystore) builds MUST carry an -unsigned suffix the updater never offers.
+          apk_count=0
+          unsigned_count=0
+          for apk in apps/android/app/build/outputs/apk/release/*.apk; do
+            [ -f "$apk" ] || continue
+            apk_count=$((apk_count + 1))
             base="$(basename "$apk" .apk)"          # app-arm64-v8a-release[-unsigned]
             abi="${base#app-}"; abi="${abi%%-release*}"
             [ "$abi" = "universal" ] && abi="" || abi="-$abi"
-            case "$base" in *-unsigned) unsigned="-unsigned" ;; *) unsigned="" ;; esac
+            case "$base" in
+              *-unsigned)
+                unsigned="-unsigned"
+                unsigned_count=$((unsigned_count + 1))
+                ;;
+              *)
+                unsigned=""
+                ;;
+            esac
             cp "$apk" "dist/leshiy_${VER}${abi}${unsigned}.apk"
           done
+          if [ "$apk_count" -eq 0 ]; then
+            echo "::error::Gradle assembleRelease produced 0 APK files."
+            exit 1
+          fi
+          if [ "$APK_SIGNED" = "true" ] && [ "$unsigned_count" -gt 0 ]; then
+            echo "::error::Expected APK-signed release, but found $unsigned_count unsigned APK(s)."
+            exit 1
+          fi
+          if [ "$APK_SIGNED" = "false" ]; then
+            if [ "$unsigned_count" -ne "$apk_count" ]; then
+              echo "::error::Unsigned prerelease fallback must mark every APK with '-unsigned.apk'."
+              exit 1
+            fi
+            cat > dist/UNSIGNED_DRAFT_ONLY.txt <<'EOF'
+          UNSIGNED DRAFT-ONLY PRERELEASE ARTIFACT
+          These APKs were built without an Android release signing keystore.
+          They are NOT auto-updatable by the in-app updater and MUST NOT be promoted as a signed release.
+          EOF
+          fi
           ( cd dist && sha256sum *.apk > SHA256SUMS )
           ls -la dist
 
@@ -157,7 +288,7 @@ jobs:
         with:
           name: android-dist
           path: dist
-      - name: Sign checksums (minisign; fail-closed on Stable)
+      - name: Sign checksums (minisign; fail-closed on Stable & segregate unsigned APKs)
         id: sign
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
@@ -173,6 +304,28 @@ jobs:
           esac
           echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
 
+          has_unsigned="false"
+          if [ -f dist/UNSIGNED_DRAFT_ONLY.txt ] || ls dist/*-unsigned.apk >/dev/null 2>&1; then
+            has_unsigned="true"
+          fi
+          echo "has_unsigned=${has_unsigned}" >> "$GITHUB_OUTPUT"
+
+          if [ "$has_unsigned" = "true" ]; then
+            if [ "$is_prerelease" = "false" ]; then
+              echo "::error::Refusing to publish unsigned Android APK(s) on Stable tag ($tag)."
+              exit 1
+            fi
+            # Never emit SHA256SUMS.minisig for unsigned APKs so they can never be mistaken for
+            # auto-updatable signed release assets (M15).
+            echo "release_name=Leshiy-AEGIS Android ${tag} [UNSIGNED DRAFT ONLY]" >> "$GITHUB_OUTPUT"
+            echo "release_body=UNSIGNED DRAFT-ONLY prerelease APKs for ${tag} (${GITHUB_REPOSITORY}). Built without an Android signing keystore; NOT auto-updatable and MUST NOT be promoted as a signed release." >> "$GITHUB_OUTPUT"
+            echo "::warning::Unsigned prerelease APKs detected — skipping minisign signature and publishing draft-only prerelease."
+            exit 0
+          fi
+
+          echo "release_name=Leshiy-AEGIS Android ${tag}" >> "$GITHUB_OUTPUT"
+          echo "release_body=Signed native Android APKs for ${tag} (${GITHUB_REPOSITORY}): one per ABI (arm64-v8a for most phones, armeabi-v7a, x86_64) and a universal leshiy_vX.Y.Z.apk. Kotlin/Compose app." >> "$GITHUB_OUTPUT"
+
           if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
             if [ "$is_prerelease" = "false" ]; then
               echo "::error::Refusing to publish an UNSIGNED Stable Android release ($tag)."
@@ -180,7 +333,7 @@ jobs:
               echo "::error::For unsigned dev/testing builds, push a prerelease tag such as android-v2.0.0-rc.1."
               exit 1
             fi
-            echo "::warning::No MINISIGN_SECRET_KEY secret — publishing unsigned prerelease ($tag) without SHA256SUMS.minisig."
+            echo "::warning::No MINISIGN_SECRET_KEY secret — publishing prerelease ($tag) without SHA256SUMS.minisig."
             exit 0
           fi
 
@@ -226,7 +379,7 @@ jobs:
           # (the only one shipping install.sh/install-client.sh/leshiyctl), else the README's
           # releases/latest install URLs 404 once an Android release is published.
           make_latest: false
-          prerelease: ${{ steps.sign.outputs.is_prerelease == 'true' }}
-          name: Leshiy-AEGIS Android ${{ github.ref_name }}
-          body: "Native Android APKs for ${{ github.ref_name }} (${{ github.repository }}): one per ABI (arm64-v8a for most phones, armeabi-v7a, x86_64) and a universal leshiy_vX.Y.Z.apk. Kotlin/Compose app."
+          prerelease: ${{ steps.sign.outputs.is_prerelease == 'true' || steps.sign.outputs.has_unsigned == 'true' }}
+          name: ${{ steps.sign.outputs.release_name }}
+          body: ${{ steps.sign.outputs.release_body }}
           files: dist/*

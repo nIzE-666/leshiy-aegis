@@ -23,7 +23,37 @@ mod user_cli;
 mod vpn;
 mod wizard;
 
-use clap::Parser;
+use clap::{Arg, ArgAction, CommandFactory, FromArgMatches};
+
+/// Augment the derived CLI command with `--allow-downgrade` on `upgrade` so explicit server
+/// rollbacks remain opt-in while automatic upgrades refuse silent downgrades (M14).
+fn build_cli_command() -> clap::Command {
+    cli::Cli::command().mut_subcommand("upgrade", |sub| {
+        sub.arg(
+            Arg::new("allow_downgrade")
+                .long("allow-downgrade")
+                .visible_alias("force")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Install a release older than the currently running server version (explicit \
+                     rollback opt-in). Refused by default to prevent silent downgrades.",
+                ),
+        )
+    })
+}
+
+fn parse_cli_from<I, T>(itr: I) -> Result<(cli::Cli, bool), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = build_cli_command().try_get_matches_from(itr)?;
+    let upgrade_allow_downgrade = matches
+        .subcommand_matches("upgrade")
+        .is_some_and(|m| m.get_flag("allow_downgrade"));
+    let parsed = cli::Cli::from_arg_matches(&matches)?;
+    Ok((parsed, upgrade_allow_downgrade))
+}
 
 /// Format an anyhow error as `error: <top>` + an indented `caused by:` chain.
 fn render_error(e: &anyhow::Error) -> String {
@@ -205,7 +235,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 .unwrap_or_else(|_| "leshiy=info".into()),
         )
         .init();
-    let cli = cli::Cli::parse();
+    let (cli, upgrade_allow_downgrade) =
+        parse_cli_from(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let already_elevated = cli.already_elevated;
     match cli.cmd {
         cli::Cmd::Keygen => {
@@ -568,6 +599,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             let opts = lifecycle::ReleaseOptions {
                 upstream_leshiy,
                 allow_unsigned_prerelease,
+                allow_downgrade: upgrade_allow_downgrade,
             };
             lifecycle::upgrade_with_options(&repo, &v, &opts, &host::RealHostOps)?
         }
@@ -587,6 +619,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             let opts = lifecycle::ReleaseOptions {
                 upstream_leshiy,
                 allow_unsigned_prerelease,
+                allow_downgrade: force,
             };
             lifecycle::update_with_options(&repo, &v, &dest, force, &opts, &host::RealHostOps)?
         }
@@ -724,5 +757,41 @@ mod tests {
         assert!(out.contains("error:"));
         assert!(out.contains("connect to control socket"));
         assert!(out.contains("socket missing"));
+    }
+
+    #[test]
+    fn upgrade_cli_parses_allow_downgrade_flag_and_defaults_false() {
+        let (cli_default, allow_default) =
+            super::parse_cli_from(["leshiy", "upgrade"]).expect("plain upgrade must parse");
+        assert!(!allow_default);
+        assert!(matches!(cli_default.cmd, crate::cli::Cmd::Upgrade { .. }));
+
+        let (cli_rollback, allow_rollback) = super::parse_cli_from([
+            "leshiy",
+            "upgrade",
+            "--version",
+            "v1.17.2",
+            "--allow-downgrade",
+        ])
+        .expect("upgrade --allow-downgrade must parse");
+        assert!(allow_rollback);
+        match cli_rollback.cmd {
+            crate::cli::Cmd::Upgrade { version, .. } => {
+                assert_eq!(version.as_deref(), Some("v1.17.2"));
+            }
+            _ => panic!("expected Upgrade"),
+        }
+
+        let (_, allow_force_alias) = super::parse_cli_from(["leshiy", "upgrade", "--force"])
+            .expect("upgrade --force alias must parse");
+        assert!(allow_force_alias);
+
+        let Err(help_err) = super::parse_cli_from(["leshiy", "upgrade", "--help"]) else {
+            panic!("help must exit with clap DisplayHelp error");
+        };
+        assert!(
+            help_err.to_string().contains("--allow-downgrade"),
+            "upgrade --help must document --allow-downgrade: {help_err}"
+        );
     }
 }

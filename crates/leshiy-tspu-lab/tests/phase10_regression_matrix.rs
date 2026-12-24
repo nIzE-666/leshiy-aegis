@@ -659,6 +659,17 @@ struct TunnelProbeReport {
 
 impl TunnelProbeReport {
     fn ensure_healthy(&self, label: &str) -> Result<f64, String> {
+        if self.total == 0 {
+            return Err(format!(
+                "{label}: concurrent probe recorded total=0 (must execute at least 1 probe)"
+            ));
+        }
+        if self.ok.saturating_add(self.failed) != self.total {
+            return Err(format!(
+                "{label}: concurrent probe count mismatch: ok={} + failed={} != total={}",
+                self.ok, self.failed, self.total
+            ));
+        }
         if self.failed > 0 || !self.errors.is_empty() {
             return Err(format!(
                 "{label}: concurrent probe reported {} failure(s): {:?}",
@@ -670,10 +681,23 @@ impl TunnelProbeReport {
                 "{label}: concurrent probe produced 0 successful samples (never masked as 0.0 ms)"
             ));
         };
+        if !max_ms.is_finite() || max_ms <= 0.0 {
+            return Err(format!(
+                "{label}: concurrent probe max_rtt_ms must be finite and > 0, got {max_ms}"
+            ));
+        }
         if self.ok == 0 {
             return Err(format!(
                 "{label}: concurrent probe recorded ok=0 (never masked as 0.0 ms)"
             ));
+        }
+        match (self.first_sent_us, self.last_done_us) {
+            (Some(first), Some(last)) if last >= first => {}
+            other => {
+                return Err(format!(
+                    "{label}: concurrent probe timestamps invalid (first_sent_us, last_done_us)={other:?}"
+                ));
+            }
         }
         Ok(max_ms)
     }
@@ -1108,6 +1132,9 @@ struct QuicTransferSpec {
     len: usize,
     seed_lo: u8,
     budget: Duration,
+    /// When `true`, perform a 1-byte end-to-end readiness round-trip after QUIC handshake
+    /// BEFORE starting the transfer `budget` timer (Low-3).
+    verify_conn_ready_before_budget: bool,
 }
 
 fn cli_lost_packets_from_snapshots(
@@ -1117,11 +1144,76 @@ fn cli_lost_packets_from_snapshots(
     after.delta_since(before).map(|d| d.lost_packets)
 }
 
-fn is_budget_or_timeout_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    (lower.contains("transfer budget") && lower.contains("exceeded"))
-        || lower.contains("timed out")
-        || lower.contains("timeout")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuicTransferPhase {
+    Setup,
+    Connect,
+    Readiness,
+    Transfer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QuicTransferError {
+    Setup(String),
+    ConnectFailed(String),
+    ConnectTimedOut(Duration),
+    ReadinessFailed(String),
+    TransferBudgetExceeded {
+        phase: QuicTransferPhase,
+        budget: Duration,
+        elapsed_ms: u64,
+    },
+    TransferFailed {
+        phase: QuicTransferPhase,
+        detail: String,
+    },
+}
+
+impl QuicTransferError {
+    fn phase(&self) -> QuicTransferPhase {
+        match self {
+            Self::Setup(_) => QuicTransferPhase::Setup,
+            Self::ConnectFailed(_) | Self::ConnectTimedOut(_) => QuicTransferPhase::Connect,
+            Self::ReadinessFailed(_) => QuicTransferPhase::Readiness,
+            Self::TransferBudgetExceeded { phase, .. } | Self::TransferFailed { phase, .. } => {
+                *phase
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for QuicTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(msg) => write!(f, "setup phase failed: {msg}"),
+            Self::ConnectFailed(msg) => write!(f, "connect phase failed: {msg}"),
+            Self::ConnectTimedOut(d) => write!(f, "connect phase timed out after {d:?}"),
+            Self::ReadinessFailed(msg) => write!(f, "readiness phase failed: {msg}"),
+            Self::TransferBudgetExceeded {
+                phase,
+                budget,
+                elapsed_ms,
+            } => write!(
+                f,
+                "transfer budget {budget:?} exceeded in phase {phase:?} (elapsed={elapsed_ms}ms)"
+            ),
+            Self::TransferFailed { phase, detail } => {
+                write!(f, "transfer failed in phase {phase:?}: {detail}")
+            }
+        }
+    }
+}
+
+/// Strictly matches ONLY a transfer-phase budget exhaustion error (Low-3); never accepts
+/// connect-phase timeouts, readiness failures, or arbitrary transport timeout strings.
+fn is_transfer_budget_exceeded(err: &QuicTransferError) -> bool {
+    matches!(
+        err,
+        QuicTransferError::TransferBudgetExceeded {
+            phase: QuicTransferPhase::Transfer,
+            ..
+        }
+    )
 }
 
 #[test]
@@ -1151,18 +1243,67 @@ fn phase10_low19_client_quic_delta_preserves_none_on_missing_delta() {
         "missing QUIC delta on mismatched stable_id must stay None, never coerced to 0"
     );
 
-    assert!(is_budget_or_timeout_error("transfer budget 25ms exceeded"));
-    assert!(is_budget_or_timeout_error("quic connect timed out"));
-    assert!(is_budget_or_timeout_error(
-        "dl recv: connection timed out while reading"
+    // Low-3: ONLY transfer-phase budget exhaustion passes; connect-phase timeouts and generic
+    // timeout strings in other phases/errors MUST be rejected.
+    assert!(is_transfer_budget_exceeded(
+        &QuicTransferError::TransferBudgetExceeded {
+            phase: QuicTransferPhase::Transfer,
+            budget: Duration::from_millis(25),
+            elapsed_ms: 26,
+        }
     ));
-    assert!(is_budget_or_timeout_error("idle timeout reached"));
-    assert!(!is_budget_or_timeout_error("udp proxy: address in use"));
-    assert!(!is_budget_or_timeout_error("server endpoint: invalid cert"));
-    assert!(!is_budget_or_timeout_error(
-        "upload verification trailer mismatch: []"
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::TransferBudgetExceeded {
+            phase: QuicTransferPhase::Connect,
+            budget: Duration::from_millis(25),
+            elapsed_ms: 26,
+        }
     ));
-    assert!(!is_budget_or_timeout_error("open stream: broken pipe"));
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::ConnectTimedOut(Duration::from_secs(10))
+    ));
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::ReadinessFailed("readiness probe timed out".into())
+    ));
+    assert_eq!(
+        QuicTransferError::Setup("udp proxy".into()).phase(),
+        QuicTransferPhase::Setup
+    );
+    assert_eq!(
+        QuicTransferError::ConnectTimedOut(Duration::from_secs(10)).phase(),
+        QuicTransferPhase::Connect
+    );
+    assert_eq!(
+        QuicTransferError::ReadinessFailed("probe".into()).phase(),
+        QuicTransferPhase::Readiness
+    );
+    assert_eq!(
+        QuicTransferError::TransferBudgetExceeded {
+            phase: QuicTransferPhase::Transfer,
+            budget: Duration::from_millis(25),
+            elapsed_ms: 26,
+        }
+        .phase(),
+        QuicTransferPhase::Transfer
+    );
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::TransferFailed {
+            phase: QuicTransferPhase::Transfer,
+            detail: "dl recv: connection timed out while reading".into(),
+        }
+    ));
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::TransferFailed {
+            phase: QuicTransferPhase::Transfer,
+            detail: "idle timeout reached".into(),
+        }
+    ));
+    assert!(!is_transfer_budget_exceeded(&QuicTransferError::Setup(
+        "udp proxy: address in use".into()
+    )));
+    assert!(!is_transfer_budget_exceeded(
+        &QuicTransferError::ConnectFailed("invalid cert".into())
+    ));
 }
 
 #[derive(Debug)]
@@ -1173,7 +1314,9 @@ struct QuicTransferOutcome {
     srv_lost_packets: Option<u64>,
 }
 
-async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome, String> {
+async fn run_quic_transfer(
+    spec: QuicTransferSpec,
+) -> Result<QuicTransferOutcome, QuicTransferError> {
     let (certs, key, pin) = self_signed_quic_cert();
     let sid = [0x5A; 8];
     let store: Arc<dyn UserStore> = Arc::new(InMemoryUserStore::new(vec![User {
@@ -1194,7 +1337,7 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
         QuicTransportProfile::Balanced,
         spec.server_tuning,
     )
-    .map_err(|e| format!("server endpoint: {e}"))?;
+    .map_err(|e| QuicTransferError::Setup(format!("server endpoint: {e}")))?;
     let srv_addr = srv_ep.local_addr().unwrap();
     let srv_ep_task = srv_ep.clone();
     let tel_srv = telemetry.clone();
@@ -1218,10 +1361,11 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
         },
     )
     .await
-    .map_err(|e| format!("udp proxy: {e}"))?;
+    .map_err(|e| QuicTransferError::Setup(format!("udp proxy: {e}")))?;
 
+    let connect_timeout = Duration::from_secs(10);
     let connect_res = tokio::time::timeout(
-        Duration::from_secs(10),
+        connect_timeout,
         connect_quic_with_tuning(
             proxy.local_addr(),
             "phase10-lab.test",
@@ -1239,17 +1383,68 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
             srv_ep.close(0u32.into(), b"connect-err");
             proxy.shutdown().await;
             srv_handle.abort();
-            return Err(format!("quic connect failed: {e}"));
+            return Err(QuicTransferError::ConnectFailed(format!("{e}")));
         }
         Err(_) => {
             srv_ep.close(0u32.into(), b"connect-timeout");
             proxy.shutdown().await;
             srv_handle.abort();
-            return Err("quic connect timed out".into());
+            return Err(QuicTransferError::ConnectTimedOut(connect_timeout));
         }
     };
 
     let tunnel = QuicTunnel::from_conn(conn);
+    let target_str = spec.target_addr.to_string();
+
+    // Low-3: When verifying a tight transfer-phase budget, prove end-to-end QUIC + H3 + target
+    // connection readiness BEFORE starting the transfer timer so connect latency can never
+    // satisfy a transfer-budget assertion.
+    if spec.verify_conn_ready_before_budget {
+        let ready_res: Result<(), String> = tokio::time::timeout(Duration::from_secs(10), async {
+            let probe = tunnel
+                .open(&target_str)
+                .await
+                .map_err(|e| format!("open readiness stream: {e}"))?;
+            let mut probe_hdr = [0u8; 10];
+            probe_hdr[0] = b'D';
+            probe_hdr[1] = 0;
+            probe_hdr[2..10].copy_from_slice(&1u64.to_be_bytes());
+            probe
+                .send(Bytes::copy_from_slice(&probe_hdr))
+                .await
+                .map_err(|e| format!("send readiness hdr: {e}"))?;
+            probe
+                .shutdown_write()
+                .await
+                .map_err(|e| format!("readiness shutdown_write: {e}"))?;
+            let mut ver = DeterministicPattern::new(0x10D0_0000).verifier();
+            loop {
+                let c = probe
+                    .recv()
+                    .await
+                    .map_err(|e| format!("readiness recv: {e}"))?;
+                if c.is_empty() {
+                    break;
+                }
+                ver.feed(&c);
+            }
+            ver.finish(1)?;
+            let _ = probe.close().await;
+            Ok(())
+        })
+        .await
+        .map_err(|_| "connection readiness probe timed out after 10s".to_string())
+        .and_then(|inner| inner);
+
+        if let Err(reason) = ready_res {
+            drop(tunnel);
+            srv_ep.close(0u32.into(), b"readiness-err");
+            proxy.shutdown().await;
+            srv_handle.abort();
+            return Err(QuicTransferError::ReadinessFailed(reason));
+        }
+    }
+
     let cli_before = tunnel.conn().stats_snapshot();
     let t0 = Instant::now();
 
@@ -1257,87 +1452,97 @@ async fn run_quic_transfer(spec: QuicTransferSpec) -> Result<QuicTransferOutcome
     hdr[0] = spec.mode;
     hdr[1] = spec.seed_lo;
     hdr[2..10].copy_from_slice(&(spec.len as u64).to_be_bytes());
-    let target_str = spec.target_addr.to_string();
 
-    let transfer_res: Result<(), String> = tokio::time::timeout(spec.budget, async {
-        let stream = tunnel
-            .open(&target_str)
-            .await
-            .map_err(|e| format!("open stream: {e}"))?;
-        stream
-            .send(Bytes::copy_from_slice(&hdr))
-            .await
-            .map_err(|e| format!("send hdr: {e}"))?;
-
-        if spec.mode == b'D' {
-            stream
-                .shutdown_write()
+    let transfer_res: Result<(), QuicTransferError> =
+        match tokio::time::timeout(spec.budget, async {
+            let stream = tunnel
+                .open(&target_str)
                 .await
-                .map_err(|e| format!("shutdown_write: {e}"))?;
-            let mut ver =
-                DeterministicPattern::new(0x10D0_0000 + u64::from(spec.seed_lo)).verifier();
-            loop {
-                let c = stream.recv().await.map_err(|e| format!("dl recv: {e}"))?;
-                if c.is_empty() {
-                    break;
-                }
-                ver.feed(&c);
-            }
-            ver.finish(spec.len as u64)?;
-        } else {
-            let ul_seed = 0x10B0_0000 + u64::from(spec.seed_lo);
-            let dl_seed = 0x20B0_0000 + u64::from(spec.seed_lo);
-            let upload = async {
-                let pat = DeterministicPattern::new(ul_seed);
-                let mut sent = 0usize;
-                while sent < spec.len {
-                    let n = (32 * KIB).min(spec.len - sent);
-                    stream
-                        .send(Bytes::from(pat.generate(sent as u64, n)))
-                        .await
-                        .map_err(|e| format!("ul send: {e}"))?;
-                    sent += n;
-                }
+                .map_err(|e| format!("open stream: {e}"))?;
+            stream
+                .send(Bytes::copy_from_slice(&hdr))
+                .await
+                .map_err(|e| format!("send hdr: {e}"))?;
+
+            if spec.mode == b'D' {
                 stream
                     .shutdown_write()
                     .await
-                    .map_err(|e| format!("ul shutdown_write: {e}"))?;
-                Ok::<(), String>(())
-            };
-            let download = async {
-                let mut ver = DeterministicPattern::new(dl_seed).verifier();
-                let mut trailer = Vec::with_capacity(2);
-                let mut body_rem = spec.len;
+                    .map_err(|e| format!("shutdown_write: {e}"))?;
+                let mut ver =
+                    DeterministicPattern::new(0x10D0_0000 + u64::from(spec.seed_lo)).verifier();
                 loop {
                     let c = stream.recv().await.map_err(|e| format!("dl recv: {e}"))?;
                     if c.is_empty() {
                         break;
                     }
-                    if body_rem > 0 {
-                        let take = body_rem.min(c.len());
-                        ver.feed(&c[..take]);
-                        body_rem -= take;
-                        if take < c.len() {
-                            trailer.extend_from_slice(&c[take..]);
-                        }
-                    } else {
-                        trailer.extend_from_slice(&c);
-                    }
+                    ver.feed(&c);
                 }
                 ver.finish(spec.len as u64)?;
-                if trailer != b"OK" {
-                    return Err(format!("upload verification trailer mismatch: {trailer:?}"));
-                }
-                Ok::<(), String>(())
-            };
-            tokio::try_join!(upload, download)?;
-        }
-        let _ = stream.close().await;
-        Ok(())
-    })
-    .await
-    .map_err(|_| format!("transfer budget {:?} exceeded", spec.budget))
-    .and_then(|inner| inner);
+            } else {
+                let ul_seed = 0x10B0_0000 + u64::from(spec.seed_lo);
+                let dl_seed = 0x20B0_0000 + u64::from(spec.seed_lo);
+                let upload = async {
+                    let pat = DeterministicPattern::new(ul_seed);
+                    let mut sent = 0usize;
+                    while sent < spec.len {
+                        let n = (32 * KIB).min(spec.len - sent);
+                        stream
+                            .send(Bytes::from(pat.generate(sent as u64, n)))
+                            .await
+                            .map_err(|e| format!("ul send: {e}"))?;
+                        sent += n;
+                    }
+                    stream
+                        .shutdown_write()
+                        .await
+                        .map_err(|e| format!("ul shutdown_write: {e}"))?;
+                    Ok::<(), String>(())
+                };
+                let download = async {
+                    let mut ver = DeterministicPattern::new(dl_seed).verifier();
+                    let mut trailer = Vec::with_capacity(2);
+                    let mut body_rem = spec.len;
+                    loop {
+                        let c = stream.recv().await.map_err(|e| format!("dl recv: {e}"))?;
+                        if c.is_empty() {
+                            break;
+                        }
+                        if body_rem > 0 {
+                            let take = body_rem.min(c.len());
+                            ver.feed(&c[..take]);
+                            body_rem -= take;
+                            if take < c.len() {
+                                trailer.extend_from_slice(&c[take..]);
+                            }
+                        } else {
+                            trailer.extend_from_slice(&c);
+                        }
+                    }
+                    ver.finish(spec.len as u64)?;
+                    if trailer != b"OK" {
+                        return Err(format!("upload verification trailer mismatch: {trailer:?}"));
+                    }
+                    Ok::<(), String>(())
+                };
+                tokio::try_join!(upload, download)?;
+            }
+            let _ = stream.close().await;
+            Ok::<(), String>(())
+        })
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(detail)) => Err(QuicTransferError::TransferFailed {
+                phase: QuicTransferPhase::Transfer,
+                detail,
+            }),
+            Err(_) => Err(QuicTransferError::TransferBudgetExceeded {
+                phase: QuicTransferPhase::Transfer,
+                budget: spec.budget,
+                elapsed_ms: t0.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            }),
+        };
 
     let dur = t0.elapsed();
     let cli_after = tunnel.conn().stats_snapshot();
@@ -2035,6 +2240,7 @@ async fn phase10_mixed_version_compatibility_matrix() {
             len,
             seed_lo: (idx as u8) + 1,
             budget: Duration::from_secs(20),
+            verify_conn_ready_before_budget: false,
         })
         .await
         .unwrap_or_else(|e| panic!("{label}: bidirectional QUIC transfer failed: {e}"));
@@ -2075,6 +2281,7 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
             len: loss_len,
             seed_lo: (idx as u8) + 10,
             budget: Duration::from_secs(25),
+            verify_conn_ready_before_budget: false,
         })
         .await
         .unwrap_or_else(|e| panic!("QUIC loss={loss_permille} permille failed: {e}"));
@@ -2116,8 +2323,9 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
         );
     }
 
-    // Explicit budget/timeout error when transfer budget is exceeded under loss + high RTT
-    // (never silent corruption or arbitrary unrelated failure).
+    // Low-3: Wait for end-to-end connection readiness BEFORE starting the 25 ms transfer timer,
+    // and assert the exact transfer-phase budget exhaustion error variant (never accepting a
+    // connect-phase timeout or arbitrary timeout substring).
     let exhausted = run_quic_transfer(QuicTransferSpec {
         rtt: Duration::from_millis(120),
         loss_permille: 50,
@@ -2128,13 +2336,25 @@ async fn phase10_synthetic_udp_loss_and_long_transfers_fast() {
         len: 2 * MIB,
         seed_lo: 99,
         budget: Duration::from_millis(25),
+        verify_conn_ready_before_budget: true,
     })
     .await;
     let err = exhausted
         .expect_err("exceeded timeout budget must return explicit Err, never silent success");
     assert!(
-        is_budget_or_timeout_error(&err),
-        "exceeded 25ms budget under 5% loss must report budget/timeout error, got unrelated error: {err}"
+        is_transfer_budget_exceeded(&err),
+        "exceeded 25ms transfer budget after connection readiness must report QuicTransferError::TransferBudgetExceeded (Transfer phase), got: {err}"
+    );
+    assert!(
+        matches!(
+            err,
+            QuicTransferError::TransferBudgetExceeded {
+                phase: QuicTransferPhase::Transfer,
+                budget,
+                ..
+            } if budget == Duration::from_millis(25)
+        ),
+        "expected exact 25ms TransferBudgetExceeded variant, got: {err:?}"
     );
     target_task.abort();
 
@@ -2855,13 +3075,103 @@ fn assert_clean_binary_stderr(label: &str, role: &str, stderr: &str) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CrossBinaryIdentity {
     path: std::path::PathBuf,
     canonical_path: std::path::PathBuf,
     sha256_hex: String,
     sha256_prefix: String,
     version: String,
+    commit_sha: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossBinaryRoleManifest {
+    role: String,
+    path: String,
+    canonical_path: String,
+    sha256_hex: String,
+    version: String,
+    commit_sha: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossBinaryPairManifest {
+    pair: String,
+    client_role: String,
+    server_role: String,
+    client_sha256_hex: String,
+    server_sha256_hex: String,
+    client_version: String,
+    server_version: String,
+    server_probe_half_close: bool,
+    server_probe_init_window_bytes: usize,
+    server_probe_flags_hex: String,
+    server_probe_flags: Vec<String>,
+    pair_effective_half_close: bool,
+    pair_effective_init_window_bytes: usize,
+    pair_effective_flags_hex: String,
+    pair_effective_flags: Vec<String>,
+    get_2mib_keepalive_mbps: f64,
+    close_2mib_verdict: String,
+    close_2mib_received_bytes: u64,
+    close_2mib_lost_bytes: u64,
+    close_2mib_dup_bytes: u64,
+    close_2mib_mbps: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrossBinaryProvenanceManifest {
+    schema_version: u32,
+    old_binary: CrossBinaryRoleManifest,
+    new_binary: CrossBinaryRoleManifest,
+    pairs: Vec<CrossBinaryPairManifest>,
+}
+
+fn format_capability_names(mask: u64) -> Vec<String> {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (CAP_DATAGRAM, "CAP_DATAGRAM"),
+        (CAP_KEEPALIVE, "CAP_KEEPALIVE"),
+        (CAP_FLOWCONTROL, "CAP_FLOWCONTROL"),
+        (CAP_QOS_VIP, "CAP_QOS_VIP"),
+        (CAP_HALF_CLOSE, "CAP_HALF_CLOSE"),
+        (CAP_EXTENDED_WINDOW, "CAP_EXTENDED_WINDOW"),
+    ] {
+        if mask & bit != 0 {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+fn observed_capability_mask(half_close: bool, init_window_bytes: usize) -> u64 {
+    let mut mask = CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL | CAP_QOS_VIP;
+    if half_close {
+        mask |= CAP_HALF_CLOSE;
+    }
+    if init_window_bytes >= EXTENDED_INIT_WINDOW {
+        mask |= CAP_EXTENDED_WINDOW;
+    }
+    mask
+}
+
+/// Extract a commit hex SHA (7..=40 hex chars) from a `--version` string such as
+/// `leshiy 2.0.0-beta.1 (Leshiy-AEGIS (...), commit e3168a6a, built 2026-12-24)`.
+/// Returns `None` for `"unknown"` or non-hex tokens.
+fn extract_commit_sha_from_version(version: &str) -> Option<String> {
+    let lower = version.to_ascii_lowercase();
+    let idx = lower.find("commit ")?;
+    let rest = &version[idx + "commit ".len()..];
+    let token = rest
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ';' | ']'))
+        .next()?
+        .trim();
+    if (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
@@ -2967,6 +3277,16 @@ fn resolve_distinct_cross_binaries(
 
     let old_version = capture_binary_version("LESHIY_OLD_BIN", &old_canonical)?;
     let new_version = capture_binary_version("LESHIY_NEW_BIN", &new_canonical)?;
+    let old_commit = extract_commit_sha_from_version(&old_version);
+    let new_commit = extract_commit_sha_from_version(&new_version);
+    if let (Some(oc), Some(nc)) = (&old_commit, &new_commit)
+        && oc.eq_ignore_ascii_case(nc)
+    {
+        return Err(format!(
+            "LESHIY_OLD_BIN and LESHIY_NEW_BIN report the identical commit SHA ({oc}); \
+             cross-binary test requires two distinct git revisions (not debug/release builds of the same commit)"
+        ));
+    }
 
     Ok((
         CrossBinaryIdentity {
@@ -2975,6 +3295,7 @@ fn resolve_distinct_cross_binaries(
             sha256_prefix: old_sha256[..16].to_string(),
             sha256_hex: old_sha256,
             version: old_version,
+            commit_sha: old_commit,
         },
         CrossBinaryIdentity {
             path: new_path,
@@ -2982,6 +3303,7 @@ fn resolve_distinct_cross_binaries(
             sha256_prefix: new_sha256[..16].to_string(),
             sha256_hex: new_sha256,
             version: new_version,
+            commit_sha: new_commit,
         },
     ))
 }
@@ -2992,11 +3314,102 @@ struct CloseGetObservation {
     received_bytes: u64,
     lost_bytes: u64,
     dup_bytes: u64,
+    headers_ok: bool,
     prefix_pattern_ok: bool,
     exact_pattern_ok: bool,
     eof_clean: bool,
     mbps: f64,
     error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloseGetVerdict {
+    NewServerStrictZeroLoss,
+    OldServerComplete,
+    OldServerKnownTailTruncation {
+        received_bytes: u64,
+        lost_bytes: u64,
+    },
+}
+
+impl CloseGetVerdict {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::NewServerStrictZeroLoss => "new_server_strict_zero_loss",
+            Self::OldServerComplete => "old_server_complete",
+            Self::OldServerKnownTailTruncation { .. } => "old_server_known_tail_truncation",
+        }
+    }
+}
+
+/// Strictly classify a `Connection: close` GET observation so:
+/// 1. NEW servers (`srv_is_new == true`) ALWAYS require 0 lost bytes, 0 dup bytes, exact pattern,
+///    clean EOF, and zero errors.
+/// 2. OLD servers (`srv_is_new == false`) distinguish known pre-Phase-02 non-empty tail truncation
+///    from genuine transport/header/EOF failures — NEVER allowing an empty-prefix EOF-before-headers
+///    (0 received bytes) or read error/timeout to masquerade as a valid old-server prefix (M12).
+fn classify_close_get_result(
+    obs: &CloseGetObservation,
+    srv_is_new: bool,
+) -> Result<CloseGetVerdict, String> {
+    if !obs.headers_ok {
+        return Err(format!(
+            "missing valid HTTP 200 response headers (must not masquerade as valid prefix): {obs:?}"
+        ));
+    }
+    if obs.dup_bytes != 0 {
+        return Err(format!(
+            "duplicated bytes detected (dup={}): {obs:?}",
+            obs.dup_bytes
+        ));
+    }
+    if !obs.prefix_pattern_ok {
+        return Err(format!("payload prefix invalid or corrupted: {obs:?}"));
+    }
+    if obs.expected_bytes > 0 && obs.received_bytes == 0 {
+        return Err(format!(
+            "empty body prefix (0/{} bytes received) rejected as transport failure: {obs:?}",
+            obs.expected_bytes
+        ));
+    }
+    if srv_is_new {
+        if obs.error.is_none()
+            && obs.exact_pattern_ok
+            && obs.eof_clean
+            && obs.lost_bytes == 0
+            && obs.received_bytes == obs.expected_bytes as u64
+        {
+            Ok(CloseGetVerdict::NewServerStrictZeroLoss)
+        } else {
+            Err(format!(
+                "NEW server must deliver 100% of Connection: close response cleanly with 0 loss: {obs:?}"
+            ))
+        }
+    } else {
+        if !obs.eof_clean {
+            return Err(format!(
+                "OLD server Connection: close did not terminate with clean EOF: {obs:?}"
+            ));
+        }
+        if obs.lost_bytes == 0 && obs.exact_pattern_ok && obs.error.is_none() {
+            Ok(CloseGetVerdict::OldServerComplete)
+        } else if obs.lost_bytes > 0
+            && obs.received_bytes > 0
+            && obs
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("truncated Connection: close body:"))
+        {
+            Ok(CloseGetVerdict::OldServerKnownTailTruncation {
+                received_bytes: obs.received_bytes,
+                lost_bytes: obs.lost_bytes,
+            })
+        } else {
+            Err(format!(
+                "OLD server Connection: close failed outside known tail-truncation envelope: {obs:?}"
+            ))
+        }
+    }
 }
 
 async fn observe_http_get_close_io<R>(
@@ -3021,7 +3434,8 @@ where
                     received_bytes: 0,
                     lost_bytes: expected_body as u64,
                     dup_bytes: 0,
-                    prefix_pattern_ok: true,
+                    headers_ok: false,
+                    prefix_pattern_ok: false,
                     exact_pattern_ok: false,
                     eof_clean: false,
                     mbps: 0.0,
@@ -3035,7 +3449,8 @@ where
                     received_bytes: 0,
                     lost_bytes: expected_body as u64,
                     dup_bytes: 0,
-                    prefix_pattern_ok: true,
+                    headers_ok: false,
+                    prefix_pattern_ok: false,
                     exact_pattern_ok: false,
                     eof_clean: false,
                     mbps: 0.0,
@@ -3048,7 +3463,8 @@ where
                     received_bytes: 0,
                     lost_bytes: expected_body as u64,
                     dup_bytes: 0,
-                    prefix_pattern_ok: true,
+                    headers_ok: false,
+                    prefix_pattern_ok: false,
                     exact_pattern_ok: false,
                     eof_clean: false,
                     mbps: 0.0,
@@ -3065,6 +3481,7 @@ where
             received_bytes: 0,
             lost_bytes: expected_body as u64,
             dup_bytes: 0,
+            headers_ok: false,
             prefix_pattern_ok: false,
             exact_pattern_ok: false,
             eof_clean: false,
@@ -3119,7 +3536,7 @@ where
     let dup = received
         .saturating_sub(expected_body as u64)
         .saturating_add(extra_after_body);
-    let prefix_pattern_ok = ver.first_mismatch().is_none();
+    let prefix_pattern_ok = ver.first_mismatch().is_none() && (expected_body == 0 || received > 0);
     let exact_pattern_ok = ver.finish(expected_body as u64).is_ok() && dup == 0;
     let error = read_err.or_else(|| {
         if let Some((off, exp, got)) = ver.first_mismatch() {
@@ -3146,6 +3563,7 @@ where
         received_bytes: received,
         lost_bytes: lost,
         dup_bytes: dup,
+        headers_ok: true,
         prefix_pattern_ok,
         exact_pattern_ok,
         eof_clean,
@@ -3169,7 +3587,8 @@ async fn observe_socks_http_get_close(
                 received_bytes: 0,
                 lost_bytes: body_len as u64,
                 dup_bytes: 0,
-                prefix_pattern_ok: true,
+                headers_ok: false,
+                prefix_pattern_ok: false,
                 exact_pattern_ok: false,
                 eof_clean: false,
                 mbps: 0.0,
@@ -3187,7 +3606,8 @@ async fn observe_socks_http_get_close(
             received_bytes: 0,
             lost_bytes: body_len as u64,
             dup_bytes: 0,
-            prefix_pattern_ok: true,
+            headers_ok: false,
+            prefix_pattern_ok: false,
             exact_pattern_ok: false,
             eof_clean: false,
             mbps: 0.0,
@@ -3258,15 +3678,49 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
         .expect("distinct executable binaries should verify cleanly");
         assert_eq!(old_id.version, "leshiy 1.9.0 (commit 1632a9c0)");
         assert_eq!(new_id.version, "leshiy 2.0.0 (commit f5fb2db)");
+        assert_eq!(old_id.commit_sha.as_deref(), Some("1632a9c0"));
+        assert_eq!(new_id.commit_sha.as_deref(), Some("f5fb2db"));
         assert_eq!(old_id.sha256_hex.len(), 64);
         assert_eq!(new_id.sha256_hex.len(), 64);
         assert_eq!(old_id.sha256_prefix.len(), 16);
         assert_eq!(new_id.sha256_prefix.len(), 16);
         assert_ne!(old_id.sha256_hex, new_id.sha256_hex);
+
+        // Two distinct files built from the exact same commit SHA MUST be rejected (M12).
+        let bin_same_commit = dir.join("leshiy-same-commit");
+        std::fs::write(
+            &bin_same_commit,
+            "#!/bin/sh\n# different bytes\necho 'leshiy 2.0.0 (commit f5fb2db)'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin_same_commit).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_same_commit, perms).unwrap();
+        let same_commit_err = resolve_distinct_cross_binaries(
+            Some(bin_b.to_str().unwrap()),
+            Some(bin_same_commit.to_str().unwrap()),
+        )
+        .expect_err("distinct binaries with identical commit SHA must be rejected");
+        assert!(
+            same_commit_err.contains("identical commit SHA"),
+            "unexpected error: {same_commit_err}"
+        );
     }
 
-    // 5. Connection: close observer distinguishes complete delivery, clean truncation baseline,
-    //    and corrupted bytes.
+    assert_eq!(
+        extract_commit_sha_from_version(
+            "leshiy 2.0.0-beta.1 (Leshiy-AEGIS (nIzE-666/leshiy-aegis), commit e3168a6a, built 2026-12-24)"
+        )
+        .as_deref(),
+        Some("e3168a6a")
+    );
+    assert_eq!(
+        extract_commit_sha_from_version("leshiy 2.0.0 (commit unknown, built 2026-12-24)"),
+        None
+    );
+
+    // 5. Connection: close observer distinguishes complete delivery, genuine non-empty old-server
+    //    truncation baseline, empty-prefix EOF-before-headers (M12), and corrupted bytes.
     let seed = 0x5150u64;
     let body = DeterministicPattern::new(seed).generate(0, 8192);
     let mut full_resp =
@@ -3274,7 +3728,12 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
     full_resp.extend_from_slice(&body);
     let full_obs =
         observe_http_get_close_io(&mut full_resp.as_slice(), 8192, seed, Instant::now()).await;
-    assert!(full_obs.exact_pattern_ok && full_obs.eof_clean && full_obs.error.is_none());
+    assert!(
+        full_obs.headers_ok
+            && full_obs.exact_pattern_ok
+            && full_obs.eof_clean
+            && full_obs.error.is_none()
+    );
     assert_eq!(
         (
             full_obs.received_bytes,
@@ -3283,12 +3742,41 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
         ),
         (8192, 0, 0)
     );
+    assert_eq!(
+        classify_close_get_result(&full_obs, true),
+        Ok(CloseGetVerdict::NewServerStrictZeroLoss)
+    );
+    assert_eq!(
+        classify_close_get_result(&full_obs, false),
+        Ok(CloseGetVerdict::OldServerComplete)
+    );
+
+    // Empty EOF before HTTP headers MUST NEVER set prefix_pattern_ok=true or pass old-server check!
+    let eof_before_hdrs =
+        observe_http_get_close_io(&mut [].as_slice(), 8192, seed, Instant::now()).await;
+    assert!(!eof_before_hdrs.headers_ok);
+    assert!(!eof_before_hdrs.prefix_pattern_ok);
+    assert!(!eof_before_hdrs.eof_clean);
+    assert!(classify_close_get_result(&eof_before_hdrs, false).is_err());
+    assert!(classify_close_get_result(&eof_before_hdrs, true).is_err());
+
+    // Empty body right after HTTP 200 OK MUST also be rejected as a valid old-server prefix!
+    let empty_body_resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n".to_vec();
+    let empty_body_obs =
+        observe_http_get_close_io(&mut empty_body_resp.as_slice(), 8192, seed, Instant::now())
+            .await;
+    assert!(empty_body_obs.headers_ok);
+    assert!(!empty_body_obs.prefix_pattern_ok);
+    assert!(classify_close_get_result(&empty_body_obs, false).is_err());
+    assert!(classify_close_get_result(&empty_body_obs, true).is_err());
 
     let mut trunc_resp =
         b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n".to_vec();
     trunc_resp.extend_from_slice(&body[..6144]);
     let trunc_obs =
         observe_http_get_close_io(&mut trunc_resp.as_slice(), 8192, seed, Instant::now()).await;
+    assert!(trunc_obs.headers_ok);
     assert!(trunc_obs.prefix_pattern_ok);
     assert!(!trunc_obs.exact_pattern_ok);
     assert_eq!(
@@ -3305,6 +3793,16 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
             .as_deref()
             .is_some_and(|e| e.contains("truncated"))
     );
+    // Strict separation: NEW server rejects truncation; OLD server classifies it explicitly as
+    // OldServerKnownTailTruncation (distinct from OldServerComplete / NewServerStrictZeroLoss).
+    assert!(classify_close_get_result(&trunc_obs, true).is_err());
+    assert_eq!(
+        classify_close_get_result(&trunc_obs, false),
+        Ok(CloseGetVerdict::OldServerKnownTailTruncation {
+            received_bytes: 6144,
+            lost_bytes: 2048,
+        })
+    );
 
     let mut bad_resp = full_resp.clone();
     let last = bad_resp.len() - 1;
@@ -3319,6 +3817,8 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
             .as_deref()
             .is_some_and(|e| e.contains("pattern mismatch"))
     );
+    assert!(classify_close_get_result(&bad_obs, false).is_err());
+    assert!(classify_close_get_result(&bad_obs, true).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3344,18 +3844,49 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     let old_bin = old_id.canonical_path.to_str().unwrap().to_string();
     let new_bin = new_id.canonical_path.to_str().unwrap().to_string();
 
+    assert!(
+        new_id.commit_sha.is_some(),
+        "LESHIY_NEW_BIN --version must embed a real git commit SHA (never 'commit unknown'): {:?}",
+        new_id.version
+    );
+
     println!(
-        "[Phase 10 cross-binary identity] OLD: version={:?} sha256={} path={}",
+        "[Phase 10 cross-binary provenance] OLD: role=old version={:?} commit={:?} sha256={} canonical_path={} path={}",
         old_id.version,
-        old_id.sha256_prefix,
+        old_id.commit_sha,
+        old_id.sha256_hex,
+        old_id.canonical_path.display(),
         old_id.path.display()
     );
     println!(
-        "[Phase 10 cross-binary identity] NEW: version={:?} sha256={} path={}",
+        "[Phase 10 cross-binary provenance] NEW: role=new version={:?} commit={:?} sha256={} canonical_path={} path={}",
         new_id.version,
-        new_id.sha256_prefix,
+        new_id.commit_sha,
+        new_id.sha256_hex,
+        new_id.canonical_path.display(),
         new_id.path.display()
     );
+
+    let mut provenance_manifest = CrossBinaryProvenanceManifest {
+        schema_version: 1,
+        old_binary: CrossBinaryRoleManifest {
+            role: "old".into(),
+            path: old_id.path.display().to_string(),
+            canonical_path: old_id.canonical_path.display().to_string(),
+            sha256_hex: old_id.sha256_hex.clone(),
+            version: old_id.version.clone(),
+            commit_sha: old_id.commit_sha.clone(),
+        },
+        new_binary: CrossBinaryRoleManifest {
+            role: "new".into(),
+            path: new_id.path.display().to_string(),
+            canonical_path: new_id.canonical_path.display().to_string(),
+            sha256_hex: new_id.sha256_hex.clone(),
+            version: new_id.version.clone(),
+            commit_sha: new_id.commit_sha.clone(),
+        },
+        pairs: Vec::new(),
+    };
 
     let tmp_root = std::env::temp_dir().join(format!("leshiy-phase10-xbin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -3426,8 +3957,9 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
 
         // Direct protocol negotiation probe against the running server binary: verifies exact
         // negotiated CAP_HALF_CLOSE and effective init_window (256 KiB vs 1 MiB) and confirms
-        // NEW never negotiates/emits unsupported FIN against OLD server!
-        {
+        // NEW never negotiates/emits unsupported FIN against OLD server (also catches swapped
+        // OLD/NEW binary roles!).
+        let (server_probe_hc, server_probe_win, server_probe_mask) = {
             let parsed = RealityUri::parse(&raw_uri).expect("valid leshiy:// URI");
             let probe_conn =
                 connect_reality_with_options(&srv_addr_str, parsed.client, test_dial_opts())
@@ -3445,13 +3977,14 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             } else {
                 LEGACY_INIT_WINDOW
             };
+            let observed_hc = probe_stream.supports_half_close();
+            let observed_win = probe_stream.available_credit();
             assert_eq!(
-                probe_stream.supports_half_close(),
-                expected_hc,
+                observed_hc, expected_hc,
                 "{label}: server binary CAP_HALF_CLOSE negotiation mismatch"
             );
             assert_eq!(
-                probe_stream.available_credit(),
+                observed_win,
                 Some(expected_win),
                 "{label}: server binary effective init_window mismatch (expected {} KiB)",
                 expected_win / KIB
@@ -3459,7 +3992,23 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             let _ = probe_stream.close().await;
             drop(probe_stream);
             drop(probe_conn);
-        }
+            let mask = observed_capability_mask(observed_hc, expected_win);
+            (observed_hc, expected_win, mask)
+        };
+        let pair_effective_hc = cli_is_new && srv_is_new;
+        let pair_effective_win = if cli_is_new && srv_is_new {
+            EXTENDED_INIT_WINDOW
+        } else {
+            LEGACY_INIT_WINDOW
+        };
+        let pair_effective_mask = observed_capability_mask(pair_effective_hc, pair_effective_win);
+        println!(
+            "[Phase 10 cross-binary {label}] negotiated: server_probe_flags=0x{server_probe_mask:04x} ({:?}) server_probe_win={}B | pair_effective_flags=0x{pair_effective_mask:04x} ({:?}) pair_effective_win={}B half_close={pair_effective_hc}",
+            format_capability_names(server_probe_mask),
+            server_probe_win,
+            format_capability_names(pair_effective_mask),
+            pair_effective_win,
+        );
 
         // Route real client binary -> PipelinedTcpProxy (200 ms RTT) -> real server binary.
         let proxy = PipelinedTcpProxy::start(
@@ -3520,12 +4069,16 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             0x2000_5000 + (pair_idx as u64) * 10,
         )
         .await;
+        let close_verdict = classify_close_get_result(&close_obs, srv_is_new)
+            .unwrap_or_else(|e| panic!("{label}: Connection: close verification failed: {e}"));
         println!(
-            "[Phase 10 cross-binary {label}] Connection: close 2MiB@200ms: recv={}/{} lost={} dup={} prefix_ok={} exact_ok={} eof_clean={} mbps={:.2} err={:?}",
+            "[Phase 10 cross-binary {label}] Connection: close 2MiB@200ms: verdict={} recv={}/{} lost={} dup={} headers_ok={} prefix_ok={} exact_ok={} eof_clean={} mbps={:.2} err={:?}",
+            close_verdict.as_str(),
             close_obs.received_bytes,
             close_obs.expected_bytes,
             close_obs.lost_bytes,
             close_obs.dup_bytes,
+            close_obs.headers_ok,
             close_obs.prefix_pattern_ok,
             close_obs.exact_pattern_ok,
             close_obs.eof_clean,
@@ -3539,24 +4092,35 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             close_trace.status_code, 200,
             "{label}: Connection: close HTTP status mismatch"
         );
-        assert_eq!(
-            close_obs.dup_bytes, 0,
-            "{label}: Connection: close must never duplicate bytes"
-        );
-        assert!(
-            close_obs.prefix_pattern_ok,
-            "{label}: Connection: close received bytes must have 0 corruption: {close_obs:?}"
-        );
         if srv_is_new {
-            assert!(
-                close_obs.error.is_none()
-                    && close_obs.exact_pattern_ok
-                    && close_obs.eof_clean
-                    && close_obs.lost_bytes == 0,
-                "{label}: NEW server must deliver 100% of 2 MiB Connection: close response cleanly: {close_obs:?}"
-            );
+            assert_eq!(close_verdict, CloseGetVerdict::NewServerStrictZeroLoss);
             assert_eq!(close_trace.sent_body_bytes, (2 * MIB) as u64);
         }
+        let cli_id = if cli_is_new { &new_id } else { &old_id };
+        let srv_id = if srv_is_new { &new_id } else { &old_id };
+        provenance_manifest.pairs.push(CrossBinaryPairManifest {
+            pair: label.to_string(),
+            client_role: if cli_is_new { "new" } else { "old" }.into(),
+            server_role: if srv_is_new { "new" } else { "old" }.into(),
+            client_sha256_hex: cli_id.sha256_hex.clone(),
+            server_sha256_hex: srv_id.sha256_hex.clone(),
+            client_version: cli_id.version.clone(),
+            server_version: srv_id.version.clone(),
+            server_probe_half_close: server_probe_hc,
+            server_probe_init_window_bytes: server_probe_win,
+            server_probe_flags_hex: format!("0x{server_probe_mask:04x}"),
+            server_probe_flags: format_capability_names(server_probe_mask),
+            pair_effective_half_close: pair_effective_hc,
+            pair_effective_init_window_bytes: pair_effective_win,
+            pair_effective_flags_hex: format!("0x{pair_effective_mask:04x}"),
+            pair_effective_flags: format_capability_names(pair_effective_mask),
+            get_2mib_keepalive_mbps: (get_mbps * 100.0).round() / 100.0,
+            close_2mib_verdict: close_verdict.as_str().to_string(),
+            close_2mib_received_bytes: close_obs.received_bytes,
+            close_2mib_lost_bytes: close_obs.lost_bytes,
+            close_2mib_dup_bytes: close_obs.dup_bytes,
+            close_2mib_mbps: (close_obs.mbps * 100.0).round() / 100.0,
+        });
 
         // 2. Keep-alive reuse over one SOCKS5 TCP connection (followed by a small final close).
         {
@@ -3726,6 +4290,16 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     let rb_srv_stderr = rollback_srv.stop_and_read_stderr();
     assert_clean_binary_stderr("rollback_server", "server", &rb_srv_stderr);
 
+    let manifest_json = serde_json::to_string_pretty(&provenance_manifest)
+        .expect("serialize cross-binary provenance manifest");
+    println!("[Phase 10 cross-binary provenance manifest]\n{manifest_json}");
+    if let Ok(manifest_out) = std::env::var("PHASE10_CROSS_BINARY_MANIFEST_OUT")
+        && !manifest_out.trim().is_empty()
+    {
+        std::fs::write(manifest_out.trim(), &manifest_json)
+            .expect("write PHASE10_CROSS_BINARY_MANIFEST_OUT");
+    }
+
     dest_task.abort();
     http.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -3780,8 +4354,11 @@ struct Phase10StabilitySummary {
     total_closes: usize,
 }
 
+const PHASE10_SUMMARY_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10ReleaseSummary {
+    schema_version: u32,
     status: String,
     stage: String,
     git_sha: Option<String>,
@@ -3793,17 +4370,21 @@ struct Phase10ReleaseSummary {
     errors: Vec<String>,
 }
 
-const PHASE10_REQUIRED_SCENARIOS: [&str; 6] = [
-    "L2_GET_4MiB_200ms",
-    "L2_POST_4MiB_200ms",
-    "L2_POST_8MiB_200ms",
-    "L2_GET_12MiB_200ms",
-    "L2_POST_12MiB_200ms",
-    "L2_GET_16MiB_200ms",
+const PHASE10_REQUIRED_SCENARIO_SPECS: [(&str, &str, usize); 6] = [
+    ("L2_GET_4MiB_200ms", "GET", 4 * MIB),
+    ("L2_POST_4MiB_200ms", "POST", 4 * MIB),
+    ("L2_POST_8MiB_200ms", "POST", 8 * MIB),
+    ("L2_GET_12MiB_200ms", "GET", 12 * MIB),
+    ("L2_POST_12MiB_200ms", "POST", 12 * MIB),
+    ("L2_GET_16MiB_200ms", "GET", 16 * MIB),
 ];
 
 const PHASE10_EXPECTED_LONG_BIDI_SIZES: [usize; 3] =
     [16 * MIB + 137, 32 * MIB + 251, 64 * MIB + 509];
+
+const PHASE10_STABILITY_WARMUP_CYCLES: usize = 3;
+const PHASE10_STABILITY_MEASURED_CYCLES: usize = 20;
+const PHASE10_STABILITY_STREAMS_PER_CYCLE: usize = 4;
 
 fn is_valid_git_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -3939,21 +4520,41 @@ fn resolve_git_sha() -> Option<String> {
     )
 }
 
+fn expected_scenario_spec(label: &str) -> Option<(&'static str, usize)> {
+    PHASE10_REQUIRED_SCENARIO_SPECS
+        .iter()
+        .find(|(l, _, _)| *l == label)
+        .map(|(_, method, size)| (*method, *size))
+}
+
+/// Strict unified Phase 10 summary validator (M11), mirrored 1:1 in `.github/workflows/ci.yml`.
 fn validate_release_summary(
     summary: &Phase10ReleaseSummary,
     expected_git_sha: Option<&str>,
 ) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
+    if summary.schema_version != PHASE10_SUMMARY_SCHEMA_VERSION {
+        errs.push(format!(
+            "schema_version must be {PHASE10_SUMMARY_SCHEMA_VERSION}, got {}",
+            summary.schema_version
+        ));
+    }
     if summary.status != "pass" {
         errs.push(format!(
             "summary status must be 'pass', got '{}'",
             summary.status
         ));
     }
+    if summary.stage != "complete" {
+        errs.push(format!(
+            "summary stage must be 'complete', got '{}'",
+            summary.stage
+        ));
+    }
     match summary.git_sha.as_deref() {
         Some(sha) if is_valid_git_sha(sha) => {
             if let Some(exp) = expected_git_sha
-                && sha != exp
+                && !sha.eq_ignore_ascii_case(exp)
             {
                 errs.push(format!("git_sha mismatch: expected {exp}, got {sha}"));
             }
@@ -3977,61 +4578,222 @@ fn validate_release_summary(
             summary.errors
         ));
     }
-    if summary.scenarios.is_empty() {
-        errs.push("scenarios must not be empty".into());
-    } else {
-        for req in PHASE10_REQUIRED_SCENARIOS {
-            match summary.scenarios.iter().find(|s| s.label == req) {
-                None => errs.push(format!("missing required scenario '{req}'")),
-                Some(sc) => {
-                    if sc.repeats != 20 || sc.passed != 20 {
+
+    // Scenarios: require EXACTLY the 6 expected unique scenario labels (no duplicates, no 7th!).
+    if summary.scenarios.len() != PHASE10_REQUIRED_SCENARIO_SPECS.len() {
+        errs.push(format!(
+            "scenarios must contain exactly {} entries, got {}",
+            PHASE10_REQUIRED_SCENARIO_SPECS.len(),
+            summary.scenarios.len()
+        ));
+    }
+    let mut seen_labels: HashSet<&str> = HashSet::new();
+    for sc in &summary.scenarios {
+        if !seen_labels.insert(sc.label.as_str()) {
+            errs.push(format!("duplicate scenario label '{}'", sc.label));
+            continue;
+        }
+        let Some((exp_method, exp_payload)) = expected_scenario_spec(&sc.label) else {
+            errs.push(format!("unexpected extra scenario label '{}'", sc.label));
+            continue;
+        };
+        if sc.method != exp_method {
+            errs.push(format!(
+                "scenario '{}': expected method '{}', got '{}'",
+                sc.label, exp_method, sc.method
+            ));
+        }
+        if sc.payload_bytes != exp_payload {
+            errs.push(format!(
+                "scenario '{}': expected payload_bytes={}, got {}",
+                sc.label, exp_payload, sc.payload_bytes
+            ));
+        }
+        if sc.repeats != 20 || sc.passed != 20 {
+            errs.push(format!(
+                "scenario '{}' expected 20/20 passed, got {}/{}",
+                sc.label, sc.passed, sc.repeats
+            ));
+        }
+        if sc.lost_bytes_total != 0 || sc.dup_bytes_total != 0 {
+            errs.push(format!(
+                "scenario '{}' had lost={} dup={}",
+                sc.label, sc.lost_bytes_total, sc.dup_bytes_total
+            ));
+        }
+        if sc.iterations.len() != 20 {
+            errs.push(format!(
+                "scenario '{}' expected 20 iteration records, got {}",
+                sc.label,
+                sc.iterations.len()
+            ));
+        } else {
+            let mut seen_iters: HashSet<usize> = HashSet::new();
+            let mut iter_mbps: Vec<f64> = Vec::with_capacity(20);
+            for (idx, it) in sc.iterations.iter().enumerate() {
+                if !(1..=20).contains(&it.iteration) {
+                    errs.push(format!(
+                        "scenario '{}': iteration[{idx}] out-of-range index {}",
+                        sc.label, it.iteration
+                    ));
+                } else if !seen_iters.insert(it.iteration) {
+                    errs.push(format!(
+                        "scenario '{}': duplicate iteration index {}",
+                        sc.label, it.iteration
+                    ));
+                }
+                if !it.duration_ms.is_finite() || it.duration_ms <= 0.0 {
+                    errs.push(format!(
+                        "scenario '{}': iteration {} invalid duration_ms={}",
+                        sc.label, it.iteration, it.duration_ms
+                    ));
+                }
+                if !it.mbps.is_finite() || it.mbps <= 0.0 {
+                    errs.push(format!(
+                        "scenario '{}': iteration {} invalid mbps={}",
+                        sc.label, it.iteration, it.mbps
+                    ));
+                } else {
+                    iter_mbps.push(it.mbps);
+                }
+                if it.lost_bytes != 0 || it.dup_bytes != 0 || it.error.is_some() {
+                    errs.push(format!(
+                        "scenario '{}': iteration {} failed (lost={} dup={} err={:?})",
+                        sc.label, it.iteration, it.lost_bytes, it.dup_bytes, it.error
+                    ));
+                }
+            }
+            for expected_i in 1..=20 {
+                if !seen_iters.contains(&expected_i) {
+                    errs.push(format!(
+                        "scenario '{}': missing iteration index {expected_i}",
+                        sc.label
+                    ));
+                }
+            }
+            if iter_mbps.len() == 20 {
+                let recomp_med = median(&iter_mbps);
+                let recomp_min = iter_mbps.iter().copied().fold(f64::INFINITY, f64::min);
+                let recomp_max = iter_mbps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if !(sc.min_mbps.is_finite()
+                    && sc.median_mbps.is_finite()
+                    && sc.max_mbps.is_finite()
+                    && sc.min_mbps > 0.0
+                    && sc.median_mbps > 0.0
+                    && sc.max_mbps > 0.0
+                    && sc.min_mbps <= sc.median_mbps
+                    && sc.median_mbps <= sc.max_mbps)
+                {
+                    errs.push(format!(
+                        "scenario '{}': invalid summary speeds min={} median={} max={}",
+                        sc.label, sc.min_mbps, sc.median_mbps, sc.max_mbps
+                    ));
+                } else {
+                    if (sc.median_mbps - recomp_med).abs() > 0.002 {
                         errs.push(format!(
-                            "scenario '{req}' expected 20/20 passed, got {}/{}",
-                            sc.passed, sc.repeats
+                            "scenario '{}': median_mbps={} disagrees with recomputed {:.4}",
+                            sc.label, sc.median_mbps, recomp_med
                         ));
                     }
-                    if sc.iterations.len() != 20 {
+                    if (sc.min_mbps - recomp_min).abs() > 0.002 {
                         errs.push(format!(
-                            "scenario '{req}' expected 20 iteration records, got {}",
-                            sc.iterations.len()
+                            "scenario '{}': min_mbps={} disagrees with recomputed {:.4}",
+                            sc.label, sc.min_mbps, recomp_min
                         ));
                     }
-                    if sc.lost_bytes_total != 0 || sc.dup_bytes_total != 0 {
+                    if (sc.max_mbps - recomp_max).abs() > 0.002 {
                         errs.push(format!(
-                            "scenario '{req}' had lost={} dup={}",
-                            sc.lost_bytes_total, sc.dup_bytes_total
+                            "scenario '{}': max_mbps={} disagrees with recomputed {:.4}",
+                            sc.label, sc.max_mbps, recomp_max
                         ));
-                    }
-                    if let Err(pe) = sc.probe.ensure_healthy(req) {
-                        errs.push(pe);
                     }
                 }
+            }
+        }
+        if let Err(pe) = sc.probe.ensure_healthy(&sc.label) {
+            errs.push(pe);
+        }
+    }
+    for (req_label, _, _) in PHASE10_REQUIRED_SCENARIO_SPECS {
+        if !seen_labels.contains(req_label) {
+            errs.push(format!("missing required scenario '{req_label}'"));
+        }
+    }
+
+    // Long bidirectional transfers: require EXACT 3 expected unique sizes and consistent positive rates.
+    if summary.long_transfers_bidi.len() != PHASE10_EXPECTED_LONG_BIDI_SIZES.len() {
+        errs.push(format!(
+            "long_transfers_bidi must contain exactly {} entries, got {}",
+            PHASE10_EXPECTED_LONG_BIDI_SIZES.len(),
+            summary.long_transfers_bidi.len()
+        ));
+    }
+    let mut seen_bidi_sizes: HashSet<usize> = HashSet::new();
+    for b in &summary.long_transfers_bidi {
+        if !seen_bidi_sizes.insert(b.bytes_per_dir) {
+            errs.push(format!(
+                "duplicate long_transfers_bidi bytes_per_dir={}",
+                b.bytes_per_dir
+            ));
+            continue;
+        }
+        if !PHASE10_EXPECTED_LONG_BIDI_SIZES.contains(&b.bytes_per_dir) {
+            errs.push(format!(
+                "unexpected long_transfers_bidi bytes_per_dir={}",
+                b.bytes_per_dir
+            ));
+            continue;
+        }
+        if !(b.duration_ms.is_finite()
+            && b.duration_ms > 0.0
+            && b.agg_mbps.is_finite()
+            && b.agg_mbps > 0.0
+            && b.per_dir_mbps.is_finite()
+            && b.per_dir_mbps > 0.0)
+        {
+            errs.push(format!(
+                "invalid long_transfers_bidi metrics for size={}: {b:?}",
+                b.bytes_per_dir
+            ));
+        } else {
+            if (b.agg_mbps - 2.0 * b.per_dir_mbps).abs() > 0.05 {
+                errs.push(format!(
+                    "long_transfers_bidi size={}: agg_mbps={} inconsistent with 2*per_dir_mbps={}",
+                    b.bytes_per_dir,
+                    b.agg_mbps,
+                    2.0 * b.per_dir_mbps
+                ));
+            }
+            let expected_agg = ((b.bytes_per_dir as f64 * 2.0) * 8.0) / (b.duration_ms * 1000.0);
+            let tol = (expected_agg * (0.1 / b.duration_ms + 0.01)).max(0.05);
+            if (b.agg_mbps - expected_agg).abs() > tol {
+                errs.push(format!(
+                    "long_transfers_bidi size={}: agg_mbps={} inconsistent with duration_ms={} (expected ~{:.2})",
+                    b.bytes_per_dir, b.agg_mbps, b.duration_ms, expected_agg
+                ));
             }
         }
     }
     for req_size in PHASE10_EXPECTED_LONG_BIDI_SIZES {
-        match summary
-            .long_transfers_bidi
-            .iter()
-            .find(|b| b.bytes_per_dir == req_size)
-        {
-            None => errs.push(format!("missing long_transfers_bidi size={req_size}")),
-            Some(b) => {
-                if !(b.duration_ms > 0.0 && b.agg_mbps > 0.0 && b.per_dir_mbps > 0.0) {
-                    errs.push(format!(
-                        "invalid long_transfers_bidi metrics for size={req_size}: {b:?}"
-                    ));
-                }
-            }
+        if !seen_bidi_sizes.contains(&req_size) {
+            errs.push(format!("missing long_transfers_bidi size={req_size}"));
         }
     }
+
+    // Bounded stability loop: cycles, warmup, exact open/close accounting, and RSS/FD consistency.
     match &summary.bounded_stability_loop {
         None => errs.push("missing bounded_stability_loop summary".into()),
         Some(stab) => {
-            if stab.cycles != 20 {
+            if stab.cycles != PHASE10_STABILITY_MEASURED_CYCLES {
                 errs.push(format!(
-                    "bounded_stability_loop.cycles must be 20, got {}",
+                    "bounded_stability_loop.cycles must be {PHASE10_STABILITY_MEASURED_CYCLES}, got {}",
                     stab.cycles
+                ));
+            }
+            if stab.warmup_cycles != PHASE10_STABILITY_WARMUP_CYCLES {
+                errs.push(format!(
+                    "bounded_stability_loop.warmup_cycles must be {PHASE10_STABILITY_WARMUP_CYCLES}, got {}",
+                    stab.warmup_cycles
                 ));
             }
             if stab.active_streams_end != 0 {
@@ -4040,28 +4802,132 @@ fn validate_release_summary(
                     stab.active_streams_end
                 ));
             }
-            if stab.total_opens == 0 || stab.total_opens != stab.total_closes {
+            let expected_min_opens = (PHASE10_STABILITY_WARMUP_CYCLES
+                + PHASE10_STABILITY_MEASURED_CYCLES)
+                * PHASE10_STABILITY_STREAMS_PER_CYCLE;
+            if stab.total_opens != stab.total_closes || stab.total_opens < expected_min_opens {
                 errs.push(format!(
-                    "bounded_stability_loop stream open/close mismatch: opens={}, closes={}",
-                    stab.total_opens, stab.total_closes
+                    "bounded_stability_loop stream open/close invalid: opens={}, closes={}, expected >= {}",
+                    stab.total_opens, stab.total_closes, expected_min_opens
                 ));
+            }
+            match (stab.rss_baseline_kib, stab.rss_end_kib) {
+                (Some(base), Some(end)) => {
+                    if base == 0
+                        || end == 0
+                        || stab.rss_max_kib < base
+                        || stab.rss_max_kib < end
+                        || end > base.saturating_add(32 * KIB as u64)
+                    {
+                        errs.push(format!(
+                            "bounded_stability_loop inconsistent RSS: baseline={base}, end={end}, max={}",
+                            stab.rss_max_kib
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if cfg!(target_os = "linux") || stab.rss_max_kib != 0 {
+                        errs.push(format!(
+                            "bounded_stability_loop missing RSS baseline/end (rss_max_kib={})",
+                            stab.rss_max_kib
+                        ));
+                    }
+                }
+                other => errs.push(format!(
+                    "bounded_stability_loop partially missing RSS metrics: {other:?}"
+                )),
+            }
+            match (stab.fd_baseline, stab.fd_end) {
+                (Some(base), Some(end)) => {
+                    if base == 0
+                        || end == 0
+                        || stab.fd_max < base
+                        || stab.fd_max < end
+                        || end > base.saturating_add(8)
+                    {
+                        errs.push(format!(
+                            "bounded_stability_loop inconsistent FD metrics: baseline={base}, end={end}, max={}",
+                            stab.fd_max
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if cfg!(target_os = "linux") || stab.fd_max != 0 {
+                        errs.push(format!(
+                            "bounded_stability_loop missing FD baseline/end (fd_max={})",
+                            stab.fd_max
+                        ));
+                    }
+                }
+                other => errs.push(format!(
+                    "bounded_stability_loop partially missing FD metrics: {other:?}"
+                )),
             }
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
+/// Validate a raw serialized Phase 10 JSON document (catching missing keys, null iteration items,
+/// and type errors identically to the CI Python validator).
+fn validate_release_summary_json(
+    raw_json: &str,
+    expected_git_sha: Option<&str>,
+) -> Result<(), Vec<String>> {
+    let val: serde_json::Value = match serde_json::from_str(raw_json) {
+        Ok(v) => v,
+        Err(e) => return Err(vec![format!("invalid summary JSON: {e}")]),
+    };
+    let Some(obj) = val.as_object() else {
+        return Err(vec!["summary JSON root must be an object".into()]);
+    };
+    for req_key in [
+        "schema_version",
+        "status",
+        "stage",
+        "git_sha",
+        "rtt_ms",
+        "repeats_per_scenario",
+        "scenarios",
+        "long_transfers_bidi",
+        "bounded_stability_loop",
+        "errors",
+    ] {
+        if !obj.contains_key(req_key) {
+            return Err(vec![format!(
+                "summary JSON missing required key '{req_key}'"
+            )]);
+        }
+    }
+    let parsed: Phase10ReleaseSummary = match serde_json::from_value(val) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![format!("summary JSON schema/type error: {e}")]),
+    };
+    validate_release_summary(&parsed, expected_git_sha)
+}
+
 struct Phase10SummaryTracker {
     out_path: Option<std::path::PathBuf>,
+    expected_git_sha: Option<String>,
     summary: Phase10ReleaseSummary,
     finalized: bool,
 }
 
 impl Phase10SummaryTracker {
     fn new(out_path: Option<String>, git_sha: Option<String>) -> Self {
+        Self::new_with_expected_sha(out_path, git_sha.clone(), git_sha)
+    }
+
+    fn new_with_expected_sha(
+        out_path: Option<String>,
+        git_sha: Option<String>,
+        expected_git_sha: Option<String>,
+    ) -> Self {
         Self {
             out_path: out_path.map(std::path::PathBuf::from),
+            expected_git_sha,
             summary: Phase10ReleaseSummary {
+                schema_version: PHASE10_SUMMARY_SCHEMA_VERSION,
                 status: "running".into(),
                 stage: "init".into(),
                 git_sha,
@@ -4078,6 +4944,85 @@ impl Phase10SummaryTracker {
 
     fn set_stage(&mut self, stage: impl Into<String>) {
         self.summary.stage = stage.into();
+    }
+
+    /// Low-1: Register an in-progress scenario immediately and flush so any crash at the start
+    /// or middle of the scenario preserves progress on disk.
+    fn begin_scenario(
+        &mut self,
+        label: &str,
+        method: &str,
+        payload_bytes: usize,
+        repeats: usize,
+    ) -> usize {
+        self.set_stage(format!("part1:{label}"));
+        self.summary.scenarios.push(Phase10ScenarioSummary {
+            label: label.to_string(),
+            method: method.to_string(),
+            payload_bytes,
+            repeats,
+            passed: 0,
+            lost_bytes_total: 0,
+            dup_bytes_total: 0,
+            median_mbps: 0.0,
+            min_mbps: 0.0,
+            max_mbps: 0.0,
+            probe: TunnelProbeReport {
+                total: 0,
+                ok: 0,
+                failed: 0,
+                max_rtt_ms: None,
+                first_sent_us: None,
+                last_done_us: None,
+                errors: Vec::new(),
+            },
+            iterations: Vec::with_capacity(repeats),
+        });
+        let idx = self.summary.scenarios.len() - 1;
+        let _ = self.flush_to_disk();
+        idx
+    }
+
+    /// Low-1: Persist each completed iteration incrementally to the in-progress scenario and disk
+    /// so a panic on iteration N preserves iterations 1..N-1 in the crash diagnostic JSON.
+    fn record_iteration(&mut self, sc_idx: usize, rec: Phase10IterationRecord) {
+        let sc = &mut self.summary.scenarios[sc_idx];
+        sc.lost_bytes_total = sc.lost_bytes_total.saturating_add(rec.lost_bytes);
+        sc.dup_bytes_total = sc.dup_bytes_total.saturating_add(rec.dup_bytes);
+        if rec.error.is_none() && rec.lost_bytes == 0 && rec.dup_bytes == 0 {
+            sc.passed += 1;
+        }
+        sc.iterations.push(rec);
+        let valid_mbps: Vec<f64> = sc
+            .iterations
+            .iter()
+            .filter(|i| i.mbps.is_finite() && i.mbps > 0.0)
+            .map(|i| i.mbps)
+            .collect();
+        if !valid_mbps.is_empty() {
+            let med = median(&valid_mbps);
+            let min = valid_mbps.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = valid_mbps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            sc.median_mbps = (med * 1000.0).round() / 1000.0;
+            sc.min_mbps = (min * 1000.0).round() / 1000.0;
+            sc.max_mbps = (max * 1000.0).round() / 1000.0;
+        }
+        let _ = self.flush_to_disk();
+    }
+
+    /// Finalize an in-progress scenario with its completed probe report and exact summary statistics.
+    fn complete_scenario(&mut self, sc_idx: usize, probe: TunnelProbeReport, mbps_runs: &[f64]) {
+        let sc = &mut self.summary.scenarios[sc_idx];
+        sc.probe = probe;
+        if !mbps_runs.is_empty() {
+            let med = median(mbps_runs);
+            let min = mbps_runs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = mbps_runs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            sc.median_mbps = (med * 1000.0).round() / 1000.0;
+            sc.min_mbps = (min * 1000.0).round() / 1000.0;
+            sc.max_mbps = (max * 1000.0).round() / 1000.0;
+        }
+        let _ = self.flush_to_disk();
     }
 
     fn flush_to_disk(&self) -> Result<(), String> {
@@ -4123,7 +5068,9 @@ impl Phase10SummaryTracker {
     fn finish_and_write(&mut self) {
         self.summary.stage = "complete".into();
         self.summary.status = "pass".into();
-        if let Err(validation_errs) = validate_release_summary(&self.summary, None) {
+        if let Err(validation_errs) =
+            validate_release_summary(&self.summary, self.expected_git_sha.as_deref())
+        {
             self.fail_and_panic(format!(
                 "Phase 10 release summary failed completeness validation: {}",
                 validation_errs.join("; ")
@@ -4194,62 +5141,74 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         Some(fake_b)
     );
 
-    // 2. Build a complete valid summary and confirm validation passes, then break each required
-    //    field individually and confirm validation rejects every incomplete/empty form.
-    let make_scenario = |label: &str| Phase10ScenarioSummary {
-        label: label.to_string(),
-        method: if label.contains("POST") {
-            "POST"
-        } else {
-            "GET"
-        }
-        .to_string(),
-        payload_bytes: 4 * MIB,
-        repeats: 20,
-        passed: 20,
-        lost_bytes_total: 0,
-        dup_bytes_total: 0,
-        median_mbps: 12.5,
-        min_mbps: 11.0,
-        max_mbps: 14.0,
-        probe: TunnelProbeReport {
-            total: 4,
-            ok: 4,
-            failed: 0,
-            max_rtt_ms: Some(212.5),
-            first_sent_us: Some(100),
-            last_done_us: Some(2_000_000),
-            errors: Vec::new(),
-        },
-        iterations: (1..=20)
-            .map(|i| Phase10IterationRecord {
-                iteration: i,
-                duration_ms: 2500.0,
-                mbps: 12.5,
-                lost_bytes: 0,
-                dup_bytes: 0,
-                error: None,
+    // 2. Build a mathematically self-consistent valid summary and confirm validation passes, then
+    //    test ALL negative cases (8 baseline + 9 Astra M11 bypass cases + null-item JSON case).
+    let make_scenario = |label: &str| {
+        let (method, payload_bytes) = expected_scenario_spec(label).unwrap_or(("GET", 4 * MIB));
+        let iterations: Vec<Phase10IterationRecord> = (1..=20)
+            .map(|i| {
+                let mbps = 30.0 + (i as f64) * 0.1;
+                let duration_ms =
+                    ((payload_bytes as f64 * 8.0) / (mbps * 1000.0) * 10.0).round() / 10.0;
+                Phase10IterationRecord {
+                    iteration: i,
+                    duration_ms,
+                    mbps: (mbps * 1000.0).round() / 1000.0,
+                    lost_bytes: 0,
+                    dup_bytes: 0,
+                    error: None,
+                }
             })
-            .collect(),
+            .collect();
+        let vals: Vec<f64> = iterations.iter().map(|it| it.mbps).collect();
+        Phase10ScenarioSummary {
+            label: label.to_string(),
+            method: method.to_string(),
+            payload_bytes,
+            repeats: 20,
+            passed: 20,
+            lost_bytes_total: 0,
+            dup_bytes_total: 0,
+            median_mbps: (median(&vals) * 1000.0).round() / 1000.0,
+            min_mbps: vals.iter().copied().fold(f64::INFINITY, f64::min),
+            max_mbps: vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            probe: TunnelProbeReport {
+                total: 4,
+                ok: 4,
+                failed: 0,
+                max_rtt_ms: Some(212.5),
+                first_sent_us: Some(100),
+                last_done_us: Some(2_000_000),
+                errors: Vec::new(),
+            },
+            iterations,
+        }
     };
 
     let valid_summary = Phase10ReleaseSummary {
+        schema_version: PHASE10_SUMMARY_SCHEMA_VERSION,
         status: "pass".into(),
         stage: "complete".into(),
         git_sha: Some(local_sha.clone()),
         rtt_ms: 200,
         repeats_per_scenario: 20,
-        scenarios: PHASE10_REQUIRED_SCENARIOS
+        scenarios: PHASE10_REQUIRED_SCENARIO_SPECS
             .iter()
-            .map(|l| make_scenario(l))
+            .map(|(l, _, _)| make_scenario(l))
             .collect(),
         long_transfers_bidi: PHASE10_EXPECTED_LONG_BIDI_SIZES
             .iter()
-            .map(|&sz| Phase10LongBidiSummary {
-                bytes_per_dir: sz,
-                duration_ms: 1500.0,
-                agg_mbps: 180.0,
-                per_dir_mbps: 90.0,
+            .map(|&sz| {
+                let duration_ms = 250.0;
+                let agg = ((sz as f64 * 2.0) * 8.0) / (duration_ms * 1000.0);
+                let agg_mbps = (agg * 100.0).round() / 100.0;
+                let per_dir_mbps = ((agg / 2.0) * 100.0).round() / 100.0;
+                Phase10LongBidiSummary {
+                    bytes_per_dir: sz,
+                    duration_ms,
+                    agg_mbps,
+                    per_dir_mbps,
+                }
             })
             .collect(),
         bounded_stability_loop: Some(Phase10StabilitySummary {
@@ -4269,15 +5228,20 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
     };
     assert!(
         validate_release_summary(&valid_summary, Some(&local_sha)).is_ok(),
-        "complete valid summary must pass validation"
+        "complete valid summary must pass validation: {:?}",
+        validate_release_summary(&valid_summary, Some(&local_sha))
+    );
+    let valid_json_str = serde_json::to_string(&valid_summary).unwrap();
+    assert!(
+        validate_release_summary_json(&valid_json_str, Some(&local_sha)).is_ok(),
+        "serialized valid summary JSON must pass raw JSON validation"
     );
 
-    // Empty scenarios rejected.
+    // Baseline negative cases:
     let mut empty_scenarios = valid_summary.clone();
     empty_scenarios.scenarios.clear();
     assert!(validate_release_summary(&empty_scenarios, None).is_err());
 
-    // Missing one required scenario rejected.
     let mut missing_one = valid_summary.clone();
     missing_one.scenarios.pop();
     let errs = validate_release_summary(&missing_one, None).unwrap_err();
@@ -4286,7 +5250,6 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         "expected missing scenario error, got {errs:?}"
     );
 
-    // Partial repeats / unhealthy probe / null git_sha / missing long_bidi / missing stability rejected.
     let mut partial_rep = valid_summary.clone();
     partial_rep.scenarios[0].passed = 19;
     assert!(validate_release_summary(&partial_rep, None).is_err());
@@ -4311,42 +5274,235 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
     missing_stab.bounded_stability_loop = None;
     assert!(validate_release_summary(&missing_stab, None).is_err());
 
-    // 3. Partial/failure summary flush BEFORE panic preserves stage, git_sha, partial scenarios,
-    //    and exact error diagnostics on disk.
+    // M11 Negative Case 1: 19 distinct iterations + 1 duplicate index.
+    let mut dup_iter = valid_summary.clone();
+    dup_iter.scenarios[0].iterations[19].iteration = 19;
+    assert!(validate_release_summary(&dup_iter, None).is_err());
+
+    // M11 Negative Case 2: 20 minimal iteration objects containing only lost_bytes/dup_bytes.
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        v["scenarios"][0]["iterations"] = serde_json::Value::Array(
+            (0..20)
+                .map(|_| serde_json::json!({"lost_bytes": 0, "dup_bytes": 0}))
+                .collect(),
+        );
+        assert!(validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_err());
+    }
+
+    // M11 Negative Case 3: missing top-level stage and errors keys.
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        v.as_object_mut().unwrap().remove("stage");
+        v.as_object_mut().unwrap().remove("errors");
+        assert!(validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_err());
+    }
+
+    // M11 Negative Case 4: wrong method, wrong payload_bytes, negative/mismatched median.
+    let mut wrong_method = valid_summary.clone();
+    wrong_method.scenarios[0].method = "POST".into();
+    assert!(validate_release_summary(&wrong_method, None).is_err());
+
+    let mut wrong_payload = valid_summary.clone();
+    wrong_payload.scenarios[0].payload_bytes = 8 * MIB;
+    assert!(validate_release_summary(&wrong_payload, None).is_err());
+
+    let mut neg_median = valid_summary.clone();
+    neg_median.scenarios[0].median_mbps = -1.0;
+    assert!(validate_release_summary(&neg_median, None).is_err());
+
+    let mut mismatched_median = valid_summary.clone();
+    mismatched_median.scenarios[0].median_mbps += 0.5;
+    assert!(validate_release_summary(&mismatched_median, None).is_err());
+
+    // M11 Negative Case 5: probe total=0 with ok>0 and missing failed key.
+    {
+        let mut bad_probe_total = valid_summary.clone();
+        bad_probe_total.scenarios[0].probe.total = 0;
+        assert!(validate_release_summary(&bad_probe_total, None).is_err());
+
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        v["scenarios"][0]["probe"]
+            .as_object_mut()
+            .unwrap()
+            .remove("failed");
+        v["scenarios"][0]["probe"]["total"] = serde_json::json!(0);
+        assert!(validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_err());
+    }
+
+    // M11 Negative Case 6: duplicate bad scenario inserted before good scenario.
+    let mut dup_bad_before_good = valid_summary.clone();
+    let mut bad_first = make_scenario("L2_GET_4MiB_200ms");
+    bad_first.passed = 0;
+    bad_first.lost_bytes_total = 1024;
+    dup_bad_before_good.scenarios.insert(0, bad_first);
+    assert!(validate_release_summary(&dup_bad_before_good, None).is_err());
+
+    // M11 Negative Case 7: stability loop with only 1 open and 1 close (below expected 92).
+    let mut one_open = valid_summary.clone();
+    one_open
+        .bounded_stability_loop
+        .as_mut()
+        .unwrap()
+        .total_opens = 1;
+    one_open
+        .bounded_stability_loop
+        .as_mut()
+        .unwrap()
+        .total_closes = 1;
+    assert!(validate_release_summary(&one_open, None).is_err());
+
+    // M11 Negative Case 8: extra 7th failing scenario appended.
+    let mut seventh_scenario = valid_summary.clone();
+    let mut extra = make_scenario("L2_GET_4MiB_200ms");
+    extra.label = "L2_EXTRA_BAD_200ms".into();
+    extra.passed = 0;
+    extra.lost_bytes_total = 4096;
+    seventh_scenario.scenarios.push(extra);
+    assert!(validate_release_summary(&seventh_scenario, None).is_err());
+
+    // M11 Negative Case 9: negative per_dir_mbps and inconsistent RSS/FD.
+    let mut neg_per_dir = valid_summary.clone();
+    neg_per_dir.long_transfers_bidi[0].per_dir_mbps = -10.0;
+    assert!(validate_release_summary(&neg_per_dir, None).is_err());
+
+    let mut bad_rss = valid_summary.clone();
+    bad_rss.bounded_stability_loop.as_mut().unwrap().rss_max_kib = 1000;
+    assert!(validate_release_summary(&bad_rss, None).is_err());
+
+    // M11 Negative Case 10 (Python AttributeError case): null entry inside iterations array.
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        v["scenarios"][0]["iterations"][3] = serde_json::Value::Null;
+        assert!(validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_err());
+    }
+
+    // 3. Low-1: Incremental partial scenario persistence on panic (start, iter 19, and probe/drain)
+    //    plus expected_git_sha enforcement in finish_and_write().
     let out_file = std::env::temp_dir().join(format!(
         "leshiy-phase10-m14-partial-{}.json",
         std::process::id()
     ));
+
+    // 3a. Mid-scenario panic on iteration 19 preserves iterations 1..=18 in crash JSON!
     let _ = std::fs::remove_file(&out_file);
     let out_str = out_file.to_str().unwrap().to_string();
-    let panic_res = std::panic::catch_unwind(|| {
+    let panic_iter19 = std::panic::catch_unwind(|| {
         let mut tracker = Phase10SummaryTracker::new(Some(out_str), Some(local_sha.clone()));
-        tracker.set_stage("part1:L2_POST_4MiB_200ms");
         tracker
             .summary
             .scenarios
             .push(make_scenario("L2_GET_4MiB_200ms"));
-        tracker.fail_and_panic("simulated scenario failure on iter 3".into());
+        let sc_idx = tracker.begin_scenario("L2_POST_4MiB_200ms", "POST", 4 * MIB, 20);
+        for iter_i in 1..=18usize {
+            tracker.set_stage(format!("part1:L2_POST_4MiB_200ms:iter={iter_i}/20"));
+            tracker.record_iteration(
+                sc_idx,
+                Phase10IterationRecord {
+                    iteration: iter_i,
+                    duration_ms: 1000.0,
+                    mbps: 32.5,
+                    lost_bytes: 0,
+                    dup_bytes: 0,
+                    error: None,
+                },
+            );
+        }
+        tracker.set_stage("part1:L2_POST_4MiB_200ms:iter=19/20");
+        panic!("simulated panic during iteration 19");
+    });
+    assert!(panic_iter19.is_err());
+    let flushed_raw =
+        std::fs::read_to_string(&out_file).expect("crash diagnostic JSON must exist on disk");
+    let flushed: Phase10ReleaseSummary =
+        serde_json::from_str(&flushed_raw).expect("crash diagnostic JSON must parse");
+    assert_eq!(flushed.status, "failed");
+    assert_eq!(flushed.stage, "part1:L2_POST_4MiB_200ms:iter=19/20");
+    assert_eq!(flushed.git_sha.as_deref(), Some(local_sha.as_str()));
+    assert_eq!(flushed.scenarios.len(), 2);
+    assert_eq!(flushed.scenarios[1].label, "L2_POST_4MiB_200ms");
+    assert_eq!(
+        flushed.scenarios[1].iterations.len(),
+        18,
+        "panic on iter 19 must preserve iterations 1..=18 incrementally"
+    );
+    assert_eq!(flushed.scenarios[1].iterations[0].iteration, 1);
+    assert_eq!(flushed.scenarios[1].iterations[17].iteration, 18);
+    assert_eq!(flushed.scenarios[1].passed, 18);
+    assert!(validate_release_summary(&flushed, Some(&local_sha)).is_err());
+
+    // 3b. Panic at start of scenario (before iter 1 completes) and panic at probe stop preserve state.
+    let _ = std::fs::remove_file(&out_file);
+    let out_str = out_file.to_str().unwrap().to_string();
+    let panic_start = std::panic::catch_unwind(|| {
+        let mut tracker = Phase10SummaryTracker::new(Some(out_str), Some(local_sha.clone()));
+        let _sc_idx = tracker.begin_scenario("L2_GET_4MiB_200ms", "GET", 4 * MIB, 20);
+        tracker.set_stage("part1:L2_GET_4MiB_200ms:iter=1/20");
+        panic!("simulated panic before iter 1 finished");
+    });
+    assert!(panic_start.is_err());
+    let start_flushed: Phase10ReleaseSummary =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(start_flushed.status, "failed");
+    assert_eq!(start_flushed.scenarios.len(), 1);
+    assert!(start_flushed.scenarios[0].iterations.is_empty());
+
+    let _ = std::fs::remove_file(&out_file);
+    let out_str = out_file.to_str().unwrap().to_string();
+    let panic_probe = std::panic::catch_unwind(|| {
+        let mut tracker = Phase10SummaryTracker::new(Some(out_str), Some(local_sha.clone()));
+        let sc_idx = tracker.begin_scenario("L2_GET_4MiB_200ms", "GET", 4 * MIB, 20);
+        for iter_i in 1..=20usize {
+            tracker.record_iteration(
+                sc_idx,
+                Phase10IterationRecord {
+                    iteration: iter_i,
+                    duration_ms: 1000.0,
+                    mbps: 32.5,
+                    lost_bytes: 0,
+                    dup_bytes: 0,
+                    error: None,
+                },
+            );
+        }
+        tracker.set_stage("part1:L2_GET_4MiB_200ms:probe_stop");
+        panic!("simulated panic while stopping concurrent probe");
+    });
+    assert!(panic_probe.is_err());
+    let probe_flushed: Phase10ReleaseSummary =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(probe_flushed.status, "failed");
+    assert_eq!(probe_flushed.stage, "part1:L2_GET_4MiB_200ms:probe_stop");
+    assert_eq!(probe_flushed.scenarios[0].iterations.len(), 20);
+    assert!(validate_release_summary(&probe_flushed, Some(&local_sha)).is_err());
+
+    // 3c. Tracker finish_and_write enforces expected_git_sha (never passing None when SHA is known).
+    let _ = std::fs::remove_file(&out_file);
+    let out_str = out_file.to_str().unwrap().to_string();
+    let mut bad_sha_summary = valid_summary.clone();
+    bad_sha_summary.git_sha = Some(fake_a.into());
+    let sha_mismatch_panic = std::panic::catch_unwind(move || {
+        let mut tracker = Phase10SummaryTracker::new_with_expected_sha(
+            Some(out_str),
+            Some(fake_a.into()),
+            Some(local_sha.clone()),
+        );
+        tracker.summary = bad_sha_summary;
+        tracker.finish_and_write();
     });
     assert!(
-        panic_res.is_err(),
-        "fail_and_panic must panic after flushing"
+        sha_mismatch_panic.is_err(),
+        "finish_and_write must reject mismatched expected_git_sha"
     );
-    let flushed_raw =
-        std::fs::read_to_string(&out_file).expect("partial summary JSON must exist on disk");
-    let flushed: Phase10ReleaseSummary =
-        serde_json::from_str(&flushed_raw).expect("partial summary must parse as valid JSON");
-    assert_eq!(flushed.status, "failed");
-    assert_eq!(flushed.stage, "part1:L2_POST_4MiB_200ms");
-    assert_eq!(flushed.git_sha.as_deref(), Some(local_sha.as_str()));
-    assert_eq!(flushed.scenarios.len(), 1);
+    let mismatch_flushed: Phase10ReleaseSummary =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(mismatch_flushed.status, "failed");
     assert!(
-        flushed
+        mismatch_flushed
             .errors
             .iter()
-            .any(|e| e.contains("simulated scenario failure on iter 3"))
+            .any(|e| e.contains("git_sha mismatch"))
     );
-    assert!(validate_release_summary(&flushed, None).is_err());
     let _ = std::fs::remove_file(&out_file);
 }
 
@@ -4414,9 +5570,9 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
         ];
 
         for (sc_idx, (label, is_post, size)) in scenarios.into_iter().enumerate() {
-            tracker.set_stage(format!("part1:{label}"));
+            let method = if is_post { "POST" } else { "GET" };
+            let tracker_sc_idx = tracker.begin_scenario(label, method, size, 20);
             let mut mbps_runs = Vec::with_capacity(20);
-            let mut iterations = Vec::with_capacity(20);
             let mut passed = 0usize;
             let mut lost_total = 0u64;
             let mut dup_total = 0u64;
@@ -4452,18 +5608,23 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                     "  [{label} iter={:02}/20] dur={iter_ms:.1}ms | mbps={mbps:.3} | lost={lost} | dup={dup} | err={iter_err:?}",
                     rep + 1
                 );
-                iterations.push(Phase10IterationRecord {
-                    iteration: rep + 1,
-                    duration_ms: (iter_ms * 10.0).round() / 10.0,
-                    mbps: (mbps * 1000.0).round() / 1000.0,
-                    lost_bytes: lost,
-                    dup_bytes: dup,
-                    error: iter_err,
-                });
+                tracker.record_iteration(
+                    tracker_sc_idx,
+                    Phase10IterationRecord {
+                        iteration: rep + 1,
+                        duration_ms: (iter_ms * 10.0).round() / 10.0,
+                        mbps: (mbps * 1000.0).round() / 1000.0,
+                        lost_bytes: lost,
+                        dup_bytes: dup,
+                        error: iter_err,
+                    },
+                );
                 mbps_runs.push(mbps);
             }
 
+            tracker.set_stage(format!("part1:{label}:probe_stop"));
             let probe_report = probes.stop().await;
+            tracker.set_stage(format!("part1:{label}:wait_active_streams_zero"));
             wait_active_streams_zero(&metrics, label).await;
 
             let med = median(&mbps_runs);
@@ -4476,20 +5637,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
 
             let probe_health = probe_report.ensure_healthy(label);
             let probe_ok_count = probe_report.ok;
-            tracker.summary.scenarios.push(Phase10ScenarioSummary {
-                label: label.to_string(),
-                method: if is_post { "POST" } else { "GET" }.to_string(),
-                payload_bytes: size,
-                repeats: 20,
-                passed,
-                lost_bytes_total: lost_total,
-                dup_bytes_total: dup_total,
-                median_mbps: (med * 1000.0).round() / 1000.0,
-                min_mbps: (min * 1000.0).round() / 1000.0,
-                max_mbps: (max * 1000.0).round() / 1000.0,
-                probe: probe_report,
-                iterations,
-            });
+            tracker.complete_scenario(tracker_sc_idx, probe_report, &mbps_runs);
 
             let probe_max_ms = match probe_health {
                 Ok(ms) => ms,
@@ -4557,6 +5705,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                     agg_mbps: (agg_mbps * 100.0).round() / 100.0,
                     per_dir_mbps: ((agg_mbps / 2.0) * 100.0).round() / 100.0,
                 });
+            let _ = tracker.flush_to_disk();
         }
 
         let cs = cli_diag.snapshot();
@@ -4715,6 +5864,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
             total_closes: metrics.closes(),
         };
         tracker.summary.bounded_stability_loop = Some(summary);
+        let _ = tracker.flush_to_disk();
 
         drop(tunnel);
         proxy.shutdown().await;

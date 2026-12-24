@@ -186,69 +186,236 @@ write_image() {  # $1 = image ref → record it as the docker install image
   printf '{"mode":"docker","image":"%s"}\n' "$1" > "$STATE"
 }
 
+# Compare two SemVer 2.0.0 tags/versions (matching crates/leshiy/src/lifecycle.rs SemVer::cmp).
+# Returns exit status 0 iff $1 (target) < $2 (current), and 1 otherwise (including equal,
+# upgrade, or non-SemVer tags such as "nightly" / "latest").
+is_semver_downgrade() {
+  LC_ALL=C awk -v target="$1" -v current="$2" '
+    function parse_ver(raw, out,    s, plus, dash, core, pre, ncore, npre, i, p) {
+      s = raw
+      sub(/^v/, "", s)
+      plus = index(s, "+")
+      if (plus > 0) s = substr(s, 1, plus - 1)
+      dash = index(s, "-")
+      if (dash > 0) {
+        core = substr(s, 1, dash - 1)
+        pre = substr(s, dash + 1)
+        if (length(pre) == 0) return 0
+      } else {
+        core = s
+        pre = ""
+      }
+      ncore = split(core, p, ".")
+      if (ncore != 3) return 0
+      for (i = 1; i <= 3; i++) {
+        if (p[i] !~ /^[0-9]+$/) return 0
+        out["c", i] = p[i] + 0
+      }
+      if (pre == "") {
+        out["has_pre"] = 0
+        out["npre"] = 0
+      } else {
+        npre = split(pre, p, ".")
+        for (i = 1; i <= npre; i++) {
+          if (p[i] == "" || p[i] !~ /^[A-Za-z0-9-]+$/) return 0
+          out["p", i] = p[i]
+          out["pnum", i] = (p[i] ~ /^[0-9]+$/) ? 1 : 0
+        }
+        out["has_pre"] = 1
+        out["npre"] = npre
+      }
+      return 1
+    }
+    function cmp_ver(a, b,    i, min_n, ai, bi, an, bn) {
+      for (i = 1; i <= 3; i++) {
+        if (a["c", i] < b["c", i]) return -1
+        if (a["c", i] > b["c", i]) return 1
+      }
+      if (!a["has_pre"] && !b["has_pre"]) return 0
+      if (!a["has_pre"] && b["has_pre"]) return 1
+      if (a["has_pre"] && !b["has_pre"]) return -1
+      min_n = (a["npre"] < b["npre"]) ? a["npre"] : b["npre"]
+      for (i = 1; i <= min_n; i++) {
+        ai = a["p", i]; bi = b["p", i]
+        an = a["pnum", i]; bn = b["pnum", i]
+        if (an && bn) {
+          if ((ai + 0) < (bi + 0)) return -1
+          if ((ai + 0) > (bi + 0)) return 1
+        } else if (an && !bn) {
+          return -1
+        } else if (!an && bn) {
+          return 1
+        } else {
+          if (ai < bi) return -1
+          if (ai > bi) return 1
+        }
+      }
+      if (a["npre"] < b["npre"]) return -1
+      if (a["npre"] > b["npre"]) return 1
+      return 0
+    }
+    BEGIN {
+      if (!parse_ver(target, tv) || !parse_ver(current, cv)) {
+        exit 1
+      }
+      exit (cmp_ver(tv, cv) < 0 ? 0 : 1)
+    }
+  '
+}
+
+# Extract a SemVer string from `leshiy --version` output (e.g. "leshiy 2.0.0-beta.1 (...)" -> "2.0.0-beta.1").
+extract_semver_from_version_output() {
+  awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        tok = $i
+        gsub(/^[^A-Za-z0-9]+|[^A-Za-z0-9.+-]+$/, "", tok)
+        if (tok ~ /^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$/) {
+          print tok
+          exit 0
+        }
+      }
+    }
+  '
+}
+
+# Resolve currently installed/running version for docker mode from the recorded image tag or
+# running container `--version`. Prints empty string if no SemVer can be determined.
+current_docker_version() {
+  img="$1"
+  case "$img" in
+    *:*)
+      tag_part="${img##*:}"
+      if printf '%s\n' "$tag_part" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$'; then
+        printf '%s\n' "$tag_part"
+        return 0
+      fi
+      ;;
+  esac
+  ver_out="$(docker exec "$DOCKER_NAME" /usr/local/bin/leshiy --version 2>/dev/null || true)"
+  if [ -n "$ver_out" ]; then
+    printf '%s\n' "$ver_out" | extract_semver_from_version_output
+  fi
+}
+
 usage() {
-  echo "usage: leshiyctl {status|upgrade [VERSION]|uninstall [--purge]|user ...}" >&2
+  echo "usage: leshiyctl {status|upgrade [VERSION|--tag VERSION] [--allow-downgrade]|uninstall [--purge]|user ...}" >&2
   exit 2
 }
 
-[ $# -ge 1 ] || usage
-verb="$1"; shift
+main() {
+  [ $# -ge 1 ] || usage
+  verb="$1"; shift
 
-case "$verb" in
-  status)
-    if [ "$(mode)" = docker ]; then
-      docker ps -a --filter "name=^${DOCKER_NAME}$" \
-        --format 'container: {{.Names}}  status: {{.Status}}  image: {{.Image}}'
-      docker logs --tail 5 "$DOCKER_NAME" 2>&1 || true
-    else
-      leshiy status --config "$CONFIG"
-    fi
-    ;;
-  upgrade)
-    # Optional positional VERSION (e.g. v1.2.3) pins a specific release; omit for latest.
-    ver="${1:-}"
-    # Before either mode: a box provisioned before 1.9.0 has never had this set, and upgrading is
-    # the moment the server first needs it (CAP_ICMP). Both modes share the host's netns, so one
-    # call covers them.
-    enable_ping_sockets
-    if [ "$(mode)" = docker ]; then
-      img="$(docker_image)"
-      [ -n "$img" ] || { echo "no image recorded in $STATE" >&2; exit 1; }
-      base="${img%:*}"      # strip the :tag → registry/owner/repo
-      ghrepo="${base#*/}"   # strip the registry host → owner/repo (for the GitHub API)
-      tag="$ver"
-      if [ -z "$tag" ]; then
-        tag="$(resolve_latest_tag "$ghrepo")"
-        [ -n "$tag" ] || {
-          echo "could not resolve latest release for $ghrepo (try: leshiyctl upgrade vX.Y.Z)" >&2
-          exit 1
-        }
+  case "$verb" in
+    status)
+      if [ "$(mode)" = docker ]; then
+        docker ps -a --filter "name=^${DOCKER_NAME}$" \
+          --format 'container: {{.Names}}  status: {{.Status}}  image: {{.Image}}'
+        docker logs --tail 5 "$DOCKER_NAME" 2>&1 || true
+      else
+        leshiy status --config "$CONFIG"
       fi
-      newimg="$base:$tag"
-      docker pull "$newimg"
-      write_image "$newimg"  # record the now-running version so `status` stays accurate
-      run_server_container
-    elif [ -n "$ver" ]; then
-      leshiy upgrade --version "$ver"
-    else
-      leshiy upgrade
-    fi
-    ;;
-  uninstall)
-    if [ "$(mode)" = docker ]; then
-      docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
-      case "${1:-}" in --purge) rm -rf "$CFGDIR" ;; esac
-    else
-      leshiy uninstall --config "$CONFIG" "$@"
-    fi
-    ;;
-  user)
-    if [ "$(mode)" = docker ]; then
-      # Run the user command inside the container, where the control socket + DB live.
-      docker exec "$DOCKER_NAME" /usr/local/bin/leshiy user "$@" --config /etc/leshiy/server.toml
-    else
-      leshiy user "$@" --config "$CONFIG"
-    fi
-    ;;
-  *) usage ;;
-esac
+      ;;
+    upgrade)
+      # Optional VERSION (positional or --tag/--version) pins a specific release; omit for latest.
+      # Refuses silent downgrades below the running version unless --allow-downgrade is passed.
+      ver=""
+      allow_downgrade=0
+      allow_unsigned_prerelease=0
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --allow-downgrade|--force)
+            allow_downgrade=1
+            shift
+            ;;
+          --allow-unsigned-prerelease)
+            allow_unsigned_prerelease=1
+            shift
+            ;;
+          --tag|--version)
+            [ $# -ge 2 ] || usage
+            ver="$2"
+            shift 2
+            ;;
+          --tag=*)
+            ver="${1#--tag=}"
+            shift
+            ;;
+          --version=*)
+            ver="${1#--version=}"
+            shift
+            ;;
+          -*)
+            usage
+            ;;
+          *)
+            [ -z "$ver" ] || usage
+            ver="$1"
+            shift
+            ;;
+        esac
+      done
+      # Before either mode: a box provisioned before 1.9.0 has never had this set, and upgrading is
+      # the moment the server first needs it (CAP_ICMP). Both modes share the host's netns, so one
+      # call covers them.
+      enable_ping_sockets
+      if [ "$(mode)" = docker ]; then
+        img="$(docker_image)"
+        [ -n "$img" ] || { echo "no image recorded in $STATE" >&2; exit 1; }
+        base="${img%:*}"      # strip the :tag → registry/owner/repo
+        ghrepo="${base#*/}"   # strip the registry host → owner/repo (for the GitHub API)
+        tag="$ver"
+        if [ -z "$tag" ]; then
+          tag="$(resolve_latest_tag "$ghrepo")"
+          [ -n "$tag" ] || {
+            echo "could not resolve latest release for $ghrepo (try: leshiyctl upgrade vX.Y.Z)" >&2
+            exit 1
+          }
+        fi
+        cur_ver="$(current_docker_version "$img")"
+        if [ "$allow_downgrade" -eq 0 ] && [ -n "$cur_ver" ] && is_semver_downgrade "$tag" "$cur_ver"; then
+          echo "refusing to downgrade running server ${cur_ver} to ${tag}; pass --allow-downgrade to explicitly roll back" >&2
+          exit 1
+        fi
+        newimg="$base:$tag"
+        docker pull "$newimg"
+        write_image "$newimg"  # record the now-running version so `status` stays accurate
+        run_server_container
+      else
+        set --
+        if [ -n "$ver" ]; then
+          set -- "$@" --version "$ver"
+        fi
+        if [ "$allow_downgrade" -eq 1 ]; then
+          set -- "$@" --allow-downgrade
+        fi
+        if [ "$allow_unsigned_prerelease" -eq 1 ]; then
+          set -- "$@" --allow-unsigned-prerelease
+        fi
+        leshiy upgrade "$@"
+      fi
+      ;;
+    uninstall)
+      if [ "$(mode)" = docker ]; then
+        docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
+        case "${1:-}" in --purge) rm -rf "$CFGDIR" ;; esac
+      else
+        leshiy uninstall --config "$CONFIG" "$@"
+      fi
+      ;;
+    user)
+      if [ "$(mode)" = docker ]; then
+        # Run the user command inside the container, where the control socket + DB live.
+        docker exec "$DOCKER_NAME" /usr/local/bin/leshiy user "$@" --config /etc/leshiy/server.toml
+      else
+        leshiy user "$@" --config "$CONFIG"
+      fi
+      ;;
+    *) usage ;;
+  esac
+}
+
+if [ "${LESHIYCTL_SOURCED:-0}" != "1" ]; then
+  main "$@"
+fi

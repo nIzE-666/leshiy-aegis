@@ -5,7 +5,78 @@ on:
 permissions:
   contents: write
 jobs:
+  # M15: Verify desktop-v* git tag matches root Cargo.toml, Tauri Cargo.toml, tauri.conf.json,
+  # and GUI package.json BEFORE building or publishing bundles.
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify desktop tag matches workspace and Tauri manifest versions
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, tomllib
+
+          tag = (os.environ.get("TAG_NAME") or "").strip()
+          if not tag.startswith("desktop-v") or len(tag) <= len("desktop-v"):
+              print(f"::error::Desktop release tag must start with 'desktop-v', got {tag!r}", file=sys.stderr)
+              raise SystemExit(1)
+          tag_version = tag[len("desktop-v"):]
+
+          with open("Cargo.toml", "rb") as f:
+              root_ver = tomllib.load(f).get("workspace", {}).get("package", {}).get("version")
+          with open("apps/gui/src-tauri/Cargo.toml", "rb") as f:
+              tauri_cargo_ver = tomllib.load(f).get("package", {}).get("version")
+          with open("apps/gui/src-tauri/tauri.conf.json", encoding="utf-8") as f:
+              tauri_conf = json.load(f)
+          tauri_conf_ver = tauri_conf.get("version")
+          with open("apps/gui/package.json", encoding="utf-8") as f:
+              pkg_ver = json.load(f).get("version")
+
+          mismatches = []
+          for label, got in (
+              ("Cargo.toml [workspace.package].version", root_ver),
+              ("apps/gui/src-tauri/Cargo.toml [package].version", tauri_cargo_ver),
+              ("apps/gui/src-tauri/tauri.conf.json version", tauri_conf_ver),
+              ("apps/gui/package.json version", pkg_ver),
+          ):
+              if got != tag_version:
+                  mismatches.append(f"{label} is {got!r}, expected {tag_version!r}")
+
+          wix_ver = (
+              tauri_conf.get("bundle", {})
+              .get("windows", {})
+              .get("wix", {})
+              .get("version")
+          )
+          core_ver = tag_version.split("-", 1)[0].split("+", 1)[0]
+          if wix_ver is not None:
+              if not isinstance(wix_ver, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", wix_ver):
+                  mismatches.append(
+                      f"tauri.conf.json bundle.windows.wix.version must be numeric A.B.C.D, got {wix_ver!r}"
+                  )
+              elif not wix_ver.startswith(core_ver + "."):
+                  mismatches.append(
+                      f"tauri.conf.json bundle.windows.wix.version ({wix_ver}) does not match core version ({core_ver}.*)"
+                  )
+
+          if mismatches:
+              print(f"::error::Desktop release tag '{tag}' version mismatch:", file=sys.stderr)
+              for m in mismatches:
+                  print(f"::error::  - {m}", file=sys.stderr)
+              raise SystemExit(1)
+          print(
+              f"Verified desktop tag '{tag}' matches Cargo.toml, src-tauri/Cargo.toml, "
+              f"tauri.conf.json (wix={wix_ver}), and apps/gui/package.json ({tag_version})."
+          )
+          PY
+
   bundle:
+    needs: [verify-version]
     strategy:
       fail-fast: false
       matrix:
