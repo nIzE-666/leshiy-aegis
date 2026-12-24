@@ -10,6 +10,7 @@
 //! 4. [`AegisTier::L4DnsEmergency`] — Multipath UDP/53 + RFC 7766 TCP/53 emergency tunnel.
 
 use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
+use leshiy_quic::client::QuicAddrCacheUpdate;
 use leshiy_reality::config::RealityUri;
 use leshiy_tls::desync::DesyncMode;
 use leshiy_tls::fingerprint::Profile;
@@ -206,6 +207,9 @@ const MAX_PROVISIONAL_GOODPUT_SAMPLES: usize = 128;
 struct RouteHealthRecord {
     health: RouteHealth,
     udp_mark_token: u64,
+    /// Most recently committed `(network_epoch, attempt_id)` on this route so an older late-failing
+    /// dial within the SAME epoch can never overwrite a newer committed dial's UDP/health state (M4).
+    last_committed_attempt: Option<(u64, u64)>,
     last_touched: Instant,
 }
 
@@ -214,6 +218,7 @@ impl RouteHealthRecord {
         Self {
             health: RouteHealth::default(),
             udp_mark_token: 0,
+            last_committed_attempt: None,
             last_touched: now,
         }
     }
@@ -1273,17 +1278,19 @@ pub struct DeferredDialCommit {
     pub connect_records: Vec<(AegisTier, bool, Option<Duration>)>,
     pub udp_action: DeferredUdpAction,
     pub reality_updates: DeferredRealityHealthUpdates,
+    pub quic_addr_update: Option<QuicAddrCacheUpdate>,
     pub success: Option<DeferredDialSuccess>,
 }
 
-/// Error returned by [`DeferredDialCommit::apply_if_epoch_current`] when the cache's
-/// `network_epoch` advanced before the staged dial result could be committed.
+/// Error returned by [`DeferredDialCommit::apply_if_epoch_current`] when either the cache's
+/// `network_epoch` advanced OR a newer `attempt_id` already committed on the same route within
+/// the same epoch before this staged dial result could be committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaleDialEpoch;
 
 impl fmt::Display for StaleDialEpoch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("dial result discarded because network_epoch advanced")
+        f.write_str("dial result discarded because network_epoch or committed attempt_id advanced")
     }
 }
 
@@ -2317,6 +2324,26 @@ impl NetworkProfileCache {
             }
 
             let resolved = commit.snapshot.route_key.clone();
+            // M4: Enforce monotonic `attempt_id` within the same `network_epoch` so an older
+            // late-failing dial (`MarkDead` / `MarkUncertain` / addr-cache invalidation) can NEVER
+            // overwrite a newer committed dial on the same route.
+            if let Some((committed_epoch, committed_attempt_id)) = entries
+                .get(&resolved)
+                .and_then(|rec| rec.last_committed_attempt)
+                && committed_epoch == commit.snapshot.network_epoch
+                && commit.snapshot.attempt_id <= committed_attempt_id
+            {
+                if let Some(success) = commit.success
+                    && let Some(tracker) = success.tracker
+                {
+                    tracker.invalidate();
+                }
+                return Err(StaleDialEpoch);
+            }
+            Self::touch_route_health_record_mut(&mut entries, resolved.clone(), now)
+                .last_committed_attempt =
+                Some((commit.snapshot.network_epoch, commit.snapshot.attempt_id));
+
             for (tier, succeeded, elapsed) in commit.connect_records {
                 Self::record_connect_locked(
                     &mut hist,
@@ -2369,6 +2396,12 @@ impl NetworkProfileCache {
                     None
                 }
             };
+
+            // Apply deferred QUIC Happy Eyeballs address-cache update ONLY now that both
+            // `network_epoch` and monotonic `attempt_id` have been verified atomically.
+            if let Some(addr_update) = commit.quic_addr_update {
+                addr_update.apply();
+            }
 
             if let Some(success) = commit.success {
                 let dial_gen = success.active_dial.dial_generation;
@@ -2428,6 +2461,70 @@ impl NetworkProfileCache {
     /// Record a passive stream/tunnel stall observation for `(route_key, tier)`.
     pub fn record_transport_stall(&self, route_key: &str, tier: AegisTier) {
         self.record_transport_stall_at(route_key, tier, Instant::now());
+    }
+
+    /// Atomically verify `expected_network_epoch` under `transport_history -> entries` before
+    /// recording both a 16 KiB silent TCP freeze (`cut_16kb`) and a transport stall observation
+    /// for `(route_key, tier)`.
+    ///
+    /// Returns `true` if `expected_network_epoch` matched and the marks were applied, or `false`
+    /// with ZERO cache mutations if `network_epoch` has already advanced (M4).
+    pub fn record_16kb_freeze_and_stall_if_epoch(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        expected_network_epoch: u64,
+    ) -> bool {
+        self.record_16kb_freeze_and_stall_if_epoch_at(
+            route_key,
+            tier,
+            expected_network_epoch,
+            Instant::now(),
+        )
+    }
+
+    pub fn record_16kb_freeze_and_stall_if_epoch_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        expected_network_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        // Strict lock order: transport_history -> entries -> active_network.
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.network_epoch.load(Ordering::Acquire) != expected_network_epoch {
+            return false;
+        }
+        let resolved = if route_key.contains("::") {
+            route_key.to_string()
+        } else {
+            let active = self
+                .active_network
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::route_key(Some(&active), route_key)
+        };
+        Self::touch_route_health_mut(&mut entries, resolved.clone(), now).cut_16kb_until =
+            Some(now + CUT_16KB_TTL);
+        let key = (resolved, tier);
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(&mut hist, now);
+        }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        TransportHistoryEntry::push_ts_bounded(&mut entry.stall_events, now);
+        entry.stalls = entry.stall_events.len() as u32;
+        entry.last_updated = now;
+        true
     }
 
     pub fn record_transport_stall_at(&self, route_key: &str, tier: AegisTier, now: Instant) {
@@ -3017,10 +3114,12 @@ impl NetworkProfileCache {
         (age < TRANSPORT_HISTORY_TTL).then_some(age)
     }
 
-    /// Returns `true` iff `tier` has at least one recent verified peer-confirmed stream/datagram
-    /// or committed useful-data exchange within TTL on `route_key` in the current network scope
-    /// (handshake alone leaves the tier unverified so backup state stays `"configured"` rather
-    /// than `"verified"`).
+    /// Returns `true` iff `tier` has at least one recent peer-confirmed stream/datagram exchange
+    /// within [`TRANSPORT_HISTORY_TTL`] on `route_key` in the current network scope.
+    ///
+    /// Neither handshake alone nor local-only upload completion (`shutdown_write()` / `close()`
+    /// without inbound peer bytes) verifies the tier — upload goodput speed is tracked separately
+    /// without granting backup `"verified"` status (M10 / N6).
     pub fn has_verified_live_tier(&self, route_key: &str, tier: AegisTier) -> bool {
         self.has_verified_live_tier_at(route_key, tier, Instant::now())
     }
@@ -3032,7 +3131,7 @@ impl NetworkProfileCache {
         now: Instant,
     ) -> bool {
         self.transport_history_summary_at(route_key, tier, now)
-            .is_some_and(|s| s.verified_streams > 0 || s.last_useful_data_at.is_some())
+            .is_some_and(|s| s.verified_streams > 0 && s.last_peer_confirm_at.is_some())
     }
 
     /// Rank `base_tiers` for the next `Auto` connection using bounded per-`(network, server, tier)`
@@ -4693,8 +4792,27 @@ mod tests {
             "handshake alone without positive stream/goodput observation must not report positive sample age"
         );
 
-        // Qualified data exchange promotes tier to verified and sets positive timestamp at t0 + 10s.
+        // Upload-only goodput without peer confirmation tracks speed separately without verifying
+        // the tier (N6).
+        let t_ul = t0 + Duration::from_secs(5);
+        assert!(cache.record_transport_goodput_directional_at(
+            addr,
+            AegisTier::L2Reality,
+            TransferDirection::Upload,
+            None,
+            MIN_PASSIVE_GOODPUT_BYTES,
+            Duration::from_secs(1),
+            t_ul,
+        ));
+        assert!(
+            !cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_ul),
+            "upload-only goodput without peer confirmation must NOT verify the tier"
+        );
+
+        // Peer-confirmed stream + qualified data exchange promotes tier to verified and sets
+        // positive timestamp at t0 + 10s.
         let t_pos = t0 + Duration::from_secs(10);
+        cache.record_transport_verified_stream_at(addr, AegisTier::L2Reality, t_pos);
         assert!(cache.record_transport_goodput_at(
             addr,
             AegisTier::L2Reality,
@@ -5127,6 +5245,237 @@ mod tests {
         assert!(
             !cache2.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_dial),
             "late reset of sole verified stream must immediately retract verification"
+        );
+    }
+
+    #[test]
+    fn r4_n6_upload_only_goodput_tracked_without_verifying_tier_and_ttl_expiry() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let addr = "198.51.100.86:443";
+        let t0 = Instant::now();
+        let gen_id = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L2Reality, gen_id);
+        let sid_ul = tracker.next_stream_obs_id();
+
+        // Large UL (>= 256 KiB) finalized cleanly WITHOUT any inbound peer confirmation:
+        assert!(tracker.finalize_stream_sample(
+            TransferDirection::Upload,
+            sid_ul,
+            Some((512 * 1024, Duration::from_millis(200))),
+            t0,
+        ));
+        let sum = cache
+            .transport_history_summary_at(addr, AegisTier::L2Reality, t0)
+            .expect("upload goodput summary must be recorded");
+        assert_eq!(sum.upload_goodput_sample_count, 1);
+        assert!(
+            sum.median_upload_goodput_mbps.is_some(),
+            "UL goodput speed must remain tracked separately"
+        );
+        assert_eq!(sum.verified_streams, 0);
+        assert_eq!(sum.last_peer_confirm_at, None);
+        assert!(
+            !cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t0),
+            "UL-only goodput with zero inbound peer reply MUST NOT verify backup tier (N6)"
+        );
+
+        // Once genuine peer confirmation arrives at t_confirm, tier becomes verified.
+        let t_confirm = t0 + Duration::from_secs(10);
+        let sid_peer = tracker.next_stream_obs_id();
+        assert!(tracker.record_verified_stream_for_id(sid_peer, t_confirm));
+        assert!(cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_confirm));
+
+        // Even if a fresh UL-only transfer finishes near TTL expiry, peer confirmation expires
+        // strictly at `t_confirm + TRANSPORT_HISTORY_TTL`!
+        let t_fresh_ul = t_confirm + TRANSPORT_HISTORY_TTL - Duration::from_secs(30);
+        let sid_ul2 = tracker.next_stream_obs_id();
+        assert!(tracker.finalize_stream_sample(
+            TransferDirection::Upload,
+            sid_ul2,
+            Some((512 * 1024, Duration::from_millis(200))),
+            t_fresh_ul,
+        ));
+        let t_expired = t_confirm + TRANSPORT_HISTORY_TTL + Duration::from_secs(1);
+        assert!(
+            !cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_expired),
+            "expired peer confirmation must NOT stay verified via fresh UL-only goodput"
+        );
+        let sum_expired = cache
+            .transport_history_summary_at(addr, AegisTier::L2Reality, t_expired)
+            .expect("fresh UL goodput sample still within TTL");
+        assert_eq!(sum_expired.upload_goodput_sample_count, 1);
+        assert_eq!(sum_expired.verified_streams, 0);
+        assert_eq!(sum_expired.last_peer_confirm_at, None);
+    }
+
+    #[test]
+    fn r4_m4_monotonic_attempt_id_rejects_stale_late_failure_and_blocks_addr_cache_update() {
+        use leshiy_quic::client::{
+            QuicAddrCacheAction, QuicAddrCacheUpdate, last_good_addr_cache, scoped_host_cache_key,
+        };
+        use leshiy_quic::endpoint::CertVerification;
+        use std::net::SocketAddr;
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let log = Arc::new(Mutex::new(DecisionLog::new()));
+        let route_key = cache.scoped_route_key("198.51.100.87:443");
+        let ver = CertVerification::Pinned([0x55u8; 32]);
+        let quic_key = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            "attempt-order.example.test",
+            &ver,
+        );
+        let addr_fresh: SocketAddr = "198.51.100.87:8443".parse().unwrap();
+        last_good_addr_cache().invalidate(&quic_key);
+
+        // Two concurrent dial attempts on the SAME route in the SAME network_epoch:
+        // Attempt 1 starts first (attempt_id = 1), Attempt 2 starts second (attempt_id = 2).
+        let snap1 = cache.snapshot_dial_context_for_key(&route_key);
+        let snap2 = cache.snapshot_dial_context_for_key(&route_key);
+        assert!(snap2.attempt_id > snap1.attempt_id);
+        assert_eq!(snap1.network_epoch, snap2.network_epoch);
+
+        // Newer Attempt 2 succeeds and commits FIRST (recording L1 success + fresh addr).
+        let gen2 = cache.next_connection_generation();
+        let tracker2 = PassiveGoodputTracker::new_pending(
+            Arc::clone(&cache),
+            &snap2,
+            AegisTier::L1QuicV2,
+            gen2,
+        );
+        let commit2 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: Some(Arc::clone(&log)),
+            staged_decisions: vec![DecisionEvent {
+                timestamp_unix: 1,
+                summary: "attempt-2-ok".into(),
+                reason_code: "dial_ok".into(),
+                server_id: Some("l1_quic_v2".into()),
+                previous_server_id: None,
+            }],
+            snapshot: snap2.clone(),
+            connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(20)))],
+            udp_action: DeferredUdpAction::DowngradeDeadToUncertain,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Record(addr_fresh),
+            }),
+            success: Some(DeferredDialSuccess {
+                tracker: Some(Arc::clone(&tracker2)),
+                active_dial: ActiveDialInfo {
+                    dial_generation: gen2,
+                    tier: AegisTier::L1QuicV2,
+                    transport_kind: TransportKind::Udp,
+                    route_key: snap2.route_key.clone(),
+                    server_addr: snap2.server_addr.clone(),
+                    network_scope: snap2.network_scope.clone(),
+                    decision_reason: Some("attempt-2-ok".into()),
+                    established_at: Instant::now(),
+                },
+                register_generation: true,
+            }),
+        };
+        assert_eq!(commit2.apply_if_epoch_current(), Ok(Some(gen2)));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(!cache.is_udp_uncertain(&route_key));
+
+        // Older Attempt 1 finishes LATE with MarkDead + addr-cache Invalidate -> MUST BE REJECTED!
+        let commit1_dead = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: Some(Arc::clone(&log)),
+            staged_decisions: vec![DecisionEvent {
+                timestamp_unix: 2,
+                summary: "stale-attempt-1-dead".into(),
+                reason_code: "udp_marked_dead".into(),
+                server_id: Some("l1_quic_v2".into()),
+                previous_server_id: None,
+            }],
+            snapshot: snap1.clone(),
+            connect_records: vec![(AegisTier::L1QuicV2, false, None)],
+            udp_action: DeferredUdpAction::MarkDead,
+            reality_updates: DeferredRealityHealthUpdates {
+                advance_sni: true,
+                mark_sni_rst: true,
+                mark_pq_dropped: true,
+            },
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Invalidate,
+            }),
+            success: None,
+        };
+        assert_eq!(commit1_dead.apply_if_epoch_current(), Err(StaleDialEpoch));
+
+        // Also verify MarkUncertain from older Attempt 1 is rejected!
+        let commit1_uncertain = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: Some(Arc::clone(&log)),
+            staged_decisions: Vec::new(),
+            snapshot: snap1,
+            connect_records: Vec::new(),
+            udp_action: DeferredUdpAction::MarkUncertain,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: None,
+            success: None,
+        };
+        assert_eq!(
+            commit1_uncertain.apply_if_epoch_current(),
+            Err(StaleDialEpoch)
+        );
+
+        // Newer Attempt 2's state MUST remain 100% intact!
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(!cache.is_udp_uncertain(&route_key));
+        assert!(!cache.is_sni_rst(&route_key));
+        assert!(!cache.is_pq_dropped(&route_key));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+        assert_eq!(
+            cache.active_dial_info().map(|d| d.dial_generation),
+            Some(gen2)
+        );
+        let sum = cache
+            .transport_history_summary(&route_key, AegisTier::L1QuicV2)
+            .unwrap();
+        assert_eq!(sum.connect_successes, 1);
+        assert_eq!(sum.connect_failures, 0);
+        assert_eq!(log.lock().unwrap().entries().len(), 1);
+        last_good_addr_cache().invalidate(&quic_key);
+    }
+
+    #[test]
+    fn r4_m4_epoch_checked_16kb_freeze_and_stall_never_poisons_newer_epoch() {
+        let cache = NetworkProfileCache::new();
+        cache.set_network(Some("wifi-a"));
+        let epoch0 = cache.network_epoch();
+        let rk_a = cache.scoped_route_key("198.51.100.88:443");
+
+        // Switch A -> B -> A (epoch advances 0 -> 1 -> 2, returning to the SAME scope string!).
+        cache.set_network(Some("lte-b"));
+        cache.set_network(Some("wifi-a"));
+        let epoch2 = cache.network_epoch();
+        assert!(epoch2 > epoch0);
+
+        // Stale epoch-0 freeze/stall callback MUST be rejected with ZERO cache mutations!
+        assert!(!cache.record_16kb_freeze_and_stall_if_epoch(&rk_a, AegisTier::L2Reality, epoch0));
+        assert!(!cache.is_16kb_cut(&rk_a));
+        assert!(
+            cache
+                .transport_history_summary(&rk_a, AegisTier::L2Reality)
+                .is_none()
+        );
+
+        // Matching epoch-2 freeze/stall callback succeeds cleanly!
+        assert!(cache.record_16kb_freeze_and_stall_if_epoch(&rk_a, AegisTier::L2Reality, epoch2));
+        assert!(cache.is_16kb_cut(&rk_a));
+        assert_eq!(
+            cache
+                .transport_history_summary(&rk_a, AegisTier::L2Reality)
+                .map(|s| s.stalls),
+            Some(1)
         );
     }
 }

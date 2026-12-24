@@ -305,6 +305,57 @@ fn host_cache_key(server_name: &str, verification: &crate::endpoint::CertVerific
     }
 }
 
+/// Scope key for [`last_good_addr_cache`] incorporating optional `network_scope` and
+/// `network_epoch` alongside `server_name` and `verification`, so distinct networks and network
+/// epochs never bleed cached Happy Eyeballs address ordering into each other (M4).
+pub fn scoped_host_cache_key(
+    network_scope: Option<&str>,
+    network_epoch: Option<u64>,
+    server_name: &str,
+    verification: &crate::endpoint::CertVerification,
+) -> String {
+    let base = host_cache_key(server_name, verification);
+    match (
+        network_scope.map(str::trim).filter(|s| !s.is_empty()),
+        network_epoch,
+    ) {
+        (Some(scope), Some(epoch)) => format!("{scope}|e={epoch}|{base}"),
+        (Some(scope), None) => format!("{scope}|{base}"),
+        (None, Some(epoch)) => format!("e={epoch}|{base}"),
+        (None, None) => base,
+    }
+}
+
+/// Deferred [`crate::happy_eyeballs::LastGoodAddrCache`] action produced by
+/// [`connect_quic_multi_deferred`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuicAddrCacheAction {
+    Record(SocketAddr),
+    Invalidate,
+}
+
+/// Deferred Happy Eyeballs address-cache update bound to an explicit scoped `cache_key`.
+///
+/// Callers with epoch/attempt commit guards (e.g. `leshiy-client`'s `DeferredDialCommit`) invoke
+/// [`Self::apply`] ONLY after confirming their dial's `network_epoch` and monotonic `attempt_id`
+/// are still current, ensuring discarded stale-epoch dials never reorder future candidate lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicAddrCacheUpdate {
+    pub cache_key: String,
+    pub action: QuicAddrCacheAction,
+}
+
+impl QuicAddrCacheUpdate {
+    /// Apply this staged mutation to the process-local [`last_good_addr_cache`].
+    pub fn apply(&self) {
+        let cache = last_good_addr_cache();
+        match self.action {
+            QuicAddrCacheAction::Record(addr) => cache.record(&self.cache_key, addr),
+            QuicAddrCacheAction::Invalidate => cache.invalidate(&self.cache_key),
+        }
+    }
+}
+
 /// Race resolved candidate addresses (e.g. AAAA/A or port-hopped targets) using RFC 8305-inspired
 /// Happy Eyeballs ordering and staggered bounded concurrency, returning the first QUIC connection
 /// that establishes and cleanly aborting losing in-flight attempts.
@@ -346,18 +397,22 @@ pub async fn connect_quic_multi_with_profile(
     .await
 }
 
-/// As [`connect_quic_multi_with_profile`], with an explicit overall dial budget shared across all
-/// Happy Eyeballs candidate attempts (max 2 concurrent, 250 ms stagger).
-pub async fn connect_quic_multi_with_budget(
+/// Race resolved candidate addresses using Happy Eyeballs ordering scoped to `cache_key`
+/// (typically built via [`scoped_host_cache_key`]) WITHOUT mutating [`last_good_addr_cache`]
+/// eagerly.
+///
+/// Returns `(result, cache_update)` so callers with epoch/attempt commit guards can commit or
+/// discard the address-cache mutation atomically with dial publication (M4).
+pub async fn connect_quic_multi_deferred(
     addrs: &[SocketAddr],
     server_name: &str,
     short_id: [u8; 8],
     verification: crate::endpoint::CertVerification,
     profile: crate::endpoint::QuicTransportProfile,
     total_budget: Duration,
-) -> Result<QuicConn> {
+    cache_key: String,
+) -> (Result<QuicConn>, Option<QuicAddrCacheUpdate>) {
     let cache = last_good_addr_cache();
-    let cache_key = host_cache_key(server_name, &verification);
     let preferred = cache.get(&cache_key);
     let ordered = crate::happy_eyeballs::interleave_candidates(addrs.to_vec(), preferred);
     let server_name_owned = server_name.to_owned();
@@ -376,17 +431,52 @@ pub async fn connect_quic_multi_with_budget(
     .await;
 
     match race_result {
-        Ok((winning_addr, conn)) => {
-            cache.record(&cache_key, winning_addr);
-            Ok(conn)
-        }
+        Ok((winning_addr, conn)) => (
+            Ok(conn),
+            Some(QuicAddrCacheUpdate {
+                cache_key,
+                action: QuicAddrCacheAction::Record(winning_addr),
+            }),
+        ),
         Err(err) => {
-            if !matches!(err, crate::happy_eyeballs::RaceError::EmptyCandidates) {
-                cache.invalidate(&cache_key);
-            }
-            Err(err.into())
+            let update = if !matches!(err, crate::happy_eyeballs::RaceError::EmptyCandidates) {
+                Some(QuicAddrCacheUpdate {
+                    cache_key,
+                    action: QuicAddrCacheAction::Invalidate,
+                })
+            } else {
+                None
+            };
+            (Err(err.into()), update)
         }
     }
+}
+
+/// As [`connect_quic_multi_with_profile`], with an explicit overall dial budget shared across all
+/// Happy Eyeballs candidate attempts (max 2 concurrent, 250 ms stagger).
+pub async fn connect_quic_multi_with_budget(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    short_id: [u8; 8],
+    verification: crate::endpoint::CertVerification,
+    profile: crate::endpoint::QuicTransportProfile,
+    total_budget: Duration,
+) -> Result<QuicConn> {
+    let cache_key = host_cache_key(server_name, &verification);
+    let (res, update) = connect_quic_multi_deferred(
+        addrs,
+        server_name,
+        short_id,
+        verification,
+        profile,
+        total_budget,
+        cache_key,
+    )
+    .await;
+    if let Some(u) = update {
+        u.apply();
+    }
+    res
 }
 
 /// Bind a SOCKS5 listener on `socks_addr` and forward every CONNECT request
@@ -527,4 +617,82 @@ async fn tunnel_one(
     };
     let _ = tokio::join!(c2q, q2c);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::CertVerification;
+
+    #[test]
+    fn r4_m4_scoped_host_cache_key_isolates_networks_and_epochs_and_defers_updates() {
+        let ver = CertVerification::Pinned([0x42u8; 32]);
+        let key_a_e0 = scoped_host_cache_key(Some("wifi-a"), Some(0), "edge.example.test", &ver);
+        let key_b_e1 = scoped_host_cache_key(Some("lte-b"), Some(1), "edge.example.test", &ver);
+        let key_a_e2 = scoped_host_cache_key(Some("wifi-a"), Some(2), "edge.example.test", &ver);
+        assert_ne!(key_a_e0, key_b_e1);
+        assert_ne!(key_a_e0, key_a_e2);
+        assert_ne!(key_b_e1, key_a_e2);
+
+        let cache = last_good_addr_cache();
+        cache.invalidate(&key_a_e0);
+        cache.invalidate(&key_b_e1);
+        cache.invalidate(&key_a_e2);
+
+        let addr_a0: SocketAddr = "198.51.100.11:8443".parse().unwrap();
+        let addr_a2: SocketAddr = "198.51.100.22:8443".parse().unwrap();
+
+        // Unapplied deferred update MUST NOT touch the shared cache!
+        let stale_update = QuicAddrCacheUpdate {
+            cache_key: key_a_e0.clone(),
+            action: QuicAddrCacheAction::Record(addr_a0),
+        };
+        assert_eq!(cache.get(&key_a_e0), None);
+        assert_eq!(cache.get(&key_b_e1), None);
+        assert_eq!(cache.get(&key_a_e2), None);
+
+        // Applying an epoch-2 update ONLY affects key_a_e2 (never key_b_e1 or key_a_e0).
+        let fresh_update = QuicAddrCacheUpdate {
+            cache_key: key_a_e2.clone(),
+            action: QuicAddrCacheAction::Record(addr_a2),
+        };
+        fresh_update.apply();
+        assert_eq!(cache.get(&key_a_e2), Some(addr_a2));
+        assert_eq!(cache.get(&key_b_e1), None);
+        assert_eq!(cache.get(&key_a_e0), None);
+
+        // Even if someone applied the epoch-0 update separately, epoch-2 and B remain untouched.
+        stale_update.apply();
+        assert_eq!(cache.get(&key_a_e2), Some(addr_a2));
+        assert_eq!(cache.get(&key_b_e1), None);
+
+        // Clean up process-local cache entries used by this test.
+        cache.invalidate(&key_a_e0);
+        cache.invalidate(&key_b_e1);
+        cache.invalidate(&key_a_e2);
+    }
+
+    #[tokio::test]
+    async fn r4_m4_connect_quic_multi_deferred_empty_candidates_produces_no_cache_mutation() {
+        let ver = CertVerification::Pinned([0x43u8; 32]);
+        let key = scoped_host_cache_key(Some("wifi-empty"), Some(99), "empty.example.test", &ver);
+        let cache = last_good_addr_cache();
+        let addr: SocketAddr = "198.51.100.33:8443".parse().unwrap();
+        cache.record(&key, addr);
+
+        let (res, update) = connect_quic_multi_deferred(
+            &[],
+            "empty.example.test",
+            [1u8; 8],
+            ver,
+            crate::endpoint::QuicTransportProfile::default(),
+            Duration::from_millis(50),
+            key.clone(),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(update.is_none());
+        assert_eq!(cache.get(&key), Some(addr));
+        cache.invalidate(&key);
+    }
 }

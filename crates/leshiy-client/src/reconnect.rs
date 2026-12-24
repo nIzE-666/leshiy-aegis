@@ -54,6 +54,7 @@ const RETIRE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 pub struct ReconnectLiveSnapshot {
     pub reconnecting: bool,
     pub network_epoch: u64,
+    pub tunnel_generation: u64,
     pub active_server_id: Option<String>,
     pub active_dial_generation: Option<u64>,
     pub remote_addr: Option<SocketAddr>,
@@ -118,6 +119,10 @@ pub struct ReconnectingTunnel {
     /// Monotonic OS network epoch bumped under [`Self::publish_guard`] by
     /// [`Self::notify_network_change`] so stale-epoch dials are never published.
     network_epoch: Arc<AtomicU64>,
+    /// Monotonic tunnel publication generation bumped under [`Self::publish_guard`] on every
+    /// disconnect, network invalidation, and newly published tunnel so stale live-RTT reports from
+    /// an earlier generation inside the SAME network epoch are always rejected (M4).
+    tunnel_generation: Arc<AtomicU64>,
     /// Tiny synchronous guard serializing network-change invalidations against supervisor
     /// publication of newly dialed tunnels.
     publish_guard: Arc<Mutex<()>>,
@@ -162,6 +167,7 @@ impl ReconnectingTunnel {
         let tx = Arc::new(tx);
         let (ip_tx, ip_rx) = watch::channel(initial_ip);
         let network_epoch = Arc::new(AtomicU64::new(0));
+        let tunnel_generation = Arc::new(AtomicU64::new(1));
         let publish_guard = Arc::new(Mutex::new(()));
         let active_dial_generation = Arc::new(Mutex::new(None));
         let uri = uri.into();
@@ -176,6 +182,7 @@ impl ReconnectingTunnel {
             ip_tx,
             Arc::clone(&active_dial_generation),
             Arc::clone(&network_epoch),
+            Arc::clone(&tunnel_generation),
             Arc::clone(&publish_guard),
             kick_for_task,
         ));
@@ -187,6 +194,7 @@ impl ReconnectingTunnel {
             active_dial_generation,
             failover: None,
             network_epoch,
+            tunnel_generation,
             publish_guard,
             kick,
             hold: params.hold,
@@ -237,6 +245,7 @@ impl ReconnectingTunnel {
             .map(|info| info.dial_generation);
         let active_dial_generation = Arc::new(Mutex::new(initial_dial_gen));
         let network_epoch = Arc::new(AtomicU64::new(0));
+        let tunnel_generation = Arc::new(AtomicU64::new(1));
         let publish_guard = Arc::new(Mutex::new(()));
         let task = tokio::spawn(supervise_failover(
             transport,
@@ -250,6 +259,7 @@ impl ReconnectingTunnel {
             Arc::clone(&active_server),
             Arc::clone(&active_dial_generation),
             Arc::clone(&network_epoch),
+            Arc::clone(&tunnel_generation),
             Arc::clone(&publish_guard),
             Arc::clone(&kick),
         ));
@@ -261,6 +271,7 @@ impl ReconnectingTunnel {
             active_dial_generation,
             failover: Some(pool),
             network_epoch,
+            tunnel_generation,
             publish_guard,
             kick,
             hold: params.hold,
@@ -301,11 +312,18 @@ impl ReconnectingTunnel {
         self.network_epoch.load(Ordering::Acquire)
     }
 
-    /// Capture a consistent snapshot of the live tunnel's state synchronized with `network_epoch`.
+    /// Return the current monotonic tunnel publication generation observed by this supervisor.
+    pub fn tunnel_generation(&self) -> u64 {
+        self.tunnel_generation.load(Ordering::Acquire)
+    }
+
+    /// Capture a consistent snapshot of the live tunnel's state synchronized with `network_epoch`
+    /// and `tunnel_generation`.
     pub fn live_telemetry_snapshot(&self) -> ReconnectLiveSnapshot {
-        let (tunnel_opt, epoch, active_server_id, active_dial_generation) = {
+        let (tunnel_opt, epoch, tun_gen, active_server_id, active_dial_generation) = {
             let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
             let epoch = self.network_epoch.load(Ordering::Acquire);
+            let tun_gen = self.tunnel_generation.load(Ordering::Acquire);
             let tunnel_opt = self.current_tx.borrow().clone();
             let active_server_id = self
                 .active_server
@@ -316,17 +334,25 @@ impl ReconnectingTunnel {
                 .active_dial_generation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            (tunnel_opt, epoch, active_server_id, active_dial_generation)
+            (
+                tunnel_opt,
+                epoch,
+                tun_gen,
+                active_server_id,
+                active_dial_generation,
+            )
         };
         let (remote_addr, transport_kind, rtt_micros) = match tunnel_opt.as_ref() {
             Some(t) => (t.remote_addr(), t.transport_kind(), t.rtt_micros()),
             None => (None, None, None),
         };
-        let still_same_epoch = self.network_epoch.load(Ordering::Acquire) == epoch;
-        if !still_same_epoch {
+        let still_same_state = self.network_epoch.load(Ordering::Acquire) == epoch
+            && self.tunnel_generation.load(Ordering::Acquire) == tun_gen;
+        if !still_same_state {
             return ReconnectLiveSnapshot {
                 reconnecting: true,
                 network_epoch: self.network_epoch.load(Ordering::Acquire),
+                tunnel_generation: self.tunnel_generation.load(Ordering::Acquire),
                 active_server_id: None,
                 active_dial_generation: None,
                 remote_addr: None,
@@ -337,6 +363,7 @@ impl ReconnectingTunnel {
         ReconnectLiveSnapshot {
             reconnecting: tunnel_opt.is_none(),
             network_epoch: epoch,
+            tunnel_generation: tun_gen,
             active_server_id,
             active_dial_generation,
             remote_addr,
@@ -345,11 +372,14 @@ impl ReconnectingTunnel {
         }
     }
 
-    /// Report live tunnel RTT into the attached [`FailoverPool`] ONLY if `expected_epoch` still
-    /// matches `self.network_epoch` and a live tunnel is published under `publish_guard`.
+    /// Report live tunnel RTT into the attached [`FailoverPool`] ONLY if `expected_epoch` matches
+    /// `self.network_epoch`, `expected_dial_generation` matches the currently published tunnel's
+    /// exact committed dial generation, `active_server` matches `server_id`, and a live tunnel is
+    /// published under `publish_guard` (M4).
     pub fn report_live_rtt_for_epoch(
         &self,
         expected_epoch: u64,
+        expected_dial_generation: Option<u64>,
         server_id: &str,
         rtt_ms: f64,
         kind: TransportKind,
@@ -360,6 +390,65 @@ impl ReconnectingTunnel {
         let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
         if self.network_epoch.load(Ordering::Acquire) != expected_epoch
             || self.current_tx.borrow().is_none()
+        {
+            return false;
+        }
+        let current_dial_gen = *self
+            .active_dial_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current_dial_gen != expected_dial_generation {
+            return false;
+        }
+        if self
+            .active_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            != Some(server_id)
+        {
+            return false;
+        }
+        pool.report_live_rtt(server_id, rtt_ms, kind);
+        true
+    }
+
+    /// Report live tunnel RTT bound to an exact [`ReconnectLiveSnapshot`], validating
+    /// `network_epoch`, `tunnel_generation`, `active_dial_generation`, `active_server`, and live
+    /// tunnel presence atomically under `publish_guard` (M4).
+    pub fn report_live_rtt_for_snapshot(
+        &self,
+        snapshot: &ReconnectLiveSnapshot,
+        server_id: &str,
+        rtt_ms: f64,
+        kind: TransportKind,
+    ) -> bool {
+        if snapshot.reconnecting {
+            return false;
+        }
+        let Some(ref pool) = self.failover else {
+            return false;
+        };
+        let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
+        if self.network_epoch.load(Ordering::Acquire) != snapshot.network_epoch
+            || self.tunnel_generation.load(Ordering::Acquire) != snapshot.tunnel_generation
+            || self.current_tx.borrow().is_none()
+        {
+            return false;
+        }
+        let current_dial_gen = *self
+            .active_dial_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current_dial_gen != snapshot.active_dial_generation {
+            return false;
+        }
+        if self
+            .active_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            != Some(server_id)
         {
             return false;
         }
@@ -380,6 +469,7 @@ impl ReconnectingTunnel {
         {
             let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
             self.network_epoch.fetch_add(1, Ordering::AcqRel);
+            self.tunnel_generation.fetch_add(1, Ordering::AcqRel);
             if let Some(ref pool) = self.failover {
                 let cache = pool.cache();
                 let cache_epoch_before = cache.network_epoch();
@@ -477,6 +567,7 @@ async fn supervise<T: Transport>(
     ip_tx: watch::Sender<Option<IpAddr>>,
     active_dial_generation: Arc<Mutex<Option<u64>>>,
     network_epoch: Arc<AtomicU64>,
+    tunnel_generation: Arc<AtomicU64>,
     publish_guard: Arc<Mutex<()>>,
     kick: Arc<Notify>,
 ) {
@@ -497,6 +588,7 @@ async fn supervise<T: Transport>(
             if tx.is_closed() {
                 return;
             }
+            tunnel_generation.fetch_add(1, Ordering::AcqRel);
             *active_dial_generation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
@@ -538,6 +630,7 @@ async fn supervise<T: Transport>(
                             match committed_gen {
                                 None => Err(tunnel),
                                 Some(gen_id) => {
+                                    tunnel_generation.fetch_add(1, Ordering::AcqRel);
                                     *active_dial_generation
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner()) = gen_id;
@@ -614,12 +707,14 @@ async fn supervise_failover<T: Transport>(
     active_server: Arc<Mutex<Option<String>>>,
     active_dial_generation: Arc<Mutex<Option<u64>>>,
     network_epoch: Arc<AtomicU64>,
+    tunnel_generation: Arc<AtomicU64>,
     publish_guard: Arc<Mutex<()>>,
     kick: Arc<Notify>,
 ) {
     let mut current: Option<Arc<dyn Tunnel>> = Some(seed);
     let mut current_id = seed_id;
     let mut current_epoch = network_epoch.load(Ordering::Acquire);
+    let mut current_tunnel_gen = tunnel_generation.load(Ordering::Acquire);
     let mut rtt_poll = tokio::time::interval_at(
         Instant::now() + LIVE_RTT_POLL_INTERVAL,
         LIVE_RTT_POLL_INTERVAL,
@@ -647,7 +742,9 @@ async fn supervise_failover<T: Transport>(
                         let peer_ip = live.remote_addr().map(|a| a.ip());
                         let still_current = {
                             let _guard = publish_guard.lock().unwrap_or_else(|e| e.into_inner());
-                            if network_epoch.load(Ordering::Acquire) != current_epoch {
+                            if network_epoch.load(Ordering::Acquire) != current_epoch
+                                || tunnel_generation.load(Ordering::Acquire) != current_tunnel_gen
+                            {
                                 false
                             } else {
                                 if let Some(us) = rtt {
@@ -673,6 +770,7 @@ async fn supervise_failover<T: Transport>(
             if tx.is_closed() {
                 return;
             }
+            tunnel_generation.fetch_add(1, Ordering::AcqRel);
             *active_dial_generation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
@@ -784,6 +882,8 @@ async fn supervise_failover<T: Transport>(
                                 match committed_gen {
                                     None => Err(tunnel),
                                     Some(gen_id) => {
+                                        let next_tun_gen =
+                                            tunnel_generation.fetch_add(1, Ordering::AcqRel) + 1;
                                         pool.report_dial_success(&cand.id, rtt_ms, kind);
                                         *active_server.lock().unwrap_or_else(|e| e.into_inner()) =
                                             Some(cand.id.clone());
@@ -796,16 +896,17 @@ async fn supervise_failover<T: Transport>(
                                         if tx.send(Some(tunnel.clone())).is_err() {
                                             return; // wrapper dropped
                                         }
-                                        Ok(tunnel)
+                                        Ok((tunnel, next_tun_gen))
                                     }
                                 }
                             }
                         };
                         match publish_outcome {
-                            Ok(tunnel) => {
+                            Ok((tunnel, next_tun_gen)) => {
                                 current = Some(tunnel);
                                 current_id = cand.id.clone();
                                 current_epoch = dial_epoch;
+                                current_tunnel_gen = next_tun_gen;
                                 tracing::info!(server = %current_id, "failover tunnel reconnected");
                                 break 'reconnect;
                             }
@@ -2914,5 +3015,660 @@ mod tests {
             cache.is_udp_dead(&route_key_a),
             "udp_dead on A must remain intact after fresh L2 connect"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_m3_real_one_slot_tcp_mux_server_delayed_close_forced_reconnect_no_deadlock() {
+        use crate::adapter::reality::MuxProxyStream;
+        use crate::failover::FailoverCandidate;
+        use crate::health::{InterfaceType, IpFamily, SelectorMode, UsageProfile};
+        use crate::ladder::NetworkProfileCache;
+        use bytes::Bytes;
+        use leshiy_core::frame::Frame;
+        use leshiy_core::handshake::PROTOCOL_MAJOR;
+        use leshiy_core::mux::{Mux, Role};
+        use leshiy_core::transport::{FrameRead, FrameWrite};
+        use leshiy_core::version::{CAP_DATAGRAM, CAP_FLOWCONTROL, CAP_KEEPALIVE, Hello};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::Semaphore;
+
+        struct TcpFrameReader(OwnedReadHalf);
+        struct TcpFrameWriter(OwnedWriteHalf);
+
+        impl FrameRead for TcpFrameReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                let mut len_buf = [0u8; 4];
+                self.0
+                    .read_exact(&mut len_buf)
+                    .await
+                    .map_err(leshiy_core::Error::Io)?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; len];
+                self.0
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(leshiy_core::Error::Io)?;
+                Frame::decode(&buf)
+            }
+        }
+
+        impl FrameWrite for TcpFrameWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                let enc = frame.encode();
+                let len = (enc.len() as u32).to_be_bytes();
+                self.0
+                    .write_all(&len)
+                    .await
+                    .map_err(leshiy_core::Error::Io)?;
+                self.0
+                    .write_all(&enc)
+                    .await
+                    .map_err(leshiy_core::Error::Io)?;
+                self.0.flush().await.map_err(leshiy_core::Error::Io)
+            }
+        }
+
+        /// Real loopback TCP + `Mux` 1-slot server with explicit delayed server-side close
+        /// (`close_delay > RETIRE_TEARDOWN_BUDGET`) AFTER observing real client TCP EOF.
+        struct RealOneSlotServer {
+            addr: SocketAddr,
+            slot: Arc<Semaphore>,
+            accepted_generations: Arc<AtomicUsize>,
+            rejected_busy: Arc<AtomicUsize>,
+            server_eof_observed: Arc<AtomicUsize>,
+            _accept_task: AbortOnDrop,
+        }
+
+        impl RealOneSlotServer {
+            async fn spawn(close_delay: Duration) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let slot = Arc::new(Semaphore::new(1));
+                let accepted_generations = Arc::new(AtomicUsize::new(0));
+                let rejected_busy = Arc::new(AtomicUsize::new(0));
+                let server_eof_observed = Arc::new(AtomicUsize::new(0));
+
+                let slot_c = Arc::clone(&slot);
+                let acc_c = Arc::clone(&accepted_generations);
+                let rej_c = Arc::clone(&rejected_busy);
+                let eof_c = Arc::clone(&server_eof_observed);
+
+                let task = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        let _ = sock.set_nodelay(true);
+                        match Arc::clone(&slot_c).try_acquire_owned() {
+                            Err(_) => {
+                                // Real server-side 1-slot busy rejection on the wire.
+                                rej_c.fetch_add(1, Ordering::SeqCst);
+                                let _ = sock.write_all(b"B").await;
+                                let _ = sock.shutdown().await;
+                            }
+                            Ok(permit) => {
+                                acc_c.fetch_add(1, Ordering::SeqCst);
+                                let eof_inner = Arc::clone(&eof_c);
+                                tokio::spawn(async move {
+                                    // Hold the real 1-slot permit across the entire live session
+                                    // PLUS `close_delay` AFTER client EOF is observed!
+                                    let _permit = permit;
+                                    if sock.write_all(b"O").await.is_err() {
+                                        return;
+                                    }
+                                    let (r, w) = sock.into_split();
+                                    let Ok(mut mux) = Mux::start(
+                                        TcpFrameReader(r),
+                                        TcpFrameWriter(w),
+                                        Hello::new(
+                                            PROTOCOL_MAJOR,
+                                            1,
+                                            CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL,
+                                        ),
+                                        Role::Server,
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    while let Ok(stream) = mux.accept().await {
+                                        tokio::spawn(async move {
+                                            while let Ok(chunk) = stream.recv().await {
+                                                if chunk.is_empty() {
+                                                    break;
+                                                }
+                                                if stream.send(chunk).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            let _ = stream.close().await;
+                                        });
+                                    }
+                                    // Client TCP connection closed -> server observed real EOF.
+                                    eof_inner.fetch_add(1, Ordering::SeqCst);
+                                    // Simulate delayed server-side teardown longer than
+                                    // `RETIRE_TEARDOWN_BUDGET` (80ms) before releasing the slot!
+                                    tokio::time::sleep(close_delay).await;
+                                });
+                            }
+                        }
+                    }
+                });
+
+                Self {
+                    addr,
+                    slot,
+                    accepted_generations,
+                    rejected_busy,
+                    server_eof_observed,
+                    _accept_task: AbortOnDrop(task),
+                }
+            }
+        }
+
+        struct RealMuxTunnel {
+            mux: tokio::sync::Mutex<Mux>,
+            closed: watch::Receiver<bool>,
+            remote: SocketAddr,
+        }
+
+        #[async_trait]
+        impl Tunnel for RealMuxTunnel {
+            async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+                let s = self
+                    .mux
+                    .lock()
+                    .await
+                    .open(target)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)?;
+                Ok(Box::new(MuxProxyStream(s)))
+            }
+            async fn closed(&self) {
+                let mut rx = self.closed.clone();
+                let _ = rx.wait_for(|v| *v).await;
+            }
+            fn rtt_micros(&self) -> Option<u64> {
+                Some(12_000)
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                Some(self.remote)
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        #[derive(Clone)]
+        struct RealMuxTransport {
+            addr: SocketAddr,
+        }
+
+        impl RealMuxTransport {
+            async fn dial_real(&self) -> Result<RealMuxTunnel> {
+                let mut sock = TcpStream::connect(self.addr)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)?;
+                let _ = sock.set_nodelay(true);
+                let mut tag = [0u8; 1];
+                sock.read_exact(&mut tag)
+                    .await
+                    .map_err(|_| ClientError::ConnectFailed)?;
+                if tag[0] != b'O' {
+                    return Err(ClientError::ConnectFailed);
+                }
+                let (r, w) = sock.into_split();
+                let mux = Mux::start(
+                    TcpFrameReader(r),
+                    TcpFrameWriter(w),
+                    Hello::new(
+                        PROTOCOL_MAJOR,
+                        1,
+                        CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL,
+                    ),
+                    Role::Client,
+                )
+                .await
+                .map_err(|_| ClientError::ConnectFailed)?;
+                let closed = mux.closed_receiver();
+                Ok(RealMuxTunnel {
+                    mux: tokio::sync::Mutex::new(mux),
+                    closed,
+                    remote: self.addr,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl Transport for RealMuxTransport {
+            async fn dial(&self, _uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+                Ok(Box::new(self.dial_real().await?))
+            }
+        }
+
+        // Delayed server-side close (160ms) strictly exceeds RETIRE_TEARDOWN_BUDGET (80ms), so the
+        // first reconnect attempt MUST observe a real 1-slot busy rejection and retry cleanly!
+        let close_delay = Duration::from_millis(160);
+        let params = ReconnectParams {
+            base: Duration::from_millis(25),
+            max: Duration::from_millis(60),
+            hold: Duration::from_secs(3),
+        };
+
+        // Part A: Simple mode (`spawn_with_kick`) against REAL 1-slot TCP/MUX server.
+        {
+            let server = RealOneSlotServer::spawn(close_delay).await;
+            let transport = RealMuxTransport { addr: server.addr };
+            let seed = transport.dial_real().await.expect("gen 1 connects");
+            assert_eq!(server.slot.available_permits(), 0);
+            let kick = Arc::new(Notify::new());
+            let rt = ReconnectingTunnel::spawn_with_kick(
+                transport,
+                format!("leshiy://k@{}", server.addr),
+                TransportPref::Tcp,
+                Arc::new(seed),
+                params,
+                Arc::clone(&kick),
+            );
+
+            // Verify gen-1 stream works end-to-end before forced reconnect.
+            let gen1_stream = rt.open("echo1.example:443").await.unwrap();
+            gen1_stream
+                .send(Bytes::from_static(b"gen1-hello"))
+                .await
+                .unwrap();
+            assert_eq!(gen1_stream.recv().await.unwrap().as_ref(), b"gen1-hello");
+
+            // Force reconnect while gen-1 keepalive Mux is completely healthy!
+            kick.notify_one();
+
+            timeout(Duration::from_secs(3), async {
+                while server.accepted_generations.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("forced reconnect must retry past delayed 1-slot server close and succeed");
+
+            assert!(
+                server.server_eof_observed.load(Ordering::SeqCst) >= 1,
+                "server must have observed real TCP EOF after client retired old Mux"
+            );
+            assert!(
+                server.rejected_busy.load(Ordering::SeqCst) >= 1,
+                "delayed 160ms server close (> 80ms retire budget) must trigger real 1-slot busy rejection before retry succeeds"
+            );
+
+            // Pre-kick stream from gen 1 must fail cleanly (old Mux closed) and NOT retry on gen 2!
+            let _ = gen1_stream.send(Bytes::from_static(b"after-kick")).await;
+            let gen1_after = timeout(Duration::from_secs(1), gen1_stream.recv()).await;
+            assert!(
+                matches!(gen1_after, Ok(Err(_)))
+                    || matches!(gen1_after, Ok(Ok(ref b)) if b.is_empty()),
+                "retired gen-1 stream must not receive echoed bytes after reconnect: {gen1_after:?}"
+            );
+
+            // New stream on gen 2 must echo cleanly end-to-end!
+            let gen2_stream = timeout(Duration::from_secs(2), rt.open("echo2.example:443"))
+                .await
+                .expect("open on gen 2 must not time out")
+                .expect("open on gen 2 succeeds");
+            gen2_stream
+                .send(Bytes::from_static(b"r4-m3-real-1slot-gen2"))
+                .await
+                .unwrap();
+            assert_eq!(
+                gen2_stream.recv().await.unwrap().as_ref(),
+                b"r4-m3-real-1slot-gen2"
+            );
+            drop(gen2_stream);
+            drop(gen1_stream);
+            drop(rt);
+
+            // Dropping ReconnectingTunnel closes gen-2 TCP socket and releases the sole permit!
+            timeout(Duration::from_secs(2), async {
+                while server.slot.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dropping ReconnectingTunnel must free gen-2 server slot");
+        }
+
+        // Part B: Failover mode (`spawn_with_failover`) against REAL 1-slot TCP/MUX server.
+        {
+            let server = RealOneSlotServer::spawn(close_delay).await;
+            let transport = RealMuxTransport { addr: server.addr };
+            let seed = transport.dial_real().await.expect("gen 1 connects");
+            let cache = Arc::new(NetworkProfileCache::new());
+            let pool = Arc::new(FailoverPool::new(
+                vec![FailoverCandidate::new(
+                    "srv-real-1slot",
+                    "Real 1-Slot VPS",
+                    format!("leshiy://k@{}", server.addr),
+                )],
+                SelectorMode::Auto,
+                UsageProfile::Auto,
+                cache,
+            ));
+            let rt = ReconnectingTunnel::spawn_with_failover(
+                transport,
+                pool,
+                TransportPref::Auto,
+                "srv-real-1slot",
+                Arc::new(seed),
+                params,
+                Arc::new(Notify::new()),
+            );
+
+            rt.notify_network_change(NetworkFingerprint::from_typed(
+                InterfaceType::Cellular,
+                "lte-real-1slot",
+                IpFamily::Ipv4,
+            ));
+
+            timeout(Duration::from_secs(3), async {
+                while server.accepted_generations.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("failover-mode forced reconnect must retry past delayed 1-slot close without deadlock");
+
+            assert!(server.server_eof_observed.load(Ordering::SeqCst) >= 1);
+            assert!(server.rejected_busy.load(Ordering::SeqCst) >= 1);
+
+            let s2 = timeout(Duration::from_secs(2), rt.open("failover-gen2.example:443"))
+                .await
+                .expect("open on failover gen 2 must not time out")
+                .expect("open on failover gen 2 succeeds");
+            s2.send(Bytes::from_static(b"failover-gen2-ok"))
+                .await
+                .unwrap();
+            assert_eq!(s2.recv().await.unwrap().as_ref(), b"failover-gen2-ok");
+            drop(s2);
+            drop(rt);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_m4_generation_change_inside_network_a_rejects_stale_live_rtt_and_isolates_addr_cache_across_a_b_a()
+     {
+        use crate::adapter::dial::{build_auto_candidates, race_auto_candidates};
+        use crate::failover::FailoverCandidate;
+        use crate::health::{InterfaceType, IpFamily, SelectorMode, UsageProfile};
+        use crate::ladder::{AegisTier, NetworkProfileCache};
+        use crate::{CancelToken, DialBudget};
+        use leshiy_quic::client::{
+            QuicAddrCacheAction, QuicAddrCacheUpdate, last_good_addr_cache, scoped_host_cache_key,
+        };
+        use leshiy_quic::endpoint::CertVerification;
+        use leshiy_reality::config::{
+            AegisUriOptions, QuicEndpoint, RealityUri, format_reality_uri_aegis,
+        };
+
+        let addr_gen1: SocketAddr = "198.51.100.201:443".parse().unwrap();
+        let addr_gen2: SocketAddr = "198.51.100.202:443".parse().unwrap();
+        let qep = QuicEndpoint {
+            addr: "198.51.100.201:8443".into(),
+            sni: "gen-inside-a.example.test".into(),
+            cert_sha256: Some([0x91u8; 32]),
+        };
+        let uri_str = format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.201:443",
+            "gen-inside-a.example.test",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed = RealityUri::parse(&uri_str).unwrap();
+        let net_a =
+            NetworkFingerprint::from_typed(InterfaceType::Wifi, "wifi-gen-a", IpFamily::Ipv4);
+        let net_b =
+            NetworkFingerprint::from_typed(InterfaceType::Cellular, "lte-gen-b", IpFamily::Ipv4);
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        cache.set_network_fingerprint(&net_a);
+        let pool = Arc::new(FailoverPool::new(
+            vec![FailoverCandidate::new("srv-a", "Server A", uri_str.clone())],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            Arc::clone(&cache),
+        ));
+        pool.on_network_changed(net_a.clone());
+
+        // Seed gen 1 with committed ActiveDialInfo on Network A.
+        let seed_drop = Arc::new(Notify::new());
+        let seed_alive = Arc::new(AtomicBool::new(true));
+        let seed_rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let gen1_id = cache.next_connection_generation();
+        cache.set_active_dial(crate::ladder::ActiveDialInfo {
+            dial_generation: gen1_id,
+            tier: AegisTier::L2Reality,
+            transport_kind: TransportKind::Tcp,
+            route_key: seed_rk.clone(),
+            server_addr: parsed.server_addr.clone(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("seed-gen1".into()),
+            established_at: std::time::Instant::now(),
+        });
+        let seed_tunnel: Arc<dyn Tunnel> = Arc::new(AddressedFakeTunnel {
+            drop_signal: Arc::clone(&seed_drop),
+            alive: Arc::clone(&seed_alive),
+            addr: addr_gen1,
+            rtt_us: Some(20_000),
+            kind: TransportKind::Tcp,
+        });
+
+        struct Gen2RaceTransport {
+            cache: Arc<NetworkProfileCache>,
+            decision_log: Arc<Mutex<crate::health::DecisionLog>>,
+            parsed: RealityUri,
+            addr_gen2: SocketAddr,
+        }
+
+        #[async_trait]
+        impl Transport for Gen2RaceTransport {
+            async fn dial(&self, _uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+                let rk = self.cache.scoped_route_key_for_uri(&self.parsed).as_key();
+                let cands = build_auto_candidates(&self.cache, &rk, &self.parsed);
+                let addr = self.addr_gen2;
+                race_auto_candidates(
+                    cands,
+                    &rk,
+                    &self.cache,
+                    &self.decision_log,
+                    DialBudget {
+                        total: Duration::from_secs(2),
+                        stagger_delay: Duration::from_millis(50),
+                        max_concurrent: 2,
+                    },
+                    CancelToken::new(),
+                    Arc::new(AtomicBool::new(false)),
+                    move |cand| async move {
+                        if cand.tier == Some(AegisTier::L2Reality) {
+                            Ok(Box::new(AddressedFakeTunnel {
+                                drop_signal: Arc::new(Notify::new()),
+                                alive: Arc::new(AtomicBool::new(true)),
+                                addr,
+                                rtt_us: Some(18_000),
+                                kind: TransportKind::Tcp,
+                            }) as Box<dyn Tunnel>)
+                        } else {
+                            std::future::pending().await
+                        }
+                    },
+                )
+                .await
+                .map_err(|_| ClientError::ConnectFailed)
+            }
+        }
+
+        let tunnel = ReconnectingTunnel::spawn_with_failover(
+            Gen2RaceTransport {
+                cache: Arc::clone(&cache),
+                decision_log: pool.decision_log(),
+                parsed: RealityUri::parse(&uri_str).unwrap(),
+                addr_gen2,
+            },
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_tunnel,
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+
+        let snap_gen1 = tunnel.live_telemetry_snapshot();
+        assert!(!snap_gen1.reconnecting);
+        assert_eq!(snap_gen1.active_dial_generation, Some(gen1_id));
+        let epoch_a = snap_gen1.network_epoch;
+
+        // Trigger a generation change INSIDE Network A (SAME network_epoch, NO network switch!).
+        seed_alive.store(false, Ordering::SeqCst);
+        seed_drop.notify_one();
+        timeout(Duration::from_secs(2), async {
+            while tunnel.active_dial_generation() == Some(gen1_id)
+                || tunnel.active_dial_generation().is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gen 2 must connect within Network A");
+
+        let snap_gen2 = tunnel.live_telemetry_snapshot();
+        assert_eq!(
+            snap_gen2.network_epoch, epoch_a,
+            "generation swap inside Network A keeps the same network_epoch"
+        );
+        assert_ne!(
+            snap_gen2.active_dial_generation,
+            snap_gen1.active_dial_generation
+        );
+        assert!(snap_gen2.tunnel_generation > snap_gen1.tunnel_generation);
+
+        let ewma_before = pool
+            .selector()
+            .lock()
+            .unwrap()
+            .history()
+            .get(&net_a, "srv-a")
+            .and_then(|h| h.transport_stats(TransportKind::Tcp).rtt_ms);
+
+        // Stale gen-1 live RTT reports (both by epoch+dial_gen AND by snapshot) MUST be rejected!
+        assert!(
+            !tunnel.report_live_rtt_for_epoch(
+                epoch_a,
+                Some(gen1_id),
+                "srv-a",
+                999.0,
+                TransportKind::Tcp,
+            ),
+            "stale dial_generation inside the same epoch MUST be rejected by report_live_rtt_for_epoch"
+        );
+        assert!(
+            !tunnel.report_live_rtt_for_snapshot(&snap_gen1, "srv-a", 999.0, TransportKind::Tcp),
+            "stale snapshot inside the same epoch MUST be rejected by report_live_rtt_for_snapshot"
+        );
+        let ewma_after_stale = pool
+            .selector()
+            .lock()
+            .unwrap()
+            .history()
+            .get(&net_a, "srv-a")
+            .and_then(|h| h.transport_stats(TransportKind::Tcp).rtt_ms);
+        assert_eq!(
+            ewma_before, ewma_after_stale,
+            "rejected stale-generation live RTT must NOT mutate EndpointSelector EWMA"
+        );
+
+        // Fresh gen-2 live RTT reports succeed cleanly!
+        assert!(tunnel.report_live_rtt_for_epoch(
+            epoch_a,
+            snap_gen2.active_dial_generation,
+            "srv-a",
+            14.0,
+            TransportKind::Tcp,
+        ));
+        assert!(
+            tunnel.report_live_rtt_for_snapshot(&snap_gen2, "srv-a", 12.0, TransportKind::Tcp,)
+        );
+
+        // Part B: Verify scoped QUIC LastGoodAddrCache isolation across A -> B -> A!
+        let ver = CertVerification::Pinned(qep.cert_sha256.unwrap());
+        let key_a_e0 = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            &qep.sni,
+            &ver,
+        );
+        let stale_addr: SocketAddr = "198.51.100.201:8443".parse().unwrap();
+        let fresh_addr: SocketAddr = "198.51.100.209:8443".parse().unwrap();
+        last_good_addr_cache().invalidate(&key_a_e0);
+
+        // Stage an epoch-0 commit with addr_update BEFORE switching A -> B -> A.
+        let snap_e0 = cache.snapshot_dial_context(&parsed, None);
+        let stale_commit = crate::ladder::DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap_e0,
+            connect_records: Vec::new(),
+            udp_action: crate::ladder::DeferredUdpAction::None,
+            reality_updates: crate::ladder::DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: key_a_e0.clone(),
+                action: QuicAddrCacheAction::Record(stale_addr),
+            }),
+            success: None,
+        };
+
+        tunnel.notify_network_change(net_b);
+        let key_b_e1 = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            &qep.sni,
+            &ver,
+        );
+        tunnel.notify_network_change(net_a);
+        let key_a_e2 = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            &qep.sni,
+            &ver,
+        );
+        last_good_addr_cache().invalidate(&key_b_e1);
+        last_good_addr_cache().invalidate(&key_a_e2);
+
+        // Epoch-2 fresh commit succeeds and records fresh_addr ONLY for key_a_e2.
+        let snap_e2 = cache.snapshot_dial_context(&parsed, None);
+        let fresh_commit = crate::ladder::DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap_e2,
+            connect_records: Vec::new(),
+            udp_action: crate::ladder::DeferredUdpAction::None,
+            reality_updates: crate::ladder::DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: key_a_e2.clone(),
+                action: QuicAddrCacheAction::Record(fresh_addr),
+            }),
+            success: None,
+        };
+        assert!(fresh_commit.apply_if_epoch_current().is_ok());
+
+        // Stale epoch-0 commit is rejected and NEVER writes stale_addr!
+        assert!(stale_commit.apply_if_epoch_current().is_err());
+        assert_eq!(last_good_addr_cache().get(&key_a_e0), None);
+        assert_eq!(last_good_addr_cache().get(&key_b_e1), None);
+        assert_eq!(last_good_addr_cache().get(&key_a_e2), Some(fresh_addr));
+
+        last_good_addr_cache().invalidate(&key_a_e0);
+        last_good_addr_cache().invalidate(&key_b_e1);
+        last_good_addr_cache().invalidate(&key_a_e2);
     }
 }

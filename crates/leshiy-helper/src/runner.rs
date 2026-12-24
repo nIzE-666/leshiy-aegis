@@ -298,21 +298,86 @@ fn decision_log_summaries(pool: &FailoverPool) -> Vec<String> {
         .collect()
 }
 
+/// Shared network-epoch synchronization handle passed from [`EngineRunner`] into `prepare()`
+/// and [`dial_initial_candidate_guarded`] so initial dials, health writes, post-dial gateway
+/// discovery, telemetry publication, and supervisor handoff execute transactionally against
+/// concurrent `notify_network_change` calls (M4).
+#[derive(Clone)]
+struct NetworkEpochGuard {
+    network_sync: Arc<Mutex<()>>,
+    network_change_seq: Arc<AtomicU64>,
+    current_network: Arc<Mutex<Option<NetworkFingerprint>>>,
+}
+
+impl NetworkEpochGuard {
+    #[cfg(test)]
+    fn standalone() -> Self {
+        Self {
+            network_sync: Arc::new(Mutex::new(())),
+            network_change_seq: Arc::new(AtomicU64::new(0)),
+            current_network: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Atomically sync `pool`'s `EndpointSelector` & `NetworkProfileCache` to the latest
+    /// `current_network` fingerprint under `network_sync` and return
+    /// `(network_change_seq, cache_network_epoch)`.
+    fn sync_pool_and_capture_epoch(&self, pool: &FailoverPool) -> (u64, u64) {
+        let _guard = self.network_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.network_change_seq.load(Ordering::Acquire);
+        if let Some(fp) = self
+            .current_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            {
+                let selector = pool.selector();
+                let mut sel = selector.lock().unwrap_or_else(|e| e.into_inner());
+                if sel.network() != &fp {
+                    sel.set_network(fp.clone());
+                }
+            }
+            if pool.cache().current_network() != fp.as_str() {
+                pool.cache().set_network_fingerprint(&fp);
+            }
+        }
+        let epoch = pool.cache().network_epoch();
+        (seq, epoch)
+    }
+
+    fn is_current(&self, pool: &FailoverPool, expected_seq: u64, expected_epoch: u64) -> bool {
+        self.network_change_seq.load(Ordering::Acquire) == expected_seq
+            && pool.cache().network_epoch() == expected_epoch
+    }
+}
+
+struct InitialDialOutcome {
+    candidate: FailoverCandidate,
+    tunnel: Arc<dyn Tunnel>,
+    rtt_ms: u64,
+    kind: TransportKind,
+    dial_seq: u64,
+    dial_epoch: u64,
+    dial_generation: Option<u64>,
+}
+
 /// Dial initial candidates in [`FailoverPool::select_ordered_candidates`] order using `transport`
 /// (which runs [`leshiy_client::ConnectionManager::race_transports`] for [`RealTransport`] in
-/// `Auto` mode), recording dial successes/failures into [`leshiy_client::EndpointSelector`].
-async fn dial_initial_candidate<T: Transport>(
+/// `Auto` mode), synchronizing deferred dial commits AND `EndpointSelector` health updates
+/// atomically under `net_guard.network_sync` against concurrent `notify_network_change` (M4).
+async fn dial_initial_candidate_guarded<T: Transport>(
     transport: &T,
     pool: &FailoverPool,
     pref: TransportPref,
     dial_timeout: Duration,
     telemetry: &TelemetryUpdater,
-) -> Result<(FailoverCandidate, Arc<dyn Tunnel>, u64, TransportKind), HelperError> {
-    let cache = pool.cache();
+    net_guard: &NetworkEpochGuard,
+) -> Result<InitialDialOutcome, HelperError> {
     let mut last_err = String::from("dial failed");
 
-    for _network_restart in 0..4 {
-        let pass_epoch = cache.network_epoch();
+    for _network_restart in 0..6 {
+        let (pass_seq, pass_epoch) = net_guard.sync_pool_and_capture_epoch(pool);
         let candidates = pool.select_ordered_candidates();
         if candidates.is_empty() {
             return Err(HelperError::Engine(
@@ -322,7 +387,7 @@ async fn dial_initial_candidate<T: Transport>(
 
         let mut restarted_for_network = false;
         for cand in candidates {
-            if cache.network_epoch() != pass_epoch {
+            if !net_guard.is_current(pool, pass_seq, pass_epoch) {
                 restarted_for_network = true;
                 break;
             }
@@ -332,7 +397,7 @@ async fn dial_initial_candidate<T: Transport>(
                 transport = transport_label(pref),
                 "dialing failover candidate"
             );
-            let dial_epoch = cache.network_epoch();
+            let (dial_seq, dial_epoch) = (pass_seq, pass_epoch);
             let dial_start = Instant::now();
             let outcome = tokio::time::timeout(
                 dial_timeout,
@@ -341,21 +406,6 @@ async fn dial_initial_candidate<T: Transport>(
             .await;
             match outcome {
                 Ok((Ok(dialed), deferred_commit)) => {
-                    if cache.network_epoch() != dial_epoch {
-                        if let Some(commit) = deferred_commit {
-                            commit.discard();
-                        }
-                        drop(dialed);
-                        restarted_for_network = true;
-                        break;
-                    }
-                    if let Some(commit) = deferred_commit
-                        && commit.apply_if_epoch_current().is_err()
-                    {
-                        drop(dialed);
-                        restarted_for_network = true;
-                        break;
-                    }
                     let seed: Arc<dyn Tunnel> = Arc::from(dialed);
                     let kind = seed
                         .transport_kind()
@@ -371,28 +421,81 @@ async fn dial_initial_candidate<T: Transport>(
                             dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64
                         });
 
-                    pool.report_dial_success(&cand.id, rtt_ms_f64, kind);
-                    return Ok((cand, seed, rtt_ms_u64, kind));
+                    let committed = {
+                        let _sync = net_guard
+                            .network_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !net_guard.is_current(pool, dial_seq, dial_epoch) {
+                            if let Some(commit) = deferred_commit {
+                                commit.discard();
+                            }
+                            None
+                        } else {
+                            let dial_gen = match deferred_commit {
+                                Some(commit) => commit.apply_if_epoch_current().ok(),
+                                None => Some(None),
+                            };
+                            match dial_gen {
+                                None => None,
+                                Some(gen_id) => {
+                                    pool.report_dial_success(&cand.id, rtt_ms_f64, kind);
+                                    Some(gen_id)
+                                }
+                            }
+                        }
+                    };
+                    match committed {
+                        Some(dial_generation) => {
+                            return Ok(InitialDialOutcome {
+                                candidate: cand,
+                                tunnel: seed,
+                                rtt_ms: rtt_ms_u64,
+                                kind,
+                                dial_seq,
+                                dial_epoch,
+                                dial_generation,
+                            });
+                        }
+                        None => {
+                            drop(seed);
+                            restarted_for_network = true;
+                            break;
+                        }
+                    }
                 }
                 Ok((Err(err), deferred_commit)) => {
-                    if cache.network_epoch() != dial_epoch {
-                        if let Some(commit) = deferred_commit {
-                            commit.discard();
-                        }
-                        restarted_for_network = true;
-                        break;
-                    }
-                    if let Some(commit) = deferred_commit
-                        && commit.apply_if_epoch_current().is_err()
-                    {
-                        restarted_for_network = true;
-                        break;
-                    }
                     let failure = classify_client_error(&err);
-                    if pref == TransportPref::Auto {
-                        pool.report_dial_failure_all_transports(&cand.id, failure);
-                    } else {
-                        pool.report_dial_failure(&cand.id, failure, default_transport_kind(pref));
+                    let stale = {
+                        let _sync = net_guard
+                            .network_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !net_guard.is_current(pool, dial_seq, dial_epoch) {
+                            if let Some(commit) = deferred_commit {
+                                commit.discard();
+                            }
+                            true
+                        } else if let Some(commit) = deferred_commit
+                            && commit.apply_if_epoch_current().is_err()
+                        {
+                            true
+                        } else {
+                            if pref == TransportPref::Auto {
+                                pool.report_dial_failure_all_transports(&cand.id, failure);
+                            } else {
+                                pool.report_dial_failure(
+                                    &cand.id,
+                                    failure,
+                                    default_transport_kind(pref),
+                                );
+                            }
+                            false
+                        }
+                    };
+                    if stale {
+                        restarted_for_network = true;
+                        break;
                     }
                     tracing::warn!(
                         server_id = %cand.id,
@@ -402,27 +505,40 @@ async fn dial_initial_candidate<T: Transport>(
                         "candidate dial failed"
                     );
                     last_err = format!("dial failed ({}): {err}", cand.label);
-                    let tail = decision_log_summaries(pool);
-                    telemetry.update_if_changed(|t| {
-                        t.decision_log_tail = tail;
-                    });
+                    if net_guard.is_current(pool, dial_seq, dial_epoch) {
+                        let tail = decision_log_summaries(pool);
+                        telemetry.update_if_changed(|t| {
+                            t.decision_log_tail = tail;
+                        });
+                    }
                 }
                 Err(_) => {
-                    if cache.network_epoch() != dial_epoch {
+                    let stale = {
+                        let _sync = net_guard
+                            .network_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !net_guard.is_current(pool, dial_seq, dial_epoch) {
+                            true
+                        } else {
+                            if pref == TransportPref::Auto {
+                                pool.report_dial_failure_all_transports(
+                                    &cand.id,
+                                    ConnectionFailure::Timeout,
+                                );
+                            } else {
+                                pool.report_dial_failure(
+                                    &cand.id,
+                                    ConnectionFailure::Timeout,
+                                    default_transport_kind(pref),
+                                );
+                            }
+                            false
+                        }
+                    };
+                    if stale {
                         restarted_for_network = true;
                         break;
-                    }
-                    if pref == TransportPref::Auto {
-                        pool.report_dial_failure_all_transports(
-                            &cand.id,
-                            ConnectionFailure::Timeout,
-                        );
-                    } else {
-                        pool.report_dial_failure(
-                            &cand.id,
-                            ConnectionFailure::Timeout,
-                            default_transport_kind(pref),
-                        );
                     }
                     tracing::warn!(
                         server_id = %cand.id,
@@ -430,10 +546,12 @@ async fn dial_initial_candidate<T: Transport>(
                         "candidate dial timed out"
                     );
                     last_err = format!("dial timed out ({})", cand.label);
-                    let tail = decision_log_summaries(pool);
-                    telemetry.update_if_changed(|t| {
-                        t.decision_log_tail = tail;
-                    });
+                    if net_guard.is_current(pool, dial_seq, dial_epoch) {
+                        let tail = decision_log_summaries(pool);
+                        telemetry.update_if_changed(|t| {
+                            t.decision_log_tail = tail;
+                        });
+                    }
                 }
             }
         }
@@ -443,6 +561,21 @@ async fn dial_initial_candidate<T: Transport>(
     }
 
     Err(HelperError::Engine(last_err))
+}
+
+#[cfg(test)]
+async fn dial_initial_candidate<T: Transport>(
+    transport: &T,
+    pool: &FailoverPool,
+    pref: TransportPref,
+    dial_timeout: Duration,
+    telemetry: &TelemetryUpdater,
+) -> Result<(FailoverCandidate, Arc<dyn Tunnel>, u64, TransportKind), HelperError> {
+    let guard = NetworkEpochGuard::standalone();
+    let res =
+        dial_initial_candidate_guarded(transport, pool, pref, dial_timeout, telemetry, &guard)
+            .await?;
+    Ok((res.candidate, res.tunnel, res.rtt_ms, res.kind))
 }
 
 /// Extract the REAL connected upstream server IP from [`Tunnel::remote_addr`], falling back to
@@ -542,6 +675,9 @@ struct ActiveRuntime {
     tunnel: Arc<ReconnectingTunnel>,
     pool: Arc<FailoverPool>,
     pref: TransportPref,
+    /// Exact `network_change_seq` validated when `prepare()` constructed `tunnel` (`None` in
+    /// direct unit-test harnesses that fall back to `start_net_seq`).
+    prepared_net_seq: Option<u64>,
 }
 
 /// RAII guard ensuring `active_runtime` is cleared on every exit path (normal stop, error, panic).
@@ -777,6 +913,29 @@ fn compute_backup_state(
     cache: &NetworkProfileCache,
     route_key: Option<&str>,
 ) -> String {
+    compute_backup_state_at(
+        pref,
+        active_uri,
+        actual_tier,
+        actual_kind,
+        udp_mark_kind,
+        cache,
+        route_key,
+        Instant::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_backup_state_at(
+    pref: TransportPref,
+    active_uri: Option<&str>,
+    actual_tier: Option<AegisTier>,
+    actual_kind: Option<TransportKind>,
+    udp_mark_kind: Option<&str>,
+    cache: &NetworkProfileCache,
+    route_key: Option<&str>,
+    now: Instant,
+) -> String {
     if pref != TransportPref::Auto {
         return "manual".to_string();
     }
@@ -787,7 +946,11 @@ fn compute_backup_state(
     let has_dns = parsed.as_ref().is_some_and(|u| u.dns.is_some());
 
     let any_verified = |tiers: &[AegisTier]| -> bool {
-        route_key.is_some_and(|rk| tiers.iter().any(|&t| cache.has_verified_live_tier(rk, t)))
+        route_key.is_some_and(|rk| {
+            tiers
+                .iter()
+                .any(|&t| cache.has_verified_live_tier_at(rk, t, now))
+        })
     };
 
     // Exact tier takes precedence over coarse TransportKind so L3 MicroPool and L4 DNS always
@@ -1126,12 +1289,9 @@ async fn sample_live_telemetry(
             if let Some(ref server_id) = active_server_id {
                 let kind =
                     live_transport_kind.unwrap_or_else(|| default_transport_kind(runtime.pref));
-                let _ = runtime.tunnel.report_live_rtt_for_epoch(
-                    live.network_epoch,
-                    server_id,
-                    rtt_ms_f64,
-                    kind,
-                );
+                let _ = runtime
+                    .tunnel
+                    .report_live_rtt_for_snapshot(&live, server_id, rtt_ms_f64, kind);
             }
             Some(us.saturating_add(500) / 1000)
         } else {
@@ -1396,12 +1556,14 @@ impl EngineRunner {
 
     /// Preparation has no TUN/route mutations and may be cancelled by Stop.
     /// Advances phases through `ValidatingConfig` -> `ResolvingServer` -> `Connecting`.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         params: &StartParams,
         cache: Arc<NetworkProfileCache>,
         pacer: Arc<HandshakePacer>,
         current_network: Option<NetworkFingerprint>,
         health_path: Option<PathBuf>,
+        net_guard: NetworkEpochGuard,
         telemetry: &TelemetryUpdater,
     ) -> Result<((Arc<ReconnectingTunnel>, TunConfig), Option<ActiveRuntime>), HelperError> {
         // Phase 1: ValidatingConfig
@@ -1448,97 +1610,136 @@ impl EngineRunner {
         });
 
         // Phase 3: Connecting — iterate FailoverPool candidates via RealTransport (which races
-        // transports through ConnectionManager::race_transports() in Auto mode).
+        // transports through ConnectionManager::race_transports() in Auto mode), retrying cleanly
+        // if an OS network change invalidates the dial, server IP, or discovered gateway before
+        // supervisor publication (M4).
         telemetry.set_phase(HelperPhase::Connecting);
-        let (active_cand, seed, dial_rtt_ms, kind) =
-            dial_initial_candidate(&transport, &pool, pref, DIAL_TIMEOUT, telemetry).await?;
+        for _prepare_attempt in 0..6 {
+            let dial = dial_initial_candidate_guarded(
+                &transport,
+                &pool,
+                pref,
+                DIAL_TIMEOUT,
+                telemetry,
+                &net_guard,
+            )
+            .await?;
 
-        // Extract the REAL connected upstream IP from `Tunnel::remote_addr()`, falling back to
-        // DNS resolution ONLY when the transport does not expose `remote_addr()`.
-        let server_ip = resolve_connected_server_ip(seed.as_ref(), &active_cand.uri).await?;
+            // Extract the REAL connected upstream IP from `Tunnel::remote_addr()`, falling back to
+            // DNS resolution ONLY when the transport does not expose `remote_addr()`.
+            let server_ip =
+                resolve_connected_server_ip(dial.tunnel.as_ref(), &dial.candidate.uri).await?;
+            if !net_guard.is_current(&pool, dial.dial_seq, dial.dial_epoch) {
+                drop(dial.tunnel);
+                continue;
+            }
 
-        // Gateway matching the server's family (so a v6-reached server gets a v6 exception).
-        let orig_gateway = if server_ip.is_ipv4() {
-            leshiy_tun::discover::default_gateway_v4().await
-        } else {
-            leshiy_tun::discover::default_gateway_v6().await
+            // Gateway matching the server's family (so a v6-reached server gets a v6 exception).
+            let orig_gateway = if server_ip.is_ipv4() {
+                leshiy_tun::discover::default_gateway_v4().await
+            } else {
+                leshiy_tun::discover::default_gateway_v6().await
+            }
+            .map_err(|e| HelperError::Engine(format!("discover default gateway: {e}")))?;
+            // Best-effort v6 gateway for IPv6 split-tunnel excludes (v4-reached server).
+            let orig_gateway6 = if server_ip.is_ipv6() {
+                None
+            } else {
+                leshiy_tun::discover::default_gateway_v6().await.ok()
+            };
+            if !net_guard.is_current(&pool, dial.dial_seq, dial.dial_epoch) {
+                drop(dial.tunnel);
+                continue;
+            }
+
+            // Pre-resolve every configured failover candidate IP before TunEngine installs routes
+            // and OS firewall kill-switch rules, so backup servers are immediately reachable if the
+            // active server dies under `KillSwitchMode::Strict` / `AlwaysOn`.
+            let extra_server_ips = pool.resolve_all_candidate_ips().await;
+
+            // Atomically verify `(dial_seq, dial_epoch)` under `network_sync` before publishing
+            // post-dial telemetry and wrapping `seed` in `ReconnectingTunnel::spawn_with_failover`.
+            let finalized = {
+                let _sync = net_guard
+                    .network_sync
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !net_guard.is_current(&pool, dial.dial_seq, dial.dial_epoch) {
+                    None
+                } else {
+                    let active_transport = if pref == TransportPref::Auto {
+                        dial.kind.as_str().to_string()
+                    } else {
+                        transport_label(pref).to_string()
+                    };
+                    let post_dial_tail = decision_log_summaries(&pool);
+                    let post_dial_gen = dial
+                        .dial_generation
+                        .or_else(|| cache.active_dial_info().map(|d| d.dial_generation));
+                    let post_dial_transport_snap = collect_transport_telemetry_for_generation(
+                        Some(&pool),
+                        &cache,
+                        pref,
+                        Some(&dial.candidate.uri),
+                        Some(&dial.candidate.id),
+                        Some(dial.kind),
+                        post_dial_gen,
+                        None,
+                    );
+                    telemetry.update(|t| {
+                        t.active_server_ip = Some(server_ip.to_string());
+                        t.active_server_label = Some(dial.candidate.label.clone());
+                        t.active_transport = Some(active_transport);
+                        t.rtt_ms = Some(dial.rtt_ms);
+                        t.decision_log_tail = post_dial_tail;
+                        apply_transport_telemetry(t, post_dial_transport_snap);
+                    });
+
+                    tracing::info!(
+                        server_id = %dial.candidate.id,
+                        label = %dial.candidate.label,
+                        %server_ip,
+                        %orig_gateway,
+                        rtt_ms = dial.rtt_ms,
+                        "tunnel dialed; wrapping in ReconnectingTunnel::spawn_with_failover"
+                    );
+
+                    let kick = Arc::new(tokio::sync::Notify::new());
+                    let tunnel = ReconnectingTunnel::spawn_with_failover(
+                        transport.clone(),
+                        Arc::clone(&pool),
+                        pref,
+                        dial.candidate.id.clone(),
+                        dial.tunnel.clone(),
+                        ReconnectParams::default(),
+                        kick,
+                    );
+                    let runtime = ActiveRuntime {
+                        tunnel: Arc::clone(&tunnel),
+                        pool: Arc::clone(&pool),
+                        pref,
+                        prepared_net_seq: Some(dial.dial_seq),
+                    };
+                    let cfg = build_tun_config(
+                        params,
+                        dns_ip,
+                        server_ip,
+                        extra_server_ips,
+                        orig_gateway,
+                        orig_gateway6,
+                    );
+                    Some(((tunnel, cfg), Some(runtime)))
+                }
+            };
+            if let Some(ready) = finalized {
+                return Ok(ready);
+            }
+            drop(dial.tunnel);
         }
-        .map_err(|e| HelperError::Engine(format!("discover default gateway: {e}")))?;
-        // Best-effort v6 gateway for IPv6 split-tunnel excludes (v4-reached server).
-        let orig_gateway6 = if server_ip.is_ipv6() {
-            None
-        } else {
-            leshiy_tun::discover::default_gateway_v6().await.ok()
-        };
 
-        let active_transport = if pref == TransportPref::Auto {
-            kind.as_str().to_string()
-        } else {
-            transport_label(pref).to_string()
-        };
-        let post_dial_tail = decision_log_summaries(&pool);
-        let post_dial_gen = cache.active_dial_info().map(|d| d.dial_generation);
-        let post_dial_transport_snap = collect_transport_telemetry_for_generation(
-            Some(&pool),
-            &cache,
-            pref,
-            Some(&active_cand.uri),
-            Some(&active_cand.id),
-            Some(kind),
-            post_dial_gen,
-            None,
-        );
-        telemetry.update(|t| {
-            t.active_server_ip = Some(server_ip.to_string());
-            t.active_server_label = Some(active_cand.label.clone());
-            t.active_transport = Some(active_transport);
-            t.rtt_ms = Some(dial_rtt_ms);
-            t.decision_log_tail = post_dial_tail;
-            apply_transport_telemetry(t, post_dial_transport_snap);
-        });
-
-        tracing::info!(
-            server_id = %active_cand.id,
-            label = %active_cand.label,
-            %server_ip,
-            %orig_gateway,
-            rtt_ms = dial_rtt_ms,
-            "tunnel dialed; wrapping in ReconnectingTunnel::spawn_with_failover"
-        );
-
-        // Auto-reconnect and automatically fail over across saved servers if the upstream drops
-        // (WSL2 NAT reset, sleep/resume, idle eviction, ISP route block). The TUN device, routes,
-        // and DNS stay in place while `server_ip_rx` live-updates host bypass routes & OS
-        // kill-switch allowlists whenever the active server IP changes.
-        let kick = Arc::new(tokio::sync::Notify::new());
-        let tunnel = ReconnectingTunnel::spawn_with_failover(
-            transport,
-            Arc::clone(&pool),
-            pref,
-            active_cand.id.clone(),
-            seed,
-            ReconnectParams::default(),
-            kick,
-        );
-        // Pre-resolve every configured failover candidate IP before TunEngine installs routes and
-        // OS firewall kill-switch rules, so backup servers are immediately reachable if the active
-        // server dies under `KillSwitchMode::Strict` / `AlwaysOn`.
-        let extra_server_ips = pool.resolve_all_candidate_ips().await;
-        let runtime = ActiveRuntime {
-            tunnel: Arc::clone(&tunnel),
-            pool,
-            pref,
-        };
-
-        let cfg = build_tun_config(
-            params,
-            dns_ip,
-            server_ip,
-            extra_server_ips,
-            orig_gateway,
-            orig_gateway6,
-        );
-        Ok(((tunnel, cfg), Some(runtime)))
+        Err(HelperError::Engine(
+            "network changed repeatedly during initial tunnel setup".into(),
+        ))
     }
 
     /// Own the worker before polling preparation, and gate `State::Connected` strictly on the
@@ -1659,8 +1860,9 @@ impl EngineRunner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(fp) = latest_fp {
+                    let expected_seq = rt.prepared_net_seq.unwrap_or(start_net_seq);
                     let net_changed_during_prepare =
-                        network_change_seq.load(Ordering::Acquire) != start_net_seq;
+                        network_change_seq.load(Ordering::Acquire) != expected_seq;
                     let selector_differs = rt
                         .pool
                         .selector()
@@ -1888,6 +2090,11 @@ impl VpnRunner for EngineRunner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let health_path = self.health_path.clone();
+        let net_guard = NetworkEpochGuard {
+            network_sync: Arc::clone(&self.network_sync),
+            network_change_seq: Arc::clone(&self.network_change_seq),
+            current_network: Arc::clone(&self.current_network),
+        };
 
         self.start_prepared_with_runtime(
             move |telemetry| async move {
@@ -1897,6 +2104,7 @@ impl VpnRunner for EngineRunner {
                     pacer,
                     current_network,
                     health_path,
+                    net_guard,
                     &telemetry,
                 )
                 .await
@@ -1969,9 +2177,9 @@ impl VpnRunner for EngineRunner {
         let short_id = fp.short_id().to_string();
         // Synchronize fingerprint update with supervisor notification so `profile_cache` is NEVER
         // advanced ahead of `ReconnectingTunnel`'s `publish_guard` / `network_epoch` invalidation.
-        let runtime = {
+        let (runtime, notify_seq) = {
             let _net_guard = self.network_sync.lock().unwrap_or_else(|e| e.into_inner());
-            self.network_change_seq.fetch_add(1, Ordering::AcqRel);
+            let notify_seq = self.network_change_seq.fetch_add(1, Ordering::AcqRel) + 1;
             *self
                 .current_network
                 .lock()
@@ -1998,10 +2206,13 @@ impl VpnRunner for EngineRunner {
                     self.profile_cache.bump_network_epoch();
                 }
             }
-            runtime
+            (runtime, notify_seq)
         };
 
         if let Some(rt) = runtime {
+            if self.network_change_seq.load(Ordering::Acquire) != notify_seq {
+                return Ok(());
+            }
             let tail = decision_log_summaries(&rt.pool);
             let active_cand = rt.pool.active_candidate().or_else(|| {
                 rt.tunnel
@@ -2023,6 +2234,9 @@ impl VpnRunner for EngineRunner {
                 Some(0),
                 None,
             );
+            if self.network_change_seq.load(Ordering::Acquire) != notify_seq {
+                return Ok(());
+            }
             let was_degraded_or_waiting = matches!(
                 self.telemetry().phase,
                 HelperPhase::Degraded | HelperPhase::WaitingForNetwork
@@ -3016,6 +3230,7 @@ mod tests {
             tunnel: Arc::clone(&reconnecting),
             pool: Arc::clone(&pool),
             pref: TransportPref::Auto,
+            prepared_net_seq: None,
         };
         let mut telemetry_rx = runner.subscribe_telemetry();
 
@@ -3339,6 +3554,7 @@ mod tests {
             tunnel: reconnecting,
             pool: Arc::clone(&pool),
             pref: TransportPref::Auto,
+            prepared_net_seq: None,
         };
         let mut telemetry_rx = runner.subscribe_telemetry();
 
@@ -3838,6 +4054,7 @@ mod tests {
                 tunnel: rt_tunnel,
                 pool: pool_c,
                 pref: TransportPref::Auto,
+                prepared_net_seq: None,
             };
             runner_c
                 .start_prepared_with_runtime(
@@ -3956,6 +4173,248 @@ mod tests {
                 Some(&rk),
             ),
             "configured"
+        );
+    }
+
+    #[test]
+    fn r4_n6_helper_backup_state_stays_configured_after_large_ul_only_and_expires_after_ttl() {
+        use leshiy_client::ladder::{
+            PassiveGoodputTracker, TRANSPORT_HISTORY_TTL, TransferDirection,
+        };
+
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.68:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x99u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.68:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed = RealityUri::parse(&aegis_uri).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+        let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let gen_id = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L2Reality, gen_id);
+        let t0 = Instant::now();
+
+        // Large UL (>= 256 KiB) finalized with ZERO inbound peer reply MUST NOT verify backup_state!
+        let sid_ul = tracker.next_stream_obs_id();
+        assert!(tracker.finalize_stream_sample(
+            TransferDirection::Upload,
+            sid_ul,
+            Some((512 * 1024, Duration::from_millis(200))),
+            t0,
+        ));
+        let sum = cache
+            .transport_history_summary_at(&rk, AegisTier::L2Reality, t0)
+            .expect("UL speed must still be tracked");
+        assert_eq!(sum.upload_goodput_sample_count, 1);
+        assert!(sum.median_upload_goodput_mbps.is_some());
+        assert_eq!(
+            compute_backup_state_at(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+                t0,
+            ),
+            "configured",
+            "UL-only completion without peer confirmation MUST keep helper backup_state='configured' (N6)"
+        );
+
+        // Genuine peer confirmation at t_confirm promotes backup_state to "verified".
+        let t_confirm = t0 + Duration::from_secs(5);
+        let sid_peer = tracker.next_stream_obs_id();
+        assert!(tracker.record_verified_stream_for_id(sid_peer, t_confirm));
+        assert_eq!(
+            compute_backup_state_at(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+                t_confirm,
+            ),
+            "verified"
+        );
+
+        // Fresh UL-only near TTL boundary MUST NOT extend backup_state past peer-confirm TTL!
+        let t_late_ul = t_confirm + TRANSPORT_HISTORY_TTL - Duration::from_secs(10);
+        let sid_ul2 = tracker.next_stream_obs_id();
+        assert!(tracker.finalize_stream_sample(
+            TransferDirection::Upload,
+            sid_ul2,
+            Some((512 * 1024, Duration::from_millis(200))),
+            t_late_ul,
+        ));
+        let t_expired = t_confirm + TRANSPORT_HISTORY_TTL + Duration::from_secs(1);
+        assert_eq!(
+            compute_backup_state_at(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+                t_expired,
+            ),
+            "configured",
+            "expired peer confirmation must revert helper backup_state to 'configured' despite fresh UL-only traffic"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_m4_initial_dial_concurrent_network_change_discards_stale_health_and_retries_on_new_network()
+     {
+        use leshiy_client::health::InterfaceType;
+
+        let runner = Arc::new(EngineRunner::new());
+        let net_a =
+            NetworkFingerprint::from_typed(InterfaceType::Wifi, "wifi-init-a", IpFamily::Ipv4);
+        let net_b =
+            NetworkFingerprint::from_typed(InterfaceType::Cellular, "lte-init-b", IpFamily::Ipv4);
+        runner.notify_network_change(net_a.clone()).await.unwrap();
+
+        let mut p = params();
+        p.uri = test_reality_uri(0x11, "198.51.100.71:443", "a.example", 0x01, Some("Tokyo"));
+        p.transport = TransportPref::Auto;
+        let pool =
+            build_failover_pool(&p, Arc::clone(&runner.profile_cache), Some(&net_a), None).unwrap();
+
+        let net_guard = NetworkEpochGuard {
+            network_sync: Arc::clone(&runner.network_sync),
+            network_change_seq: Arc::clone(&runner.network_change_seq),
+            current_network: Arc::clone(&runner.current_network),
+        };
+        let updater = runner.telemetry_updater();
+
+        let dial1_paused = Arc::new(tokio::sync::Notify::new());
+        let release_dial1 = Arc::new(tokio::sync::Notify::new());
+        let dial_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale_addr: std::net::SocketAddr = "198.51.100.71:443".parse().unwrap();
+        let fresh_addr: std::net::SocketAddr = "198.51.100.72:443".parse().unwrap();
+
+        struct BarrierInitialTransport {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            dial1_paused: Arc<tokio::sync::Notify>,
+            release_dial1: Arc<tokio::sync::Notify>,
+            stale_addr: std::net::SocketAddr,
+            fresh_addr: std::net::SocketAddr,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for BarrierInitialTransport {
+            async fn dial(
+                &self,
+                _uri: &str,
+                _pref: TransportPref,
+            ) -> leshiy_client::error::Result<Box<dyn Tunnel>> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    self.dial1_paused.notify_one();
+                    self.release_dial1.notified().await;
+                    // Return a slow RTT (888ms) on Network A that MUST be discarded after switch to B!
+                    return Ok(Box::new(MockTelemetryTunnel {
+                        rtt_us: Arc::new(AtomicU64::new(888_000)),
+                        remote: self.stale_addr,
+                        kind: TransportKind::Tcp,
+                        drop_signal: Arc::new(tokio::sync::Notify::new()),
+                    }));
+                }
+                // Fresh dial on Network B succeeds with 21ms RTT!
+                Ok(Box::new(MockTelemetryTunnel {
+                    rtt_us: Arc::new(AtomicU64::new(21_000)),
+                    remote: self.fresh_addr,
+                    kind: TransportKind::Udp,
+                    drop_signal: Arc::new(tokio::sync::Notify::new()),
+                }))
+            }
+        }
+
+        let transport = BarrierInitialTransport {
+            calls: Arc::clone(&dial_calls),
+            dial1_paused: Arc::clone(&dial1_paused),
+            release_dial1: Arc::clone(&release_dial1),
+            stale_addr,
+            fresh_addr,
+        };
+
+        let pool_c = Arc::clone(&pool);
+        let ng_c = net_guard.clone();
+        let dial_task = tokio::spawn(async move {
+            dial_initial_candidate_guarded(
+                &transport,
+                &pool_c,
+                TransportPref::Auto,
+                Duration::from_secs(3),
+                &updater,
+                &ng_c,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), dial1_paused.notified())
+            .await
+            .expect("first initial dial must reach barrier");
+
+        // Trigger concurrent OS network change A -> B mid-initial-dial!
+        runner.notify_network_change(net_b.clone()).await.unwrap();
+        release_dial1.notify_one();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), dial_task)
+            .await
+            .expect("initial dial must retry cleanly on Network B")
+            .unwrap()
+            .expect("initial dial on Network B must succeed");
+
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome.tunnel.remote_addr(), Some(fresh_addr));
+        assert_eq!(outcome.kind, TransportKind::Udp);
+        assert_eq!(outcome.rtt_ms, 21);
+
+        // Verify EndpointSelector synced to Network B, NEVER received stale 888ms Network A health,
+        // and recorded ONLY Network B's 21ms UDP success!
+        let selector = pool.selector();
+        let sel = selector.lock().unwrap();
+        assert_eq!(sel.network(), &net_b);
+        assert!(
+            sel.history().get(&net_a, "198.51.100.71:443").is_none(),
+            "stale Network A dial result must NOT be written into EndpointSelector after switch to B"
+        );
+        let b_metrics = sel
+            .history()
+            .get(&net_b, "198.51.100.71:443")
+            .expect("fresh Network B UDP dial must record health");
+        assert_eq!(
+            b_metrics.transport_stats(TransportKind::Tcp).success_count,
+            0,
+            "stale Network A TCP dial must NOT leak into Network B selector history"
+        );
+        assert!(
+            b_metrics.transport_stats(TransportKind::Udp).success_count >= 1,
+            "fresh Network B UDP dial must record UDP success"
+        );
+        assert!(
+            b_metrics
+                .transport_stats(TransportKind::Udp)
+                .rtt_ms
+                .is_some_and(|ms| ms < 50.0),
+            "Network B RTT must reflect 21ms fresh dial, not 888ms stale dial: {:?}",
+            b_metrics.transport_stats(TransportKind::Udp).rtt_ms
         );
     }
 }

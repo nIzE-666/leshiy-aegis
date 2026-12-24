@@ -24,11 +24,15 @@ use crate::ladder::{
 };
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
-use crate::transport::{Transport, Tunnel};
+use crate::transport::{LivenessProbeOutcome, Transport, Tunnel};
 use async_trait::async_trait;
 use bytes::Bytes;
 use leshiy_quic::QuicError;
+#[cfg(test)]
 use leshiy_quic::client::connect_quic_multi;
+use leshiy_quic::client::{
+    QuicAddrCacheAction, QuicAddrCacheUpdate, connect_quic_multi_deferred, scoped_host_cache_key,
+};
 use leshiy_quic::endpoint::CertVerification;
 use leshiy_quic::hopping::{PortHopConfig, PortHopper};
 use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
@@ -226,11 +230,18 @@ impl FreezeTracker {
         if self.bytes_recv > self.max_bytes {
             return false;
         }
-        if s.pending_reads == 0 || s.bytes_sent == 0 {
+        if s.pending_reads == 0 {
             return false;
         }
-        let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
-        if !unanswered {
+        let unanswered =
+            s.bytes_sent > 0 && (s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv);
+        // M9: When active outer-carrier probing (`Ping` -> `Pong`) is supported, a waiting reader
+        // whose response stalled after receiving `>= min_bytes` (e.g. a 200-byte HTTP GET whose
+        // download froze at TSPU's ~16 KiB cut even though `bytes_sent < bytes_recv`) must also
+        // trigger `probe_liveness_detailed`. Slow alive downloads answer `Alive` with zero false
+        // freezes.
+        let stalled_download_corridor = has_active_probe && s.bytes_recv >= self.min_bytes;
+        if !unanswered && !stalled_download_corridor {
             return false;
         }
         let moved = s.detector.bytes_moved();
@@ -303,6 +314,7 @@ impl FreezeTracker {
 struct FreezeState {
     cache: Arc<NetworkProfileCache>,
     route_key: String,
+    network_epoch: u64,
     frozen: AtomicBool,
     frozen_notify: Notify,
     activity_notify: Notify,
@@ -315,9 +327,11 @@ struct FreezeState {
 }
 
 impl FreezeState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cache: Arc<NetworkProfileCache>,
         route_key: String,
+        network_epoch: u64,
         min_bytes: u64,
         max_bytes: u64,
         stall_timeout: Duration,
@@ -327,6 +341,7 @@ impl FreezeState {
         Self {
             cache,
             route_key,
+            network_epoch,
             frozen: AtomicBool::new(false),
             frozen_notify: Notify::new(),
             activity_notify: Notify::new(),
@@ -376,9 +391,10 @@ impl FreezeState {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             let was_armed = tracker.is_corridor_armed(self.has_active_probe);
             tracker.record_recv_stream(stream_id, bytes, Instant::now());
-            // Wake waiting readers whenever the corridor was armed so they observe either
-            // disarming or a shifted verified-RX stall deadline immediately.
-            was_armed
+            let is_armed = tracker.is_corridor_armed(self.has_active_probe);
+            // Wake waiting readers whenever the corridor was or became armed so they observe
+            // disarming, arming (small-GET + 16 KiB download corridor), or a shifted deadline.
+            was_armed || is_armed
         };
         if notify {
             self.activity_notify.notify_waiters();
@@ -441,13 +457,25 @@ impl FreezeState {
             }
         };
         if newly_frozen {
-            tracing::warn!(
-                route = %self.route_key,
-                "organic 16 KiB silent TCP freeze detected; caching cut_16kb for L3 MicroPool promotion"
+            let applied = self.cache.record_16kb_freeze_and_stall_if_epoch(
+                &self.route_key,
+                AegisTier::L2Reality,
+                self.network_epoch,
             );
-            self.cache.mark_16kb_freeze(&self.route_key);
-            self.cache
-                .record_transport_stall(&self.route_key, AegisTier::L2Reality);
+            if applied {
+                tracing::warn!(
+                    route = %self.route_key,
+                    network_epoch = self.network_epoch,
+                    "organic 16 KiB silent TCP freeze detected; caching cut_16kb for L3 MicroPool promotion"
+                );
+            } else {
+                tracing::debug!(
+                    route = %self.route_key,
+                    dial_epoch = self.network_epoch,
+                    current_epoch = self.cache.network_epoch(),
+                    "skipping stale-epoch 16 KiB freeze cache mutation after network change"
+                );
+            }
             self.frozen_notify.notify_waiters();
             return true;
         }
@@ -456,11 +484,13 @@ impl FreezeState {
 
     /// Verify outer-carrier liveness (when supported) before declaring a 16 KiB silent freeze.
     ///
-    /// Serialized by `probe_lock` so concurrent stalled streams share one `Ping` → `Pong` check.
-    /// If the outer carrier answers `Pong`, refreshes the stall clock and returns `false` (zero
-    /// false freeze on slow HTTP `Content-Length` POSTs without FIN); if the outer carrier fails
-    /// to answer `Pong`, marks the tunnel frozen even if the app wrote `> max_bytes` into local
-    /// send buffers.
+    /// Serialized by `probe_lock` so concurrent stalled streams share one `Ping` → `Pong` check:
+    /// - [`LivenessProbeOutcome::Alive`]: outer carrier proven alive → refresh stall clock, zero
+    ///   false freeze (handles slow HTTP `Content-Length` POSTs and slow downloads cleanly);
+    /// - [`LivenessProbeOutcome::EnqueueCongested`]: local VIP queue stayed full until probe
+    ///   deadline (local writer backpressure, NOT proven network blackout) → back off / refresh
+    ///   stall reference without falsely declaring a 16 KiB TSPU freeze;
+    /// - [`LivenessProbeOutcome::Dead`]: outer carrier proven dead → mark 16 KiB freeze.
     async fn verify_or_mark_frozen(&self) -> bool {
         if self.is_frozen() {
             return true;
@@ -481,11 +511,23 @@ impl FreezeState {
         }
         let probe_timeout =
             Duration::from_secs(2).min(self.stall_timeout.max(Duration::from_millis(50)));
-        if let Some(inner) = self.inner.upgrade()
-            && inner.probe_liveness(probe_timeout).await == Some(true)
-        {
-            self.record_liveness_confirmed();
+        let Some(inner) = self.inner.upgrade() else {
             return false;
+        };
+        match inner.probe_liveness_detailed(probe_timeout).await {
+            Some(LivenessProbeOutcome::Alive) => {
+                self.record_liveness_confirmed();
+                return false;
+            }
+            Some(LivenessProbeOutcome::EnqueueCongested) => {
+                tracing::debug!(
+                    route = %self.route_key,
+                    "active liveness probe hit local VIP queue congestion; backing off without declaring 16 KiB freeze"
+                );
+                self.record_liveness_confirmed();
+                return false;
+            }
+            Some(LivenessProbeOutcome::Dead) | None => {}
         }
         self.check_and_mark_frozen()
     }
@@ -691,27 +733,65 @@ pub struct FreezeDetectingTunnel {
 }
 
 impl FreezeDetectingTunnel {
-    /// Wrap `inner` with AEGIS default 16 KiB freeze thresholds (`10 KiB..=32 KiB`, `4s` stall).
+    /// Wrap `inner` with AEGIS default 16 KiB freeze thresholds (`10 KiB..=32 KiB`, `4s` stall),
+    /// stamped with `cache.network_epoch()`.
     pub fn new(
         inner: Box<dyn Tunnel>,
         cache: Arc<NetworkProfileCache>,
         route_key: impl Into<String>,
     ) -> Self {
-        Self::with_thresholds(
+        let network_epoch = cache.network_epoch();
+        Self::new_for_epoch(inner, cache, route_key, network_epoch)
+    }
+
+    /// Wrap `inner` with AEGIS default 16 KiB freeze thresholds explicitly bound to
+    /// `network_epoch` (captured at dial start so stale-epoch freeze callbacks can never poison a
+    /// newer network).
+    pub fn new_for_epoch(
+        inner: Box<dyn Tunnel>,
+        cache: Arc<NetworkProfileCache>,
+        route_key: impl Into<String>,
+        network_epoch: u64,
+    ) -> Self {
+        Self::with_thresholds_for_epoch(
             inner,
             cache,
             route_key,
+            network_epoch,
             DEFAULT_FREEZE_MIN_BYTES,
             DEFAULT_FREEZE_MAX_BYTES,
             DEFAULT_FREEZE_STALL_TIMEOUT,
         )
     }
 
-    /// Wrap `inner` with explicit byte corridor and stall timeout thresholds.
+    /// Wrap `inner` with explicit byte corridor and stall timeout thresholds, stamped with
+    /// `cache.network_epoch()`.
     pub fn with_thresholds(
         inner: Box<dyn Tunnel>,
         cache: Arc<NetworkProfileCache>,
         route_key: impl Into<String>,
+        min_bytes: u64,
+        max_bytes: u64,
+        stall_timeout: Duration,
+    ) -> Self {
+        let network_epoch = cache.network_epoch();
+        Self::with_thresholds_for_epoch(
+            inner,
+            cache,
+            route_key,
+            network_epoch,
+            min_bytes,
+            max_bytes,
+            stall_timeout,
+        )
+    }
+
+    /// Wrap `inner` with explicit thresholds and an explicit dial-start `network_epoch`.
+    pub fn with_thresholds_for_epoch(
+        inner: Box<dyn Tunnel>,
+        cache: Arc<NetworkProfileCache>,
+        route_key: impl Into<String>,
+        network_epoch: u64,
         min_bytes: u64,
         max_bytes: u64,
         stall_timeout: Duration,
@@ -721,6 +801,7 @@ impl FreezeDetectingTunnel {
         let state = Arc::new(FreezeState::new(
             cache,
             route_key.into(),
+            network_epoch,
             min_bytes,
             max_bytes,
             stall_timeout,
@@ -838,6 +919,10 @@ impl Tunnel for FreezeDetectingTunnel {
 
     async fn probe_liveness(&self, timeout: Duration) -> Option<bool> {
         self.inner.probe_liveness(timeout).await
+    }
+
+    async fn probe_liveness_detailed(&self, timeout: Duration) -> Option<LivenessProbeOutcome> {
+        self.inner.probe_liveness_detailed(timeout).await
     }
 }
 
@@ -1200,11 +1285,13 @@ impl DatagramFlow for GoodputObservingDatagram {
         res
     }
 
-    async fn recv(&mut self) -> Result<Bytes> {
+    async fn recv_datagram(&mut self) -> Result<Option<Bytes>> {
         let op_start = Instant::now();
-        let res = self.inner.recv().await;
+        let res = self.inner.recv_datagram().await;
         match &res {
-            Ok(chunk) if chunk.is_empty() => {
+            Ok(None) => {
+                // Typed clean end-of-association EOF (distinct from a valid zero-length UDP
+                // datagram `Ok(Some(Bytes::new()))`, N8).
                 self.download_completed = true;
                 if !self.errored_or_reset && self.tracker.is_valid() {
                     if !self.download_committed {
@@ -1221,10 +1308,10 @@ impl DatagramFlow for GoodputObservingDatagram {
                     self.discard_all();
                 }
             }
-            Ok(chunk) => {
+            Ok(Some(chunk)) => {
                 if self.errored_or_reset || !self.tracker.is_valid() {
                     self.discard_all();
-                } else {
+                } else if !chunk.is_empty() {
                     let op_end = Instant::now();
                     // Receiving an actual non-empty return datagram proves end-to-end return
                     // datagram delivery (for both L1 QUIC CONNECT-UDP and L2/L3/L4 mux UDP).
@@ -1249,10 +1336,20 @@ impl DatagramFlow for GoodputObservingDatagram {
                         self.discard_all();
                     }
                 }
+                // Zero-length UDP datagram (`Ok(Some(b))` with `b.is_empty()`): NOT EOF — keep
+                // DL accounting open so subsequent packets stay in the same directional sample.
             }
             Err(_) => self.discard_all(),
         }
         res
+    }
+
+    async fn recv(&mut self) -> Result<Bytes> {
+        match self.recv_datagram().await {
+            Ok(Some(chunk)) => Ok(chunk),
+            Ok(None) => Ok(Bytes::new()),
+            Err(err) => Err(err),
+        }
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -1358,6 +1455,10 @@ impl Tunnel for GoodputObservingTunnel {
 
     async fn probe_liveness(&self, timeout: Duration) -> Option<bool> {
         self.inner.probe_liveness(timeout).await
+    }
+
+    async fn probe_liveness_detailed(&self, timeout: Duration) -> Option<LivenessProbeOutcome> {
+        self.inner.probe_liveness_detailed(timeout).await
     }
 }
 
@@ -1506,20 +1607,49 @@ impl RealTransport {
                 dial_auto(parsed, snapshot, cache, pacer, decision_log, budget, cancel).await
             }
             TransportPref::Quic => {
+                let quic_tracker = QuicAttemptTracker::new();
                 let res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(ConnectionFailure::UserCancelled),
-                    res = dial_quic_classified(&parsed, QUIC_EXPLICIT_TIMEOUT) => res,
+                    res = dial_quic_classified_tracked(
+                        &parsed,
+                        QUIC_EXPLICIT_TIMEOUT,
+                        Some(&snapshot),
+                        Some(quic_tracker.clone()),
+                    ) => res,
                 };
-                if let Ok(ref tunnel) = res {
-                    stage_manual_active_dial(
-                        &cache,
-                        snapshot,
-                        AegisTier::L1QuicV2,
-                        tunnel.transport_kind().unwrap_or(TransportKind::Udp),
-                    );
+                let quic_addr_update = quic_tracker.take_addr_cache_update();
+                match res {
+                    Ok(tunnel) => {
+                        stage_manual_active_dial(
+                            &cache,
+                            snapshot,
+                            AegisTier::L1QuicV2,
+                            tunnel.transport_kind().unwrap_or(TransportKind::Udp),
+                            quic_addr_update,
+                        );
+                        Ok(tunnel)
+                    }
+                    Err(err) => {
+                        if !matches!(err, ConnectionFailure::UserCancelled)
+                            && let Some(update) = quic_addr_update
+                        {
+                            let commit = DeferredDialCommit {
+                                cache: Arc::clone(&cache),
+                                decision_log: None,
+                                staged_decisions: Vec::new(),
+                                snapshot,
+                                connect_records: Vec::new(),
+                                udp_action: DeferredUdpAction::None,
+                                reality_updates: DeferredRealityHealthUpdates::default(),
+                                quic_addr_update: Some(update),
+                                success: None,
+                            };
+                            let _ = stage_or_commit_deferred_dial(commit);
+                        }
+                        Err(err)
+                    }
                 }
-                res
             }
             TransportPref::Tcp => {
                 let res = tokio::select! {
@@ -1533,6 +1663,7 @@ impl RealTransport {
                         snapshot,
                         AegisTier::L2Reality,
                         tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
+                        None,
                     );
                 }
                 res
@@ -1549,6 +1680,7 @@ impl RealTransport {
                         snapshot,
                         AegisTier::L3MicroPool,
                         tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
+                        None,
                     );
                 }
                 res
@@ -1565,6 +1697,7 @@ impl RealTransport {
                         snapshot,
                         AegisTier::L4DnsEmergency,
                         tunnel.transport_kind().unwrap_or(TransportKind::Udp),
+                        None,
                     );
                 }
                 res
@@ -1767,6 +1900,7 @@ async fn dial_reality_direct_classified(
 async fn dial_reality_adaptive_classified(
     parsed: &RealityUri,
     route_key: &str,
+    network_epoch: u64,
     cache: &Arc<NetworkProfileCache>,
     pacer: &HandshakePacer,
     deferred_updates: &Arc<Mutex<DeferredRealityHealthUpdates>>,
@@ -1802,10 +1936,11 @@ async fn dial_reality_adaptive_classified(
     .await
     {
         Ok(tunnel) => {
-            return Ok(Box::new(FreezeDetectingTunnel::new(
+            return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
                 Box::new(tunnel),
                 Arc::clone(cache),
                 route_key,
+                network_epoch,
             )));
         }
         Err(e) => e,
@@ -1855,10 +1990,11 @@ async fn dial_reality_adaptive_classified(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .mark_sni_rst = true;
-                return Ok(Box::new(FreezeDetectingTunnel::new(
+                return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
                     Box::new(tunnel),
                     Arc::clone(cache),
                     route_key,
+                    network_epoch,
                 )));
             }
             Err((_, f)) => {
@@ -1913,10 +2049,11 @@ async fn dial_reality_adaptive_classified(
                         u.mark_sni_rst = true;
                     }
                 }
-                return Ok(Box::new(FreezeDetectingTunnel::new(
+                return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
                     Box::new(tunnel),
                     Arc::clone(cache),
                     route_key,
+                    network_epoch,
                 )));
             }
             Err((_, f)) => {
@@ -2002,6 +2139,7 @@ async fn dial_dns_classified(
 #[derive(Clone, Debug, Default)]
 struct QuicAttemptTracker {
     udp_started_at: Arc<Mutex<Option<Instant>>>,
+    addr_cache_update: Arc<Mutex<Option<QuicAddrCacheUpdate>>>,
 }
 
 impl QuicAttemptTracker {
@@ -2031,6 +2169,20 @@ impl QuicAttemptTracker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map(|started| started.elapsed())
+    }
+
+    fn stage_addr_cache_update(&self, update: QuicAddrCacheUpdate) {
+        *self
+            .addr_cache_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(update);
+    }
+
+    fn take_addr_cache_update(&self) -> Option<QuicAddrCacheUpdate> {
+        self.addr_cache_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -2090,6 +2242,7 @@ where
 async fn dial_quic_classified_tracked(
     parsed: &RealityUri,
     udp_timeout: Duration,
+    snapshot: Option<&DialSnapshot>,
     tracker: Option<QuicAttemptTracker>,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let Some(q) = parsed.quic.as_ref() else {
@@ -2097,7 +2250,12 @@ async fn dial_quic_classified_tracked(
     };
     let sni = q.sni.clone();
     let short_id = parsed.client.short_id;
-    let conn = dial_quic_with_hooks(
+    let network_scope = snapshot.map(|s| s.network_scope.clone());
+    let network_epoch = snapshot.map(|s| s.network_epoch);
+    let tracker_for_connect = tracker.clone();
+    let sni_for_timeout = sni.clone();
+    let scope_for_timeout = network_scope.clone();
+    let res = dial_quic_with_hooks(
         q,
         parsed.quic_hop_range,
         parsed.client.server_public,
@@ -2106,20 +2264,55 @@ async fn dial_quic_classified_tracked(
         tracker.as_ref(),
         |addr| async move { resolve_server_addrs(&addr).await },
         move |addrs, verification| async move {
-            connect_quic_multi(&addrs, &sni, short_id, verification)
-                .await
-                .map_err(|e| classify_quic_error(&e))
+            let cache_key =
+                scoped_host_cache_key(network_scope.as_deref(), network_epoch, &sni, &verification);
+            let (res, addr_update) = connect_quic_multi_deferred(
+                &addrs,
+                &sni,
+                short_id,
+                verification,
+                leshiy_quic::endpoint::QuicTransportProfile::default(),
+                leshiy_quic::happy_eyeballs::DEFAULT_TOTAL_BUDGET,
+                cache_key,
+            )
+            .await;
+            if let Some(update) = addr_update {
+                if let Some(ref t) = tracker_for_connect {
+                    t.stage_addr_cache_update(update);
+                } else {
+                    update.apply();
+                }
+            }
+            res.map_err(|e| classify_quic_error(&e))
         },
     )
-    .await?;
-    Ok(Box::new(QuicTunnel { conn }))
-}
-
-async fn dial_quic_classified(
-    parsed: &RealityUri,
-    timeout: Duration,
-) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
-    dial_quic_classified_tracked(parsed, timeout, None).await
+    .await;
+    match res {
+        Ok(conn) => Ok(Box::new(QuicTunnel { conn })),
+        Err(err) => {
+            if err == ConnectionFailure::Timeout
+                && let Some(ref t) = tracker
+                && t.udp_started()
+                && let Some(pin) = q.cert_sha256
+                && t.addr_cache_update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            {
+                let cache_key = scoped_host_cache_key(
+                    scope_for_timeout.as_deref(),
+                    network_epoch,
+                    &sni_for_timeout,
+                    &CertVerification::Pinned(pin),
+                );
+                t.stage_addr_cache_update(QuicAddrCacheUpdate {
+                    cache_key,
+                    action: QuicAddrCacheAction::Invalidate,
+                });
+            }
+            Err(err)
+        }
+    }
 }
 
 fn tier_from_name(name: &str) -> Option<AegisTier> {
@@ -2200,6 +2393,7 @@ fn stage_manual_active_dial(
     snapshot: DialSnapshot,
     tier: AegisTier,
     transport_kind: TransportKind,
+    quic_addr_update: Option<QuicAddrCacheUpdate>,
 ) {
     let dial_generation = cache.next_connection_generation();
     let active_dial = ActiveDialInfo {
@@ -2223,6 +2417,7 @@ fn stage_manual_active_dial(
         connect_records: Vec::new(),
         udp_action: DeferredUdpAction::None,
         reality_updates: DeferredRealityHealthUpdates::default(),
+        quic_addr_update,
         success: Some(DeferredDialSuccess {
             tracker: None,
             active_dial,
@@ -2550,6 +2745,7 @@ where
                 connect_records,
                 udp_action,
                 reality_updates: reality_updates_val,
+                quic_addr_update: quic_tracker.take_addr_cache_update(),
                 success: success_binding,
             };
             let _ = stage_or_commit_deferred_dial(commit);
@@ -2656,6 +2852,11 @@ where
                 connect_records,
                 udp_action,
                 reality_updates: reality_updates_val,
+                quic_addr_update: if local_outage {
+                    None
+                } else {
+                    quic_tracker.take_addr_cache_update()
+                },
                 success: None,
             };
             let _ = stage_or_commit_deferred_dial(commit);
@@ -2718,6 +2919,7 @@ async fn dial_auto(
     let parsed_for_dial = Arc::clone(&parsed);
     let quic_tracker_for_dial = quic_tracker.clone();
     let reality_updates_for_dial = Arc::clone(&reality_updates);
+    let snapshot_for_dial = Arc::new(snapshot.clone());
 
     race_auto_candidates_tracked(
         candidates,
@@ -2737,15 +2939,27 @@ async fn dial_auto(
             let pacer = Arc::clone(&pacer_for_dial);
             let quic_t = quic_tracker_for_dial.clone();
             let r_updates = Arc::clone(&reality_updates_for_dial);
+            let snap = Arc::clone(&snapshot_for_dial);
 
             async move {
                 match cand.tier {
                     Some(AegisTier::L1QuicV2) => {
-                        dial_quic_classified_tracked(&parsed, QUIC_AUTO_TIMEOUT, Some(quic_t)).await
+                        dial_quic_classified_tracked(
+                            &parsed,
+                            QUIC_AUTO_TIMEOUT,
+                            Some(&snap),
+                            Some(quic_t),
+                        )
+                        .await
                     }
                     Some(AegisTier::L2Reality) => {
                         dial_reality_adaptive_classified(
-                            &parsed, &route_key, &cache, &pacer, &r_updates,
+                            &parsed,
+                            &route_key,
+                            snap.network_epoch,
+                            &cache,
+                            &pacer,
+                            &r_updates,
                         )
                         .await
                     }
@@ -6744,6 +6958,7 @@ mod tests {
                 connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(15)))],
                 udp_action: DeferredUdpAction::DowngradeDeadToUncertain,
                 reality_updates: DeferredRealityHealthUpdates::default(),
+                quic_addr_update: None,
                 success: Some(DeferredDialSuccess {
                     tracker: Some(Arc::clone(&tracker)),
                     active_dial: ActiveDialInfo {
@@ -6942,6 +7157,748 @@ mod tests {
             assert!(tunnel.is_frozen());
             assert!(cache.is_16kb_cut(&key));
             assert_eq!(probes.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_n6_large_ul_without_inbound_reply_on_tcp_and_udp_does_not_verify_and_tracks_ul_speed()
+     {
+        struct UploadOnlyStream;
+        #[async_trait]
+        impl ProxyStream for UploadOnlyStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                std::future::pending::<Result<Bytes>>().await
+            }
+            async fn shutdown_write(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct UploadOnlyDatagram;
+        #[async_trait]
+        impl DatagramFlow for UploadOnlyDatagram {
+            async fn send(&mut self, _data: Bytes) -> Result<()> {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Bytes> {
+                std::future::pending::<Result<Bytes>>().await
+            }
+            async fn recv_datagram(&mut self) -> Result<Option<Bytes>> {
+                std::future::pending::<Result<Option<Bytes>>>().await
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct UploadOnlyTunnel;
+        #[async_trait]
+        impl Tunnel for UploadOnlyTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(UploadOnlyStream))
+            }
+            async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+                Ok(Box::new(UploadOnlyDatagram))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        // Part A: L2 REALITY TCP — large local UL (>= 256 KiB) + shutdown_write() + close() with
+        // ZERO inbound bytes MUST track UL speed yet MUST NOT verify L2!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.180:443");
+            let gen_l2 = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen_l2);
+            let tunnel = GoodputObservingTunnel::new(Box::new(UploadOnlyTunnel), tracker);
+
+            let stream = tunnel.open("ul-only-l2.example:443").await.unwrap();
+            for _ in 0..10 {
+                stream
+                    .send(Bytes::from(vec![0x41; 32 * 1024]))
+                    .await
+                    .unwrap();
+            }
+            stream.shutdown_write().await.unwrap();
+            stream.close().await.unwrap();
+            drop(stream);
+
+            let sum = cache
+                .transport_history_summary(&key, AegisTier::L2Reality)
+                .expect("UL goodput summary must still be recorded");
+            assert_eq!(sum.upload_goodput_sample_count, 1);
+            assert!(
+                sum.median_upload_goodput_mbps.is_some(),
+                "UL goodput speed must be tracked separately"
+            );
+            assert_eq!(sum.verified_streams, 0);
+            assert_eq!(sum.last_peer_confirm_at, None);
+            assert!(
+                !cache.has_verified_live_tier(&key, AegisTier::L2Reality),
+                "L2 TCP large UL + shutdown_write/close with zero inbound bytes MUST NOT verify tier (N6)"
+            );
+        }
+
+        // Part B: UDP (both L1 CONNECT-UDP and L2 mux UDP) — large local UL (>= 256 KiB) + close()
+        // with ZERO inbound return datagrams MUST track UL speed yet MUST NOT verify the tier!
+        for tier in [AegisTier::L1QuicV2, AegisTier::L2Reality] {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.181:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker = PassiveGoodputTracker::bind(Arc::clone(&cache), &key, tier, gen_id);
+            let tunnel = GoodputObservingTunnel::new(Box::new(UploadOnlyTunnel), tracker);
+
+            let mut dgram = tunnel
+                .open_datagram("ul-only-udp.example:443")
+                .await
+                .unwrap();
+            for _ in 0..10 {
+                dgram
+                    .send(Bytes::from(vec![0x42; 32 * 1024]))
+                    .await
+                    .unwrap();
+            }
+            dgram.close().await.unwrap();
+            drop(dgram);
+
+            let sum = cache
+                .transport_history_summary(&key, tier)
+                .expect("UDP UL goodput summary must be recorded");
+            assert_eq!(sum.upload_goodput_sample_count, 1);
+            assert!(sum.median_upload_goodput_mbps.is_some());
+            assert_eq!(sum.verified_streams, 0);
+            assert_eq!(sum.last_peer_confirm_at, None);
+            assert!(
+                !cache.has_verified_live_tier(&key, tier),
+                "UDP ({tier:?}) large UL + close with zero inbound reply MUST NOT verify tier (N6)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_n8_datagram_zero_length_packet_does_not_prematurely_finalize_dl_accounting() {
+        use std::collections::VecDeque;
+
+        struct ScriptedTypedDatagramFlow {
+            events: VecDeque<Result<Option<Bytes>>>,
+            delay: Duration,
+        }
+
+        #[async_trait]
+        impl DatagramFlow for ScriptedTypedDatagramFlow {
+            async fn send(&mut self, _data: Bytes) -> Result<()> {
+                tokio::time::sleep(self.delay).await;
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Bytes> {
+                match self.recv_datagram().await {
+                    Ok(Some(b)) => Ok(b),
+                    Ok(None) => Ok(Bytes::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            async fn recv_datagram(&mut self) -> Result<Option<Bytes>> {
+                tokio::time::sleep(self.delay).await;
+                self.events.pop_front().unwrap_or(Ok(None))
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct TypedDatagramTunnel {
+            events: Mutex<VecDeque<Result<Option<Bytes>>>>,
+            delay: Duration,
+        }
+
+        #[async_trait]
+        impl Tunnel for TypedDatagramTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(StallingStream))
+            }
+            async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+                let events = std::mem::take(&mut *self.events.lock().unwrap());
+                Ok(Box::new(ScriptedTypedDatagramFlow {
+                    events,
+                    delay: self.delay,
+                }))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        // Case 1: data (160 KiB) -> zero-length UDP packet (Ok(Some(Bytes::new()))) -> more data
+        // (160 KiB) -> clean EOF (Ok(None)) + close().
+        // Notice neither half alone reaches 256 KiB; ONLY combining before + after reaches 320 KiB!
+        // Also tests data (320 KiB) -> zero-length -> more data (320 KiB) -> close(): ZERO
+        // premature finalization on the zero-length packet, and 100% combined into ONE DL vote!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.182:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L1QuicV2, gen_id);
+            let mut events = VecDeque::new();
+            // 5 x 32 KiB = 160 KiB before zero-length datagram
+            for _ in 0..5 {
+                events.push_back(Ok(Some(Bytes::from(vec![0x11; 32 * 1024]))));
+            }
+            // Genuine zero-length UDP datagram: Ok(Some(Bytes::new()))!
+            events.push_back(Ok(Some(Bytes::new())));
+            // 5 x 32 KiB = 160 KiB AFTER zero-length datagram (combined = 320 KiB >= 256 KiB!)
+            for _ in 0..5 {
+                events.push_back(Ok(Some(Bytes::from(vec![0x22; 32 * 1024]))));
+            }
+            // Typed clean EOF: Ok(None)!
+            events.push_back(Ok(None));
+
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(TypedDatagramTunnel {
+                    events: Mutex::new(events),
+                    delay: Duration::from_millis(2),
+                }),
+                tracker,
+            );
+            let mut flow = tunnel.open_datagram("n8-split.example:443").await.unwrap();
+            // Also upload 320 KiB so we verify 1 vote per direction!
+            for _ in 0..10 {
+                flow.send(Bytes::from(vec![0x33; 32 * 1024])).await.unwrap();
+            }
+            for _ in 0..5 {
+                let d = flow.recv_datagram().await.unwrap().unwrap();
+                assert_eq!(d.len(), 32 * 1024);
+            }
+            // Zero-length UDP datagram arrives -> MUST return Ok(Some(empty)) and NOT finalize DL!
+            let zero = flow.recv_datagram().await.unwrap();
+            assert_eq!(zero, Some(Bytes::new()));
+            let mid = cache.transport_history_summary(&key, AegisTier::L1QuicV2);
+            assert_eq!(
+                mid.as_ref().map(|s| s.download_goodput_sample_count),
+                Some(0),
+                "zero-length UDP datagram MUST NOT finalize DL accounting prematurely"
+            );
+            for _ in 0..5 {
+                let d = flow.recv_datagram().await.unwrap().unwrap();
+                assert_eq!(d.len(), 32 * 1024);
+            }
+            // Still not finalized until typed EOF (Ok(None)) or close()!
+            let pre_eof = cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .unwrap();
+            assert_eq!(pre_eof.download_goodput_sample_count, 0);
+
+            // Clean EOF commits the full 320 KiB (160 KiB before + 160 KiB after) in 1 DL vote!
+            assert_eq!(flow.recv_datagram().await.unwrap(), None);
+            flow.close().await.unwrap();
+            drop(flow);
+
+            let final_sum = cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .unwrap();
+            assert_eq!(
+                final_sum.download_goodput_sample_count, 1,
+                "combined pre+post zero-length DL bytes must commit as exactly 1 DL vote"
+            );
+            assert_eq!(
+                final_sum.upload_goodput_sample_count, 1,
+                "UL must commit as exactly 1 UL vote"
+            );
+            assert_eq!(final_sum.verified_streams, 1);
+        }
+
+        // Case 2: data (320 KiB) -> zero-length -> more data (320 KiB) -> abnormal reset/Err:
+        // Zero-length packet MUST NOT have finalized the first 320 KiB, so the later error
+        // cleanly retracts 100% of samples and peer-verification!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.183:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L1QuicV2, gen_id);
+            let mut events = VecDeque::new();
+            for _ in 0..10 {
+                events.push_back(Ok(Some(Bytes::from(vec![0x44; 32 * 1024]))));
+            }
+            events.push_back(Ok(Some(Bytes::new())));
+            for _ in 0..10 {
+                events.push_back(Ok(Some(Bytes::from(vec![0x55; 32 * 1024]))));
+            }
+            events.push_back(Err(ClientError::ConnectFailed));
+
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(TypedDatagramTunnel {
+                    events: Mutex::new(events),
+                    delay: Duration::from_millis(2),
+                }),
+                tracker,
+            );
+            let mut flow = tunnel.open_datagram("n8-reset.example:443").await.unwrap();
+            for _ in 0..10 {
+                assert_eq!(
+                    flow.recv_datagram().await.unwrap().unwrap().len(),
+                    32 * 1024
+                );
+            }
+            // Zero-length packet arrives after 320 KiB -> STILL 0 committed samples!
+            assert_eq!(flow.recv_datagram().await.unwrap(), Some(Bytes::new()));
+            assert_eq!(
+                cache
+                    .transport_history_summary(&key, AegisTier::L1QuicV2)
+                    .map(|s| s.download_goodput_sample_count),
+                Some(0),
+                "zero-length packet after 320 KiB MUST NOT prematurely commit DL"
+            );
+            for _ in 0..10 {
+                assert_eq!(
+                    flow.recv_datagram().await.unwrap().unwrap().len(),
+                    32 * 1024
+                );
+            }
+            assert!(flow.recv_datagram().await.is_err());
+            drop(flow);
+
+            let after_err = cache.transport_history_summary(&key, AegisTier::L1QuicV2);
+            assert!(
+                after_err
+                    .as_ref()
+                    .is_none_or(|s| s.download_goodput_sample_count == 0
+                        && s.goodput_sample_count == 0
+                        && s.verified_streams == 0
+                        && s.last_useful_data_at.is_none()
+                        && s.last_peer_confirm_at.is_none()),
+                "error after zero-length packet must cleanly retract all samples: {after_err:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_m4_stale_epoch_freeze_detector_never_poisons_newer_network_and_concurrent_attempts_barrier()
+     {
+        use crate::ladder::capture_deferred_dial;
+        use leshiy_quic::client::{last_good_addr_cache, scoped_host_cache_key};
+
+        // Part A: FreezeDetectingTunnel stamped with epoch 0 on Network A freezes AFTER A -> B -> A
+        // (epoch 2): stream fails cleanly with TimedOut, yet Network A at epoch 2 has ZERO cut_16kb
+        // and ZERO stall history!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            cache.set_network(Some("wifi-a-freeze"));
+            let epoch0 = cache.network_epoch();
+            let rk_a = cache.scoped_route_key("198.51.100.184:443");
+
+            let tunnel = FreezeDetectingTunnel::with_thresholds_for_epoch(
+                Box::new(StallingTunnel),
+                Arc::clone(&cache),
+                &rk_a,
+                epoch0,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let s = tunnel.open("freeze-stale.example:443").await.unwrap();
+            s.send(Bytes::from(vec![0x77; 16 * 1024])).await.unwrap();
+
+            // Network transitions A -> B -> A while epoch-0 stream is about to stall!
+            cache.set_network(Some("lte-b-freeze"));
+            cache.set_network(Some("wifi-a-freeze"));
+            assert!(cache.network_epoch() > epoch0);
+
+            let err = tokio::time::timeout(Duration::from_secs(2), s.recv())
+                .await
+                .expect("stale freeze stream must still abort promptly")
+                .expect_err("stalled stream must return TimedOut");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tunnel.is_frozen());
+            assert!(
+                !cache.is_16kb_cut(&rk_a),
+                "stale epoch-0 FreezeDetectingTunnel MUST NOT poison Network A (epoch 2) with cut_16kb"
+            );
+            assert!(
+                cache
+                    .transport_history_summary(&rk_a, AegisTier::L2Reality)
+                    .is_none(),
+                "stale epoch-0 FreezeDetectingTunnel MUST NOT record stall into epoch 2 history"
+            );
+        }
+
+        // Part B: Two concurrent attempts on the SAME route in the SAME epoch with barrier:
+        // Older Attempt 1 fails with UDP blackout (MarkDead) + addr-cache Invalidate AFTER newer
+        // Attempt 2 succeeded with L1 + fresh addr -> Attempt 1 MUST be rejected by monotonic
+        // attempt_id without overwriting Attempt 2's UDP state or address cache!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            cache.set_network(Some("wifi-a-race"));
+            let log = Arc::new(Mutex::new(DecisionLog::new()));
+            let parsed = sample_pinned_aegis_uri("198.51.100.185:443", "198.51.100.185:8443");
+            let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+            let ver = CertVerification::Pinned(parsed.quic.as_ref().unwrap().cert_sha256.unwrap());
+            let qkey = scoped_host_cache_key(
+                Some(&cache.current_network()),
+                Some(cache.network_epoch()),
+                &parsed.quic.as_ref().unwrap().sni,
+                &ver,
+            );
+            let addr_win: SocketAddr = "198.51.100.185:8443".parse().unwrap();
+            last_good_addr_cache().invalidate(&qkey);
+
+            let snap1 = cache.snapshot_dial_context(&parsed, None);
+            let snap2 = cache.snapshot_dial_context(&parsed, None);
+            assert!(snap2.attempt_id > snap1.attempt_id);
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+            let cache1 = Arc::clone(&cache);
+            let cache2 = Arc::clone(&cache);
+            let log1 = Arc::clone(&log);
+            let log2 = Arc::clone(&log);
+            let qkey1 = qkey.clone();
+            let qkey2 = qkey.clone();
+
+            // Attempt 1 stages a MarkDead failure + addr Invalidate.
+            let t1 = tokio::spawn(async move {
+                let qt = QuicAttemptTracker::new();
+                qt.mark_udp_started();
+                qt.stage_addr_cache_update(QuicAddrCacheUpdate {
+                    cache_key: qkey1,
+                    action: QuicAddrCacheAction::Invalidate,
+                });
+                let (res, commit) = capture_deferred_dial(race_auto_candidates_tracked(
+                    vec![TransportCandidate::from_tier(AegisTier::L1QuicV2, 0)],
+                    snap1,
+                    &cache1,
+                    &log1,
+                    DialBudget {
+                        total: Duration::from_secs(2),
+                        stagger_delay: Duration::from_millis(50),
+                        max_concurrent: 2,
+                    },
+                    CancelToken::new(),
+                    qt,
+                    None,
+                    None,
+                    Duration::ZERO,
+                    |_cand| async move { Err(ConnectionFailure::Timeout) },
+                ))
+                .await;
+                assert!(res.is_err());
+                // Pause at barrier so newer Attempt 2 commits first.
+                b1.wait().await;
+                commit.expect("attempt 1 commit captured")
+            });
+
+            // Attempt 2 stages a winning L1 dial + addr Record(addr_win) and commits first!
+            let t2 = tokio::spawn(async move {
+                struct OkUdpTunnel(SocketAddr);
+                #[async_trait]
+                impl Tunnel for OkUdpTunnel {
+                    async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                        Ok(Box::new(StallingStream))
+                    }
+                    async fn closed(&self) {
+                        std::future::pending::<()>().await;
+                    }
+                    fn remote_addr(&self) -> Option<SocketAddr> {
+                        Some(self.0)
+                    }
+                    fn transport_kind(&self) -> Option<TransportKind> {
+                        Some(TransportKind::Udp)
+                    }
+                }
+
+                let qt = QuicAttemptTracker::new();
+                qt.mark_udp_started();
+                qt.stage_addr_cache_update(QuicAddrCacheUpdate {
+                    cache_key: qkey2,
+                    action: QuicAddrCacheAction::Record(addr_win),
+                });
+                let (res, commit) =
+                    capture_deferred_dial(race_auto_candidates_tracked(
+                        vec![TransportCandidate::from_tier(AegisTier::L1QuicV2, 0)],
+                        snap2,
+                        &cache2,
+                        &log2,
+                        DialBudget {
+                            total: Duration::from_secs(2),
+                            stagger_delay: Duration::from_millis(50),
+                            max_concurrent: 2,
+                        },
+                        CancelToken::new(),
+                        qt,
+                        None,
+                        None,
+                        Duration::ZERO,
+                        move |_cand| async move {
+                            Ok(Box::new(OkUdpTunnel(addr_win)) as Box<dyn Tunnel>)
+                        },
+                    ))
+                    .await;
+                let _tun = res.expect("attempt 2 succeeds");
+                let gen2 = commit
+                    .expect("attempt 2 commit captured")
+                    .apply_if_epoch_current()
+                    .expect("newer attempt 2 commits cleanly")
+                    .expect("attempt 2 has dial_generation");
+                b2.wait().await;
+                gen2
+            });
+
+            let commit1 = t1.await.unwrap();
+            let gen2 = t2.await.unwrap();
+
+            // Older Attempt 1 now tries to commit its late MarkDead + addr Invalidate -> REJECTED!
+            assert!(
+                commit1.apply_if_epoch_current().is_err(),
+                "older attempt 1 late failure MUST be rejected after newer attempt 2 committed"
+            );
+            assert!(!cache.is_udp_dead(&rk));
+            assert!(!cache.is_udp_uncertain(&rk));
+            assert_eq!(last_good_addr_cache().get(&qkey), Some(addr_win));
+            assert_eq!(
+                cache.active_dial_info().map(|d| d.dial_generation),
+                Some(gen2)
+            );
+            last_good_addr_cache().invalidate(&qkey);
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_m9_detailed_liveness_probe_handles_alive_congested_dead_and_small_get_16kb_download_stall()
+     {
+        use std::collections::VecDeque;
+
+        struct ScriptedDownloadStream {
+            chunks: Mutex<VecDeque<(Duration, Result<Bytes>)>>,
+        }
+
+        #[async_trait]
+        impl ProxyStream for ScriptedDownloadStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                let next = self.chunks.lock().unwrap().pop_front();
+                match next {
+                    Some((delay, res)) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        res
+                    }
+                    None => std::future::pending::<Result<Bytes>>().await,
+                }
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct DetailedProbeTunnel {
+            outcomes: Mutex<VecDeque<LivenessProbeOutcome>>,
+            default_outcome: LivenessProbeOutcome,
+            probes: Arc<AtomicUsize>,
+            stream_chunks: Mutex<VecDeque<(Duration, Result<Bytes>)>>,
+        }
+
+        #[async_trait]
+        impl Tunnel for DetailedProbeTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                let chunks = std::mem::take(&mut *self.stream_chunks.lock().unwrap());
+                Ok(Box::new(ScriptedDownloadStream {
+                    chunks: Mutex::new(chunks),
+                }))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+            fn supports_liveness_probe(&self) -> bool {
+                true
+            }
+            async fn probe_liveness(&self, timeout: Duration) -> Option<bool> {
+                self.probe_liveness_detailed(timeout)
+                    .await
+                    .map(|o| o == LivenessProbeOutcome::Alive)
+            }
+            async fn probe_liveness_detailed(
+                &self,
+                _timeout: Duration,
+            ) -> Option<LivenessProbeOutcome> {
+                self.probes.fetch_add(1, Ordering::AcqRel);
+                let out = self
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(self.default_outcome);
+                Some(out)
+            }
+        }
+
+        // 1. Verify FreezeDetectingTunnel & GoodputObservingTunnel preserve `EnqueueCongested`
+        //    through `probe_liveness_detailed` without collapsing it into `Dead`!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.190:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let freeze_tun = FreezeDetectingTunnel::with_thresholds(
+                Box::new(DetailedProbeTunnel {
+                    outcomes: Mutex::new(VecDeque::from([LivenessProbeOutcome::EnqueueCongested])),
+                    default_outcome: LivenessProbeOutcome::EnqueueCongested,
+                    probes: Arc::clone(&probes),
+                    stream_chunks: Mutex::new(VecDeque::new()),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            assert_eq!(
+                freeze_tun
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                Some(LivenessProbeOutcome::EnqueueCongested)
+            );
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen_id);
+            let goodput_tun = GoodputObservingTunnel::new(Box::new(freeze_tun), tracker);
+            assert_eq!(
+                goodput_tun
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                Some(LivenessProbeOutcome::EnqueueCongested)
+            );
+        }
+
+        // 2. `EnqueueCongested` on a stalled POST MUST back off / refresh stall reference and
+        //    NEVER falsely declare a 16 KiB TSPU freeze!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.191:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(DetailedProbeTunnel {
+                    outcomes: Mutex::new(VecDeque::from([
+                        LivenessProbeOutcome::EnqueueCongested,
+                        LivenessProbeOutcome::EnqueueCongested,
+                        LivenessProbeOutcome::Alive,
+                    ])),
+                    default_outcome: LivenessProbeOutcome::Alive,
+                    probes: Arc::clone(&probes),
+                    stream_chunks: Mutex::new(VecDeque::from([(
+                        Duration::from_millis(240),
+                        Ok(Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\nOK")),
+                    )])),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let s = tunnel.open("vip-congested.example:443").await.unwrap();
+            s.send(Bytes::from(vec![0xAA; 16 * 1024])).await.unwrap();
+            let reply = s
+                .recv()
+                .await
+                .expect("EnqueueCongested must NOT falsely declare 16 KiB freeze");
+            assert!(reply.ends_with(b"OK"));
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+            assert!(probes.load(Ordering::Acquire) >= 2);
+        }
+
+        // 3. Small-GET (200 bytes) + 16 KiB download stall with `Dead` outer carrier MUST trigger
+        //    `probe_liveness_detailed`, declare 16 KiB freeze, and mark `cut_16kb`!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.192:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(DetailedProbeTunnel {
+                    outcomes: Mutex::new(VecDeque::from([LivenessProbeOutcome::Dead])),
+                    default_outcome: LivenessProbeOutcome::Dead,
+                    probes: Arc::clone(&probes),
+                    stream_chunks: Mutex::new(VecDeque::from([
+                        (Duration::ZERO, Ok(Bytes::from(vec![0x55; 16 * 1024]))),
+                        // Second recv() stalls forever (TSPU blackholed outer TCP right at 16 KiB!)
+                    ])),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let s = tunnel.open("small-get-frozen.example:443").await.unwrap();
+            // 200-byte HTTP GET request (bytes_sent << bytes_recv!)
+            s.send(Bytes::from(vec![b'G'; 200])).await.unwrap();
+            let first_chunk = s.recv().await.unwrap();
+            assert_eq!(first_chunk.len(), 16 * 1024);
+
+            // Waiting for the rest of the response stalls -> active probe returns Dead -> FREEZE!
+            let err = tokio::time::timeout(Duration::from_secs(2), s.recv())
+                .await
+                .expect("small-GET + 16 KiB stalled download must trigger freeze promptly")
+                .expect_err("Dead outer carrier on 16 KiB download stall must declare freeze");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tunnel.is_frozen());
+            assert!(cache.is_16kb_cut(&key));
+            assert_eq!(probes.load(Ordering::Acquire), 1);
+        }
+
+        // 4. Small-GET (200 bytes) + 16 KiB slow download with `Alive` outer carrier MUST survive
+        //    with ZERO false freeze!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.193:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(DetailedProbeTunnel {
+                    outcomes: Mutex::new(VecDeque::new()),
+                    default_outcome: LivenessProbeOutcome::Alive,
+                    probes: Arc::clone(&probes),
+                    stream_chunks: Mutex::new(VecDeque::from([
+                        (Duration::ZERO, Ok(Bytes::from(vec![0x66; 16 * 1024]))),
+                        (
+                            Duration::from_millis(220),
+                            Ok(Bytes::from_static(b"tail-after-slow-pause")),
+                        ),
+                    ])),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let s = tunnel
+                .open("small-get-slow-alive.example:443")
+                .await
+                .unwrap();
+            s.send(Bytes::from(vec![b'G'; 200])).await.unwrap();
+            assert_eq!(s.recv().await.unwrap().len(), 16 * 1024);
+            let tail = s
+                .recv()
+                .await
+                .expect("Alive slow download after 16 KiB must NOT false-freeze");
+            assert_eq!(tail.as_ref(), b"tail-after-slow-pause");
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+            assert!(probes.load(Ordering::Acquire) >= 1);
         }
     }
 }
