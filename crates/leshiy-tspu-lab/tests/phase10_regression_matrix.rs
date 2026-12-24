@@ -64,7 +64,7 @@ use leshiy_tspu_lab::diag_harness::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -655,6 +655,9 @@ fn test_dial_opts() -> ClientDialOptions {
     }
 }
 
+const PHASE10_MAX_PROBE_TOTAL: usize = 1_000_000;
+const PHASE10_RELEASE_PROBE_MIN_INTERVAL_US: u64 = 400_000;
+
 /// Explicit summary of concurrent latency probes run through a [`RealityTunnel`] (M15/M16).
 ///
 /// Failed probes or a panicked probe task are NEVER coerced to `0.0` ms.
@@ -671,9 +674,23 @@ struct TunnelProbeReport {
 
 impl TunnelProbeReport {
     fn ensure_healthy(&self, label: &str) -> Result<f64, String> {
+        self.ensure_healthy_with_min_interval_us(label, 0)
+    }
+
+    fn ensure_healthy_with_min_interval_us(
+        &self,
+        label: &str,
+        min_interval_us: u64,
+    ) -> Result<f64, String> {
         if self.total == 0 {
             return Err(format!(
                 "{label}: concurrent probe recorded total=0 (must execute at least 1 probe)"
+            ));
+        }
+        if self.total > PHASE10_MAX_PROBE_TOTAL || self.ok > PHASE10_MAX_PROBE_TOTAL {
+            return Err(format!(
+                "{label}: concurrent probe count exceeds sanity bound {PHASE10_MAX_PROBE_TOTAL} (total={}, ok={})",
+                self.total, self.ok
             ));
         }
         if self.ok.saturating_add(self.failed) != self.total {
@@ -711,12 +728,26 @@ impl TunnelProbeReport {
                         "{label}: concurrent probe timestamps must satisfy last_done_us > first_sent_us (first_sent_us={first}, last_done_us={last})"
                     ));
                 }
-                let span_us = (last - first) as f64;
-                let required_us = max_ms * 1000.0;
-                if span_us + PROBE_SPAN_CLOCK_TOLERANCE_US < required_us {
+                let span_us = last - first;
+                let span_f = span_us as f64;
+                let required_rtt_us = max_ms * 1000.0;
+                if span_f + PROBE_SPAN_CLOCK_TOLERANCE_US < required_rtt_us {
                     return Err(format!(
-                        "{label}: concurrent probe span ({span_us:.0} us) is shorter than max_rtt_ms ({max_ms:.3} ms)"
+                        "{label}: concurrent probe span ({span_us} us) is shorter than max_rtt_ms ({max_ms:.3} ms)"
                     ));
+                }
+                if min_interval_us > 0 {
+                    let min_pacing_us =
+                        (self.total.saturating_sub(1) as u64).saturating_mul(min_interval_us);
+                    let required_total_us = (min_pacing_us as f64) + required_rtt_us;
+                    if span_us < min_pacing_us
+                        || span_f + PROBE_SPAN_CLOCK_TOLERANCE_US < required_total_us
+                    {
+                        return Err(format!(
+                            "{label}: concurrent probe span ({span_us} us) incompatible with sequential pacing for total={} probes (min_pacing_us={min_pacing_us}, max_rtt_ms={max_ms:.3} ms)",
+                            self.total
+                        ));
+                    }
                 }
             }
             other => {
@@ -4827,8 +4858,8 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     if let Ok(manifest_out) = std::env::var("PHASE10_CROSS_BINARY_MANIFEST_OUT")
         && !manifest_out.trim().is_empty()
     {
-        std::fs::write(manifest_out.trim(), &manifest_json)
-            .expect("write PHASE10_CROSS_BINARY_MANIFEST_OUT");
+        write_cross_binary_manifest(std::path::Path::new(manifest_out.trim()), &manifest_json)
+            .expect("write PHASE10_CROSS_BINARY_MANIFEST_OUT atomically");
     }
 
     dest_task.abort();
@@ -4888,10 +4919,13 @@ struct Phase10StabilitySummary {
 }
 
 const PHASE10_SUMMARY_SCHEMA_VERSION: u32 = 2;
+const PHASE10_RELEASE_TEST_NAME: &str = "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Phase10ReleaseSummary {
     schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
     status: String,
     stage: String,
     git_sha: Option<String>,
@@ -5066,7 +5100,58 @@ fn expected_scenario_spec(label: &str) -> Option<(&'static str, usize)> {
         .map(|(_, method, size)| (*method, *size))
 }
 
-/// Strict unified Phase 10 summary validator (M11), mirrored 1:1 in `.github/workflows/ci.yml`.
+fn is_valid_platform_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    static ATOMIC_WRITE_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "failed to create parent directory {}: {e}",
+            parent.display()
+        )
+    })?;
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("phase10-artifact.json");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temp file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_cross_binary_manifest(path: &std::path::Path, manifest_json: &str) -> Result<(), String> {
+    write_file_atomic(path, manifest_json.as_bytes())
+}
+
+/// Strict unified Phase 10 summary validator (M11/N7/R4-08), mirrored 1:1 across
+/// `.github/workflows/{ci,release,desktop-release,android-release}.yml`.
 fn validate_release_summary(
     summary: &Phase10ReleaseSummary,
     expected_git_sha: Option<&str>,
@@ -5078,6 +5163,16 @@ fn validate_release_summary(
             summary.schema_version
         ));
     }
+    let is_linux = match summary.platform.as_deref() {
+        None => true,
+        Some(p) if is_valid_platform_name(p) => p == "linux",
+        Some(other) => {
+            errs.push(format!(
+                "platform must be a non-empty lowercase identifier (e.g. 'linux'), got {other:?}"
+            ));
+            true
+        }
+    };
     if summary.status != "pass" {
         errs.push(format!(
             "summary status must be 'pass', got '{}'",
@@ -5207,6 +5302,23 @@ fn validate_release_summary(
                         sc.label, it.iteration, it.duration_ms
                     ));
                 }
+                let xfer_ok = match it.transfer_duration_ms {
+                    Some(t_ms) if t_ms.is_finite() && t_ms > 0.0 => true,
+                    Some(t_ms) => {
+                        errs.push(format!(
+                            "scenario '{}': iteration {} invalid transfer_duration_ms={t_ms}",
+                            sc.label, it.iteration
+                        ));
+                        false
+                    }
+                    None => {
+                        errs.push(format!(
+                            "scenario '{}': iteration {} missing required transfer_duration_ms",
+                            sc.label, it.iteration
+                        ));
+                        false
+                    }
+                };
                 let mbps_ok = it.mbps.is_finite() && it.mbps > 0.0;
                 if !mbps_ok {
                     errs.push(format!(
@@ -5217,8 +5329,8 @@ fn validate_release_summary(
                     iter_mbps.push(it.mbps);
                 }
                 if dur_ok && mbps_ok {
-                    // N7: Check internal consistency between outer duration_ms, payload_bytes,
-                    // mbps, and (when present) inner transfer_duration_ms.
+                    // N7/R4-08: Check internal consistency between outer duration_ms, payload_bytes,
+                    // mbps, and mandatory inner transfer_duration_ms.
                     let implied_transfer_ms = (exp_payload as f64 * 8.0) / (it.mbps * 1000.0);
                     let dur_tol_ms = (implied_transfer_ms * 0.01).max(1.0);
                     if it.duration_ms + dur_tol_ms < implied_transfer_ms {
@@ -5247,27 +5359,20 @@ fn validate_release_summary(
                             max_allowed_mbps
                         ));
                     }
-                    if let Some(t_ms) = it.transfer_duration_ms {
-                        if !t_ms.is_finite() || t_ms <= 0.0 {
+                    if xfer_ok && let Some(t_ms) = it.transfer_duration_ms {
+                        if it.duration_ms + 0.2 < t_ms {
                             errs.push(format!(
-                                "scenario '{}': iteration {} invalid transfer_duration_ms={t_ms}",
-                                sc.label, it.iteration
+                                "scenario '{}': iteration {} duration_ms={} shorter than transfer_duration_ms={t_ms}",
+                                sc.label, it.iteration, it.duration_ms
                             ));
-                        } else {
-                            if it.duration_ms + 0.2 < t_ms {
-                                errs.push(format!(
-                                    "scenario '{}': iteration {} duration_ms={} shorter than transfer_duration_ms={t_ms}",
-                                    sc.label, it.iteration, it.duration_ms
-                                ));
-                            }
-                            let expected_mbps = (exp_payload as f64 * 8.0) / (t_ms * 1000.0);
-                            let tol = (expected_mbps * (0.15 / t_ms + 0.005)).max(0.01);
-                            if (it.mbps - expected_mbps).abs() > tol {
-                                errs.push(format!(
-                                    "scenario '{}': iteration {} mbps={} disagrees with transfer_duration_ms={t_ms} (expected {:.3} +/- {:.3})",
-                                    sc.label, it.iteration, it.mbps, expected_mbps, tol
-                                ));
-                            }
+                        }
+                        let expected_mbps = (exp_payload as f64 * 8.0) / (t_ms * 1000.0);
+                        let tol = (expected_mbps * (0.15 / t_ms + 0.005)).max(0.01);
+                        if (it.mbps - expected_mbps).abs() > tol {
+                            errs.push(format!(
+                                "scenario '{}': iteration {} mbps={} disagrees with transfer_duration_ms={t_ms} (expected {:.3} +/- {:.3})",
+                                sc.label, it.iteration, it.mbps, expected_mbps, tol
+                            ));
                         }
                     }
                 }
@@ -5325,7 +5430,10 @@ fn validate_release_summary(
                 }
             }
         }
-        if let Err(pe) = sc.probe.ensure_healthy(&sc.label) {
+        if let Err(pe) = sc
+            .probe
+            .ensure_healthy_with_min_interval_us(&sc.label, PHASE10_RELEASE_PROBE_MIN_INTERVAL_US)
+        {
             errs.push(pe);
         }
     }
@@ -5395,7 +5503,7 @@ fn validate_release_summary(
         }
     }
 
-    // Bounded stability loop: cycles, warmup, exact open/close accounting, and RSS/FD consistency.
+    // Bounded stability loop: cycles, warmup, exact open/close accounting, and platform-aligned RSS/FD bounds.
     match &summary.bounded_stability_loop {
         None => errs.push("missing bounded_stability_loop summary".into()),
         Some(stab) => {
@@ -5442,9 +5550,9 @@ fn validate_release_summary(
                     }
                 }
                 (None, None) => {
-                    if cfg!(target_os = "linux") || stab.rss_max_kib != 0 {
+                    if is_linux || stab.rss_max_kib != 0 {
                         errs.push(format!(
-                            "bounded_stability_loop missing RSS baseline/end (rss_max_kib={})",
+                            "bounded_stability_loop missing RSS baseline/end (platform_linux={is_linux}, rss_max_kib={})",
                             stab.rss_max_kib
                         ));
                     }
@@ -5468,9 +5576,9 @@ fn validate_release_summary(
                     }
                 }
                 (None, None) => {
-                    if cfg!(target_os = "linux") || stab.fd_max != 0 {
+                    if is_linux || stab.fd_max != 0 {
                         errs.push(format!(
-                            "bounded_stability_loop missing FD baseline/end (fd_max={})",
+                            "bounded_stability_loop missing FD baseline/end (platform_linux={is_linux}, fd_max={})",
                             stab.fd_max
                         ));
                     }
@@ -5485,8 +5593,9 @@ fn validate_release_summary(
 }
 
 /// Validate a raw serialized Phase 10 JSON document (catching missing keys including explicit
-/// `"error"` on iterations, null iteration items, contradictory pass metadata, and type errors
-/// identically to the CI Python validator).
+/// `"error"` and mandatory `"transfer_duration_ms"` on iterations, invalid `"platform"`, null
+/// iteration items, contradictory pass metadata, u64 overflows, and type errors identically to
+/// all four CI/release Python validators).
 fn validate_release_summary_json(
     raw_json: &str,
     expected_git_sha: Option<&str>,
@@ -5514,6 +5623,13 @@ fn validate_release_summary_json(
         if !obj.contains_key(req_key) {
             raw_errs.push(format!("summary JSON missing required key '{req_key}'"));
         }
+    }
+    if let Some(plat) = obj.get("platform")
+        && !plat.as_str().is_some_and(is_valid_platform_name)
+    {
+        raw_errs.push(format!(
+            "platform must be a non-empty lowercase string when present, got {plat}"
+        ));
     }
     if let Some(ve) = obj.get("validation_errors")
         && !ve.is_null()
@@ -5550,10 +5666,12 @@ fn validate_release_summary_json(
                         ));
                         continue;
                     };
-                    // N7 / M11 Rust-Python parity: require explicit key presence including "error"!
+                    // N7 / M11 / R4-08 parity: require explicit key presence including "error"
+                    // and mandatory "transfer_duration_ms" for schema_version >= 2.
                     for req_it_key in [
                         "iteration",
                         "duration_ms",
+                        "transfer_duration_ms",
                         "mbps",
                         "lost_bytes",
                         "dup_bytes",
@@ -5627,6 +5745,517 @@ fn validate_release_summary_json(
     validate_release_summary(&parsed, expected_git_sha)
 }
 
+#[derive(Clone, Debug)]
+struct ParsedLogIter {
+    dur_ms: f64,
+    xfer_ms: f64,
+    mbps: f64,
+    lost: u64,
+    dup: u64,
+    err: String,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLogScenarioSummary {
+    passed: usize,
+    repeats: usize,
+    lost_bytes: u64,
+    dup_bytes: u64,
+    median_mbps: f64,
+    min_mbps: f64,
+    max_mbps: f64,
+    probes_ok: usize,
+    probe_max_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLogBidiSummary {
+    dur_ms: f64,
+    agg_mbps: f64,
+    per_dir_mbps: f64,
+    corruption: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLogStabilitySummary {
+    active_streams: usize,
+    total_opens: usize,
+    total_closes: usize,
+}
+
+fn contains_word_failed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"FAILED";
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = text[start..].find("FAILED") {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let right_idx = abs + needle.len();
+        let right_ok = right_idx >= bytes.len() || !is_word(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn parse_pos_f64(raw: &str) -> Option<f64> {
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+fn parse_log_iter_line(trimmed: &str) -> Option<(String, usize, usize, ParsedLogIter)> {
+    let rest = trimmed.strip_prefix('[')?;
+    let (bracket, tail) = rest.split_once(']')?;
+    let mut hdr_parts = bracket.split_whitespace();
+    let label = hdr_parts.next()?.to_string();
+    let iter_tok = hdr_parts.next()?;
+    if hdr_parts.next().is_some() {
+        return None;
+    }
+    let iter_vals = iter_tok.strip_prefix("iter=")?;
+    let (it_s, rep_s) = iter_vals.split_once('/')?;
+    let iter_num: usize = it_s.parse().ok()?;
+    let total_reps: usize = rep_s.parse().ok()?;
+
+    let cols: Vec<&str> = tail.split('|').map(str::trim).collect();
+    if cols.len() != 6 {
+        return None;
+    }
+    let dur_ms = parse_pos_f64(cols[0].strip_prefix("dur=")?.strip_suffix("ms")?)?;
+    let xfer_ms = parse_pos_f64(cols[1].strip_prefix("xfer=")?.strip_suffix("ms")?)?;
+    let mbps = parse_pos_f64(cols[2].strip_prefix("mbps=")?)?;
+    let lost: u64 = cols[3].strip_prefix("lost=")?.parse().ok()?;
+    let dup: u64 = cols[4].strip_prefix("dup=")?.parse().ok()?;
+    let err = cols[5].strip_prefix("err=")?.to_string();
+    Some((
+        label,
+        iter_num,
+        total_reps,
+        ParsedLogIter {
+            dur_ms,
+            xfer_ms,
+            mbps,
+            lost,
+            dup,
+            err,
+        },
+    ))
+}
+
+fn parse_log_scenario_summary_line(trimmed: &str) -> Option<(String, ParsedLogScenarioSummary)> {
+    let rest = trimmed.strip_prefix("SUMMARY [20x ")?;
+    let (label, tail) = rest.split_once("]: ")?;
+    let cols: Vec<&str> = tail.split('|').map(str::trim).collect();
+    if cols.len() < 7 {
+        return None;
+    }
+    let (p_s, r_s) = cols[0].strip_prefix("passed=")?.split_once('/')?;
+    let passed: usize = p_s.parse().ok()?;
+    let repeats: usize = r_s.parse().ok()?;
+    let lost_bytes: u64 = cols[1].strip_prefix("lost_bytes=")?.parse().ok()?;
+    let dup_bytes: u64 = cols[2].strip_prefix("dup_bytes=")?.parse().ok()?;
+    let median_mbps = parse_pos_f64(cols[3].strip_prefix("median=")?.strip_suffix(" Mbps")?)?;
+    let min_mbps = parse_pos_f64(cols[4].strip_prefix("min=")?.strip_suffix(" Mbps")?)?;
+    let max_mbps = parse_pos_f64(cols[5].strip_prefix("max=")?.strip_suffix(" Mbps")?)?;
+    let mut probe_parts = cols[6].split_whitespace();
+    let probes_ok: usize = probe_parts
+        .next()?
+        .strip_prefix("probes_ok=")?
+        .parse()
+        .ok()?;
+    let probe_max_ms = parse_pos_f64(
+        probe_parts
+            .next()?
+            .strip_prefix("probe_max=")?
+            .strip_suffix("ms")?,
+    )?;
+    if probe_parts.next().is_some() {
+        return None;
+    }
+    Some((
+        label.to_string(),
+        ParsedLogScenarioSummary {
+            passed,
+            repeats,
+            lost_bytes,
+            dup_bytes,
+            median_mbps,
+            min_mbps,
+            max_mbps,
+            probes_ok,
+            probe_max_ms,
+        },
+    ))
+}
+
+fn parse_log_bidi_summary_line(trimmed: &str) -> Option<(usize, ParsedLogBidiSummary)> {
+    let rest = trimmed.strip_prefix("SUMMARY [LONG_BIDI size=")?;
+    let (size_s, tail) = rest.split_once("B]: ")?;
+    let size: usize = size_s.parse().ok()?;
+    let cols: Vec<&str> = tail.split('|').map(str::trim).collect();
+    if cols.len() != 4 {
+        return None;
+    }
+    let dur_ms = parse_pos_f64(cols[0].strip_prefix("dur=")?.strip_suffix("ms")?)?;
+    let agg_mbps = parse_pos_f64(cols[1].strip_prefix("agg=")?.strip_suffix(" Mbps")?)?;
+    let per_dir_mbps = parse_pos_f64(cols[2].strip_prefix("per_dir=")?.strip_suffix(" Mbps")?)?;
+    let corruption: u64 = cols[3].strip_prefix("corruption=")?.parse().ok()?;
+    Some((
+        size,
+        ParsedLogBidiSummary {
+            dur_ms,
+            agg_mbps,
+            per_dir_mbps,
+            corruption,
+        },
+    ))
+}
+
+fn parse_log_stability_summary_line(trimmed: &str) -> Option<ParsedLogStabilitySummary> {
+    let tail = trimmed.strip_prefix("SUMMARY [BOUNDED_STABILITY_20_CYCLES]: ")?;
+    let mut active_streams = None;
+    let mut total_opens = None;
+    let mut total_closes = None;
+    for col in tail.split('|').map(str::trim) {
+        if let Some(v) = col.strip_prefix("active_streams=") {
+            active_streams = v.parse().ok();
+        } else if let Some(v) = col.strip_prefix("total_opens=") {
+            total_opens = v.parse().ok();
+        } else if let Some(v) = col.strip_prefix("total_closes=") {
+            total_closes = v.parse().ok();
+        }
+    }
+    Some(ParsedLogStabilitySummary {
+        active_streams: active_streams?,
+        total_opens: total_opens?,
+        total_closes: total_closes?,
+    })
+}
+
+/// Strict Phase 10 release log validator + optional log-vs-JSON cross-check (R4-08 #35/#36),
+/// mirrored 1:1 across `.github/workflows/{ci,release,desktop-release,android-release}.yml`.
+fn validate_release_log_text(
+    log_text: &str,
+    summary: Option<&Phase10ReleaseSummary>,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    let mut pass_lines = 0usize;
+    let mut result_lines: Vec<&str> = Vec::new();
+    let mut has_failures_section = false;
+    let mut parsed_iters: HashMap<(String, usize), ParsedLogIter> = HashMap::new();
+    let mut parsed_summaries: HashMap<String, ParsedLogScenarioSummary> = HashMap::new();
+    let mut parsed_bidis: HashMap<usize, ParsedLogBidiSummary> = HashMap::new();
+    let mut parsed_stabilities: Vec<ParsedLogStabilitySummary> = Vec::new();
+
+    for raw_line in log_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("test") {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.as_slice() == ["test", PHASE10_RELEASE_TEST_NAME, "...", "ok"] {
+                pass_lines += 1;
+            }
+        }
+        if line.starts_with("test result:") {
+            result_lines.push(line);
+        }
+        if line.starts_with("failures:") && line.trim() == "failures:" {
+            has_failures_section = true;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.contains(" iter=") && trimmed.contains(']') {
+            match parse_log_iter_line(trimmed) {
+                Some((label, iter_num, total_reps, rec)) => {
+                    if expected_scenario_spec(&label).is_none() {
+                        errs.push(format!("log contains unexpected scenario label '{label}'"));
+                    }
+                    if total_reps != 20 || !(1..=20).contains(&iter_num) {
+                        errs.push(format!(
+                            "log iteration out of range for '{label}': iter={iter_num}/{total_reps}"
+                        ));
+                    }
+                    if rec.lost != 0 || rec.dup != 0 || rec.err != "None" {
+                        errs.push(format!(
+                            "log iteration [{label} iter={iter_num:02}/20] reported failure (lost={}, dup={}, err={})",
+                            rec.lost, rec.dup, rec.err
+                        ));
+                    }
+                    if parsed_iters
+                        .insert((label.clone(), iter_num), rec)
+                        .is_some()
+                    {
+                        errs.push(format!(
+                            "log contains duplicate iteration measurement for [{label} iter={iter_num:02}/20]"
+                        ));
+                    }
+                }
+                None => errs.push(format!(
+                    "malformed Phase 10 iteration measurement log line: {trimmed:?}"
+                )),
+            }
+        } else if trimmed.starts_with("SUMMARY [20x ") {
+            match parse_log_scenario_summary_line(trimmed) {
+                Some((label, sc_sum)) => {
+                    if expected_scenario_spec(&label).is_none() {
+                        errs.push(format!(
+                            "log SUMMARY contains unexpected scenario label '{label}'"
+                        ));
+                    }
+                    if sc_sum.passed != 20
+                        || sc_sum.repeats != 20
+                        || sc_sum.lost_bytes != 0
+                        || sc_sum.dup_bytes != 0
+                        || sc_sum.probes_ok == 0
+                        || sc_sum.probes_ok > PHASE10_MAX_PROBE_TOTAL
+                    {
+                        errs.push(format!(
+                            "log SUMMARY [20x {label}] reported unhealthy totals: {sc_sum:?}"
+                        ));
+                    }
+                    if parsed_summaries.insert(label.clone(), sc_sum).is_some() {
+                        errs.push(format!("log contains duplicate SUMMARY [20x {label}] line"));
+                    }
+                }
+                None => errs.push(format!(
+                    "malformed Phase 10 scenario SUMMARY log line: {trimmed:?}"
+                )),
+            }
+        } else if trimmed.starts_with("SUMMARY [LONG_BIDI ") {
+            match parse_log_bidi_summary_line(trimmed) {
+                Some((size, bidi)) => {
+                    if !PHASE10_EXPECTED_LONG_BIDI_SIZES.contains(&size) {
+                        errs.push(format!("log LONG_BIDI contains unexpected size={size}"));
+                    }
+                    if bidi.corruption != 0 {
+                        errs.push(format!(
+                            "log LONG_BIDI size={size} reported corruption={}",
+                            bidi.corruption
+                        ));
+                    }
+                    if parsed_bidis.insert(size, bidi).is_some() {
+                        errs.push(format!(
+                            "log contains duplicate LONG_BIDI summary for size={size}"
+                        ));
+                    }
+                }
+                None => errs.push(format!(
+                    "malformed Phase 10 LONG_BIDI log line: {trimmed:?}"
+                )),
+            }
+        } else if trimmed.starts_with("SUMMARY [BOUNDED_STABILITY_20_CYCLES]:") {
+            match parse_log_stability_summary_line(trimmed) {
+                Some(stab) => parsed_stabilities.push(stab),
+                None => errs.push(format!(
+                    "malformed Phase 10 BOUNDED_STABILITY_20_CYCLES log line: {trimmed:?}"
+                )),
+            }
+        }
+    }
+
+    if pass_lines != 1 {
+        errs.push(format!(
+            "log must contain exactly 1 passing test line for '{PHASE10_RELEASE_TEST_NAME}', found {pass_lines}"
+        ));
+    }
+    if result_lines.len() != 1 {
+        errs.push(format!(
+            "log must contain exactly 1 'test result:' summary block, found {}",
+            result_lines.len()
+        ));
+    } else {
+        let toks: Vec<&str> = result_lines[0].split_whitespace().collect();
+        let is_clean_pass = toks.len() >= 7
+            && toks[0] == "test"
+            && toks[1] == "result:"
+            && toks[2] == "ok."
+            && toks[3] == "1"
+            && toks[4] == "passed;"
+            && toks[5] == "0"
+            && toks[6] == "failed;";
+        if !is_clean_pass {
+            let is_zero_pass = toks.len() >= 5
+                && toks[0] == "test"
+                && toks[1] == "result:"
+                && toks[2] == "ok."
+                && toks[3] == "0"
+                && toks[4] == "passed;";
+            if is_zero_pass {
+                errs.push("cargo test matched 0 passed tests (never treated as pass)".into());
+            } else {
+                errs.push(format!(
+                    "log test result line is not a clean single pass: {:?}",
+                    result_lines[0]
+                ));
+            }
+        }
+    }
+    if contains_word_failed(log_text) {
+        errs.push("log contains FAILED token (rejected even when rc == 0)".into());
+    }
+    if has_failures_section {
+        errs.push("log contains cargo test 'failures:' section".into());
+    }
+
+    // R4-08 #35: Require ALL 120 expected (scenario, 1..=20) measurement lines, 6 scenario
+    // summaries, 3 long bidi summaries, and 1 bounded stability summary.
+    let mut missing_iters: Vec<String> = Vec::new();
+    for (label, _, _) in PHASE10_REQUIRED_SCENARIO_SPECS {
+        for iter_i in 1..=20usize {
+            if !parsed_iters.contains_key(&(label.to_string(), iter_i)) {
+                missing_iters.push(format!("{label}#{iter_i:02}"));
+            }
+        }
+        if !parsed_summaries.contains_key(label) {
+            errs.push(format!("log missing SUMMARY [20x {label}] line"));
+        }
+    }
+    if !missing_iters.is_empty() {
+        let preview = missing_iters
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        errs.push(format!(
+            "log missing {} of 120 expected iteration measurement line(s) (e.g. {preview})",
+            missing_iters.len()
+        ));
+    }
+    for req_sz in PHASE10_EXPECTED_LONG_BIDI_SIZES {
+        if !parsed_bidis.contains_key(&req_sz) {
+            errs.push(format!(
+                "log missing SUMMARY [LONG_BIDI size={req_sz}B] line"
+            ));
+        }
+    }
+    let expected_exact_opens = (PHASE10_STABILITY_WARMUP_CYCLES
+        + PHASE10_STABILITY_MEASURED_CYCLES)
+        * PHASE10_STABILITY_STREAMS_PER_CYCLE;
+    if parsed_stabilities.len() != 1 {
+        errs.push(format!(
+            "log must contain exactly 1 SUMMARY [BOUNDED_STABILITY_20_CYCLES] line, found {}",
+            parsed_stabilities.len()
+        ));
+    } else {
+        let st = &parsed_stabilities[0];
+        if st.active_streams != 0
+            || st.total_opens != expected_exact_opens
+            || st.total_closes != expected_exact_opens
+        {
+            errs.push(format!(
+                "log BOUNDED_STABILITY_20_CYCLES invalid: active_streams={} opens={} closes={} (expected 0/{expected_exact_opens}/{expected_exact_opens})",
+                st.active_streams, st.total_opens, st.total_closes
+            ));
+        }
+    }
+
+    // R4-08 #36: Cross-check parsed log measurements against JSON summary when provided.
+    if let Some(sum) = summary {
+        for sc in &sum.scenarios {
+            if let Some(log_sc) = parsed_summaries.get(&sc.label) {
+                if log_sc.probes_ok != sc.probe.ok {
+                    errs.push(format!(
+                        "log-vs-JSON mismatch for {}: log probes_ok={} != json probe.ok={}",
+                        sc.label, log_sc.probes_ok, sc.probe.ok
+                    ));
+                }
+                if (log_sc.median_mbps - sc.median_mbps).abs() > 0.002
+                    || (log_sc.min_mbps - sc.min_mbps).abs() > 0.002
+                    || (log_sc.max_mbps - sc.max_mbps).abs() > 0.002
+                {
+                    errs.push(format!(
+                        "log-vs-JSON speed summary mismatch for {}: log=({},{},{}) vs json=({},{},{})",
+                        sc.label,
+                        log_sc.min_mbps,
+                        log_sc.median_mbps,
+                        log_sc.max_mbps,
+                        sc.min_mbps,
+                        sc.median_mbps,
+                        sc.max_mbps
+                    ));
+                }
+                if let Some(json_pmax) = sc.probe.max_rtt_ms
+                    && (log_sc.probe_max_ms - json_pmax).abs() > 0.15
+                {
+                    errs.push(format!(
+                        "log-vs-JSON probe_max mismatch for {}: log={}ms vs json={json_pmax:.3}ms",
+                        sc.label, log_sc.probe_max_ms
+                    ));
+                }
+            }
+            for it in &sc.iterations {
+                if let Some(log_it) = parsed_iters.get(&(sc.label.clone(), it.iteration)) {
+                    if log_it.lost != it.lost_bytes || log_it.dup != it.dup_bytes {
+                        errs.push(format!(
+                            "log-vs-JSON byte-accounting mismatch for {} iter={}: log(lost={}, dup={}) != json(lost={}, dup={})",
+                            sc.label,
+                            it.iteration,
+                            log_it.lost,
+                            log_it.dup,
+                            it.lost_bytes,
+                            it.dup_bytes
+                        ));
+                    }
+                    if (log_it.err == "None") != it.error.is_none() {
+                        errs.push(format!(
+                            "log-vs-JSON error mismatch for {} iter={}: log err={} vs json error={:?}",
+                            sc.label, it.iteration, log_it.err, it.error
+                        ));
+                    }
+                    if (log_it.dur_ms - it.duration_ms).abs() > 0.15 {
+                        errs.push(format!(
+                            "log-vs-JSON duration mismatch for {} iter={}: log={}ms vs json={}ms",
+                            sc.label, it.iteration, log_it.dur_ms, it.duration_ms
+                        ));
+                    }
+                    if let Some(t_ms) = it.transfer_duration_ms
+                        && (log_it.xfer_ms - t_ms).abs() > 0.15
+                    {
+                        errs.push(format!(
+                            "log-vs-JSON transfer_duration mismatch for {} iter={}: log={}ms vs json={}ms",
+                            sc.label, it.iteration, log_it.xfer_ms, t_ms
+                        ));
+                    }
+                    if (log_it.mbps - it.mbps).abs() > 0.002 {
+                        errs.push(format!(
+                            "log-vs-JSON mbps mismatch for {} iter={}: log={} vs json={}",
+                            sc.label, it.iteration, log_it.mbps, it.mbps
+                        ));
+                    }
+                }
+            }
+        }
+        for b in &sum.long_transfers_bidi {
+            if let Some(log_b) = parsed_bidis.get(&b.bytes_per_dir)
+                && ((log_b.agg_mbps - b.agg_mbps).abs() > 0.05
+                    || (log_b.per_dir_mbps - b.per_dir_mbps).abs() > 0.05
+                    || (log_b.dur_ms - b.duration_ms).abs() > 1.0)
+            {
+                errs.push(format!(
+                    "log-vs-JSON LONG_BIDI mismatch for size={}: log={log_b:?} vs json={b:?}",
+                    b.bytes_per_dir
+                ));
+            }
+        }
+        if let Some(stab) = &sum.bounded_stability_loop
+            && let Some(log_st) = parsed_stabilities.first()
+            && (log_st.active_streams != stab.active_streams_end
+                || log_st.total_opens != stab.total_opens
+                || log_st.total_closes != stab.total_closes)
+        {
+            errs.push(format!(
+                "log-vs-JSON stability mismatch: log={log_st:?} vs json(active={}, opens={}, closes={})",
+                stab.active_streams_end, stab.total_opens, stab.total_closes
+            ));
+        }
+    }
+
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
 struct Phase10SummaryTracker {
     out_path: Option<std::path::PathBuf>,
     expected_git_sha: Option<String>,
@@ -5649,6 +6278,7 @@ impl Phase10SummaryTracker {
             expected_git_sha,
             summary: Phase10ReleaseSummary {
                 schema_version: PHASE10_SUMMARY_SCHEMA_VERSION,
+                platform: Some(std::env::consts::OS.to_string()),
                 status: "running".into(),
                 stage: "init".into(),
                 git_sha,
@@ -5750,52 +6380,12 @@ impl Phase10SummaryTracker {
     }
 
     fn flush_to_disk(&self) -> Result<(), String> {
-        static FLUSH_SEQ: AtomicUsize = AtomicUsize::new(0);
         let Some(path) = &self.out_path else {
             return Ok(());
         };
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create parent directory {}: {e}",
-                parent.display()
-            )
-        })?;
         let json = serde_json::to_string_pretty(&self.summary)
             .map_err(|e| format!("failed to serialize Phase10ReleaseSummary JSON: {e}"))?;
-        let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("phase10-summary.json");
-        let tmp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
-                format!(
-                    "failed to create temp PHASE10_SUMMARY_OUT {}: {e}",
-                    tmp_path.display()
-                )
-            })?;
-            if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to write temp PHASE10_SUMMARY_OUT {}: {e}",
-                    tmp_path.display()
-                ));
-            }
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to atomically replace PHASE10_SUMMARY_OUT {}: {e}",
-                path.display()
-            ));
-        }
-        Ok(())
+        write_file_atomic(path, json.as_bytes())
     }
 
     fn fail_and_panic(&mut self, err: String) -> ! {
@@ -5938,6 +6528,7 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
 
     let valid_summary = Phase10ReleaseSummary {
         schema_version: PHASE10_SUMMARY_SCHEMA_VERSION,
+        platform: Some("linux".into()),
         status: "pass".into(),
         stage: "complete".into(),
         git_sha: Some(local_sha.clone()),
@@ -6147,18 +6738,26 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         );
     }
 
-    // Backward-compatible schema v2 JSON without optional transfer_duration_ms still validates
-    // when duration_ms and mbps are mutually consistent.
+    // R4-08 #33: transfer_duration_ms is MANDATORY on schema_version >= 2 (omitting it on even
+    // one iteration MUST be rejected in both struct and raw JSON validators).
     {
         let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
-        for sc in v["scenarios"].as_array_mut().unwrap() {
-            for it in sc["iterations"].as_array_mut().unwrap() {
-                it.as_object_mut().unwrap().remove("transfer_duration_ms");
-            }
-        }
+        v["scenarios"][0]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("transfer_duration_ms");
+        let errs = validate_release_summary_json(&v.to_string(), Some(&local_sha))
+            .expect_err("R4-08 #33: omitting transfer_duration_ms on schema v2 must be rejected");
         assert!(
-            validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_ok(),
-            "consistent schema v2 JSON omitting optional transfer_duration_ms should remain valid"
+            errs.iter().any(|e| e.contains("transfer_duration_ms")),
+            "expected missing transfer_duration_ms error, got {errs:?}"
+        );
+
+        let mut missing_td_struct = valid_summary.clone();
+        missing_td_struct.scenarios[0].iterations[0].transfer_duration_ms = None;
+        assert!(
+            validate_release_summary(&missing_td_struct, Some(&local_sha)).is_err(),
+            "R4-08 #33: None transfer_duration_ms must be rejected"
         );
     }
 
@@ -6166,7 +6765,7 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
     {
         let mut short_dur = valid_summary.clone();
         short_dur.scenarios[0].iterations[0].duration_ms = 0.001;
-        short_dur.scenarios[0].iterations[0].transfer_duration_ms = None;
+        short_dur.scenarios[0].iterations[0].transfer_duration_ms = Some(0.001);
         assert!(
             validate_release_summary(&short_dur, Some(&local_sha)).is_err(),
             "N7-1: duration_ms=0.001 with mbps~30 must be rejected"
@@ -6179,7 +6778,6 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         let mut flat_mbps = valid_summary.clone();
         for it in &mut flat_mbps.scenarios[0].iterations {
             it.mbps = 1.0;
-            it.transfer_duration_ms = None;
         }
         flat_mbps.scenarios[0].min_mbps = 1.0;
         flat_mbps.scenarios[0].median_mbps = 1.0;
@@ -6192,7 +6790,6 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         let mut inflated_mbps = valid_summary.clone();
         for it in &mut inflated_mbps.scenarios[0].iterations {
             it.mbps = 100.0;
-            it.transfer_duration_ms = None;
         }
         inflated_mbps.scenarios[0].min_mbps = 100.0;
         inflated_mbps.scenarios[0].median_mbps = 100.0;
@@ -6428,6 +7025,330 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
     let _ = std::fs::remove_file(&out_file);
 }
 
+#[test]
+fn phase10_r4_08_validator_parity_probe_pacing_u64_platform_log_and_atomic_manifest() {
+    let sha = "7bd7dfa739847b2ef2b296bf13c7297d4391f79c";
+    let make_scenario = |label: &str, probe_count: usize, span_us: u64| {
+        let (method, payload_bytes) = expected_scenario_spec(label).unwrap();
+        let iterations: Vec<Phase10IterationRecord> = (1..=20)
+            .map(|i| {
+                let mbps = 32.5 + (i as f64) * 0.05;
+                let transfer_ms =
+                    ((payload_bytes as f64 * 8.0) / (mbps * 1000.0) * 10.0).round() / 10.0;
+                let duration_ms = ((transfer_ms + 0.1) * 10.0).round() / 10.0;
+                Phase10IterationRecord {
+                    iteration: i,
+                    duration_ms,
+                    transfer_duration_ms: Some(transfer_ms),
+                    mbps: (mbps * 1000.0).round() / 1000.0,
+                    lost_bytes: 0,
+                    dup_bytes: 0,
+                    error: None,
+                }
+            })
+            .collect();
+        let vals: Vec<f64> = iterations.iter().map(|it| it.mbps).collect();
+        Phase10ScenarioSummary {
+            label: label.to_string(),
+            method: method.to_string(),
+            payload_bytes,
+            repeats: 20,
+            passed: 20,
+            lost_bytes_total: 0,
+            dup_bytes_total: 0,
+            median_mbps: (median(&vals) * 1000.0).round() / 1000.0,
+            min_mbps: vals.iter().copied().fold(f64::INFINITY, f64::min),
+            max_mbps: vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            probe: TunnelProbeReport {
+                total: probe_count,
+                ok: probe_count,
+                failed: 0,
+                max_rtt_ms: Some(208.73),
+                first_sent_us: Some(900),
+                last_done_us: Some(900 + span_us),
+                errors: Vec::new(),
+            },
+            iterations,
+        }
+    };
+
+    let build_matching_log = |summary: &Phase10ReleaseSummary| -> String {
+        let mut out = String::new();
+        out.push_str("running 1 test\n");
+        for sc in &summary.scenarios {
+            for it in &sc.iterations {
+                let xfer = it.transfer_duration_ms.unwrap_or(it.duration_ms);
+                out.push_str(&format!(
+                    "  [{} iter={:02}/20] dur={:.1}ms | xfer={:.1}ms | mbps={:.3} | lost={} | dup={} | err={:?}\n",
+                    sc.label,
+                    it.iteration,
+                    it.duration_ms,
+                    xfer,
+                    it.mbps,
+                    it.lost_bytes,
+                    it.dup_bytes,
+                    it.error
+                ));
+            }
+            out.push_str(&format!(
+                "SUMMARY [20x {}]: passed={}/{} | lost_bytes={} | dup_bytes={} | median={:.3} Mbps | min={:.3} Mbps | max={:.3} Mbps | probes_ok={} probe_max={:.1}ms | runs=[]\n",
+                sc.label,
+                sc.passed,
+                sc.repeats,
+                sc.lost_bytes_total,
+                sc.dup_bytes_total,
+                sc.median_mbps,
+                sc.min_mbps,
+                sc.max_mbps,
+                sc.probe.ok,
+                sc.probe.max_rtt_ms.unwrap_or(0.0)
+            ));
+        }
+        for b in &summary.long_transfers_bidi {
+            out.push_str(&format!(
+                "SUMMARY [LONG_BIDI size={}B]: dur={:.0}ms | agg={:.2} Mbps | per_dir={:.2} Mbps | corruption=0\n",
+                b.bytes_per_dir, b.duration_ms, b.agg_mbps, b.per_dir_mbps
+            ));
+        }
+        if let Some(st) = &summary.bounded_stability_loop {
+            out.push_str(&format!(
+                "SUMMARY [BOUNDED_STABILITY_20_CYCLES]: rss_baseline_kib={:?} | rss_end_kib={:?} | rss_max_kib={} | fd_baseline={:?} | fd_end={:?} | fd_max={} | active_streams={} | total_opens={} | total_closes={}\n",
+                st.rss_baseline_kib,
+                st.rss_end_kib,
+                st.rss_max_kib,
+                st.fd_baseline,
+                st.fd_end,
+                st.fd_max,
+                st.active_streams_end,
+                st.total_opens,
+                st.total_closes
+            ));
+        }
+        out.push_str(&format!("test {PHASE10_RELEASE_TEST_NAME} ... ok\n\n"));
+        out.push_str("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 258.00s\n");
+        out
+    };
+
+    let valid = Phase10ReleaseSummary {
+        schema_version: PHASE10_SUMMARY_SCHEMA_VERSION,
+        platform: Some("linux".into()),
+        status: "pass".into(),
+        stage: "complete".into(),
+        git_sha: Some(sha.into()),
+        rtt_ms: 200,
+        repeats_per_scenario: 20,
+        scenarios: PHASE10_REQUIRED_SCENARIO_SPECS
+            .iter()
+            .map(|(l, _, _)| make_scenario(l, 30, 20_682_005))
+            .collect(),
+        long_transfers_bidi: PHASE10_EXPECTED_LONG_BIDI_SIZES
+            .iter()
+            .map(|&sz| {
+                let duration_ms = 250.0;
+                let agg = ((sz as f64 * 2.0) * 8.0) / (duration_ms * 1000.0);
+                Phase10LongBidiSummary {
+                    bytes_per_dir: sz,
+                    duration_ms,
+                    agg_mbps: (agg * 100.0).round() / 100.0,
+                    per_dir_mbps: ((agg / 2.0) * 100.0).round() / 100.0,
+                }
+            })
+            .collect(),
+        bounded_stability_loop: Some(Phase10StabilitySummary {
+            cycles: 20,
+            warmup_cycles: 3,
+            rss_baseline_kib: Some(13_788),
+            rss_end_kib: Some(13_788),
+            rss_max_kib: 13_788,
+            fd_baseline: Some(20),
+            fd_end: Some(20),
+            fd_max: 20,
+            active_streams_end: 0,
+            total_opens: 92,
+            total_closes: 92,
+        }),
+        errors: Vec::new(),
+        validation_errors: None,
+        exit_code: None,
+        failure_kind: None,
+    };
+    let valid_json = serde_json::to_string(&valid).unwrap();
+    let valid_log = build_matching_log(&valid);
+    assert!(validate_release_summary_json(&valid_json, Some(sha)).is_ok());
+    assert!(validate_release_log_text(&valid_log, Some(&valid)).is_ok());
+    assert!(validate_release_log_text(&valid_log, None).is_ok());
+
+    // Case #31: 30 sequential probes finishing in 220_000 us (220 ms) MUST be rejected!
+    {
+        let mut fast_probes = valid.clone();
+        fast_probes.scenarios[0].probe.total = 30;
+        fast_probes.scenarios[0].probe.ok = 30;
+        fast_probes.scenarios[0].probe.first_sent_us = Some(0);
+        fast_probes.scenarios[0].probe.last_done_us = Some(220_000);
+        let errs = validate_release_summary(&fast_probes, Some(sha))
+            .expect_err("R4-08 #31: 30 sequential probes in 220ms must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("sequential pacing")),
+            "expected sequential pacing error, got {errs:?}"
+        );
+    }
+
+    // Case #32: u64 overflow (total = ok = 2^64) and >1_000_000 sanity bound MUST be rejected!
+    {
+        let overflow_json = valid_json.replacen(
+            r#""total":30,"ok":30"#,
+            r#""total":18446744073709551616,"ok":18446744073709551616"#,
+            1,
+        );
+        assert!(
+            validate_release_summary_json(&overflow_json, Some(sha)).is_err(),
+            "R4-08 #32: 2^64 probe counts must be rejected"
+        );
+
+        let mut huge_probes = valid.clone();
+        huge_probes.scenarios[0].probe.total = PHASE10_MAX_PROBE_TOTAL + 1;
+        huge_probes.scenarios[0].probe.ok = PHASE10_MAX_PROBE_TOTAL + 1;
+        huge_probes.scenarios[0].probe.last_done_us = Some(u64::MAX);
+        assert!(
+            validate_release_summary(&huge_probes, Some(sha)).is_err(),
+            "R4-08 #32: probe count above sanity cap must be rejected"
+        );
+    }
+
+    // Case #33: omitting transfer_duration_ms on a single iteration MUST be rejected!
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        v["scenarios"][0]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("transfer_duration_ms");
+        assert!(
+            validate_release_summary_json(&v.to_string(), Some(sha)).is_err(),
+            "R4-08 #33: missing transfer_duration_ms must be rejected"
+        );
+    }
+
+    // Case #34: explicit platform parity for empty RSS/FD with max=0.
+    {
+        let mut empty_res = valid.clone();
+        let st = empty_res.bounded_stability_loop.as_mut().unwrap();
+        st.rss_baseline_kib = None;
+        st.rss_end_kib = None;
+        st.rss_max_kib = 0;
+        st.fd_baseline = None;
+        st.fd_end = None;
+        st.fd_max = 0;
+
+        // Absent platform defaults to linux -> REJECTED.
+        empty_res.platform = None;
+        assert!(
+            validate_release_summary(&empty_res, Some(sha)).is_err(),
+            "R4-08 #34: absent platform (default linux) must reject empty RSS/FD"
+        );
+        // Explicit linux -> REJECTED.
+        empty_res.platform = Some("linux".into());
+        assert!(
+            validate_release_summary(&empty_res, Some(sha)).is_err(),
+            "R4-08 #34: linux platform must reject empty RSS/FD"
+        );
+        // Explicit non-linux -> ACCEPTED when max==0!
+        empty_res.platform = Some("macos".into());
+        assert!(
+            validate_release_summary(&empty_res, Some(sha)).is_ok(),
+            "R4-08 #34: explicit non-linux platform may omit RSS/FD when max==0: {:?}",
+            validate_release_summary(&empty_res, Some(sha))
+        );
+        // Non-linux with non-zero max when baseline/end are None -> REJECTED.
+        empty_res
+            .bounded_stability_loop
+            .as_mut()
+            .unwrap()
+            .rss_max_kib = 100;
+        assert!(
+            validate_release_summary(&empty_res, Some(sha)).is_err(),
+            "R4-08 #34: non-linux with None baseline/end but non-zero rss_max_kib must be rejected"
+        );
+        // Invalid platform value in raw JSON -> REJECTED.
+        let mut bad_plat: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        bad_plat["platform"] = serde_json::json!("");
+        assert!(validate_release_summary_json(&bad_plat.to_string(), Some(sha)).is_err());
+    }
+
+    // Case #35: stripped log containing only pass + test result lines MUST be rejected!
+    {
+        let stripped_log = format!(
+            "test {PHASE10_RELEASE_TEST_NAME} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.01s\n"
+        );
+        let errs = validate_release_log_text(&stripped_log, Some(&valid))
+            .expect_err("R4-08 #35: stripped log without 120 measurement lines must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("120")),
+            "expected missing 120 measurement lines error, got {errs:?}"
+        );
+
+        // Missing just 1 of 120 measurement lines -> REJECTED.
+        let one_missing = valid_log
+            .lines()
+            .filter(|l| !l.contains("[L2_GET_4MiB_200ms iter=01/20]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(validate_release_log_text(&one_missing, Some(&valid)).is_err());
+
+        // Duplicate measurement line -> REJECTED.
+        let first_iter_line = valid_log
+            .lines()
+            .find(|l| l.contains("[L2_GET_4MiB_200ms iter=01/20]"))
+            .unwrap();
+        let dup_log = format!("{first_iter_line}\n{valid_log}");
+        assert!(validate_release_log_text(&dup_log, Some(&valid)).is_err());
+    }
+
+    // Case #36: log reporting lost=1 while JSON claims lost_bytes=0 MUST be rejected!
+    {
+        let mutated_log = valid_log.replacen("lost=0 | dup=0", "lost=1 | dup=0", 1);
+        let errs = validate_release_log_text(&mutated_log, Some(&valid))
+            .expect_err("R4-08 #36: log lost=1 vs JSON lost_bytes=0 must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("lost=1")),
+            "expected lost=1 error, got {errs:?}"
+        );
+
+        // Speed mismatch between log and JSON -> REJECTED.
+        let mut mutated_json_sum = valid.clone();
+        mutated_json_sum.scenarios[0].iterations[0].mbps += 1.0;
+        assert!(
+            validate_release_log_text(&valid_log, Some(&mutated_json_sum)).is_err(),
+            "R4-08 #36: log-vs-JSON mbps contradiction must be rejected"
+        );
+    }
+
+    // Atomic cross-binary manifest write leaves no leftover .tmp files and overwrites cleanly.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "leshiy-phase10-atomic-manifest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest_path = dir.join("manifest.json");
+        write_cross_binary_manifest(&manifest_path, r#"{"v":1}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            r#"{"v":1}"#
+        );
+        write_cross_binary_manifest(&manifest_path, r#"{"v":2}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            r#"{"v":2}"#
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["manifest.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // ============================================================================
 // TEST 8 (#[ignore], --release): 20x Consecutive L2 @200ms Repeats (4/8/12/16 MiB),
 // 16/32/64 MiB Bidirectional Long Transfers, and Bounded Stability Loop
@@ -6558,7 +7479,8 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 .map(|v| (v * 100.0).round() / 100.0)
                 .collect();
 
-            let probe_health = probe_report.ensure_healthy(label);
+            let probe_health = probe_report
+                .ensure_healthy_with_min_interval_us(label, PHASE10_RELEASE_PROBE_MIN_INTERVAL_US);
             let probe_ok_count = probe_report.ok;
             tracker.complete_scenario(tracker_sc_idx, probe_report, &mbps_runs);
 

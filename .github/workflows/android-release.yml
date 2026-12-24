@@ -136,13 +136,44 @@ jobs:
           expected_measured_cycles = 20
           expected_exact_opens = (expected_warmup_cycles + expected_measured_cycles) * 4
           probe_clock_tolerance_us = 1000.0
+          probe_min_interval_us = 400_000
+          max_probe_total = 1_000_000
+          u64_max = 0xFFFF_FFFF_FFFF_FFFF
+          i32_min = -2147483648
+          i32_max = 2147483647
+          platform_re = re.compile(r"^[a-z0-9_-]+$")
+          log_iter_re = re.compile(
+              r"^\[([A-Za-z0-9_]+)\s+iter=(\d+)/(\d+)\]\s+"
+              r"dur=([0-9.]+)ms\s+\|\s+xfer=([0-9.]+)ms\s+\|\s+mbps=([0-9.]+)\s+\|\s+"
+              r"lost=(\d+)\s+\|\s+dup=(\d+)\s+\|\s+err=(.+)$"
+          )
+          log_summary_re = re.compile(
+              r"^SUMMARY \[20x ([A-Za-z0-9_]+)\]: passed=(\d+)/(\d+) \| lost_bytes=(\d+) \| dup_bytes=(\d+) \| "
+              r"median=([0-9.]+) Mbps \| min=([0-9.]+) Mbps \| max=([0-9.]+) Mbps \| probes_ok=(\d+) probe_max=([0-9.]+)ms(?:\s+\|\s+runs=\[.*\])?$"
+          )
+          log_bidi_re = re.compile(
+              r"^SUMMARY \[LONG_BIDI size=(\d+)B\]: dur=([0-9.]+)ms \| agg=([0-9.]+) Mbps \| per_dir=([0-9.]+) Mbps \| corruption=(\d+)$"
+          )
+          log_stab_re = re.compile(
+              r"^SUMMARY \[BOUNDED_STABILITY_20_CYCLES\]: .*?active_streams=(\d+) \| total_opens=(\d+) \| total_closes=(\d+)$"
+          )
           required_fast_ci_jobs = {"build", "macos", "scripts", "audit"}
 
           def is_strict_int(v):
               return isinstance(v, int) and not isinstance(v, bool)
 
+          def is_u64(v):
+              return is_strict_int(v) and 0 <= v <= u64_max
+
           def is_finite_pos(v):
               return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+          def parse_pos_float(raw):
+              try:
+                  v = float(raw)
+              except ValueError:
+                  return None
+              return v if (math.isfinite(v) and v > 0.0) else None
 
           def calc_median(vals):
               s = sorted(vals)
@@ -153,7 +184,7 @@ jobs:
                   return (s[n // 2 - 1] + s[n // 2]) / 2.0
               return float(s[n // 2])
 
-          def validate_log_text(text):
+          def validate_log_text(text, summary_obj=None):
               errs = []
               pass_lines = re.findall(
                   rf"(?m)^test\s+{re.escape(test_name)}\s+\.\.\.\s+ok\s*$",
@@ -165,11 +196,186 @@ jobs:
               if len(result_lines) != 1:
                   errs.append(f"log must contain exactly 1 'test result:' block, found {len(result_lines)}")
               elif not re.match(r"^test result:\s+ok\.\s+1 passed;\s+0 failed;", result_lines[0]):
-                  errs.append(f"log test result line is not a clean single pass: {result_lines[0]!r}")
+                  if re.match(r"^test result:\s+ok\.\s+0 passed;", result_lines[0]):
+                      errs.append("cargo test matched 0 passed tests (never treated as pass)")
+                  else:
+                      errs.append(f"log test result line is not a clean single pass: {result_lines[0]!r}")
               if re.search(r"\bFAILED\b", text):
                   errs.append("log contains FAILED token")
               if re.search(r"(?m)^failures:\s*$", text):
                   errs.append("log contains cargo test 'failures:' section")
+
+              parsed_iters = {}
+              parsed_summaries = {}
+              parsed_bidis = {}
+              parsed_stabilities = []
+
+              for raw_line in text.splitlines():
+                  trimmed = raw_line.rstrip("\r").strip()
+                  if trimmed.startswith("[") and " iter=" in trimmed and "]" in trimmed:
+                      m = log_iter_re.match(trimmed)
+                      if not m:
+                          errs.append(f"malformed Phase 10 iteration measurement log line: {trimmed!r}")
+                          continue
+                      lbl = m.group(1)
+                      it_num = int(m.group(2))
+                      total_reps = int(m.group(3))
+                      dur_ms = parse_pos_float(m.group(4))
+                      xfer_ms = parse_pos_float(m.group(5))
+                      mbps = parse_pos_float(m.group(6))
+                      lost = int(m.group(7))
+                      dup = int(m.group(8))
+                      err_str = m.group(9).strip()
+                      if dur_ms is None or xfer_ms is None or mbps is None or not is_u64(lost) or not is_u64(dup):
+                          errs.append(f"invalid numeric field in Phase 10 iteration log line: {trimmed!r}")
+                          continue
+                      if lbl not in required_scenario_specs:
+                          errs.append(f"log contains unexpected scenario label '{lbl}'")
+                      if total_reps != 20 or not (1 <= it_num <= 20):
+                          errs.append(f"log iteration out of range for '{lbl}': iter={it_num}/{total_reps}")
+                      if lost != 0 or dup != 0 or err_str != "None":
+                          errs.append(f"log iteration [{lbl} iter={it_num:02d}/20] reported failure (lost={lost}, dup={dup}, err={err_str})")
+                      key = (lbl, it_num)
+                      if key in parsed_iters:
+                          errs.append(f"log contains duplicate iteration measurement for [{lbl} iter={it_num:02d}/20]")
+                      else:
+                          parsed_iters[key] = (dur_ms, xfer_ms, mbps, lost, dup, err_str)
+                  elif trimmed.startswith("SUMMARY [20x "):
+                      m = log_summary_re.match(trimmed)
+                      if not m:
+                          errs.append(f"malformed Phase 10 scenario SUMMARY log line: {trimmed!r}")
+                          continue
+                      lbl = m.group(1)
+                      passed_n, reps_n = int(m.group(2)), int(m.group(3))
+                      lost_b, dup_b = int(m.group(4)), int(m.group(5))
+                      med_v, min_v, max_v = parse_pos_float(m.group(6)), parse_pos_float(m.group(7)), parse_pos_float(m.group(8))
+                      probes_ok, probe_max = int(m.group(9)), parse_pos_float(m.group(10))
+                      if med_v is None or min_v is None or max_v is None or probe_max is None or not is_u64(lost_b) or not is_u64(dup_b) or not is_u64(probes_ok):
+                          errs.append(f"invalid numeric field in Phase 10 scenario SUMMARY log line: {trimmed!r}")
+                          continue
+                      if lbl not in required_scenario_specs:
+                          errs.append(f"log SUMMARY contains unexpected scenario label '{lbl}'")
+                      if passed_n != 20 or reps_n != 20 or lost_b != 0 or dup_b != 0 or not (1 <= probes_ok <= max_probe_total):
+                          errs.append(f"log SUMMARY [20x {lbl}] reported unhealthy totals: {trimmed!r}")
+                      if lbl in parsed_summaries:
+                          errs.append(f"log contains duplicate SUMMARY [20x {lbl}] line")
+                      else:
+                          parsed_summaries[lbl] = (med_v, min_v, max_v, probes_ok, probe_max)
+                  elif trimmed.startswith("SUMMARY [LONG_BIDI "):
+                      m = log_bidi_re.match(trimmed)
+                      if not m:
+                          errs.append(f"malformed Phase 10 LONG_BIDI log line: {trimmed!r}")
+                          continue
+                      sz = int(m.group(1))
+                      dur_ms, agg_v, per_dir_v = parse_pos_float(m.group(2)), parse_pos_float(m.group(3)), parse_pos_float(m.group(4))
+                      corr = int(m.group(5))
+                      if dur_ms is None or agg_v is None or per_dir_v is None or not is_u64(sz) or not is_u64(corr):
+                          errs.append(f"invalid numeric field in Phase 10 LONG_BIDI log line: {trimmed!r}")
+                          continue
+                      if sz not in required_bidi_sizes:
+                          errs.append(f"log LONG_BIDI contains unexpected size={sz}")
+                      if corr != 0:
+                          errs.append(f"log LONG_BIDI size={sz} reported corruption={corr}")
+                      if sz in parsed_bidis:
+                          errs.append(f"log contains duplicate LONG_BIDI summary for size={sz}")
+                      else:
+                          parsed_bidis[sz] = (dur_ms, agg_v, per_dir_v, corr)
+                  elif trimmed.startswith("SUMMARY [BOUNDED_STABILITY_20_CYCLES]:"):
+                      m = log_stab_re.match(trimmed)
+                      if not m:
+                          errs.append(f"malformed Phase 10 BOUNDED_STABILITY_20_CYCLES log line: {trimmed!r}")
+                          continue
+                      parsed_stabilities.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+              missing_iters = []
+              for req_label in required_scenario_specs:
+                  for it_i in range(1, 21):
+                      if (req_label, it_i) not in parsed_iters:
+                          missing_iters.append(f"{req_label}#{it_i:02d}")
+                  if req_label not in parsed_summaries:
+                      errs.append(f"log missing SUMMARY [20x {req_label}] line")
+              if missing_iters:
+                  preview = ", ".join(missing_iters[:6])
+                  errs.append(f"log missing {len(missing_iters)} of 120 expected iteration measurement line(s) (e.g. {preview})")
+              for req_sz in required_bidi_sizes:
+                  if req_sz not in parsed_bidis:
+                      errs.append(f"log missing SUMMARY [LONG_BIDI size={req_sz}B] line")
+              if len(parsed_stabilities) != 1:
+                  errs.append(f"log must contain exactly 1 SUMMARY [BOUNDED_STABILITY_20_CYCLES] line, found {len(parsed_stabilities)}")
+              else:
+                  st_act, st_op, st_cl = parsed_stabilities[0]
+                  if st_act != 0 or st_op != expected_exact_opens or st_cl != expected_exact_opens:
+                      errs.append(f"log BOUNDED_STABILITY_20_CYCLES invalid: active_streams={st_act} opens={st_op} closes={st_cl}")
+
+              if isinstance(summary_obj, dict):
+                  for sc in summary_obj.get("scenarios") or []:
+                      if not isinstance(sc, dict):
+                          continue
+                      lbl = sc.get("label")
+                      if lbl in parsed_summaries:
+                          l_med, l_min, l_max, l_pok, l_pmax = parsed_summaries[lbl]
+                          pr = sc.get("probe") if isinstance(sc.get("probe"), dict) else {}
+                          if is_u64(pr.get("ok")) and l_pok != pr["ok"]:
+                              errs.append(f"log-vs-JSON mismatch for {lbl}: log probes_ok={l_pok} != json probe.ok={pr['ok']}")
+                          if (
+                              is_finite_pos(sc.get("median_mbps"))
+                              and is_finite_pos(sc.get("min_mbps"))
+                              and is_finite_pos(sc.get("max_mbps"))
+                              and (
+                                  abs(l_med - float(sc["median_mbps"])) > 0.002
+                                  or abs(l_min - float(sc["min_mbps"])) > 0.002
+                                  or abs(l_max - float(sc["max_mbps"])) > 0.002
+                              )
+                          ):
+                              errs.append(f"log-vs-JSON speed summary mismatch for {lbl}")
+                          if is_finite_pos(pr.get("max_rtt_ms")) and abs(l_pmax - float(pr["max_rtt_ms"])) > 0.15:
+                              errs.append(f"log-vs-JSON probe_max mismatch for {lbl}: log={l_pmax}ms vs json={pr['max_rtt_ms']}ms")
+                      for it in sc.get("iterations") or []:
+                          if not isinstance(it, dict):
+                              continue
+                          it_num = it.get("iteration")
+                          if not is_strict_int(it_num) or (lbl, it_num) not in parsed_iters:
+                              continue
+                          l_dur, l_xfer, l_mbps, l_lost, l_dup, l_err = parsed_iters[(lbl, it_num)]
+                          if is_u64(it.get("lost_bytes")) and l_lost != it["lost_bytes"]:
+                              errs.append(f"log-vs-JSON byte-accounting mismatch for {lbl} iter={it_num}: log lost={l_lost} != json lost_bytes={it['lost_bytes']}")
+                          if is_u64(it.get("dup_bytes")) and l_dup != it["dup_bytes"]:
+                              errs.append(f"log-vs-JSON byte-accounting mismatch for {lbl} iter={it_num}: log dup={l_dup} != json dup_bytes={it['dup_bytes']}")
+                          if (l_err == "None") != (it.get("error") is None):
+                              errs.append(f"log-vs-JSON error mismatch for {lbl} iter={it_num}: log err={l_err} vs json error={it.get('error')!r}")
+                          if is_finite_pos(it.get("duration_ms")) and abs(l_dur - float(it["duration_ms"])) > 0.15:
+                              errs.append(f"log-vs-JSON duration mismatch for {lbl} iter={it_num}: log={l_dur}ms vs json={it['duration_ms']}ms")
+                          if is_finite_pos(it.get("transfer_duration_ms")) and abs(l_xfer - float(it["transfer_duration_ms"])) > 0.15:
+                              errs.append(f"log-vs-JSON transfer_duration mismatch for {lbl} iter={it_num}: log={l_xfer}ms vs json={it['transfer_duration_ms']}ms")
+                          if is_finite_pos(it.get("mbps")) and abs(l_mbps - float(it["mbps"])) > 0.002:
+                              errs.append(f"log-vs-JSON mbps mismatch for {lbl} iter={it_num}: log={l_mbps} vs json={it['mbps']}")
+                  for b in summary_obj.get("long_transfers_bidi") or []:
+                      if not isinstance(b, dict):
+                          continue
+                      sz = b.get("bytes_per_dir")
+                      if is_strict_int(sz) and sz in parsed_bidis:
+                          l_dur, l_agg, l_pd, _ = parsed_bidis[sz]
+                          if (
+                              is_finite_pos(b.get("agg_mbps"))
+                              and is_finite_pos(b.get("per_dir_mbps"))
+                              and is_finite_pos(b.get("duration_ms"))
+                              and (
+                                  abs(l_agg - float(b["agg_mbps"])) > 0.05
+                                  or abs(l_pd - float(b["per_dir_mbps"])) > 0.05
+                                  or abs(l_dur - float(b["duration_ms"])) > 1.0
+                              )
+                          ):
+                              errs.append(f"log-vs-JSON LONG_BIDI mismatch for size={sz}")
+                  stab = summary_obj.get("bounded_stability_loop")
+                  if isinstance(stab, dict) and parsed_stabilities:
+                      st_act, st_op, st_cl = parsed_stabilities[0]
+                      if (
+                          (is_u64(stab.get("active_streams_end")) and st_act != stab["active_streams_end"])
+                          or (is_u64(stab.get("total_opens")) and st_op != stab["total_opens"])
+                          or (is_u64(stab.get("total_closes")) and st_cl != stab["total_closes"])
+                      ):
+                          errs.append("log-vs-JSON stability summary mismatch")
+
               return errs
 
           def validate_summary_dict(summary_obj, exp_sha):
@@ -189,8 +395,17 @@ jobs:
                   if key not in summary_obj:
                       errs.append(f"summary missing required key '{key}'")
               schema_ver = summary_obj.get("schema_version")
-              if not is_strict_int(schema_ver) or schema_ver != expected_schema_version:
+              if not is_u64(schema_ver) or schema_ver != expected_schema_version:
                   errs.append(f"schema_version must be {expected_schema_version}, got {schema_ver!r}")
+              if "platform" in summary_obj:
+                  plat_raw = summary_obj.get("platform")
+                  if not isinstance(plat_raw, str) or not platform_re.fullmatch(plat_raw):
+                      errs.append(f"platform must be a non-empty lowercase identifier when present, got {plat_raw!r}")
+                      is_linux = True
+                  else:
+                      is_linux = (plat_raw == "linux")
+              else:
+                  is_linux = True
               if summary_obj.get("status") != "pass":
                   errs.append(f"status must be 'pass', got {summary_obj.get('status')!r}")
               if summary_obj.get("stage") != "complete":
@@ -200,9 +415,9 @@ jobs:
                   errs.append(f"git_sha must be 40-char hex, got {git_sha!r}")
               elif git_sha.lower() != exp_sha.lower():
                   errs.append(f"git_sha={git_sha!r} != target {exp_sha!r}")
-              if not is_strict_int(summary_obj.get("rtt_ms")) or summary_obj.get("rtt_ms") != 200:
+              if not is_u64(summary_obj.get("rtt_ms")) or summary_obj.get("rtt_ms") != 200:
                   errs.append(f"rtt_ms must be 200, got {summary_obj.get('rtt_ms')!r}")
-              if not is_strict_int(summary_obj.get("repeats_per_scenario")) or summary_obj.get("repeats_per_scenario") != 20:
+              if not is_u64(summary_obj.get("repeats_per_scenario")) or summary_obj.get("repeats_per_scenario") != 20:
                   errs.append(f"repeats_per_scenario must be 20, got {summary_obj.get('repeats_per_scenario')!r}")
               top_errors = summary_obj.get("errors")
               if not isinstance(top_errors, list) or len(top_errors) != 0:
@@ -213,7 +428,7 @@ jobs:
                       errs.append(f"passing summary must not carry validation_errors: {ve!r}")
               if "exit_code" in summary_obj and summary_obj.get("exit_code") is not None:
                   ec = summary_obj.get("exit_code")
-                  if not is_strict_int(ec) or ec != 0:
+                  if not is_strict_int(ec) or not (i32_min <= ec <= i32_max) or ec != 0:
                       errs.append(f"passing summary must not carry non-zero exit_code: {ec!r}")
               if "failure_kind" in summary_obj and summary_obj.get("failure_kind") is not None:
                   errs.append(f"passing summary must not carry failure_kind: {summary_obj.get('failure_kind')!r}")
@@ -235,13 +450,13 @@ jobs:
                       exp_method, exp_payload = required_scenario_specs[label]
                       if sc.get("method") != exp_method:
                           errs.append(f"{label}: method={sc.get('method')!r} != {exp_method!r}")
-                      if not is_strict_int(sc.get("payload_bytes")) or sc.get("payload_bytes") != exp_payload:
+                      if not is_u64(sc.get("payload_bytes")) or sc.get("payload_bytes") != exp_payload:
                           errs.append(f"{label}: payload_bytes={sc.get('payload_bytes')!r} != {exp_payload}")
                       if (
-                          not is_strict_int(sc.get("repeats")) or sc.get("repeats") != 20
-                          or not is_strict_int(sc.get("passed")) or sc.get("passed") != 20
-                          or not is_strict_int(sc.get("lost_bytes_total")) or sc.get("lost_bytes_total") != 0
-                          or not is_strict_int(sc.get("dup_bytes_total")) or sc.get("dup_bytes_total") != 0
+                          not is_u64(sc.get("repeats")) or sc.get("repeats") != 20
+                          or not is_u64(sc.get("passed")) or sc.get("passed") != 20
+                          or not is_u64(sc.get("lost_bytes_total")) or sc.get("lost_bytes_total") != 0
+                          or not is_u64(sc.get("dup_bytes_total")) or sc.get("dup_bytes_total") != 0
                       ):
                           errs.append(f"{label}: scenario totals invalid")
                       iters = sc.get("iterations")
@@ -254,15 +469,19 @@ jobs:
                               if not isinstance(it, dict):
                                   errs.append(f"{label}: iterations[{it_idx}] not object")
                                   continue
-                              for rk in ("iteration", "duration_ms", "mbps", "lost_bytes", "dup_bytes", "error"):
+                              for rk in ("iteration", "duration_ms", "transfer_duration_ms", "mbps", "lost_bytes", "dup_bytes", "error"):
                                   if rk not in it:
                                       errs.append(f"{label}: iterations[{it_idx}] missing '{rk}'")
                               it_num = it.get("iteration")
-                              if not is_strict_int(it_num) or not (1 <= it_num <= 20) or it_num in seen_iters:
+                              if not is_u64(it_num) or not (1 <= it_num <= 20) or it_num in seen_iters:
                                   errs.append(f"{label}: invalid/dup iteration {it_num!r}")
                               else:
                                   seen_iters.add(it_num)
                               dur_ok = is_finite_pos(it.get("duration_ms"))
+                              t_raw = it.get("transfer_duration_ms")
+                              xfer_ok = is_finite_pos(t_raw)
+                              if not xfer_ok:
+                                  errs.append(f"{label}: iter {it_num!r} missing/invalid transfer_duration_ms={t_raw!r}")
                               mbps_ok = is_finite_pos(it.get("mbps"))
                               if not dur_ok or not mbps_ok:
                                   errs.append(f"{label}: iter {it_num!r} invalid duration/mbps")
@@ -276,20 +495,16 @@ jobs:
                                   mbps_dur = (exp_payload * 8.0) / (dur_v * 1000.0)
                                   if mbps_v < max(0.0, mbps_dur * 0.98 - 0.05) or mbps_v > mbps_dur * 1.25 + 0.5:
                                       errs.append(f"{label}: iter {it_num!r} mbps={mbps_v} inconsistent with duration_ms={dur_v}")
-                                  if "transfer_duration_ms" in it:
-                                      t_raw = it.get("transfer_duration_ms")
-                                      if not is_finite_pos(t_raw):
-                                          errs.append(f"{label}: iter {it_num!r} invalid transfer_duration_ms={t_raw!r}")
-                                      else:
-                                          t_ms = float(t_raw)
-                                          if dur_v + 0.2 < t_ms:
-                                              errs.append(f"{label}: iter {it_num!r} duration_ms < transfer_duration_ms")
-                                          exp_m = (exp_payload * 8.0) / (t_ms * 1000.0)
-                                          if abs(mbps_v - exp_m) > max(0.01, exp_m * (0.15 / t_ms + 0.005)):
-                                              errs.append(f"{label}: iter {it_num!r} mbps disagrees with transfer_duration_ms")
+                                  if xfer_ok:
+                                      t_ms = float(t_raw)
+                                      if dur_v + 0.2 < t_ms:
+                                          errs.append(f"{label}: iter {it_num!r} duration_ms < transfer_duration_ms")
+                                      exp_m = (exp_payload * 8.0) / (t_ms * 1000.0)
+                                      if abs(mbps_v - exp_m) > max(0.01, exp_m * (0.15 / t_ms + 0.005)):
+                                          errs.append(f"{label}: iter {it_num!r} mbps disagrees with transfer_duration_ms")
                               if (
-                                  not is_strict_int(it.get("lost_bytes")) or it.get("lost_bytes") != 0
-                                  or not is_strict_int(it.get("dup_bytes")) or it.get("dup_bytes") != 0
+                                  not is_u64(it.get("lost_bytes")) or it.get("lost_bytes") != 0
+                                  or not is_u64(it.get("dup_bytes")) or it.get("dup_bytes") != 0
                                   or it.get("error") is not None
                               ):
                                   errs.append(f"{label}: iter {it_num!r} failed")
@@ -309,18 +524,32 @@ jobs:
                       if not isinstance(probe, dict):
                           errs.append(f"{label}: missing probe")
                       else:
+                          for req_p_key in ("total", "ok", "failed", "max_rtt_ms", "first_sent_us", "last_done_us", "errors"):
+                              if req_p_key not in probe:
+                                  errs.append(f"{label}: probe missing '{req_p_key}'")
                           p_total, p_ok, p_failed = probe.get("total"), probe.get("ok"), probe.get("failed")
                           p_rtt, p_first, p_last, p_errs = probe.get("max_rtt_ms"), probe.get("first_sent_us"), probe.get("last_done_us"), probe.get("errors")
                           if (
-                              not is_strict_int(p_total) or not is_strict_int(p_ok) or not is_strict_int(p_failed)
-                              or p_total <= 0 or p_ok <= 0 or p_failed != 0 or (p_ok + p_failed) != p_total
+                              not is_u64(p_total) or not is_u64(p_ok) or not is_u64(p_failed)
+                              or p_total <= 0 or p_total > max_probe_total
+                              or p_ok <= 0 or p_ok > max_probe_total
+                              or p_failed != 0 or (p_ok + p_failed) != p_total
                               or not is_finite_pos(p_rtt)
-                              or not is_strict_int(p_first) or not is_strict_int(p_last)
-                              or p_first < 0 or p_last <= p_first
-                              or ((p_last - p_first) + probe_clock_tolerance_us < float(p_rtt) * 1000.0)
+                              or not is_u64(p_first) or not is_u64(p_last)
+                              or p_last <= p_first
                               or not isinstance(p_errs, list) or len(p_errs) != 0
                           ):
                               errs.append(f"{label}: unhealthy/inconsistent probe")
+                          else:
+                              span_us = p_last - p_first
+                              min_pacing_us = (p_total - 1) * probe_min_interval_us
+                              req_rtt_us = float(p_rtt) * 1000.0
+                              if (
+                                  span_us + probe_clock_tolerance_us < req_rtt_us
+                                  or span_us < min_pacing_us
+                                  or span_us + probe_clock_tolerance_us < min_pacing_us + req_rtt_us
+                              ):
+                                  errs.append(f"{label}: probe span ({span_us} us) incompatible with sequential pacing/RTT")
                   if seen_labels != set(required_scenario_specs):
                       errs.append(f"scenario labels mismatch: {sorted(seen_labels)}")
 
@@ -335,7 +564,7 @@ jobs:
                           continue
                       sz = entry.get("bytes_per_dir")
                       dur_ms, agg, per_dir = entry.get("duration_ms"), entry.get("agg_mbps"), entry.get("per_dir_mbps")
-                      if not is_strict_int(sz) or sz not in required_bidi_sizes or sz in seen_bidi:
+                      if not is_u64(sz) or sz not in required_bidi_sizes or sz in seen_bidi:
                           errs.append(f"invalid/dup long_transfers_bidi size={sz!r}")
                           continue
                       seen_bidi.add(sz)
@@ -354,26 +583,47 @@ jobs:
               if not isinstance(stab, dict):
                   errs.append("missing bounded_stability_loop")
               else:
+                  for req_s_key in (
+                      "cycles",
+                      "warmup_cycles",
+                      "rss_baseline_kib",
+                      "rss_end_kib",
+                      "rss_max_kib",
+                      "fd_baseline",
+                      "fd_end",
+                      "fd_max",
+                      "active_streams_end",
+                      "total_opens",
+                      "total_closes",
+                  ):
+                      if req_s_key not in stab:
+                          errs.append(f"bounded_stability_loop missing '{req_s_key}'")
                   cycles, warmup = stab.get("cycles"), stab.get("warmup_cycles")
                   active_end, opens, closes = stab.get("active_streams_end"), stab.get("total_opens"), stab.get("total_closes")
                   rss_b, rss_e, rss_m = stab.get("rss_baseline_kib"), stab.get("rss_end_kib"), stab.get("rss_max_kib")
                   fd_b, fd_e, fd_m = stab.get("fd_baseline"), stab.get("fd_end"), stab.get("fd_max")
-                  if not is_strict_int(cycles) or cycles != expected_measured_cycles:
+                  if not is_u64(cycles) or cycles != expected_measured_cycles:
                       errs.append(f"stability cycles={cycles!r} != {expected_measured_cycles}")
-                  if not is_strict_int(warmup) or warmup != expected_warmup_cycles:
+                  if not is_u64(warmup) or warmup != expected_warmup_cycles:
                       errs.append(f"stability warmup_cycles={warmup!r} != {expected_warmup_cycles}")
-                  if not is_strict_int(active_end) or active_end != 0:
+                  if not is_u64(active_end) or active_end != 0:
                       errs.append(f"stability active_streams_end={active_end!r} != 0")
-                  if not is_strict_int(opens) or not is_strict_int(closes) or opens != expected_exact_opens or closes != expected_exact_opens:
+                  if not is_u64(opens) or not is_u64(closes) or opens != expected_exact_opens or closes != expected_exact_opens:
                       errs.append(f"stability opens/closes={opens!r}/{closes!r} != exact {expected_exact_opens}")
-                  if (
-                      not is_strict_int(rss_b) or not is_strict_int(rss_e) or not is_strict_int(rss_m)
-                      or rss_b <= 0 or rss_e <= 0 or rss_m < rss_b or rss_m < rss_e or rss_e > rss_b + 32 * 1024
+                  if rss_b is None and rss_e is None:
+                      if is_linux or not is_u64(rss_m) or rss_m != 0:
+                          errs.append("stability RSS missing baseline/end")
+                  elif (
+                      not is_u64(rss_b) or not is_u64(rss_e) or not is_u64(rss_m)
+                      or rss_b <= 0 or rss_e <= 0 or rss_m < rss_b or rss_m < rss_e or rss_e > min(u64_max, rss_b + 32 * 1024)
                   ):
                       errs.append("stability RSS inconsistent")
-                  if (
-                      not is_strict_int(fd_b) or not is_strict_int(fd_e) or not is_strict_int(fd_m)
-                      or fd_b <= 0 or fd_e <= 0 or fd_m < fd_b or fd_m < fd_e or fd_e > fd_b + 8
+                  if fd_b is None and fd_e is None:
+                      if is_linux or not is_u64(fd_m) or fd_m != 0:
+                          errs.append("stability FD missing baseline/end")
+                  elif (
+                      not is_u64(fd_b) or not is_u64(fd_e) or not is_u64(fd_m)
+                      or fd_b <= 0 or fd_e <= 0 or fd_m < fd_b or fd_m < fd_e or fd_e > min(u64_max, fd_b + 8)
                   ):
                       errs.append("stability FD inconsistent")
               return errs
@@ -421,7 +671,7 @@ jobs:
                       log_text = zf.read("phase10-long-matrix.log").decode("utf-8", errors="replace")
                   if not isinstance(summary, dict):
                       return False, f"run {run_id}: summary JSON root is not an object"
-                  errs = validate_log_text(log_text) + validate_summary_dict(summary, target_sha)
+                  errs = validate_log_text(log_text, summary) + validate_summary_dict(summary, target_sha)
                   if errs:
                       return False, f"run {run_id}: artifact failed strict validation: {'; '.join(errs[:8])}"
                   return True, f"Verified passing Phase 10 matrix artifact (JSON + log) from green ci.yml run {run_id} (sha={summary['git_sha']})"

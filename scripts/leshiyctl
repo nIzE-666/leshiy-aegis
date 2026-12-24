@@ -20,8 +20,8 @@ docker_image() {  # the image ref the installer recorded in install.json
   grep -o '"image":"[^"]*"' "$STATE" 2>/dev/null | cut -d'"' -f4
 }
 
-run_server_container() {  # (re)create the leshiy container from the recorded image
-  img="$(docker_image)"
+run_server_container() {  # (re)create the leshiy container from $1 (or recorded install.json image)
+  img="${1:-$(docker_image)}"
   [ -n "$img" ] || { echo "no image recorded in $STATE" >&2; exit 1; }
   docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
   docker run -d --name "$DOCKER_NAME" --restart unless-stopped \
@@ -182,15 +182,38 @@ resolve_latest_tag() {  # $1 = owner/repo on GitHub → its newest stable server
     | parse_latest_server_tag
 }
 
-write_image() {  # $1 = image ref → record it as the docker install image
-  printf '{"mode":"docker","image":"%s"}\n' "$1" > "$STATE"
+write_image() {  # $1 = image ref → atomically record it as the docker install image
+  _tmp="${STATE}.tmp.$$"
+  printf '{"mode":"docker","image":"%s"}\n' "$1" > "$_tmp"
+  mv -f "$_tmp" "$STATE"
 }
 
 # Compare two SemVer 2.0.0 tags/versions (matching crates/leshiy/src/lifecycle.rs SemVer::cmp).
+# Uses exact arbitrary-precision digit-string comparison (never float64) so large numeric
+# identifiers (> 2^53) compare with 100% accuracy (R4-10).
 # Prints -1 if $1 < $2, 0 if $1 == $2, 1 if $1 > $2, and exits 0; exits 1 if either argument is
 # not a valid SemVer 2.0.0 string.
 compare_semver() {
   LC_ALL=C awk -v target="$1" -v current="$2" '
+    function cmp_uint(a, b,    la, lb, sa, sb) {
+      la = length(a)
+      lb = length(b)
+      if (la < lb) return -1
+      if (la > lb) return 1
+      # Prefix with a non-digit so POSIX awk never coerces two numeric strings to float64.
+      sa = "s" a
+      sb = "s" b
+      if (sa < sb) return -1
+      if (sa > sb) return 1
+      return 0
+    }
+    function cmp_str(a, b,    sa, sb) {
+      sa = "s" a
+      sb = "s" b
+      if (sa < sb) return -1
+      if (sa > sb) return 1
+      return 0
+    }
     function parse_ver(raw, out,    s, plus, build, nbuild, dash, core, pre, ncore, npre, i, p) {
       s = raw
       if (substr(s, 1, 1) == "v") s = substr(s, 2)
@@ -218,7 +241,7 @@ compare_semver() {
       for (i = 1; i <= 3; i++) {
         if (p[i] !~ /^[0-9]+$/) return 0
         if (length(p[i]) > 1 && substr(p[i], 1, 1) == "0") return 0
-        out["c", i] = p[i] + 0
+        out["c", i] = p[i]
       }
       if (pre == "") {
         out["has_pre"] = 0
@@ -240,10 +263,10 @@ compare_semver() {
       }
       return 1
     }
-    function cmp_ver(a, b,    i, min_n, ai, bi, an, bn) {
+    function cmp_ver(a, b,    i, c, min_n, ai, bi, an, bn) {
       for (i = 1; i <= 3; i++) {
-        if (a["c", i] < b["c", i]) return -1
-        if (a["c", i] > b["c", i]) return 1
+        c = cmp_uint(a["c", i], b["c", i])
+        if (c != 0) return c
       }
       if (!a["has_pre"] && !b["has_pre"]) return 0
       if (!a["has_pre"] && b["has_pre"]) return 1
@@ -253,15 +276,15 @@ compare_semver() {
         ai = a["p", i]; bi = b["p", i]
         an = a["pnum", i]; bn = b["pnum", i]
         if (an && bn) {
-          if ((ai + 0) < (bi + 0)) return -1
-          if ((ai + 0) > (bi + 0)) return 1
+          c = cmp_uint(ai, bi)
+          if (c != 0) return c
         } else if (an && !bn) {
           return -1
         } else if (!an && bn) {
           return 1
         } else {
-          if (ai < bi) return -1
-          if (ai > bi) return 1
+          c = cmp_str(ai, bi)
+          if (c != 0) return c
         }
       }
       if (a["npre"] < b["npre"]) return -1
@@ -343,18 +366,44 @@ extract_semver_from_version_output() {
   '
 }
 
-# Resolve currently installed/running version for docker mode (M14):
+# Resolve currently installed/running version for docker mode (M14/R4-10):
 # 1. Query the actual running container binary `--version` FIRST (source of truth).
-# 2. Cross-check against the image tag recorded in install.json when both exist; warn on drift
-#    and guard against the higher version so neither can be silently downgraded.
-# 3. Fall back to a valid SemVer tag in install.json only if the container is unreachable, and
-#    return empty string when no valid SemVer can be determined (callers MUST fail closed).
+# 2. If `docker exec` fails (e.g. stopped/restarting container), fall back to the installed
+#    container's / installed image's OCI `org.opencontainers.image.version` label.
+# 3. Cross-check the verified version against the image tag recorded in install.json when both
+#    exist; warn on drift and guard against the higher version so neither can be downgraded.
+# 4. NEVER blindly trust install.json alone when neither the running container nor its OCI image
+#    label yields a verified SemVer — return empty string so callers fail closed unless
+#    --allow-downgrade is explicitly passed.
 current_docker_version() {
   img="$1"
   ver_out="$(docker exec "$DOCKER_NAME" /usr/local/bin/leshiy --version 2>/dev/null || true)"
-  running_ver=""
+  verified_ver=""
+  verified_src=""
   if [ -n "$ver_out" ]; then
-    running_ver="$(printf '%s\n' "$ver_out" | extract_semver_from_version_output || true)"
+    verified_ver="$(printf '%s\n' "$ver_out" | extract_semver_from_version_output || true)"
+    if [ -n "$verified_ver" ]; then
+      verified_src="running container"
+    fi
+  fi
+
+  if [ -z "$verified_ver" ]; then
+    lbl_ver="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$DOCKER_NAME" 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$lbl_ver" ] && is_valid_semver "$lbl_ver"; then
+      verified_ver="$lbl_ver"
+      verified_src="container OCI label"
+    fi
+  fi
+
+  if [ -z "$verified_ver" ]; then
+    cid_img="$(docker inspect --format '{{.Image}}' "$DOCKER_NAME" 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$cid_img" ]; then
+      lbl_ver="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$cid_img" 2>/dev/null | tr -d '\r\n' || true)"
+      if [ -n "$lbl_ver" ] && is_valid_semver "$lbl_ver"; then
+        verified_ver="$lbl_ver"
+        verified_src="installed image OCI label"
+      fi
+    fi
   fi
 
   state_ver=""
@@ -367,49 +416,48 @@ current_docker_version() {
       ;;
   esac
 
-  if [ -n "$running_ver" ] && [ -n "$state_ver" ]; then
-    _drift="$(compare_semver "$running_ver" "$state_ver" 2>/dev/null || echo err)"
+  if [ -n "$verified_ver" ] && [ -n "$state_ver" ]; then
+    _drift="$(compare_semver "$verified_ver" "$state_ver" 2>/dev/null || echo err)"
     if [ "$_drift" != "0" ]; then
-      echo "warning: running container reports version ${running_ver}, which differs from ${STATE} tag ${state_ver}" >&2
+      echo "warning: ${verified_src} reports version ${verified_ver}, which differs from ${STATE} tag ${state_ver}" >&2
       if [ "$_drift" = "-1" ]; then
         printf '%s\n' "$state_ver"
         return 0
       fi
     fi
-    printf '%s\n' "$running_ver"
+    printf '%s\n' "$verified_ver"
     return 0
   fi
 
-  if [ -n "$running_ver" ]; then
-    printf '%s\n' "$running_ver"
+  if [ -n "$verified_ver" ]; then
+    printf '%s\n' "$verified_ver"
     return 0
   fi
 
   if [ -n "$state_ver" ]; then
-    echo "warning: could not query running container version; falling back to ${STATE} tag ${state_ver}" >&2
-    printf '%s\n' "$state_ver"
-    return 0
+    echo "warning: could not verify installed container version via docker exec or OCI image label; refusing to trust ${STATE} tag ${state_ver} alone" >&2
   fi
 
   return 0
 }
 
-# Fail-closed SemVer downgrade guard for docker upgrades (M14).
-# Refuses automatic upgrades when the current version cannot be determined, when target is
-# unparseable, or when target < current, unless allow_downgrade=1 (--allow-downgrade).
+# Fail-closed SemVer downgrade guard for docker upgrades (M14/R4-10).
+# ALWAYS rejects non-SemVer targets (even with --allow-downgrade, matching native lifecycle.rs).
+# Refuses automatic upgrades when the current version cannot be verified or when target < current,
+# unless allow_downgrade=1 (--allow-downgrade).
 check_docker_upgrade_guard() {
   _target="$1"
   _current="$2"
   _allow="$3"
+  if ! is_valid_semver "$_target"; then
+    echo "refusing transition to non-SemVer target '${_target}' (expected [v]MAJOR.MINOR.PATCH[-prerelease][+build])" >&2
+    return 1
+  fi
   if [ "$_allow" -eq 1 ]; then
     return 0
   fi
-  if ! is_valid_semver "$_target"; then
-    echo "refusing automatic upgrade to non-SemVer target '${_target}'; pass --allow-downgrade to explicitly override" >&2
-    return 1
-  fi
   if [ -z "$_current" ] || ! is_valid_semver "$_current"; then
-    echo "refusing automatic upgrade to ${_target}: could not determine currently installed SemVer version from running container or ${STATE}; pass --allow-downgrade to explicitly override" >&2
+    echo "refusing automatic upgrade to ${_target}: could not verify currently installed SemVer version from running container or installed image OCI label; pass --allow-downgrade to explicitly override" >&2
     return 1
   fi
   if is_semver_downgrade "$_target" "$_current"; then
@@ -500,8 +548,14 @@ main() {
         fi
         newimg="$base:$tag"
         docker pull "$newimg"
-        write_image "$newimg"  # record the now-running version so `status` stays accurate
-        run_server_container
+        run_server_container "$newimg"
+        # R4-10: Persist install.json ONLY AFTER confirming the recreated container started.
+        started_state="$(docker inspect --format '{{.State.Running}}' "$DOCKER_NAME" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$started_state" != "true" ]; then
+          echo "error: container ${DOCKER_NAME} did not enter running state after starting ${newimg}; leaving ${STATE} unchanged" >&2
+          exit 1
+        fi
+        write_image "$newimg"  # record the now-running version after confirming startup
       else
         set --
         if [ -n "$ver" ]; then
