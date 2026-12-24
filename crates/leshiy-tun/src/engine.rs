@@ -919,10 +919,11 @@ async fn relay_icmp_echo(
         .await
         .map_err(|e| std::io::Error::other(format!("send: {e}")))?;
 
-    let reply = tokio::time::timeout(ICMP_REPLY_TIMEOUT, flow.recv())
+    let reply = tokio::time::timeout(ICMP_REPLY_TIMEOUT, flow.recv_datagram())
         .await
         .map_err(|_| std::io::Error::other("echo reply timed out"))?
-        .map_err(|e| std::io::Error::other(format!("recv: {e}")))?;
+        .map_err(|e| std::io::Error::other(format!("recv: {e}")))?
+        .ok_or_else(|| std::io::Error::other("icmp association closed before echo reply"))?;
     counters.add_down(reply.len() as u64);
     let _ = flow.close().await;
 
@@ -1275,9 +1276,9 @@ async fn pump_udp(
 
 async fn recv_optional_datagram(
     assoc: &mut Option<Box<dyn leshiy_client::DatagramFlow>>,
-) -> leshiy_client::Result<bytes::Bytes> {
+) -> leshiy_client::Result<Option<bytes::Bytes>> {
     match assoc.as_mut() {
-        Some(a) => a.recv().await,
+        Some(a) => a.recv_datagram().await,
         None => std::future::pending().await,
     }
 }
@@ -1309,11 +1310,18 @@ where
     loop {
         tokio::select! {
             inbound = recv_optional_datagram(&mut assoc), if assoc.is_some() => match inbound {
-                Ok(b) if !b.is_empty() => {
-                    counters.add_down(b.len() as u64);
-                    flow.write_all(&b).await?;
+                Ok(Some(b)) => {
+                    if b.is_empty() {
+                        // Preserve genuine 0-byte UDP datagrams without breaking the relay loop
+                        // (R4-05 / N8): tokio's `write_all(&[])` is a no-op, whereas `write(&[])`
+                        // invokes `IpStackUdpStream::poll_write(&[])` to emit the 0-byte packet.
+                        let _ = flow.write(&[]).await?;
+                    } else {
+                        counters.add_down(b.len() as u64);
+                        flow.write_all(&b).await?;
+                    }
                 }
-                _ => break,
+                Ok(None) | Err(_) => break,
             },
             r = flow.read(&mut buf) => {
                 let n = r?;
@@ -2930,6 +2938,285 @@ mod tests {
             .expect_err("TUN relay must surface TimedOut when stream.close() times out");
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
             assert!(reset_called.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn r5_r405_relay_udp_preserves_zero_length_datagram_and_continues_until_eof() {
+        use leshiy_client::adapter::dial::GoodputObservingTunnel;
+        use leshiy_client::ladder::{AegisTier, NetworkProfileCache, PassiveGoodputTracker};
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        /// Mock TUN UDP flow modeling `ipstack::IpStackUdpStream` semantics where every
+        /// `poll_write(buf)` (including `&[]`) emits a discrete datagram and returns
+        /// `Ok(buf.len())`, while `poll_read` pends until dropped/closed.
+        struct DatagramRecordingFlow {
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl AsyncRead for DatagramRecordingFlow {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for DatagramRecordingFlow {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.written.lock().unwrap().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct ScriptedTypedDatagramFlow {
+            events: VecDeque<ClientResult<Option<bytes::Bytes>>>,
+            delay: Duration,
+            closed: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl leshiy_client::DatagramFlow for ScriptedTypedDatagramFlow {
+            async fn send(&mut self, _data: bytes::Bytes) -> ClientResult<()> {
+                Ok(())
+            }
+            async fn recv(&mut self) -> ClientResult<bytes::Bytes> {
+                match self.recv_datagram().await {
+                    Ok(Some(b)) => Ok(b),
+                    Ok(None) => Ok(bytes::Bytes::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            async fn recv_datagram(&mut self) -> ClientResult<Option<bytes::Bytes>> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                self.events.pop_front().unwrap_or(Ok(None))
+            }
+            async fn close(&mut self) -> ClientResult<()> {
+                self.closed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        struct ScriptedTypedUdpTunnel {
+            events: Mutex<VecDeque<ClientResult<Option<bytes::Bytes>>>>,
+            delay: Duration,
+            closed: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl Tunnel for ScriptedTypedUdpTunnel {
+            async fn open(&self, _target: &str) -> ClientResult<Box<dyn ProxyStream>> {
+                Err(leshiy_client::ClientError::ConnectFailed)
+            }
+            async fn open_datagram(
+                &self,
+                _target: &str,
+            ) -> ClientResult<Box<dyn leshiy_client::DatagramFlow>> {
+                let events = std::mem::take(&mut *self.events.lock().unwrap());
+                Ok(Box::new(ScriptedTypedDatagramFlow {
+                    events,
+                    delay: self.delay,
+                    closed: Arc::clone(&self.closed),
+                }))
+            }
+            async fn closed(&self) {
+                std::future::pending().await
+            }
+        }
+
+        // Part 1: [empty, "hello", empty, "world", None (EOF)] through GoodputObservingDatagram
+        // + relay_udp -> zero premature disconnect, every datagram (including both 0-byte packets)
+        // delivered in order, relay terminates cleanly ONLY on Ok(None).
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let rk = cache.scoped_route_key("198.51.100.210:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L1QuicV2, gen_id);
+            let closed = Arc::new(AtomicBool::new(false));
+            let events = VecDeque::from([
+                Ok(Some(bytes::Bytes::new())),
+                Ok(Some(bytes::Bytes::from_static(b"hello"))),
+                Ok(Some(bytes::Bytes::new())),
+                Ok(Some(bytes::Bytes::from_static(b"world"))),
+                Ok(None),
+            ]);
+            let tunnel: Arc<dyn Tunnel> = Arc::new(GoodputObservingTunnel::new(
+                Box::new(ScriptedTypedUdpTunnel {
+                    events: Mutex::new(events),
+                    delay: Duration::ZERO,
+                    closed: Arc::clone(&closed),
+                }),
+                tracker,
+            ));
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let flow = DatagramRecordingFlow {
+                written: Arc::clone(&written),
+            };
+            let counters = ByteCounters::new();
+            let dst: SocketAddr = "203.0.113.53:5353".parse().unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_udp(tunnel, dst, flow, &counters, false),
+            )
+            .await
+            .expect("relay_udp must terminate promptly on Ok(None) EOF")
+            .expect("relay_udp must succeed cleanly on Ok(None) EOF");
+
+            assert_eq!(
+                *written.lock().unwrap(),
+                vec![
+                    Vec::<u8>::new(),
+                    b"hello".to_vec(),
+                    Vec::<u8>::new(),
+                    b"world".to_vec(),
+                ],
+                "relay_udp must deliver both 0-byte UDP datagrams and all following payloads in order"
+            );
+            assert_eq!(counters.totals(), (0, 10));
+            assert!(
+                closed.load(Ordering::Acquire),
+                "relay_udp must close the underlying datagram association on EOF"
+            );
+        }
+
+        // Part 2: Qualified DL split across 0-byte UDP datagrams:
+        // [empty, 5x32 KiB (160 KiB), empty, 5x32 KiB (160 KiB), empty, None (EOF)].
+        // Neither half alone reaches 256 KiB -> ONLY continuing across empty packets commits ONE
+        // combined 320 KiB DL goodput sample ONCE at EOF!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let rk = cache.scoped_route_key("198.51.100.211:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L1QuicV2, gen_id);
+            let closed = Arc::new(AtomicBool::new(false));
+            let mut events = VecDeque::new();
+            events.push_back(Ok(Some(bytes::Bytes::new())));
+            for _ in 0..5 {
+                events.push_back(Ok(Some(bytes::Bytes::from(vec![0x11; 32 * 1024]))));
+            }
+            events.push_back(Ok(Some(bytes::Bytes::new())));
+            for _ in 0..5 {
+                events.push_back(Ok(Some(bytes::Bytes::from(vec![0x22; 32 * 1024]))));
+            }
+            events.push_back(Ok(Some(bytes::Bytes::new())));
+            events.push_back(Ok(None));
+
+            let tunnel: Arc<dyn Tunnel> = Arc::new(GoodputObservingTunnel::new(
+                Box::new(ScriptedTypedUdpTunnel {
+                    events: Mutex::new(events),
+                    delay: Duration::from_millis(2),
+                    closed: Arc::clone(&closed),
+                }),
+                tracker,
+            ));
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let flow = DatagramRecordingFlow {
+                written: Arc::clone(&written),
+            };
+            let counters = ByteCounters::new();
+            let dst: SocketAddr = "203.0.113.54:5353".parse().unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_udp(tunnel, dst, flow, &counters, false),
+            )
+            .await
+            .expect("relay_udp must terminate promptly on Ok(None)")
+            .expect("relay_udp must succeed cleanly");
+
+            let pkts = written.lock().unwrap();
+            assert_eq!(pkts.len(), 13, "expected 3 empty + 10 payload datagrams");
+            assert!(pkts[0].is_empty());
+            assert!(pkts[6].is_empty());
+            assert!(pkts[12].is_empty());
+            assert_eq!(counters.totals(), (0, 320 * 1024));
+            assert!(closed.load(Ordering::Acquire));
+
+            let sum = cache
+                .transport_history_summary(&rk, AegisTier::L1QuicV2)
+                .expect("combined 320 KiB DL across empty datagrams must finalize ONCE");
+            assert_eq!(sum.download_goodput_sample_count, 1);
+            assert_eq!(sum.verified_streams, 1);
+        }
+
+        // Part 3: [empty, 10x32 KiB (320 KiB), empty, Err(ConnectFailed)] -> zero-length packets
+        // must NOT prematurely finalize DL, so the subsequent error retracts 100% of samples!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let rk = cache.scoped_route_key("198.51.100.212:8443");
+            let gen_id = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L1QuicV2, gen_id);
+            let closed = Arc::new(AtomicBool::new(false));
+            let mut events = VecDeque::new();
+            events.push_back(Ok(Some(bytes::Bytes::new())));
+            for _ in 0..10 {
+                events.push_back(Ok(Some(bytes::Bytes::from(vec![0x33; 32 * 1024]))));
+            }
+            events.push_back(Ok(Some(bytes::Bytes::new())));
+            events.push_back(Err(leshiy_client::ClientError::ConnectFailed));
+
+            let tunnel: Arc<dyn Tunnel> = Arc::new(GoodputObservingTunnel::new(
+                Box::new(ScriptedTypedUdpTunnel {
+                    events: Mutex::new(events),
+                    delay: Duration::from_millis(2),
+                    closed: Arc::clone(&closed),
+                }),
+                tracker,
+            ));
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let flow = DatagramRecordingFlow {
+                written: Arc::clone(&written),
+            };
+            let counters = ByteCounters::new();
+            let dst: SocketAddr = "203.0.113.55:5353".parse().unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_udp(tunnel, dst, flow, &counters, false),
+            )
+            .await
+            .expect("relay_udp must exit promptly on Err")
+            .expect("relay_udp exits cleanly on recv error");
+
+            assert_eq!(written.lock().unwrap().len(), 12);
+            let after_err = cache.transport_history_summary(&rk, AegisTier::L1QuicV2);
+            assert!(
+                after_err.as_ref().is_none_or(|s| {
+                    s.download_goodput_sample_count == 0
+                        && s.verified_streams == 0
+                        && s.last_useful_data_at.is_none()
+                }),
+                "error after 0-byte UDP packet must retract all DL accounting: {after_err:?}"
+            );
         }
     }
 }

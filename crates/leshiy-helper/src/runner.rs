@@ -1630,6 +1630,9 @@ impl EngineRunner {
             let server_ip =
                 resolve_connected_server_ip(dial.tunnel.as_ref(), &dial.candidate.uri).await?;
             if !net_guard.is_current(&pool, dial.dial_seq, dial.dial_epoch) {
+                if let Some(gen_id) = dial.dial_generation {
+                    cache.invalidate_active_connection_generation_id(gen_id);
+                }
                 drop(dial.tunnel);
                 continue;
             }
@@ -1648,6 +1651,9 @@ impl EngineRunner {
                 leshiy_tun::discover::default_gateway_v6().await.ok()
             };
             if !net_guard.is_current(&pool, dial.dial_seq, dial.dial_epoch) {
+                if let Some(gen_id) = dial.dial_generation {
+                    cache.invalidate_active_connection_generation_id(gen_id);
+                }
                 drop(dial.tunnel);
                 continue;
             }
@@ -1733,6 +1739,9 @@ impl EngineRunner {
             };
             if let Some(ready) = finalized {
                 return Ok(ready);
+            }
+            if let Some(gen_id) = dial.dial_generation {
+                cache.invalidate_active_connection_generation_id(gen_id);
             }
             drop(dial.tunnel);
         }
@@ -2161,6 +2170,10 @@ impl VpnRunner for EngineRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.stats_tx.send_replace(zero_rates());
+        if let Some(info) = self.profile_cache.active_dial_info() {
+            self.profile_cache
+                .invalidate_active_connection_generation_id(info.dial_generation);
+        }
         self.profile_cache.clear_active_dial();
         self.telemetry_updater().update(|t| {
             t.phase = HelperPhase::Disconnected;
@@ -4415,6 +4428,100 @@ mod tests {
                 .is_some_and(|ms| ms < 50.0),
             "Network B RTT must reflect 21ms fresh dial, not 888ms stale dial: {:?}",
             b_metrics.transport_stats(TransportKind::Udp).rtt_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_r406_stop_invalidates_active_generation_blocking_late_16kb_freeze_poisoning() {
+        use leshiy_client::adapter::FreezeDetectingTunnel;
+        use leshiy_client::ladder::{
+            ActiveDialInfo, AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES,
+        };
+        use leshiy_client::stream::Bytes;
+        use leshiy_client::{ProxyStream, Tunnel};
+
+        struct StallingHelperStream;
+        #[async_trait::async_trait]
+        impl ProxyStream for StallingHelperStream {
+            async fn send(&self, _data: Bytes) -> leshiy_client::error::Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> leshiy_client::error::Result<Bytes> {
+                std::future::pending().await
+            }
+            async fn close(&self) -> leshiy_client::error::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct StallingHelperTunnel;
+        #[async_trait::async_trait]
+        impl Tunnel for StallingHelperTunnel {
+            async fn open(
+                &self,
+                _target: &str,
+            ) -> leshiy_client::error::Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(StallingHelperStream))
+            }
+            async fn closed(&self) {
+                std::future::pending().await
+            }
+        }
+
+        let runner = EngineRunner::new();
+        let cache = Arc::clone(&runner.profile_cache);
+        let rk = cache.scoped_route_key("198.51.100.245:443");
+        let epoch = cache.network_epoch();
+
+        let tun = FreezeDetectingTunnel::with_thresholds_for_epoch(
+            Box::new(StallingHelperTunnel),
+            Arc::clone(&cache),
+            &rk,
+            epoch,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            Duration::from_millis(60),
+        );
+        let gen_id = tun.connection_generation();
+        cache.set_active_dial(ActiveDialInfo {
+            dial_generation: gen_id,
+            tier: AegisTier::L2Reality,
+            transport_kind: TransportKind::Tcp,
+            route_key: rk.clone(),
+            server_addr: "198.51.100.245:443".into(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("helper-l2".into()),
+            established_at: Instant::now(),
+        });
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen_id));
+
+        let stream = tun.open("stopped-session.example:443").await.unwrap();
+        stream
+            .send(Bytes::from(vec![0x55; 16 * 1024]))
+            .await
+            .unwrap();
+
+        // Stopping the helper session must immediately invalidate the active generation even if
+        // an old stream/tunnel handle lingers!
+        runner.stop().await;
+        assert_eq!(cache.active_connection_generation(&rk), None);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+            .await
+            .expect("lingering stream must abort on freeze timeout")
+            .expect_err("stalled stream must return TimedOut");
+        assert!(
+            matches!(err, leshiy_client::ClientError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(
+            !cache.is_16kb_cut(&rk),
+            "lingering stream after EngineRunner::stop() MUST NOT mark cut_16kb"
+        );
+        assert!(
+            cache
+                .transport_history_summary(&rk, AegisTier::L2Reality)
+                .is_none(),
+            "lingering stream after EngineRunner::stop() MUST NOT record stall"
         );
     }
 }

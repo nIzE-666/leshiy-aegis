@@ -470,8 +470,16 @@ impl ReconnectingTunnel {
             let _guard = self.publish_guard.lock().unwrap_or_else(|e| e.into_inner());
             self.network_epoch.fetch_add(1, Ordering::AcqRel);
             self.tunnel_generation.fetch_add(1, Ordering::AcqRel);
+            let retired_gen = self
+                .active_dial_generation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some(ref pool) = self.failover {
                 let cache = pool.cache();
+                if let Some(gen_id) = retired_gen {
+                    cache.invalidate_active_connection_generation_id(gen_id);
+                }
                 let cache_epoch_before = cache.network_epoch();
                 pool.on_network_changed(fp);
                 if cache.network_epoch() == cache_epoch_before {
@@ -480,10 +488,6 @@ impl ReconnectingTunnel {
                     cache.bump_network_epoch();
                 }
             }
-            *self
-                .active_dial_generation
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
             self.current_tx.send_if_modified(|cur| cur.take().is_some());
         }
         self.kick.notify_one();
@@ -771,9 +775,14 @@ async fn supervise_failover<T: Transport>(
                 return;
             }
             tunnel_generation.fetch_add(1, Ordering::AcqRel);
-            *active_dial_generation
+            if let Some(retired_gen) = active_dial_generation
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                pool.cache()
+                    .invalidate_active_connection_generation_id(retired_gen);
+            }
             tx.send_if_modified(|cur| cur.take().is_some());
         }
 
@@ -3670,5 +3679,221 @@ mod tests {
         last_good_addr_cache().invalidate(&key_a_e0);
         last_good_addr_cache().invalidate(&key_b_e1);
         last_good_addr_cache().invalidate(&key_a_e2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r5_r406_same_epoch_failover_reconnect_gen1_surviving_freeze_stream_never_poisons_gen2()
+    {
+        use crate::adapter::dial::{
+            FreezeDetectingTunnel, build_auto_candidates, race_auto_candidates,
+        };
+        use crate::failover::FailoverCandidate;
+        use crate::health::{InterfaceType, IpFamily, SelectorMode, UsageProfile};
+        use crate::ladder::{
+            AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES, NetworkProfileCache,
+        };
+        use crate::{CancelToken, DialBudget};
+        use bytes::Bytes;
+        use leshiy_reality::config::{AegisUriOptions, RealityUri, format_reality_uri_aegis};
+
+        struct StallingInnerStream;
+        #[async_trait]
+        impl ProxyStream for StallingInnerStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                std::future::pending::<Result<Bytes>>().await
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct DroppableStallingTunnel {
+            drop_signal: Arc<Notify>,
+            addr: SocketAddr,
+        }
+        #[async_trait]
+        impl Tunnel for DroppableStallingTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(StallingInnerStream))
+            }
+            async fn closed(&self) {
+                self.drop_signal.notified().await;
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                Some(self.addr)
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        let addr_a: SocketAddr = "198.51.100.240:443".parse().unwrap();
+        let uri_str = format_reality_uri_aegis(
+            &[0x22u8; 32],
+            "198.51.100.240:443",
+            "same-epoch-freeze.example.test",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &AegisUriOptions::default(),
+        );
+        let parsed = RealityUri::parse(&uri_str).unwrap();
+        let net_a = NetworkFingerprint::from_typed(
+            InterfaceType::Wifi,
+            "wifi-same-epoch-freeze",
+            IpFamily::Ipv4,
+        );
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        cache.set_network_fingerprint(&net_a);
+        let pool = Arc::new(FailoverPool::new(
+            vec![FailoverCandidate::new("srv-a", "Server A", uri_str.clone())],
+            SelectorMode::Auto,
+            UsageProfile::Auto,
+            Arc::clone(&cache),
+        ));
+        pool.on_network_changed(net_a.clone());
+
+        let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let cache_epoch = cache.network_epoch();
+
+        // Seed Gen-1 FreezeDetectingTunnel (stall timeout = 120ms so Gen-2 has plenty of time to
+        // replace Gen-1 while Gen-1's stream is armed and waiting!).
+        let gen1_drop = Arc::new(Notify::new());
+        let seed_freeze = Arc::new(FreezeDetectingTunnel::with_thresholds_for_epoch(
+            Box::new(DroppableStallingTunnel {
+                drop_signal: Arc::clone(&gen1_drop),
+                addr: addr_a,
+            }),
+            Arc::clone(&cache),
+            &rk,
+            cache_epoch,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            Duration::from_millis(120),
+        ));
+        let gen1_id = seed_freeze.connection_generation();
+        cache.set_active_dial(crate::ladder::ActiveDialInfo {
+            dial_generation: gen1_id,
+            tier: AegisTier::L2Reality,
+            transport_kind: TransportKind::Tcp,
+            route_key: rk.clone(),
+            server_addr: parsed.server_addr.clone(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("gen1-l2".into()),
+            established_at: std::time::Instant::now(),
+        });
+
+        struct SameEpochGen2Transport {
+            cache: Arc<NetworkProfileCache>,
+            decision_log: Arc<Mutex<crate::health::DecisionLog>>,
+            parsed: RealityUri,
+            addr: SocketAddr,
+        }
+        #[async_trait]
+        impl Transport for SameEpochGen2Transport {
+            async fn dial(&self, _uri: &str, _pref: TransportPref) -> Result<Box<dyn Tunnel>> {
+                let rk = self.cache.scoped_route_key_for_uri(&self.parsed).as_key();
+                let cands = build_auto_candidates(&self.cache, &rk, &self.parsed);
+                let addr = self.addr;
+                race_auto_candidates(
+                    cands,
+                    &rk,
+                    &self.cache,
+                    &self.decision_log,
+                    DialBudget {
+                        total: Duration::from_secs(2),
+                        stagger_delay: Duration::from_millis(50),
+                        max_concurrent: 2,
+                    },
+                    CancelToken::new(),
+                    Arc::new(AtomicBool::new(false)),
+                    move |_cand| async move {
+                        Ok(Box::new(AddressedFakeTunnel {
+                            drop_signal: Arc::new(Notify::new()),
+                            alive: Arc::new(AtomicBool::new(true)),
+                            addr,
+                            rtt_us: Some(15_000),
+                            kind: TransportKind::Tcp,
+                        }) as Box<dyn Tunnel>)
+                    },
+                )
+                .await
+                .map_err(|_| ClientError::ConnectFailed)
+            }
+        }
+
+        let rt = ReconnectingTunnel::spawn_with_failover(
+            SameEpochGen2Transport {
+                cache: Arc::clone(&cache),
+                decision_log: pool.decision_log(),
+                parsed: RealityUri::parse(&uri_str).unwrap(),
+                addr: addr_a,
+            },
+            Arc::clone(&pool),
+            TransportPref::Auto,
+            "srv-a",
+            seed_freeze.clone(),
+            fast_params(),
+            Arc::new(Notify::new()),
+        );
+        let rt_epoch = rt.network_epoch();
+        assert_eq!(rt.active_dial_generation(), Some(gen1_id));
+
+        // Open a stream on Gen-1 and arm its 16 KiB freeze corridor.
+        let s1 = rt.open("surviving-gen1.example:443").await.unwrap();
+        s1.send(Bytes::from(vec![0x42; 16 * 1024])).await.unwrap();
+
+        // Drop Gen-1's outer carrier -> ReconnectingTunnel replaces it with healthy Gen-2 on the
+        // SAME route in the SAME network (NO network change, network_epoch UNCHANGED!).
+        gen1_drop.notify_one();
+        timeout(Duration::from_secs(2), async {
+            while rt.active_dial_generation() == Some(gen1_id)
+                || rt.active_dial_generation().is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Gen-2 must connect within the same network epoch");
+
+        let gen2_id = rt.active_dial_generation().expect("gen2 active dial gen");
+        assert!(gen2_id > gen1_id);
+        assert_eq!(
+            rt.network_epoch(),
+            rt_epoch,
+            "same-network reconnect keeps network_epoch"
+        );
+        assert_eq!(cache.network_epoch(), cache_epoch);
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen2_id));
+
+        // Surviving Gen-1 stream (still holding Arc<FreezeState> even while seed_freeze is held!)
+        // triggers 16 KiB freeze -> MUST fail cleanly WITHOUT poisoning Gen-2's route health!
+        let err = timeout(Duration::from_secs(2), s1.recv())
+            .await
+            .expect("surviving gen1 stream must abort on freeze timeout")
+            .expect_err("stalled gen1 stream must return TimedOut");
+        assert!(
+            matches!(err, ClientError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(seed_freeze.is_frozen());
+        assert!(
+            !cache.is_16kb_cut(&rk),
+            "late gen1 freeze after same-epoch reconnect MUST NOT mark cut_16kb on gen2 route"
+        );
+        assert_eq!(
+            cache
+                .transport_history_summary(&rk, AegisTier::L2Reality)
+                .map(|s| s.stalls),
+            Some(0),
+            "late gen1 freeze MUST NOT increment stall count on gen2 route"
+        );
+        // Gen-2 remains completely healthy and serves new streams cleanly!
+        let s2 = timeout(Duration::from_secs(2), rt.open("healthy-gen2.example:443"))
+            .await
+            .expect("gen2 open must not time out")
+            .expect("gen2 open must succeed");
+        drop(s2);
     }
 }

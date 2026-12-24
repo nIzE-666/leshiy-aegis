@@ -315,6 +315,7 @@ struct FreezeState {
     cache: Arc<NetworkProfileCache>,
     route_key: String,
     network_epoch: u64,
+    connection_generation: u64,
     frozen: AtomicBool,
     frozen_notify: Notify,
     activity_notify: Notify,
@@ -332,6 +333,7 @@ impl FreezeState {
         cache: Arc<NetworkProfileCache>,
         route_key: String,
         network_epoch: u64,
+        connection_generation: u64,
         min_bytes: u64,
         max_bytes: u64,
         stall_timeout: Duration,
@@ -342,6 +344,7 @@ impl FreezeState {
             cache,
             route_key,
             network_epoch,
+            connection_generation,
             frozen: AtomicBool::new(false),
             frozen_notify: Notify::new(),
             activity_notify: Notify::new(),
@@ -457,15 +460,19 @@ impl FreezeState {
             }
         };
         if newly_frozen {
-            let applied = self.cache.record_16kb_freeze_and_stall_if_epoch(
-                &self.route_key,
-                AegisTier::L2Reality,
-                self.network_epoch,
-            );
+            let applied = self
+                .cache
+                .record_16kb_freeze_and_stall_if_epoch_and_generation(
+                    &self.route_key,
+                    AegisTier::L2Reality,
+                    self.network_epoch,
+                    self.connection_generation,
+                );
             if applied {
                 tracing::warn!(
                     route = %self.route_key,
                     network_epoch = self.network_epoch,
+                    connection_generation = self.connection_generation,
                     "organic 16 KiB silent TCP freeze detected; caching cut_16kb for L3 MicroPool promotion"
                 );
             } else {
@@ -473,7 +480,9 @@ impl FreezeState {
                     route = %self.route_key,
                     dial_epoch = self.network_epoch,
                     current_epoch = self.cache.network_epoch(),
-                    "skipping stale-epoch 16 KiB freeze cache mutation after network change"
+                    dial_generation = self.connection_generation,
+                    active_generation = ?self.cache.active_connection_generation(&self.route_key),
+                    "skipping stale-epoch/generation 16 KiB freeze cache mutation"
                 );
             }
             self.frozen_notify.notify_waiters();
@@ -786,7 +795,9 @@ impl FreezeDetectingTunnel {
         )
     }
 
-    /// Wrap `inner` with explicit thresholds and an explicit dial-start `network_epoch`.
+    /// Wrap `inner` with explicit thresholds and an explicit dial-start `network_epoch`,
+    /// allocating and registering a fresh active connection generation iff `network_epoch` is
+    /// still current.
     pub fn with_thresholds_for_epoch(
         inner: Box<dyn Tunnel>,
         cache: Arc<NetworkProfileCache>,
@@ -796,12 +807,75 @@ impl FreezeDetectingTunnel {
         max_bytes: u64,
         stall_timeout: Duration,
     ) -> Self {
+        let route_key = route_key.into();
+        let connection_generation = cache.next_connection_generation();
+        let _ = cache.register_active_connection_generation_if_epoch(
+            &route_key,
+            connection_generation,
+            network_epoch,
+        );
+        Self::with_thresholds_for_epoch_and_generation(
+            inner,
+            cache,
+            route_key,
+            network_epoch,
+            connection_generation,
+            min_bytes,
+            max_bytes,
+            stall_timeout,
+        )
+    }
+
+    /// Wrap `inner` with AEGIS default thresholds bound to an explicit `(network_epoch,
+    /// connection_generation)` WITHOUT eagerly mutating `active_route_generations` (activated
+    /// atomically when `DeferredDialCommit` commits inside `publish_guard`, R4-06).
+    pub fn new_for_epoch_and_generation(
+        inner: Box<dyn Tunnel>,
+        cache: Arc<NetworkProfileCache>,
+        route_key: impl Into<String>,
+        network_epoch: u64,
+        connection_generation: u64,
+    ) -> Self {
+        Self::with_thresholds_for_epoch_and_generation(
+            inner,
+            cache,
+            route_key,
+            network_epoch,
+            connection_generation,
+            DEFAULT_FREEZE_MIN_BYTES,
+            DEFAULT_FREEZE_MAX_BYTES,
+            DEFAULT_FREEZE_STALL_TIMEOUT,
+        )
+    }
+
+    /// Wrap `inner` with explicit thresholds bound to an explicit `(network_epoch,
+    /// connection_generation)` WITHOUT eagerly mutating `active_route_generations`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_thresholds_for_epoch_and_generation(
+        inner: Box<dyn Tunnel>,
+        cache: Arc<NetworkProfileCache>,
+        route_key: impl Into<String>,
+        network_epoch: u64,
+        connection_generation: u64,
+        min_bytes: u64,
+        max_bytes: u64,
+        stall_timeout: Duration,
+    ) -> Self {
+        let raw_key = route_key.into();
+        let resolved_key = if raw_key.contains("::") {
+            raw_key
+        } else if cache.network_epoch() == network_epoch {
+            cache.scoped_route_key(&raw_key)
+        } else {
+            raw_key
+        };
         let inner: Arc<dyn Tunnel> = Arc::from(inner);
         let has_active_probe = inner.supports_liveness_probe();
         let state = Arc::new(FreezeState::new(
             cache,
-            route_key.into(),
+            resolved_key,
             network_epoch,
+            connection_generation,
             min_bytes,
             max_bytes,
             stall_timeout,
@@ -814,6 +888,23 @@ impl FreezeDetectingTunnel {
     /// Returns `true` once an organic 16 KiB silent freeze has been detected on this tunnel.
     pub fn is_frozen(&self) -> bool {
         self.state.is_frozen()
+    }
+
+    /// Return the monotonic connection generation token bound to this freeze detector.
+    pub fn connection_generation(&self) -> u64 {
+        self.state.connection_generation
+    }
+}
+
+impl Drop for FreezeDetectingTunnel {
+    fn drop(&mut self) {
+        self.state
+            .cache
+            .invalidate_active_connection_generation_for_route(
+                &self.state.route_key,
+                self.state.connection_generation,
+                self.state.network_epoch,
+            );
     }
 }
 
@@ -1373,13 +1464,13 @@ impl DatagramFlow for GoodputObservingDatagram {
 ///
 /// Never initiates probes or interrupts live sessions; automatically invalidates and discards
 /// in-progress samples on tunnel close, drop, reconnect, or OS network change.
-pub(crate) struct GoodputObservingTunnel {
+pub struct GoodputObservingTunnel {
     inner: Box<dyn Tunnel>,
     tracker: Arc<PassiveGoodputTracker>,
 }
 
 impl GoodputObservingTunnel {
-    pub(crate) fn new(inner: Box<dyn Tunnel>, tracker: Arc<PassiveGoodputTracker>) -> Self {
+    pub fn new(inner: Box<dyn Tunnel>, tracker: Arc<PassiveGoodputTracker>) -> Self {
         Self { inner, tracker }
     }
 }
@@ -1901,6 +1992,7 @@ async fn dial_reality_adaptive_classified(
     parsed: &RealityUri,
     route_key: &str,
     network_epoch: u64,
+    dial_generation: u64,
     cache: &Arc<NetworkProfileCache>,
     pacer: &HandshakePacer,
     deferred_updates: &Arc<Mutex<DeferredRealityHealthUpdates>>,
@@ -1936,12 +2028,15 @@ async fn dial_reality_adaptive_classified(
     .await
     {
         Ok(tunnel) => {
-            return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
-                Box::new(tunnel),
-                Arc::clone(cache),
-                route_key,
-                network_epoch,
-            )));
+            return Ok(Box::new(
+                FreezeDetectingTunnel::new_for_epoch_and_generation(
+                    Box::new(tunnel),
+                    Arc::clone(cache),
+                    route_key,
+                    network_epoch,
+                    dial_generation,
+                ),
+            ));
         }
         Err(e) => e,
     };
@@ -1990,12 +2085,15 @@ async fn dial_reality_adaptive_classified(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .mark_sni_rst = true;
-                return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
-                    Box::new(tunnel),
-                    Arc::clone(cache),
-                    route_key,
-                    network_epoch,
-                )));
+                return Ok(Box::new(
+                    FreezeDetectingTunnel::new_for_epoch_and_generation(
+                        Box::new(tunnel),
+                        Arc::clone(cache),
+                        route_key,
+                        network_epoch,
+                        dial_generation,
+                    ),
+                ));
             }
             Err((_, f)) => {
                 last_conn_failure = f;
@@ -2049,12 +2147,15 @@ async fn dial_reality_adaptive_classified(
                         u.mark_sni_rst = true;
                     }
                 }
-                return Ok(Box::new(FreezeDetectingTunnel::new_for_epoch(
-                    Box::new(tunnel),
-                    Arc::clone(cache),
-                    route_key,
-                    network_epoch,
-                )));
+                return Ok(Box::new(
+                    FreezeDetectingTunnel::new_for_epoch_and_generation(
+                        Box::new(tunnel),
+                        Arc::clone(cache),
+                        route_key,
+                        network_epoch,
+                        dial_generation,
+                    ),
+                ));
             }
             Err((_, f)) => {
                 last_conn_failure = f;
@@ -2528,6 +2629,7 @@ async fn race_auto_candidates_tracked<F, Fut>(
     legacy_udp_started: Option<Arc<AtomicBool>>,
     reality_updates: Option<Arc<Mutex<DeferredRealityHealthUpdates>>>,
     min_udp_dead_dwell: Duration,
+    preallocated_generation: Option<u64>,
     dial_tier: F,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure>
 where
@@ -2691,7 +2793,8 @@ where
                 .unwrap_or_default();
 
             let (wrapped, success_binding) = if let Some(tier) = winner_tier {
-                let conn_gen = cache.next_connection_generation();
+                let conn_gen =
+                    preallocated_generation.unwrap_or_else(|| cache.next_connection_generation());
                 let transport_kind = outcome.value.transport_kind().unwrap_or(match tier {
                     AegisTier::L1QuicV2 | AegisTier::L4DnsEmergency => TransportKind::Udp,
                     AegisTier::L2Reality | AegisTier::L3MicroPool => TransportKind::Tcp,
@@ -2893,6 +2996,7 @@ where
         Some(quic_udp_started),
         None,
         QUIC_MIN_UDP_DEAD_DWELL,
+        None,
         dial_tier,
     )
     .await
@@ -2912,6 +3016,10 @@ async fn dial_auto(
     let route_key_arc = Arc::new(snapshot.route_key.clone());
     let quic_tracker = QuicAttemptTracker::new();
     let reality_updates = Arc::new(Mutex::new(DeferredRealityHealthUpdates::default()));
+    // Preallocate the monotonic connection generation so L2's `FreezeDetectingTunnel`,
+    // `PassiveGoodputTracker`, `ActiveDialInfo`, and `active_route_generations` all share the
+    // exact same generation token, activated atomically ONLY inside `DeferredDialCommit` (R4-06).
+    let dial_generation = cache.next_connection_generation();
 
     let cache_for_dial = Arc::clone(&cache);
     let pacer_for_dial = Arc::clone(&pacer);
@@ -2932,6 +3040,7 @@ async fn dial_auto(
         None,
         Some(reality_updates),
         QUIC_MIN_UDP_DEAD_DWELL,
+        Some(dial_generation),
         move |cand| {
             let parsed = Arc::clone(&parsed_for_dial);
             let route_key = Arc::clone(&route_for_dial);
@@ -2957,6 +3066,7 @@ async fn dial_auto(
                             &parsed,
                             &route_key,
                             snap.network_epoch,
+                            dial_generation,
                             &cache,
                             &pacer,
                             &r_updates,
@@ -4950,6 +5060,7 @@ mod tests {
             None,
             None,
             Duration::from_millis(80),
+            None,
             |_cand| async move {
                 std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>()
                     .await
@@ -4981,6 +5092,7 @@ mod tests {
             None,
             None,
             Duration::from_millis(80),
+            None,
             move |cand| {
                 let tr = full_dwell_ref.clone();
                 async move {
@@ -7590,6 +7702,7 @@ mod tests {
                     None,
                     None,
                     Duration::ZERO,
+                    None,
                     |_cand| async move { Err(ConnectionFailure::Timeout) },
                 ))
                 .await;
@@ -7640,6 +7753,7 @@ mod tests {
                         None,
                         None,
                         Duration::ZERO,
+                        None,
                         move |_cand| async move {
                             Ok(Box::new(OkUdpTunnel(addr_win)) as Box<dyn Tunnel>)
                         },
@@ -7899,6 +8013,208 @@ mod tests {
             assert!(!tunnel.is_frozen());
             assert!(!cache.is_16kb_cut(&key));
             assert!(probes.load(Ordering::Acquire) >= 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r5_r406_same_epoch_reconnect_stale_freeze_detector_never_poisons_gen2_route() {
+        use crate::ladder::capture_deferred_dial;
+
+        // Part A: Same Network A (`network_epoch` UNCHANGED!):
+        // Gen-1 FreezeDetectingTunnel connects, stream S1 arms its 16 KiB corridor, then Gen-2
+        // replaces Gen-1 on the SAME route in the SAME epoch (even while Gen-1 tunnel is still
+        // alive!). Gen-1's late 16 KiB freeze MUST NOT poison Gen-2's route health or stall count!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            cache.set_network(Some("wifi-a-same-epoch"));
+            let epoch = cache.network_epoch();
+            let rk = cache.scoped_route_key("198.51.100.230:443");
+
+            let tun1 = FreezeDetectingTunnel::with_thresholds(
+                Box::new(StallingTunnel),
+                Arc::clone(&cache),
+                &rk,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let gen1 = tun1.connection_generation();
+            assert_eq!(cache.active_connection_generation(&rk), Some(gen1));
+
+            let s1 = tun1.open("gen1-surviving.example:443").await.unwrap();
+            s1.send(Bytes::from(vec![0x55; 16 * 1024])).await.unwrap();
+
+            // Gen-2 connects on the SAME route inside the SAME network_epoch!
+            let tun2 = FreezeDetectingTunnel::with_thresholds(
+                Box::new(StallingTunnel),
+                Arc::clone(&cache),
+                &rk,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(60),
+            );
+            let gen2 = tun2.connection_generation();
+            assert!(gen2 > gen1);
+            assert_eq!(cache.network_epoch(), epoch);
+            assert_eq!(cache.active_connection_generation(&rk), Some(gen2));
+
+            // Surviving Gen-1 stream triggers 16 KiB freeze -> stream aborts with TimedOut,
+            // yet Gen-2's route health has ZERO cut_16kb and ZERO stalls!
+            let err = tokio::time::timeout(Duration::from_secs(2), s1.recv())
+                .await
+                .expect("stale gen1 stream must still abort promptly")
+                .expect_err("stalled gen1 stream must return TimedOut");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tun1.is_frozen());
+            assert!(
+                !cache.is_16kb_cut(&rk),
+                "stale gen1 FreezeDetectingTunnel MUST NOT poison gen2 route with cut_16kb"
+            );
+            assert!(
+                cache
+                    .transport_history_summary(&rk, AegisTier::L2Reality)
+                    .is_none(),
+                "stale gen1 FreezeDetectingTunnel MUST NOT record stall onto gen2 route"
+            );
+
+            // Meanwhile, if active Gen-2 itself genuinely freezes at 16 KiB, it DOES record cut_16kb!
+            let s2 = tun2.open("gen2-real-freeze.example:443").await.unwrap();
+            s2.send(Bytes::from(vec![0x66; 16 * 1024])).await.unwrap();
+            let err2 = tokio::time::timeout(Duration::from_secs(2), s2.recv())
+                .await
+                .expect("active gen2 freeze must fire promptly")
+                .expect_err("active gen2 freeze must return TimedOut");
+            assert!(matches!(err2, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tun2.is_frozen());
+            assert!(cache.is_16kb_cut(&rk));
+            assert_eq!(
+                cache
+                    .transport_history_summary(&rk, AegisTier::L2Reality)
+                    .map(|s| s.stalls),
+                Some(1)
+            );
+        }
+
+        // Part B: Deferred `dial_auto`-style preallocated generation + `DeferredDialCommit`:
+        // Verifies staged `FreezeDetectingTunnel::with_thresholds_for_epoch_and_generation` does
+        // NOT mutate `active_route_generations` until commit, activates cleanly on commit, and is
+        // blocked from poisoning the route once Gen-2 commits on the SAME route/SAME epoch!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            cache.set_network(Some("wifi-a-deferred-gen"));
+            let log = Arc::new(Mutex::new(DecisionLog::new()));
+            let epoch = cache.network_epoch();
+            let rk = cache.scoped_route_key("198.51.100.231:443");
+
+            let snap1 = cache.snapshot_dial_context_for_key(&rk);
+            let gen1 = cache.next_connection_generation();
+            let cache1 = Arc::clone(&cache);
+            let rk1 = rk.clone();
+            let (tun1_res, commit1) = capture_deferred_dial(race_auto_candidates_tracked(
+                vec![TransportCandidate::from_tier(AegisTier::L2Reality, 0)],
+                snap1,
+                &cache,
+                &log,
+                DialBudget {
+                    total: Duration::from_secs(2),
+                    stagger_delay: Duration::from_millis(50),
+                    max_concurrent: 2,
+                },
+                CancelToken::new(),
+                QuicAttemptTracker::new(),
+                None,
+                None,
+                QUIC_MIN_UDP_DEAD_DWELL,
+                Some(gen1),
+                move |_cand| {
+                    let c = Arc::clone(&cache1);
+                    let r = rk1.clone();
+                    async move {
+                        Ok(Box::new(
+                            FreezeDetectingTunnel::with_thresholds_for_epoch_and_generation(
+                                Box::new(StallingTunnel),
+                                c,
+                                &r,
+                                epoch,
+                                gen1,
+                                DEFAULT_FREEZE_MIN_BYTES,
+                                DEFAULT_FREEZE_MAX_BYTES,
+                                Duration::from_millis(60),
+                            ),
+                        ) as Box<dyn Tunnel>)
+                    }
+                },
+            ))
+            .await;
+            let tun1 = tun1_res.expect("gen1 dial succeeds");
+            // Staged dial MUST NOT touch active_connection_generation prior to commit!
+            assert_eq!(cache.active_connection_generation(&rk), None);
+            assert_eq!(
+                commit1.expect("commit1 captured").apply_if_epoch_current(),
+                Ok(Some(gen1))
+            );
+            assert_eq!(cache.active_connection_generation(&rk), Some(gen1));
+
+            // Open stream S1 on Gen-1 and arm its 16 KiB corridor.
+            let s1 = tun1.open("staged-gen1.example:443").await.unwrap();
+            s1.send(Bytes::from(vec![0x77; 16 * 1024])).await.unwrap();
+
+            // Gen-2 commits on the SAME route in the SAME epoch (e.g. same-network reconnect)!
+            let snap2 = cache.snapshot_dial_context_for_key(&rk);
+            let gen2 = cache.next_connection_generation();
+            let (tun2_res, commit2) = capture_deferred_dial(race_auto_candidates_tracked(
+                vec![TransportCandidate::from_tier(AegisTier::L2Reality, 0)],
+                snap2,
+                &cache,
+                &log,
+                DialBudget {
+                    total: Duration::from_secs(2),
+                    stagger_delay: Duration::from_millis(50),
+                    max_concurrent: 2,
+                },
+                CancelToken::new(),
+                QuicAttemptTracker::new(),
+                None,
+                None,
+                QUIC_MIN_UDP_DEAD_DWELL,
+                Some(gen2),
+                move |_cand| async move {
+                    Ok(Box::new(SlowSteadyTunnel {
+                        total_bytes: 32,
+                        chunk_size: 32,
+                        chunk_delay: Duration::from_millis(1),
+                    }) as Box<dyn Tunnel>)
+                },
+            ))
+            .await;
+            let _tun2 = tun2_res.expect("gen2 dial succeeds");
+            assert_eq!(
+                commit2.expect("commit2 captured").apply_if_epoch_current(),
+                Ok(Some(gen2))
+            );
+            assert_eq!(cache.network_epoch(), epoch);
+            assert_eq!(cache.active_connection_generation(&rk), Some(gen2));
+
+            // Surviving Gen-1 stream triggers 16 KiB freeze -> MUST NOT poison Gen-2!
+            let err = tokio::time::timeout(Duration::from_secs(2), s1.recv())
+                .await
+                .expect("surviving gen1 stream must abort promptly")
+                .expect_err("stalled gen1 stream must return TimedOut");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(!cache.is_16kb_cut(&rk));
+            assert_eq!(
+                cache
+                    .transport_history_summary(&rk, AegisTier::L2Reality)
+                    .map(|s| s.stalls),
+                Some(0),
+                "stale gen1 freeze MUST NOT increment stall count on gen2 route"
+            );
+            drop(tun1);
+            assert_eq!(
+                cache.active_connection_generation(&rk),
+                Some(gen2),
+                "dropping stale gen1 tunnel MUST NOT clear active gen2 generation"
+            );
         }
     }
 }

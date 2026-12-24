@@ -62,6 +62,11 @@ pub const TRANSPORT_HISTORY_HYSTERESIS_RATIO: f64 = 0.20;
 pub const MAX_TRANSPORT_HISTORY_ENTRIES: usize = 256;
 /// Maximum number of per-route [`RouteHealth`] entries retained in memory across roaming networks.
 pub const MAX_ROUTE_HEALTH_ENTRIES: usize = 256;
+/// High safety cap on per-route monotonic `attempt_id` watermarks retained within a single
+/// `network_epoch`. Route-health LRU eviction (`MAX_ROUTE_HEALTH_ENTRIES = 256`) never touches
+/// this map; if pathological flooding ever exceeds this ceiling within a single epoch, the
+/// evicted watermark raises `evicted_floor` so no evicted older `attempt_id` can ever pass (R4-06).
+pub const MAX_COMMITTED_ATTEMPT_WATERMARKS: usize = 8192;
 /// Maximum idle gap between consecutive chunks before an incomplete passive goodput window is
 /// closed/discarded so idle periods never depress measured throughput.
 pub const PASSIVE_GOODPUT_IDLE_GAP: Duration = Duration::from_secs(2);
@@ -207,9 +212,6 @@ const MAX_PROVISIONAL_GOODPUT_SAMPLES: usize = 128;
 struct RouteHealthRecord {
     health: RouteHealth,
     udp_mark_token: u64,
-    /// Most recently committed `(network_epoch, attempt_id)` on this route so an older late-failing
-    /// dial within the SAME epoch can never overwrite a newer committed dial's UDP/health state (M4).
-    last_committed_attempt: Option<(u64, u64)>,
     last_touched: Instant,
 }
 
@@ -218,9 +220,66 @@ impl RouteHealthRecord {
         Self {
             health: RouteHealth::default(),
             udp_mark_token: 0,
-            last_committed_attempt: None,
             last_touched: now,
         }
+    }
+}
+
+/// Non-evictable per-epoch monotonic `attempt_id` watermark table stored separately from the
+/// bounded 256-entry [`RouteHealthRecord`] LRU so route-health eviction or per-route
+/// `clear_network` can never allow an older in-flight dial attempt to overwrite a newer committed
+/// dial (R4-06 / M4).
+#[derive(Clone, Debug, Default)]
+struct CommittedAttemptWatermarks {
+    epoch: u64,
+    by_route: HashMap<String, u64>,
+    evicted_floor: u64,
+}
+
+impl CommittedAttemptWatermarks {
+    fn reset_for_epoch(&mut self, new_epoch: u64) {
+        if self.epoch != new_epoch {
+            self.epoch = new_epoch;
+            self.by_route.clear();
+            self.evicted_floor = 0;
+        }
+    }
+
+    fn is_stale(&mut self, epoch: u64, resolved_route: &str, attempt_id: u64) -> bool {
+        if epoch < self.epoch {
+            return true;
+        }
+        if epoch > self.epoch {
+            self.reset_for_epoch(epoch);
+        }
+        let route_watermark = self.by_route.get(resolved_route).copied().unwrap_or(0);
+        attempt_id <= route_watermark.max(self.evicted_floor)
+    }
+
+    fn record(&mut self, epoch: u64, resolved_route: String, attempt_id: u64) {
+        if epoch < self.epoch {
+            return;
+        }
+        if epoch > self.epoch {
+            self.reset_for_epoch(epoch);
+        }
+        if let Some(existing) = self.by_route.get_mut(&resolved_route) {
+            if attempt_id > *existing {
+                *existing = attempt_id;
+            }
+            return;
+        }
+        if self.by_route.len() >= MAX_COMMITTED_ATTEMPT_WATERMARKS
+            && let Some((oldest_key, oldest_id)) = self
+                .by_route
+                .iter()
+                .min_by_key(|(_, id)| **id)
+                .map(|(k, id)| (k.clone(), *id))
+        {
+            self.by_route.remove(&oldest_key);
+            self.evicted_floor = self.evicted_floor.max(oldest_id);
+        }
+        self.by_route.insert(resolved_route, attempt_id);
     }
 }
 
@@ -1379,6 +1438,7 @@ pub struct NetworkProfileCache {
     stream_observation_id: Arc<AtomicU64>,
     udp_mark_seq: Arc<AtomicU64>,
     dial_attempt_id: Arc<AtomicU64>,
+    committed_attempt_watermarks: Arc<Mutex<CommittedAttemptWatermarks>>,
     active_route_generations: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     active_dial: Arc<Mutex<Option<StoredActiveDial>>>,
 }
@@ -1401,6 +1461,9 @@ impl NetworkProfileCache {
             stream_observation_id: Arc::new(AtomicU64::new(0)),
             udp_mark_seq: Arc::new(AtomicU64::new(0)),
             dial_attempt_id: Arc::new(AtomicU64::new(0)),
+            committed_attempt_watermarks: Arc::new(Mutex::new(
+                CommittedAttemptWatermarks::default(),
+            )),
             active_route_generations: Arc::new(Mutex::new(HashMap::new())),
             active_dial: Arc::new(Mutex::new(None)),
         }
@@ -1455,7 +1518,12 @@ impl NetworkProfileCache {
             .active_network
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let next_epoch = self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.committed_attempt_watermarks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_for_epoch(next_epoch);
+        next_epoch
     }
 
     /// Atomically snapshot `(active_network_scope, network_epoch)`.
@@ -1582,21 +1650,23 @@ impl NetworkProfileCache {
         gen_id: u64,
         epoch: u64,
     ) {
-        if map.len() >= MAX_ROUTE_HEALTH_ENTRIES
-            && !map.contains_key(resolved_route)
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (g, _))| *g)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
+        if map.len() >= MAX_ROUTE_HEALTH_ENTRIES && !map.contains_key(resolved_route) {
+            map.retain(|_, &mut (_, e)| e == epoch);
+            if map.len() >= MAX_ROUTE_HEALTH_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (g, _))| *g)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
         }
         map.insert(resolved_route.to_string(), (gen_id, epoch));
     }
 
     fn register_active_connection_generation(&self, resolved_route: &str, gen_id: u64, epoch: u64) {
         // Follow strict lock order: transport_history -> entries -> active_network ->
-        // active_route_generations -> active_dial.
+        // committed_attempt_watermarks -> active_route_generations -> active_dial.
         let _hist = self
             .transport_history
             .lock()
@@ -1606,6 +1676,96 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         Self::insert_active_route_generation_locked(&mut map, resolved_route, gen_id, epoch);
+    }
+
+    /// Atomically register `gen_id` as the active connection generation for `route_key` iff
+    /// `expected_network_epoch` is still current and no higher generation is already active on
+    /// `route_key` within that epoch (R4-06 / M4).
+    pub fn register_active_connection_generation_if_epoch(
+        &self,
+        route_key: &str,
+        gen_id: u64,
+        expected_network_epoch: u64,
+    ) -> bool {
+        // Strict lock order: transport_history -> active_network -> active_route_generations.
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = self
+            .active_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.network_epoch.load(Ordering::Acquire) != expected_network_epoch {
+            return false;
+        }
+        let resolved = if route_key.contains("::") {
+            route_key.to_string()
+        } else {
+            Self::route_key(Some(&active), route_key)
+        };
+        let mut gens = self
+            .active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&(existing_gen, existing_epoch)) = gens.get(&resolved)
+            && existing_epoch == expected_network_epoch
+            && existing_gen > gen_id
+        {
+            return false;
+        }
+        Self::insert_active_route_generation_locked(
+            &mut gens,
+            &resolved,
+            gen_id,
+            expected_network_epoch,
+        );
+        true
+    }
+
+    /// Clear the active connection generation entry for `route_key` iff it still matches
+    /// `(expected_generation, expected_network_epoch)`, never disturbing a newer generation.
+    pub fn invalidate_active_connection_generation_for_route(
+        &self,
+        route_key: &str,
+        expected_generation: u64,
+        expected_network_epoch: u64,
+    ) {
+        // Strict lock order: transport_history -> active_network -> active_route_generations.
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resolved = if route_key.contains("::") {
+            route_key.to_string()
+        } else {
+            let active = self
+                .active_network
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::route_key(Some(&active), route_key)
+        };
+        let mut gens = self
+            .active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if gens.get(&resolved).copied() == Some((expected_generation, expected_network_epoch)) {
+            gens.remove(&resolved);
+        }
+    }
+
+    /// Remove any active route generation entry bound to `gen_id` (e.g. when `ReconnectingTunnel`
+    /// retires a disconnected tunnel or `EngineRunner::stop()` tears down the active session).
+    pub fn invalidate_active_connection_generation_id(&self, gen_id: u64) {
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gens = self
+            .active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gens.retain(|_, &mut (g, _)| g != gen_id);
     }
 
     /// Return the currently registered active connection generation for `route_key` on the
@@ -1785,7 +1945,11 @@ impl NetworkProfileCache {
             .unwrap_or_else(|e| e.into_inner());
         if *active != next {
             *active = next.clone();
-            self.network_epoch.fetch_add(1, Ordering::AcqRel);
+            let next_epoch = self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.committed_attempt_watermarks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_for_epoch(next_epoch);
         }
         next
     }
@@ -2207,21 +2371,38 @@ impl NetworkProfileCache {
         }
     }
 
-    /// Clear every entry from the cache (e.g. on OS network interface change).
+    /// Clear every entry from the cache (e.g. on OS network interface change) and advance
+    /// `network_epoch` atomically under the strict lock hierarchy so in-flight dials started
+    /// before `clear_all()` can never commit stale health or bypass monotonic `attempt_id`
+    /// ordering (R4-06 / M4).
     pub fn clear_all(&self) {
-        self.entries
+        // Strict lock order: transport_history -> entries -> active_network ->
+        // committed_attempt_watermarks -> active_route_generations -> active_dial.
+        let mut hist = self
+            .transport_history
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.transport_history
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let _active_net = self
+            .active_network
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.active_route_generations
+            .unwrap_or_else(|e| e.into_inner());
+        let next_epoch = self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut watermarks = self
+            .committed_attempt_watermarks
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.clear_active_dial();
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gens = self
+            .active_route_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active_dial = self.active_dial.lock().unwrap_or_else(|e| e.into_inner());
+
+        hist.clear();
+        entries.clear();
+        watermarks.reset_for_epoch(next_epoch);
+        gens.clear();
+        *active_dial = None;
     }
 
     fn evict_history_if_needed(
@@ -2324,25 +2505,33 @@ impl NetworkProfileCache {
             }
 
             let resolved = commit.snapshot.route_key.clone();
-            // M4: Enforce monotonic `attempt_id` within the same `network_epoch` so an older
-            // late-failing dial (`MarkDead` / `MarkUncertain` / addr-cache invalidation) can NEVER
-            // overwrite a newer committed dial on the same route.
-            if let Some((committed_epoch, committed_attempt_id)) = entries
-                .get(&resolved)
-                .and_then(|rec| rec.last_committed_attempt)
-                && committed_epoch == commit.snapshot.network_epoch
-                && commit.snapshot.attempt_id <= committed_attempt_id
+            // M4 / R4-06: Enforce monotonic `attempt_id` within the same `network_epoch` via the
+            // dedicated non-evictable `committed_attempt_watermarks` table so neither 256-entry
+            // route-health eviction nor per-route `clear_network` can let an older late-failing
+            // dial overwrite a newer committed dial's UDP/health state or QUIC address cache.
             {
-                if let Some(success) = commit.success
-                    && let Some(tracker) = success.tracker
-                {
-                    tracker.invalidate();
+                let mut watermarks = self
+                    .committed_attempt_watermarks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if watermarks.is_stale(
+                    commit.snapshot.network_epoch,
+                    &resolved,
+                    commit.snapshot.attempt_id,
+                ) {
+                    if let Some(success) = commit.success
+                        && let Some(tracker) = success.tracker
+                    {
+                        tracker.invalidate();
+                    }
+                    return Err(StaleDialEpoch);
                 }
-                return Err(StaleDialEpoch);
+                watermarks.record(
+                    commit.snapshot.network_epoch,
+                    resolved.clone(),
+                    commit.snapshot.attempt_id,
+                );
             }
-            Self::touch_route_health_record_mut(&mut entries, resolved.clone(), now)
-                .last_committed_attempt =
-                Some((commit.snapshot.network_epoch, commit.snapshot.attempt_id));
 
             for (tier, succeeded, elapsed) in commit.connect_records {
                 Self::record_connect_locked(
@@ -2508,6 +2697,85 @@ impl NetworkProfileCache {
                 .unwrap_or_else(|e| e.into_inner());
             Self::route_key(Some(&active), route_key)
         };
+        Self::touch_route_health_mut(&mut entries, resolved.clone(), now).cut_16kb_until =
+            Some(now + CUT_16KB_TTL);
+        let key = (resolved, tier);
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(&mut hist, now);
+        }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        TransportHistoryEntry::push_ts_bounded(&mut entry.stall_events, now);
+        entry.stalls = entry.stall_events.len() as u32;
+        entry.last_updated = now;
+        true
+    }
+
+    /// Atomically verify BOTH `expected_network_epoch` AND `expected_generation` against
+    /// `active_route_generations` under `transport_history -> entries -> active_network ->
+    /// active_route_generations` before recording a 16 KiB silent TCP freeze (`cut_16kb`) and
+    /// transport stall observation (R4-06 / M4).
+    ///
+    /// Returns `true` iff both `network_epoch` and the route's currently active connection
+    /// generation match; returns `false` with ZERO cache mutations when either the network epoch
+    /// advanced OR a newer tunnel generation replaced this route inside the SAME network epoch.
+    pub fn record_16kb_freeze_and_stall_if_epoch_and_generation(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        expected_network_epoch: u64,
+        expected_generation: u64,
+    ) -> bool {
+        self.record_16kb_freeze_and_stall_if_epoch_and_generation_at(
+            route_key,
+            tier,
+            expected_network_epoch,
+            expected_generation,
+            Instant::now(),
+        )
+    }
+
+    pub fn record_16kb_freeze_and_stall_if_epoch_and_generation_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        expected_network_epoch: u64,
+        expected_generation: u64,
+        now: Instant,
+    ) -> bool {
+        // Strict lock order: transport_history -> entries -> active_network ->
+        // active_route_generations.
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.network_epoch.load(Ordering::Acquire) != expected_network_epoch {
+            return false;
+        }
+        let resolved = if route_key.contains("::") {
+            route_key.to_string()
+        } else {
+            let active = self
+                .active_network
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::route_key(Some(&active), route_key)
+        };
+        {
+            let gens = self
+                .active_route_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gens.get(&resolved).copied() != Some((expected_generation, expected_network_epoch)) {
+                return false;
+            }
+        }
         Self::touch_route_health_mut(&mut entries, resolved.clone(), now).cut_16kb_until =
             Some(now + CUT_16KB_TTL);
         let key = (resolved, tier);
@@ -5474,6 +5742,366 @@ mod tests {
         assert_eq!(
             cache
                 .transport_history_summary(&rk_a, AegisTier::L2Reality)
+                .map(|s| s.stalls),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn r5_r406_forced_256_eviction_preserves_monotonic_attempt_id_and_blocks_stale_commit() {
+        use leshiy_quic::client::{
+            QuicAddrCacheAction, QuicAddrCacheUpdate, last_good_addr_cache, scoped_host_cache_key,
+        };
+        use leshiy_quic::endpoint::CertVerification;
+        use std::net::SocketAddr;
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let log = Arc::new(Mutex::new(DecisionLog::new()));
+        let route_key = cache.scoped_route_key("198.51.100.220:443");
+        let ver = CertVerification::Pinned([0x66u8; 32]);
+        let quic_key = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            "eviction-watermark.example.test",
+            &ver,
+        );
+        let addr_fresh: SocketAddr = "198.51.100.220:8443".parse().unwrap();
+        last_good_addr_cache().invalidate(&quic_key);
+
+        let snap1 = cache.snapshot_dial_context_for_key(&route_key);
+        let snap2 = cache.snapshot_dial_context_for_key(&route_key);
+        assert!(snap2.attempt_id > snap1.attempt_id);
+        assert_eq!(snap1.network_epoch, snap2.network_epoch);
+
+        // Attempt 2 commits FIRST (recording fresh addr + sni_rst so route_key enters `entries`).
+        let gen2 = cache.next_connection_generation();
+        let commit2 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: Some(Arc::clone(&log)),
+            staged_decisions: vec![DecisionEvent {
+                timestamp_unix: 10,
+                summary: "attempt-2-ok".into(),
+                reason_code: "dial_ok".into(),
+                server_id: Some("l1_quic_v2".into()),
+                previous_server_id: None,
+            }],
+            snapshot: snap2.clone(),
+            connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(15)))],
+            udp_action: DeferredUdpAction::None,
+            reality_updates: DeferredRealityHealthUpdates {
+                advance_sni: false,
+                mark_sni_rst: true,
+                mark_pq_dropped: false,
+            },
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Record(addr_fresh),
+            }),
+            success: Some(DeferredDialSuccess {
+                tracker: None,
+                active_dial: ActiveDialInfo {
+                    dial_generation: gen2,
+                    tier: AegisTier::L1QuicV2,
+                    transport_kind: TransportKind::Udp,
+                    route_key: snap2.route_key.clone(),
+                    server_addr: snap2.server_addr.clone(),
+                    network_scope: snap2.network_scope.clone(),
+                    decision_reason: Some("attempt-2-ok".into()),
+                    established_at: Instant::now(),
+                },
+                register_generation: true,
+            }),
+        };
+        assert_eq!(commit2.apply_if_epoch_current(), Ok(Some(gen2)));
+        assert!(
+            cache.snapshot(&route_key).is_some(),
+            "route_key must initially reside in bounded RouteHealth entries"
+        );
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+
+        // Force >MAX_ROUTE_HEALTH_ENTRIES (300) dummy routes with newer timestamps to evict
+        // `route_key` from the 256-entry RouteHealth map while staying in the SAME network_epoch!
+        let t_base = Instant::now() + Duration::from_secs(1);
+        for i in 0..300u32 {
+            let dummy = cache.scoped_route_key(&format!(
+                "198.51.101.{}:{port}",
+                i / 250,
+                port = 10_000 + i
+            ));
+            cache.mark_udp_dead_at(&dummy, t_base + Duration::from_millis(u64::from(i) + 1));
+        }
+        assert!(
+            cache.snapshot(&route_key).is_none(),
+            "300 newer dummy routes must have evicted route_key from the 256-entry health map"
+        );
+        assert_eq!(cache.network_epoch(), snap1.network_epoch);
+
+        // Late-failing Attempt 1 MUST STILL be rejected by the non-evictable watermark table and
+        // MUST NOT mark route dead or invalidate the QUIC address cache!
+        let commit1 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: Some(Arc::clone(&log)),
+            staged_decisions: vec![DecisionEvent {
+                timestamp_unix: 11,
+                summary: "stale-attempt-1-dead".into(),
+                reason_code: "udp_marked_dead".into(),
+                server_id: Some("l1_quic_v2".into()),
+                previous_server_id: None,
+            }],
+            snapshot: snap1,
+            connect_records: vec![(AegisTier::L1QuicV2, false, None)],
+            udp_action: DeferredUdpAction::MarkDead,
+            reality_updates: DeferredRealityHealthUpdates {
+                advance_sni: true,
+                mark_sni_rst: false,
+                mark_pq_dropped: true,
+            },
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Invalidate,
+            }),
+            success: None,
+        };
+        assert_eq!(
+            commit1.apply_if_epoch_current(),
+            Err(StaleDialEpoch),
+            "late attempt 1 MUST remain rejected even after 256-entry health eviction"
+        );
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(!cache.is_pq_dropped(&route_key));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+        let sum = cache
+            .transport_history_summary(&route_key, AegisTier::L1QuicV2)
+            .unwrap();
+        assert_eq!(sum.connect_successes, 1);
+        assert_eq!(sum.connect_failures, 0);
+        assert_eq!(log.lock().unwrap().entries().len(), 1);
+        last_good_addr_cache().invalidate(&quic_key);
+    }
+
+    #[test]
+    fn r5_r406_clear_all_and_clear_network_reject_stale_attempt_id_commit() {
+        use leshiy_quic::client::{
+            QuicAddrCacheAction, QuicAddrCacheUpdate, last_good_addr_cache, scoped_host_cache_key,
+        };
+        use leshiy_quic::endpoint::CertVerification;
+        use std::net::SocketAddr;
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let route_key = cache.scoped_route_key("198.51.100.221:443");
+        let ver = CertVerification::Pinned([0x77u8; 32]);
+        let quic_key = scoped_host_cache_key(
+            Some(&cache.current_network()),
+            Some(cache.network_epoch()),
+            "clear-all-watermark.example.test",
+            &ver,
+        );
+        let addr_fresh: SocketAddr = "198.51.100.221:8443".parse().unwrap();
+        last_good_addr_cache().invalidate(&quic_key);
+
+        // Part A: `clear_all()` between Attempt 2 commit and late Attempt 1 MUST advance
+        // `network_epoch` and reject late Attempt 1 with ZERO mutations!
+        let epoch0 = cache.network_epoch();
+        let snap1 = cache.snapshot_dial_context_for_key(&route_key);
+        let snap2 = cache.snapshot_dial_context_for_key(&route_key);
+        assert!(snap2.attempt_id > snap1.attempt_id);
+
+        let commit2 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap2,
+            connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(12)))],
+            udp_action: DeferredUdpAction::None,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Record(addr_fresh),
+            }),
+            success: None,
+        };
+        assert_eq!(commit2.apply_if_epoch_current(), Ok(None));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+
+        cache.clear_all();
+        assert!(
+            cache.network_epoch() > epoch0,
+            "clear_all() must advance network_epoch so prior in-flight attempts cannot commit"
+        );
+
+        let commit1_after_clear_all = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap1,
+            connect_records: vec![(AegisTier::L1QuicV2, false, None)],
+            udp_action: DeferredUdpAction::MarkDead,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Invalidate,
+            }),
+            success: None,
+        };
+        assert_eq!(
+            commit1_after_clear_all.apply_if_epoch_current(),
+            Err(StaleDialEpoch),
+            "late attempt 1 after clear_all() MUST be rejected"
+        );
+        assert!(!cache.is_udp_dead(&route_key));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+
+        // Part B: Per-route `clear_network(&route_key)` (same epoch!) MUST STILL reject an older
+        // Attempt 1 after newer Attempt 2 committed, while allowing a brand-new Attempt 3!
+        let snap_b1 = cache.snapshot_dial_context_for_key(&route_key);
+        let snap_b2 = cache.snapshot_dial_context_for_key(&route_key);
+        let commit_b2 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap_b2,
+            connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(10)))],
+            udp_action: DeferredUdpAction::None,
+            reality_updates: DeferredRealityHealthUpdates {
+                advance_sni: false,
+                mark_sni_rst: true,
+                mark_pq_dropped: false,
+            },
+            quic_addr_update: None,
+            success: None,
+        };
+        assert_eq!(commit_b2.apply_if_epoch_current(), Ok(None));
+
+        cache.clear_network(&route_key);
+        assert!(cache.snapshot(&route_key).is_none());
+
+        let commit_b1 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap_b1,
+            connect_records: vec![(AegisTier::L1QuicV2, false, None)],
+            udp_action: DeferredUdpAction::MarkDead,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: Some(QuicAddrCacheUpdate {
+                cache_key: quic_key.clone(),
+                action: QuicAddrCacheAction::Invalidate,
+            }),
+            success: None,
+        };
+        assert_eq!(
+            commit_b1.apply_if_epoch_current(),
+            Err(StaleDialEpoch),
+            "late attempt after per-route clear_network MUST still be rejected by watermark"
+        );
+        assert!(!cache.is_udp_dead(&route_key));
+        assert_eq!(last_good_addr_cache().get(&quic_key), Some(addr_fresh));
+
+        // Brand-new attempt started AFTER clear_network commits cleanly.
+        let snap_b3 = cache.snapshot_dial_context_for_key(&route_key);
+        let commit_b3 = DeferredDialCommit {
+            cache: Arc::clone(&cache),
+            decision_log: None,
+            staged_decisions: Vec::new(),
+            snapshot: snap_b3,
+            connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(9)))],
+            udp_action: DeferredUdpAction::None,
+            reality_updates: DeferredRealityHealthUpdates::default(),
+            quic_addr_update: None,
+            success: None,
+        };
+        assert_eq!(commit_b3.apply_if_epoch_current(), Ok(None));
+        last_good_addr_cache().invalidate(&quic_key);
+    }
+
+    #[test]
+    fn r5_r406_watermark_ceiling_floor_rejects_evicted_older_attempt_id() {
+        let mut wm = CommittedAttemptWatermarks::default();
+        // Record target route at attempt_id = 2.
+        assert!(!wm.is_stale(0, "net-0::target:443", 2));
+        wm.record(0, "net-0::target:443".into(), 2);
+
+        // Flood >MAX_COMMITTED_ATTEMPT_WATERMARKS distinct routes in the same epoch so
+        // `net-0::target:443` is evicted from `by_route` and raises `evicted_floor >= 2`.
+        for i in 0..(MAX_COMMITTED_ATTEMPT_WATERMARKS + 32) {
+            let attempt_id = 3 + i as u64;
+            let key = format!("net-0::flood-{i}:443");
+            assert!(!wm.is_stale(0, &key, attempt_id));
+            wm.record(0, key, attempt_id);
+        }
+        assert!(wm.by_route.len() <= MAX_COMMITTED_ATTEMPT_WATERMARKS);
+        assert!(
+            wm.evicted_floor >= 2,
+            "evicted_floor must preserve the evicted watermark: {}",
+            wm.evicted_floor
+        );
+        assert!(
+            wm.is_stale(0, "net-0::target:443", 1),
+            "older attempt_id=1 must STILL be rejected after pathological ceiling eviction"
+        );
+        assert!(
+            !wm.is_stale(
+                0,
+                "net-0::target:443",
+                (MAX_COMMITTED_ATTEMPT_WATERMARKS + 100) as u64
+            ),
+            "fresh post-flood attempt_id must remain accepted"
+        );
+    }
+
+    #[test]
+    fn r5_r406_same_epoch_16kb_freeze_and_stall_requires_active_generation() {
+        let cache = NetworkProfileCache::new();
+        cache.set_network(Some("wifi-same-epoch"));
+        let epoch = cache.network_epoch();
+        let rk = cache.scoped_route_key("198.51.100.222:443");
+
+        let gen1 = cache.next_connection_generation();
+        let gen2 = cache.next_connection_generation();
+
+        assert!(cache.register_active_connection_generation_if_epoch(&rk, gen1, epoch));
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen1));
+
+        // Gen-2 supersedes Gen-1 on the SAME route inside the SAME network_epoch!
+        assert!(cache.register_active_connection_generation_if_epoch(&rk, gen2, epoch));
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen2));
+
+        // Attempting to re-register older gen1 in the same epoch must NOT roll back gen2.
+        assert!(!cache.register_active_connection_generation_if_epoch(&rk, gen1, epoch));
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen2));
+
+        // Invalidating stale gen1 must NOT disturb active gen2.
+        cache.invalidate_active_connection_generation_for_route(&rk, gen1, epoch);
+        assert_eq!(cache.active_connection_generation(&rk), Some(gen2));
+
+        // Late 16 KiB freeze from gen1 inside the SAME epoch MUST be rejected with ZERO mutation!
+        assert!(
+            !cache.record_16kb_freeze_and_stall_if_epoch_and_generation(
+                &rk,
+                AegisTier::L2Reality,
+                epoch,
+                gen1,
+            ),
+            "stale gen1 freeze inside the same network_epoch MUST be rejected"
+        );
+        assert!(!cache.is_16kb_cut(&rk));
+        assert!(
+            cache
+                .transport_history_summary(&rk, AegisTier::L2Reality)
+                .is_none()
+        );
+
+        // Active gen2 freeze inside the same epoch SUCCEEDS cleanly!
+        assert!(cache.record_16kb_freeze_and_stall_if_epoch_and_generation(
+            &rk,
+            AegisTier::L2Reality,
+            epoch,
+            gen2,
+        ));
+        assert!(cache.is_16kb_cut(&rk));
+        assert_eq!(
+            cache
+                .transport_history_summary(&rk, AegisTier::L2Reality)
                 .map(|s| s.stalls),
             Some(1)
         );
