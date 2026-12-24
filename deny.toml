@@ -1,8 +1,8 @@
-# cargo-deny configuration — supply-chain & advisory gate (L7).
+# cargo-deny configuration — supply-chain, license & advisory gate (L7).
 #
 # Run locally with:
-#   cargo deny --manifest-path ./Cargo.toml --config ./deny.toml check advisories bans sources
-#   cargo deny --manifest-path ./apps/gui/src-tauri/Cargo.toml --config ./deny.toml check advisories bans sources
+#   cargo deny --manifest-path ./Cargo.toml --config ./deny.toml check advisories bans licenses sources
+#   cargo deny --manifest-path ./apps/gui/src-tauri/Cargo.toml --config ./deny.toml check advisories bans licenses sources
 # CI runs both manifests via .github/workflows/ci.yml (audit job).
 #
 # Note: `md-5` (used in leshiy-tls/src/ja.rs) is the canonical JA3 fingerprint
@@ -55,6 +55,35 @@ ignore = [
     # rustc without AVX-512 cfg flags. Remove once ed25519-dalek/snow adopt 5.1+.
     # Review by: 2027-06-01
     "RUSTSEC-2026-0620",
+]
+
+[licenses]
+# Strict allowlist of AGPL-3.0-compatible SPDX licenses present across the root
+# workspace (`Cargo.toml`) and desktop GUI (`apps/gui/src-tauri/Cargo.toml`).
+# All other licenses are implicitly denied by cargo-deny v2.
+confidence-threshold = 0.8
+# Shared across two distinct Cargo workspaces (e.g. BSL-1.0 and standalone
+# Apache-2.0 WITH LLVM-exception appear only in apps/gui/src-tauri).
+unused-allowed-license = "allow"
+allow = [
+    "AGPL-3.0-only",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+    "MIT-0",
+    "Unlicense",
+    "WTFPL",
+    "OpenSSL",
 ]
 
 [bans]

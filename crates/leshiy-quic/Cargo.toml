@@ -1,8 +1,10 @@
 [package]
 name = "leshiy-quic"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 quinn.workspace = true

@@ -1,8 +1,10 @@
 [package]
 name = "leshiy-gui"
-version = "2.0.0"
-description = "Leshiy desktop application"
-authors = ["Mikhail Bigun"]
+version = "2.0.0-beta.1"
+description = "Leshiy-AEGIS desktop VPN & proxy client (AGPL-3.0-only)"
+authors = ["Mikhail Bigun", "Leshiy-AEGIS Contributors"]
+license = "AGPL-3.0-only"
+repository = "https://github.com/nIzE-666/leshiy-aegis"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

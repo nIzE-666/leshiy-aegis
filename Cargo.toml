@@ -5,8 +5,12 @@ exclude = ["apps/gui/src-tauri"]
 
 [workspace.package]
 edition = "2024"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 license = "AGPL-3.0-only"
+authors = ["Mikhail Bigun", "Leshiy-AEGIS Contributors"]
+repository = "https://github.com/nIzE-666/leshiy-aegis"
+readme = "README.md"
+description = "Leshiy-AEGIS: adaptive multi-tier censorship-circumvention VPN & proxy suite (AGPL-3.0-only fork of Leshiy)"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }

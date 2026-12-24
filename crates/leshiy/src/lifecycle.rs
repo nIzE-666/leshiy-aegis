@@ -594,19 +594,117 @@ fn ensure_replaceable(dest: &Path) -> Result<()> {
     }
 }
 
-/// Split `v1.11.3` / `1.11.3` into ordered parts. `None` for anything that is not a plain
-/// three-part version (pre-release or date tags), which we decline to order.
+/// Split plain `v1.11.3` / `1.11.3` into `(major, minor, patch)`.
+#[cfg(test)]
 fn version_parts(v: &str) -> Option<(u64, u64, u64)> {
-    let mut it = v.trim_start_matches('v').split('.');
-    let mut next = || it.next()?.parse::<u64>().ok();
-    let (a, b, c) = (next()?, next()?, next()?);
-    it.next().is_none().then_some((a, b, c))
+    let semver = SemVer::parse(v)?;
+    semver
+        .prerelease
+        .is_none()
+        .then_some((semver.major, semver.minor, semver.patch))
 }
 
-/// Only report a downgrade when both tags are comparable; an unorderable tag is allowed
-/// through rather than blocking a legitimate install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always sort below non-numeric.
+            (Self::Num(_), Self::Alpha(_)) => std::cmp::Ordering::Less,
+            (Self::Alpha(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// `None` for stable releases (higher precedence than any `Some(prerelease)`).
+    prerelease: Option<Vec<PrereleaseIdent>>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let stripped = raw.trim_start_matches('v');
+        let without_build = stripped.split('+').next()?;
+        let (core, pre_raw) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
+        let mut it = core.split('.');
+        let mut next = || it.next()?.parse::<u64>().ok();
+        let (major, minor, patch) = (next()?, next()?, next()?);
+        if it.next().is_some() {
+            return None;
+        }
+        let prerelease = match pre_raw {
+            None => None,
+            Some(pre) => {
+                if pre.is_empty() {
+                    return None;
+                }
+                let mut idents = Vec::new();
+                for part in pre.split('.') {
+                    if part.is_empty()
+                        || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return None;
+                    }
+                    if part.bytes().all(|b| b.is_ascii_digit()) {
+                        idents.push(PrereleaseIdent::Num(part.parse::<u64>().ok()?));
+                    } else {
+                        idents.push(PrereleaseIdent::Alpha(part.to_string()));
+                    }
+                }
+                Some(idents)
+            }
+        };
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Only report a downgrade when both tags are comparable SemVer 2.0.0 versions; an unorderable
+/// tag (e.g. `"nightly"`) is allowed through rather than blocking a legitimate install.
 fn is_downgrade(target: &str, current: &str) -> bool {
-    match (version_parts(target), version_parts(current)) {
+    match (SemVer::parse(target), SemVer::parse(current)) {
         (Some(t), Some(c)) => t < c,
         _ => false,
     }
@@ -777,9 +875,18 @@ mod tests {
         assert!(is_downgrade("v1.11.2", "v1.11.3"));
         assert!(!is_downgrade("v1.11.3", "v1.11.3"));
         assert!(!is_downgrade("v2.0.0", "v1.11.3"));
-        // Unorderable tags must not block a legitimate install.
-        assert!(!is_downgrade("v1.11.3-rc1", "v1.11.3"));
+        // SemVer 2.0.0 prerelease ordering: prevents rollback from beta or stable to older tags
+        // while allowing beta.1 -> beta.2 -> rc.1 -> stable upgrades.
+        assert!(is_downgrade("v1.11.3-rc1", "v1.11.3"));
+        assert!(is_downgrade("v0.0.1", "v2.0.0-beta.1"));
+        assert!(is_downgrade("v2.0.0-beta.1", "v2.0.0"));
+        assert!(!is_downgrade("v2.0.0", "v2.0.0-beta.1"));
+        assert!(!is_downgrade("v2.0.0-beta.2", "v2.0.0-beta.1"));
+        assert!(!is_downgrade("v2.0.0-beta.10", "v2.0.0-beta.2"));
+        assert!(!is_downgrade("v2.0.0-rc.1", "v2.0.0-beta.9"));
+        // Unorderable non-SemVer tags must not block a legitimate install.
         assert!(!is_downgrade("v1.0.0", "nightly"));
+        assert!(!is_downgrade("nightly", "v2.0.0-beta.1"));
     }
 
     #[test]

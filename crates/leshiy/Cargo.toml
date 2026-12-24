@@ -3,6 +3,10 @@ name = "leshiy"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+description.workspace = true
 
 [[bin]]
 name = "leshiy"

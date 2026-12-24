@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Leshiy AEGIS",
-  "version": "2.0.0",
+  "version": "2.0.0-beta.1",
   "identifier": "app.leshiy.aegis",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -29,7 +29,7 @@
     "category": "Utility",
     "shortDescription": "Leshiy AEGIS censorship-circumvention VPN & proxy client",
     "longDescription": "Leshiy AEGIS is a fast, secure censorship-circumvention client with adaptive multi-tier transport fallback, encrypted profile storage, automatic server failover, and strict kill-switch protection.",
-    "copyright": "© 2026 Mikhail Bigun",
+    "copyright": "© 2026 Mikhail Bigun; Leshiy-AEGIS modifications © 2026 nIzE-666 & contributors (AGPL-3.0-only)",
     "publisher": "Leshiy-AEGIS",
     "licenseFile": "../../../LICENSE",
     "icon": [

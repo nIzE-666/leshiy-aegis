@@ -14,8 +14,26 @@ val leshiyVersion: String = run {
 }
 
 fun versionToCode(v: String): Int {
-    val p = v.substringBefore("-").split(".").map { it.trim().toIntOrNull() ?: 0 }
-    return p.getOrElse(0) { 0 } * 10000 + p.getOrElse(1) { 0 } * 100 + p.getOrElse(2) { 0 }
+    val clean = v.trim().substringBefore("+")
+    val core = clean.substringBefore("-")
+    val pre = clean.substringAfter("-", missingDelimiterValue = "").lowercase()
+    val p = core.split(".").map { it.trim().toIntOrNull() ?: 0 }
+    val major = p.getOrElse(0) { 0 }
+    val minor = p.getOrElse(1) { 0 }
+    val patch = p.getOrElse(2) { 0 }
+    val stage = if (pre.isEmpty()) {
+        99
+    } else {
+        val match = Regex("""^(alpha|beta|rc)(?:\.?(\d+))?(?:$|[.\-])""").find(pre)
+        val num = match?.groupValues?.get(2)?.toIntOrNull() ?: 1
+        when (match?.groupValues?.get(1)) {
+            "rc" -> 70 + num.coerceIn(1, 28)
+            "beta" -> 40 + num.coerceIn(1, 29)
+            "alpha" -> 10 + num.coerceIn(1, 29)
+            else -> 1
+        }
+    }
+    return major * 1_000_000 + minor * 10_000 + patch * 100 + stage
 }
 
 android {

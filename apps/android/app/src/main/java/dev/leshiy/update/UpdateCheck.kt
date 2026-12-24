@@ -19,15 +19,43 @@ data class ReleaseCandidate(
 fun parseAndroidTag(tag: String): String? =
     Regex("""^android-v(\d+\.\d+\.\d+)$""").find(tag)?.groupValues?.get(1)
 
-/** Numeric compare of dotted versions ("1.10.0" > "1.9.0"); negative when [a] < [b]. */
+/**
+ * SemVer 2.0.0 precedence compare ("1.10.0" > "1.9.0", "2.0.0" > "2.0.0-beta.1",
+ * "2.0.0-rc.1" > "2.0.0-beta.9"); negative when [a] < [b]. Build metadata (`+...`) is ignored.
+ */
 fun compareVersions(a: String, b: String): Int {
-    val pa = a.split(".").map { it.toIntOrNull() ?: 0 }
-    val pb = b.split(".").map { it.toIntOrNull() ?: 0 }
+    val cleanA = a.trim().substringBefore("+")
+    val cleanB = b.trim().substringBefore("+")
+    val coreA = cleanA.substringBefore("-")
+    val coreB = cleanB.substringBefore("-")
+    val pa = coreA.split(".").map { it.toIntOrNull() ?: 0 }
+    val pb = coreB.split(".").map { it.toIntOrNull() ?: 0 }
     for (i in 0 until maxOf(pa.size, pb.size)) {
         val d = pa.getOrElse(i) { 0 }.compareTo(pb.getOrElse(i) { 0 })
         if (d != 0) return d
     }
-    return 0
+    val preA = cleanA.substringAfter("-", missingDelimiterValue = "")
+    val preB = cleanB.substringAfter("-", missingDelimiterValue = "")
+    if (preA.isEmpty() && preB.isEmpty()) return 0
+    if (preA.isEmpty()) return 1
+    if (preB.isEmpty()) return -1
+    val idsA = preA.split(".")
+    val idsB = preB.split(".")
+    for (i in 0 until minOf(idsA.size, idsB.size)) {
+        val ia = idsA[i]
+        val ib = idsB[i]
+        if (ia == ib) continue
+        val aNum = ia.isNotEmpty() && ia.all { it in '0'..'9' }
+        val bNum = ib.isNotEmpty() && ib.all { it in '0'..'9' }
+        val d = when {
+            aNum && bNum -> ia.toBigInteger().compareTo(ib.toBigInteger())
+            aNum -> -1
+            bNum -> 1
+            else -> ia.compareTo(ib)
+        }
+        if (d != 0) return d
+    }
+    return idsA.size.compareTo(idsB.size)
 }
 
 /**

@@ -1,7 +1,14 @@
 {
   "name": "leshiy-gui",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.0.0-beta.1",
+  "license": "AGPL-3.0-only",
+  "description": "Leshiy-AEGIS desktop GUI frontend",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nIzE-666/leshiy-aegis.git"
+  },
+  "homepage": "https://github.com/nIzE-666/leshiy-aegis",
   "type": "module",
   "scripts": {
     "dev": "vite",

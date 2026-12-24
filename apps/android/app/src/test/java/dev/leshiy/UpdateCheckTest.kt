@@ -38,6 +38,20 @@ class UpdateCheckTest {
         assertEquals(0, compareVersions("1.7.0", "1.7.0"))
     }
 
+    @Test
+    fun `semver prerelease precedence orders below stable`() {
+        assertTrue(compareVersions("2.0.0", "2.0.0-beta.1") > 0)
+        assertTrue(compareVersions("2.0.0-beta.1", "2.0.0") < 0)
+        assertTrue(compareVersions("2.0.0-beta.2", "2.0.0-beta.1") > 0)
+        assertTrue(compareVersions("2.0.0-beta.10", "2.0.0-beta.2") > 0)
+        assertTrue(compareVersions("2.0.0-rc.1", "2.0.0-beta.9") > 0)
+        assertTrue(compareVersions("2.0.0-alpha.1", "2.0.0-beta.1") < 0)
+        assertTrue(compareVersions("2.0.0-alpha", "2.0.0-alpha.1") < 0)
+        assertTrue(compareVersions("2.0.0-1", "2.0.0-alpha") < 0)
+        assertEquals(0, compareVersions("2.0.0-beta.1", "2.0.0-beta.1"))
+        assertTrue(offerUpdate(current = "2.0.0-beta.1", candidate = "2.0.0", dismissed = null))
+    }
+
     // --- asset selection ---
 
     @Test

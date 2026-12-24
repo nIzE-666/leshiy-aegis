@@ -5,7 +5,7 @@
 <resources>
     <string name="scut_connect">Connect</string>
     <string name="scut_disconnect">Disconnect</string>
-    <string name="widget_label">Leshiy VPN</string>
+    <string name="widget_label">Leshiy AEGIS VPN</string>
     <string name="widget_state_on">Connected</string>
     <string name="widget_state_off">Tap to connect</string>
 </resources>

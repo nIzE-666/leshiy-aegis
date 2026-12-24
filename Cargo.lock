@@ -1826,7 +1826,7 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "leshiy"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-client"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-core"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "bytes",
  "hmac 0.12.1",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-dns"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-helper"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-mobile"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-provision"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "argon2 0.5.3",
  "async-trait",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-quic"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-reality"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-tls"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-tspu-lab"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "leshiy-tun"
-version = "2.0.0"
+version = "2.0.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
