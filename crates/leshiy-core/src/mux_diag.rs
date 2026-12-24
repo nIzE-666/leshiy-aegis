@@ -38,6 +38,8 @@ pub enum MuxEventKind {
     OpenQueued,
     OpenRejectedCapacity,
     RejectCloseOverflowDropped,
+    PendingCloseBackpressureWait,
+    PendingCloseBackpressureTimeout,
     MalformedControlFrameDropped,
     DataQueued,
     DataWritten,
@@ -110,6 +112,18 @@ pub struct MuxDiagSnapshot {
     pub active_streams_peak: usize,
     pub open_rejected_capacity: u64,
     pub reject_close_overflow_dropped: u64,
+    #[serde(default)]
+    pub pending_close_depth: usize,
+    #[serde(default)]
+    pub pending_close_peak: usize,
+    #[serde(default)]
+    pub oldest_pending_close_age_us: u64,
+    #[serde(default)]
+    pub max_pending_close_age_us: u64,
+    #[serde(default)]
+    pub pending_close_backpressure_waits: u64,
+    #[serde(default)]
+    pub pending_close_backpressure_timeouts: u64,
     pub malformed_control_frames_dropped: u64,
     pub data_size_buckets: [u64; 6],
     pub wu_size_buckets: [u64; 5],
@@ -155,6 +169,14 @@ pub struct MuxDiagnostics {
     active_streams_peak: AtomicUsize,
     open_rejected_capacity: AtomicU64,
     reject_close_overflow_dropped: AtomicU64,
+    pending_close_depth: AtomicUsize,
+    pending_close_peak: AtomicUsize,
+    /// `0` when the pending-close queue is empty; otherwise `oldest_enqueued_offset_us + 1`
+    /// relative to `self.started_at`, enabling lock-free live oldest-age calculation in `snapshot()`.
+    pending_close_oldest_enqueued_us: AtomicU64,
+    pending_close_max_age_us: AtomicU64,
+    pending_close_backpressure_waits: AtomicU64,
+    pending_close_backpressure_timeouts: AtomicU64,
     malformed_control_frames_dropped: AtomicU64,
     data_size_buckets: [AtomicU64; 6],
     wu_size_buckets: [AtomicU64; 5],
@@ -210,6 +232,12 @@ impl MuxDiagnostics {
             active_streams_peak: AtomicUsize::new(0),
             open_rejected_capacity: AtomicU64::new(0),
             reject_close_overflow_dropped: AtomicU64::new(0),
+            pending_close_depth: AtomicUsize::new(0),
+            pending_close_peak: AtomicUsize::new(0),
+            pending_close_oldest_enqueued_us: AtomicU64::new(0),
+            pending_close_max_age_us: AtomicU64::new(0),
+            pending_close_backpressure_waits: AtomicU64::new(0),
+            pending_close_backpressure_timeouts: AtomicU64::new(0),
             malformed_control_frames_dropped: AtomicU64::new(0),
             data_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             wu_size_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -298,6 +326,71 @@ impl MuxDiagnostics {
         self.reject_close_overflow_dropped
             .fetch_add(1, Ordering::Relaxed);
         self.record_event(stream_id, MuxEventKind::RejectCloseOverflowDropped, 0, 0, 0);
+    }
+
+    /// Update pending-close queue depth, peak, and oldest enqueued offset (purely atomic, zero
+    /// mutexes — safe to invoke while holding the pending-close state lock).
+    #[inline]
+    pub fn note_pending_close_pushed(&self, depth: usize, oldest_enqueued_offset_us: u64) {
+        self.pending_close_depth.store(depth, Ordering::Relaxed);
+        self.pending_close_peak.fetch_max(depth, Ordering::Relaxed);
+        self.pending_close_oldest_enqueued_us.store(
+            oldest_enqueued_offset_us.saturating_add(1),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Update pending-close queue depth, next oldest enqueued offset, and high-water max age
+    /// when an entry is popped (purely atomic, zero mutexes).
+    #[inline]
+    pub fn note_pending_close_popped(
+        &self,
+        remaining_depth: usize,
+        next_oldest_enqueued_offset_us: Option<u64>,
+        popped_age_us: u64,
+    ) {
+        self.pending_close_depth
+            .store(remaining_depth, Ordering::Relaxed);
+        self.pending_close_oldest_enqueued_us.store(
+            next_oldest_enqueued_offset_us.map_or(0, |offset| offset.saturating_add(1)),
+            Ordering::Relaxed,
+        );
+        self.pending_close_max_age_us
+            .fetch_max(popped_age_us, Ordering::Relaxed);
+    }
+
+    /// Reset live pending-close queue depth and oldest-age tracking when the queue is cleared.
+    #[inline]
+    pub fn note_pending_close_cleared(&self) {
+        self.pending_close_depth.store(0, Ordering::Relaxed);
+        self.pending_close_oldest_enqueued_us
+            .store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn note_pending_close_backpressure_wait(&self, stream_id: u32, depth: usize) {
+        self.pending_close_backpressure_waits
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_event(
+            stream_id,
+            MuxEventKind::PendingCloseBackpressureWait,
+            0,
+            depth,
+            0,
+        );
+    }
+
+    #[inline]
+    pub fn note_pending_close_backpressure_timeout(&self, stream_id: u32, depth: usize) {
+        self.pending_close_backpressure_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_event(
+            stream_id,
+            MuxEventKind::PendingCloseBackpressureTimeout,
+            0,
+            depth,
+            0,
+        );
     }
 
     #[inline]
@@ -561,8 +654,21 @@ impl MuxDiagnostics {
         } else {
             Vec::new()
         };
+        let elapsed_us = self.elapsed_us();
+        let oldest_encoded = self
+            .pending_close_oldest_enqueued_us
+            .load(Ordering::Relaxed);
+        let oldest_pending_close_age_us = if oldest_encoded == 0 {
+            0
+        } else {
+            elapsed_us.saturating_sub(oldest_encoded - 1)
+        };
+        let max_pending_close_age_us = self
+            .pending_close_max_age_us
+            .load(Ordering::Relaxed)
+            .max(oldest_pending_close_age_us);
         MuxDiagSnapshot {
-            elapsed_us: self.elapsed_us(),
+            elapsed_us,
             data_frames_queued: self.data_frames_queued.load(Ordering::Relaxed),
             data_bytes_queued: self.data_bytes_queued.load(Ordering::Relaxed),
             data_frames_written: self.data_frames_written.load(Ordering::Relaxed),
@@ -598,6 +704,16 @@ impl MuxDiagnostics {
             open_rejected_capacity: self.open_rejected_capacity.load(Ordering::Relaxed),
             reject_close_overflow_dropped: self
                 .reject_close_overflow_dropped
+                .load(Ordering::Relaxed),
+            pending_close_depth: self.pending_close_depth.load(Ordering::Relaxed),
+            pending_close_peak: self.pending_close_peak.load(Ordering::Relaxed),
+            oldest_pending_close_age_us,
+            max_pending_close_age_us,
+            pending_close_backpressure_waits: self
+                .pending_close_backpressure_waits
+                .load(Ordering::Relaxed),
+            pending_close_backpressure_timeouts: self
+                .pending_close_backpressure_timeouts
                 .load(Ordering::Relaxed),
             malformed_control_frames_dropped: self
                 .malformed_control_frames_dropped
@@ -684,5 +800,42 @@ mod tests {
         assert_eq!(snap.events[3].kind, MuxEventKind::WindowUpdateClamped);
         assert_eq!(snap.events[3].bytes, 150_000);
         assert_eq!(snap.events[3].available_credit, 262_144);
+    }
+
+    #[test]
+    fn pending_close_age_and_backpressure_metrics_track_live_and_peak_values() {
+        let d = MuxDiagnostics::with_ring_cap(true, 8);
+        let t0 = d.elapsed_us();
+        d.note_pending_close_pushed(1, t0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let snap_live = d.snapshot();
+        assert_eq!(snap_live.pending_close_depth, 1);
+        assert_eq!(snap_live.pending_close_peak, 1);
+        assert!(
+            snap_live.oldest_pending_close_age_us >= 1000,
+            "live oldest age should advance while queued, got {}us",
+            snap_live.oldest_pending_close_age_us
+        );
+        assert!(snap_live.max_pending_close_age_us >= snap_live.oldest_pending_close_age_us);
+
+        d.note_pending_close_backpressure_wait(515, 256);
+        d.note_pending_close_backpressure_timeout(515, 256);
+        d.note_pending_close_popped(0, None, 42_000);
+        let snap_after = d.snapshot();
+        assert_eq!(snap_after.pending_close_depth, 0);
+        assert_eq!(snap_after.pending_close_peak, 1);
+        assert_eq!(snap_after.oldest_pending_close_age_us, 0);
+        assert!(snap_after.max_pending_close_age_us >= 42_000);
+        assert_eq!(snap_after.pending_close_backpressure_waits, 1);
+        assert_eq!(snap_after.pending_close_backpressure_timeouts, 1);
+        assert_eq!(snap_after.events.len(), 2);
+        assert_eq!(
+            snap_after.events[0].kind,
+            MuxEventKind::PendingCloseBackpressureWait
+        );
+        assert_eq!(
+            snap_after.events[1].kind,
+            MuxEventKind::PendingCloseBackpressureTimeout
+        );
     }
 }
