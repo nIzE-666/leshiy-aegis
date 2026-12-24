@@ -34,6 +34,159 @@ pub const DEFAULT_MAX_SESSIONS: usize = 128;
 /// 512 KiB [`leshiy_core::continuity::RetransmitRing`] + mux/channel queue headroom).
 pub const DEFAULT_SESSION_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// Default aggregate pre-open client buffer byte cap per logical L2 session (1 MiB) (N4).
+pub(crate) const MAX_SESSION_PRE_OPEN_BYTES: usize = 1024 * 1024;
+/// Default aggregate pre-open client chunk count cap per logical L2 session (N4).
+pub(crate) const MAX_SESSION_PRE_OPEN_CHUNKS: usize = 256;
+
+#[derive(Debug, Default)]
+struct PreOpenBudgetState {
+    used_bytes: usize,
+    used_chunks: usize,
+}
+
+/// Hierarchical RAII byte + chunk-count budget bounding pre-open client buffers before egress open
+/// completes (N4). Every reserved chunk returns an owned [`PreOpenPermit`] that decrements both
+/// this budget and any parent (server-wide) budget immediately on flush or drop/cancellation.
+#[derive(Debug)]
+pub(crate) struct PreOpenBudget {
+    state: Mutex<PreOpenBudgetState>,
+    max_bytes: usize,
+    max_chunks: usize,
+    parent: Option<Arc<PreOpenBudget>>,
+}
+
+/// RAII reservation of pre-open bytes and chunk count against a [`PreOpenBudget`].
+#[derive(Debug)]
+pub(crate) struct PreOpenPermit {
+    budget: Arc<PreOpenBudget>,
+    bytes: usize,
+    chunks: usize,
+}
+
+impl PreOpenBudget {
+    pub(crate) fn new(max_bytes: usize, max_chunks: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PreOpenBudgetState::default()),
+            max_bytes,
+            max_chunks,
+            parent: None,
+        })
+    }
+
+    pub(crate) fn with_parent(
+        max_bytes: usize,
+        max_chunks: usize,
+        parent: Arc<PreOpenBudget>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PreOpenBudgetState::default()),
+            max_bytes,
+            max_chunks,
+            parent: Some(parent),
+        })
+    }
+
+    pub(crate) fn has_headroom(&self, bytes: usize, chunks: usize) -> bool {
+        let ok_here = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.used_bytes
+                .checked_add(bytes)
+                .is_some_and(|b| b <= self.max_bytes)
+                && st
+                    .used_chunks
+                    .checked_add(chunks)
+                    .is_some_and(|c| c <= self.max_chunks)
+        };
+        ok_here
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|p| p.has_headroom(bytes, chunks))
+    }
+
+    fn try_reserve_raw(&self, bytes: usize, chunks: usize) -> bool {
+        let reserved_here = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(next_bytes) = st.used_bytes.checked_add(bytes) else {
+                return false;
+            };
+            let Some(next_chunks) = st.used_chunks.checked_add(chunks) else {
+                return false;
+            };
+            if next_bytes > self.max_bytes || next_chunks > self.max_chunks {
+                return false;
+            }
+            st.used_bytes = next_bytes;
+            st.used_chunks = next_chunks;
+            true
+        };
+        if !reserved_here {
+            return false;
+        }
+        if let Some(parent) = &self.parent
+            && !parent.try_reserve_raw(bytes, chunks)
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.used_bytes = st.used_bytes.saturating_sub(bytes);
+            st.used_chunks = st.used_chunks.saturating_sub(chunks);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn try_reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+        chunks: usize,
+    ) -> Option<PreOpenPermit> {
+        if self.try_reserve_raw(bytes, chunks) {
+            Some(PreOpenPermit {
+                budget: Arc::clone(self),
+                bytes,
+                chunks,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn release_raw(&self, bytes: usize, chunks: usize) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.used_bytes = st.used_bytes.saturating_sub(bytes);
+            st.used_chunks = st.used_chunks.saturating_sub(chunks);
+        }
+        if let Some(parent) = &self.parent {
+            parent.release_raw(bytes, chunks);
+        }
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
+    }
+
+    pub(crate) fn used_chunks(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_chunks
+    }
+}
+
+impl Drop for PreOpenPermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 || self.chunks > 0 {
+            self.budget.release_raw(self.bytes, self.chunks);
+            self.bytes = 0;
+            self.chunks = 0;
+        }
+    }
+}
+
 /// Minimum bounded capacity for terminal-state tombstones (revoked / expired / closed)
 /// so late `commit_resume_session` or `begin_resume_session` calls return exact
 /// [`LifecycleError::Revoked`] / [`LifecycleError::SessionExpired`] without unbounded growth.
@@ -259,6 +412,7 @@ pub struct SessionRegistry {
     inner: Arc<Mutex<RegistryState>>,
     orphan_limiter: OrphanLimiter,
     limits: RegistryLimits,
+    pre_open_budget: Arc<PreOpenBudget>,
 }
 
 /// RAII guard owning an exclusive in-flight [`ResumeReservation`] for carrier migration (M3).
@@ -357,10 +511,17 @@ impl SessionRegistry {
         limits: RegistryLimits,
         orphan_limiter: OrphanLimiter,
     ) -> Self {
+        let global_pre_open_bytes = (limits.max_total_buffer_bytes / 32)
+            .clamp(MAX_SESSION_PRE_OPEN_BYTES, 16 * 1024 * 1024);
+        let global_pre_open_chunks = limits
+            .max_sessions
+            .saturating_mul(8)
+            .clamp(MAX_SESSION_PRE_OPEN_CHUNKS, 4096);
         Self {
             inner: Arc::new(Mutex::new(RegistryState::new(limits.max_sessions))),
             orphan_limiter,
             limits,
+            pre_open_budget: PreOpenBudget::new(global_pre_open_bytes, global_pre_open_chunks),
         }
     }
 
@@ -387,6 +548,39 @@ impl SessionRegistry {
     /// Return a reference to the underlying [`OrphanLimiter`].
     pub fn orphan_limiter(&self) -> &OrphanLimiter {
         &self.orphan_limiter
+    }
+
+    /// Return the server-wide RAII pre-open client buffer budget shared across all sessions (N4).
+    pub(crate) fn pre_open_budget(&self) -> Arc<PreOpenBudget> {
+        Arc::clone(&self.pre_open_budget)
+    }
+
+    /// Aggregate pre-open client payload bytes currently buffered across all live dials (N4).
+    pub fn pre_open_buffered_bytes(&self) -> usize {
+        self.pre_open_budget.used_bytes()
+    }
+
+    /// Aggregate pre-open client chunks currently buffered across all live dials (N4).
+    pub fn pre_open_buffered_chunks(&self) -> usize {
+        self.pre_open_budget.used_chunks()
+    }
+
+    /// Current monotonic lifecycle generation for a live `session_id`, or `None` if absent.
+    pub fn session_generation(&self, session_id: &SessionId) -> Option<u64> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .get(session_id)
+            .map(|entry| entry.lifecycle.generation())
+    }
+
+    /// Most recently committed lifecycle epoch for a live `session_id`, or `None` if absent.
+    pub fn session_active_epoch(&self, session_id: &SessionId) -> Option<u64> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .get(session_id)
+            .map(|entry| entry.lifecycle.active_epoch())
     }
 
     /// Remove all entries whose [`ContinuityController`] has reached [`ContinuityState::Closed`],

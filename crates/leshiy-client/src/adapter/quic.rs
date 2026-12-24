@@ -5,7 +5,10 @@ use crate::transport::Tunnel;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use leshiy_quic::client::{QuicConn, QuicDatagramFlow, open_connect};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 /// HTTP/3 stream-level error code sent on QUIC `RESET_STREAM` and `STOP_SENDING` when
@@ -18,7 +21,38 @@ const RESET_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Bounded grace window for flushing a deferred `h3-quinn 0.0.12` `pending_stop` into a wire
 /// `STOP_SENDING(H3_REQUEST_CANCELLED)` frame when `reset()` cancels an in-flight `recv_data()`.
-const PENDING_STOP_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+///
+/// Sized generously (30s, matching server half-close idle) so a peer staying silent for >= 1s
+/// before sending more data, FIN, or RESET still observes `STOP_SENDING(0x10c)` rather than
+/// `quinn::RecvStream::drop`'s fallback `STOP_SENDING(0)`, while connection closure wakes
+/// `recv_data()` immediately and concurrency is strictly bounded (P1.1).
+const PENDING_STOP_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Process-wide cap on concurrent background `STOP_SENDING` flush tasks so an abusive peer cannot
+/// accumulate unbounded cleanup tasks across long-lived connections (P1.1).
+const MAX_PENDING_STOP_FLUSH_TASKS: usize = 64;
+
+fn pending_stop_flush_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_STOP_FLUSH_TASKS)))
+}
+
+struct PendingStopTaskGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PendingStopTaskGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for PendingStopTaskGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Cap on consecutive zero-length H3 DATA frames skipped by `recv()` so an abusive peer cannot
 /// spin the reader loop without delivering data or EOF.
@@ -46,9 +80,13 @@ struct RecvHalf {
     stream: Option<h3::client::RequestStream<h3_quinn::RecvStream, Bytes>>,
     eof: bool,
     reset: bool,
-    /// True whenever a `recv_data()` future may have been cancelled mid-flight while
-    /// `h3_quinn::RecvStream` held the inner `quinn::RecvStream` inside `read_chunk_fut`.
+    /// True whenever `poll_recv_data()` may have left the inner `quinn::RecvStream` parked inside
+    /// `h3_quinn::RecvStream::read_chunk_fut`. Note that `h3::frame::FrameStream::poll_data()`
+    /// eagerly calls `try_recv()` before returning buffered DATA chunks, so `read_chunk_fut` may
+    /// remain parked even after `poll_recv_data()` returned `Poll::Ready(Ok(Some(_)))`; it is only
+    /// guaranteed unparked before the first `recv()` or after `Ok(None)` / `Err(_)`.
     read_in_flight: bool,
+    pending_stop_tasks: Arc<AtomicUsize>,
 }
 
 impl RecvHalf {
@@ -75,8 +113,13 @@ impl RecvHalf {
                 if r.poll_recv_data(&mut cx).is_ready() {
                     r.stop_sending(H3_ABORT_CODE);
                     drop(r);
-                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && let Ok(permit) = pending_stop_flush_semaphore().clone().try_acquire_owned()
+                {
+                    let task_guard = PendingStopTaskGuard::enter(self.pending_stop_tasks.clone());
                     handle.spawn(async move {
+                        let _permit = permit;
+                        let _task_guard = task_guard;
                         let _ =
                             tokio::time::timeout(PENDING_STOP_FLUSH_TIMEOUT, r.recv_data()).await;
                         r.stop_sending(H3_ABORT_CODE);
@@ -107,6 +150,8 @@ struct QuicProxyStream {
     /// Kept alive inside `QuicProxyStream` so `abort_tx` always has at least one active receiver
     /// and abort signals persist even when zero operations are currently awaiting.
     abort_rx: tokio::sync::watch::Receiver<bool>,
+    #[cfg(test)]
+    pending_stop_tasks: Arc<AtomicUsize>,
 }
 
 impl QuicProxyStream {
@@ -115,6 +160,7 @@ impl QuicProxyStream {
         recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     ) -> Self {
         let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let pending_stop_tasks = Arc::new(AtomicUsize::new(0));
         Self {
             send: tokio::sync::Mutex::new(SendHalf {
                 stream: Some(send),
@@ -126,11 +172,19 @@ impl QuicProxyStream {
                 eof: false,
                 reset: false,
                 read_in_flight: false,
+                pending_stop_tasks: pending_stop_tasks.clone(),
             }),
             aborted: AtomicBool::new(false),
             abort_tx,
             abort_rx,
+            #[cfg(test)]
+            pending_stop_tasks,
         }
+    }
+
+    #[cfg(test)]
+    fn pending_stop_task_counter(&self) -> Arc<AtomicUsize> {
+        self.pending_stop_tasks.clone()
     }
 }
 
@@ -206,6 +260,7 @@ impl ProxyStream for QuicProxyStream {
                     eof,
                     reset,
                     read_in_flight,
+                    ..
                 } = &mut *guard;
                 let Some(stream) = stream.as_mut() else {
                     *read_in_flight = false;
@@ -215,13 +270,18 @@ impl ProxyStream for QuicProxyStream {
                         Err(ClientError::ConnectFailed)
                     };
                 };
-                // Track precisely whether `h3_quinn::RecvStream::poll_data` returned
-                // `Poll::Pending` (leaving `quinn::RecvStream` parked in `read_chunk_fut`), even
-                // if this future is cancelled externally via `timeout` / `select!`.
+                // Track precisely whether `h3_quinn::RecvStream::poll_data` may have left
+                // `quinn::RecvStream` parked in `read_chunk_fut`, including when
+                // `FrameStream::poll_data` eagerly polled `try_recv()` -> `Pending` before
+                // returning an already-buffered DATA chunk (P1.1).
                 let recv_fut = std::future::poll_fn(|cx| match stream.poll_recv_data(cx) {
                     std::task::Poll::Pending => {
                         *read_in_flight = true;
                         std::task::Poll::Pending
+                    }
+                    std::task::Poll::Ready(Ok(Some(chunk))) => {
+                        *read_in_flight = true;
+                        std::task::Poll::Ready(Ok(Some(chunk)))
                     }
                     std::task::Poll::Ready(res) => {
                         *read_in_flight = false;
@@ -467,6 +527,12 @@ impl DatagramFlow for QuicDatagram {
             None => Ok(Bytes::new()), // association/connection closed
         }
     }
+    async fn recv_datagram(&mut self) -> Result<Option<Bytes>> {
+        // Typed EOF distinction (N8): returns `Ok(Some(b))` for ANY received datagram —
+        // including genuine 0-byte UDP packets (`b.is_empty()`) — and `Ok(None)` ONLY when the
+        // underlying CONNECT-UDP association cleanly terminates.
+        Ok(self.flow.recv().await)
+    }
     async fn close(&mut self) -> Result<()> {
         // Dropping `QuicDatagramFlow` closes the underlying request stream and deregisters the
         // association; there's no separate graceful-close step.
@@ -530,6 +596,7 @@ mod tests {
             let Ok(conn) = incoming.await else {
                 return;
             };
+            let dgram_conn = conn.clone();
             let mut builder = h3::server::builder();
             builder.enable_extended_connect(true).enable_datagram(true);
             let Ok(mut h3_conn) = builder.build(h3_quinn::Connection::new(conn)).await else {
@@ -546,7 +613,9 @@ mod tests {
                     .unwrap_or_default();
                 let ev_tx = ev_tx.clone();
                 let release_busy_read = release_busy_read_srv.clone();
+                let dgram_conn = dgram_conn.clone();
                 tokio::spawn(async move {
+                    let stream_id = stream.id();
                     // Default `http::Response<()>` is `200 OK`.
                     if stream.send_response(Default::default()).await.is_err() {
                         return;
@@ -751,6 +820,159 @@ mod tests {
                         "stop-sending-before-close:443" => {
                             recv.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
                             let _ = send.send_data(Bytes::from_static(b"stopped")).await;
+                            let _ = send.finish().await;
+                        }
+                        "abort-silent-peer-then-send:443" => {
+                            // P1.1 silent peer >= 1s: send one initial chunk, then stay completely
+                            // silent for 1.2s (far past old 250ms timeout) after client `reset()`
+                            // during an active in-flight recv, then resume sending and verify BOTH
+                            // RESET_STREAM(0x10c) and STOP_SENDING(0x10c) are observed cleanly.
+                            if send
+                                .send_data(Bytes::from_static(b"first-chunk"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let ev_r = ev_tx.clone();
+                            let r_task = tokio::spawn(async move {
+                                loop {
+                                    match recv.recv_data().await {
+                                        Ok(Some(_)) => continue,
+                                        Ok(None) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: true,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: Some(code),
+                                            });
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let ev_s = ev_tx.clone();
+                            let s_task = tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1200)).await;
+                                let mut stopped = false;
+                                let mut remote_terminate_code = None;
+                                for _ in 0..200 {
+                                    match send.send_data(Bytes::from(vec![0x44u8; 4096])).await {
+                                        Ok(()) => {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            stopped = true;
+                                            remote_terminate_code = Some(code);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend {
+                                    stopped,
+                                    remote_terminate_code,
+                                });
+                            });
+                            let _ = tokio::join!(r_task, s_task);
+                        }
+                        "abort-silent-peer-no-data:443" => {
+                            // P1.1 silent peer >= 1s that NEVER sends any more DATA: stays silent
+                            // for 1.1s after client reset, then closes its send side cleanly.
+                            if send
+                                .send_data(Bytes::from_static(b"first-chunk"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let ev_r = ev_tx.clone();
+                            let r_task = tokio::spawn(async move {
+                                loop {
+                                    match recv.recv_data().await {
+                                        Ok(Some(_)) => continue,
+                                        Ok(None) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: true,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: Some(code),
+                                            });
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let s_task = tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1100)).await;
+                                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                            });
+                            let _ = tokio::join!(r_task, s_task);
+                        }
+                        "zero-byte-udp:53" => {
+                            // N8: CONNECT-UDP server emitting non-empty -> genuine 0-byte ->
+                            // non-empty HTTP/3 datagrams, then closing cleanly on client ack.
+                            fn encode_h3_dgram(stream_id: u64, payload: &[u8]) -> Bytes {
+                                let q = stream_id / 4;
+                                let mut out = Vec::with_capacity(8 + payload.len());
+                                if q < 64 {
+                                    out.push(q as u8);
+                                } else if q < 16_384 {
+                                    out.extend_from_slice(&((q as u16) | 0x4000).to_be_bytes());
+                                } else {
+                                    out.extend_from_slice(
+                                        &((q as u32) | 0x8000_0000).to_be_bytes(),
+                                    );
+                                }
+                                out.extend_from_slice(payload);
+                                Bytes::from(out)
+                            }
+                            let raw_id = stream_id.into_inner();
+                            // Wait for client's initial "go" datagram so its demux table is ready.
+                            let Ok(_) = dgram_conn.read_datagram().await else {
+                                return;
+                            };
+                            for payload in [
+                                b"before-empty".as_slice(),
+                                b"".as_slice(),
+                                b"after-empty".as_slice(),
+                            ] {
+                                let _ = dgram_conn.send_datagram(encode_h3_dgram(raw_id, payload));
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            // Wait for client's ack datagram before cleanly finishing the stream.
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                dgram_conn.read_datagram(),
+                            )
+                            .await;
                             let _ = send.finish().await;
                         }
                         _ => {
@@ -1317,6 +1539,222 @@ mod tests {
         drop(target);
         drop(target2);
         drop(sibling);
+        drop(tunnel);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p11_l1_reset_during_in_flight_recv_silent_peer_over_1s_delivers_stop_sending_and_leaks_zero_tasks()
+     {
+        let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+
+        let sibling = tunnel.open("sibling-echo:443").await.unwrap();
+        sibling
+            .send(Bytes::from_static(b"sib-pre-silent"))
+            .await
+            .unwrap();
+        assert_eq!(sibling.recv().await.unwrap().as_ref(), b"sib-pre-silent");
+
+        // --- Part 1: Silent peer for 1.2s (> 1s) after client reset() during active recv(), then
+        //     server resumes sending -> MUST observe BOTH RESET_STREAM(0x10c) and
+        //     STOP_SENDING(0x10c) (NOT Drop's code 0!), sibling stays healthy, and 0 tasks leak! ---
+        let (send1, recv1) = open_connect(tunnel.conn(), "abort-silent-peer-then-send:443")
+            .await
+            .expect("open silent-peer stream 1");
+        let stream1 = Arc::new(QuicProxyStream::new(send1, recv1));
+        let tasks1 = stream1.pending_stop_task_counter();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream1.recv())
+            .await
+            .expect("first chunk")
+            .unwrap();
+        assert_eq!(first.as_ref(), b"first-chunk");
+
+        let reader1 = {
+            let s = stream1.clone();
+            tokio::spawn(async move { s.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        // Reset completes immediately while peer stays silent for 1.2s.
+        tokio::time::timeout(Duration::from_millis(500), stream1.reset())
+            .await
+            .expect("reset during silent in-flight recv must complete promptly")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), reader1)
+                .await
+                .expect("in-flight reader must unwind promptly")
+                .unwrap()
+                .is_err()
+        );
+
+        // Server recv observes RESET_STREAM(0x10c) IMMEDIATELY during the 1.2s silence.
+        let recv_ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("server recv must observe RESET_STREAM(0x10c) promptly")
+            .unwrap();
+        match recv_ev {
+            ServerEvent::AbortMidResponseRecv {
+                clean_eof,
+                remote_terminate_code,
+            } => {
+                assert!(!clean_eof, "reset must not look like clean EOF");
+                assert_eq!(
+                    remote_terminate_code,
+                    Some(h3::error::Code::H3_REQUEST_CANCELLED)
+                );
+            }
+            other => panic!("expected AbortMidResponseRecv, got {other:?}"),
+        }
+
+        // Sibling stream stays completely healthy right in the middle of the 1.2s silence!
+        sibling
+            .send(Bytes::from_static(b"sib-during-silence"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sibling.recv().await.unwrap().as_ref(),
+            b"sib-during-silence"
+        );
+
+        // After 1.2s silence, server attempts to send -> observes STOP_SENDING(0x10c), NOT code 0!
+        let send_ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .expect("server send must observe STOP_SENDING(0x10c) after 1.2s silence")
+            .unwrap();
+        match send_ev {
+            ServerEvent::AbortMidResponseSend {
+                stopped,
+                remote_terminate_code,
+            } => {
+                assert!(stopped, "server send must be stopped");
+                assert_eq!(
+                    remote_terminate_code,
+                    Some(h3::error::Code::H3_REQUEST_CANCELLED),
+                    "silent peer > 1s must observe STOP_SENDING(0x10c), NOT quinn Drop code 0"
+                );
+            }
+            other => panic!("expected AbortMidResponseSend, got {other:?}"),
+        }
+
+        // Background pending-stop flush task must exit cleanly with 0 leaked tasks!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tasks1.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pending-stop flush task for stream 1 must exit cleanly with 0 tasks leaked");
+
+        // --- Part 2: Silent peer for 1.1s that NEVER sends further DATA (only closes stream) ->
+        //     server observes RESET_STREAM(0x10c), sibling stays healthy, and 0 tasks leak! ---
+        let (send2, recv2) = open_connect(tunnel.conn(), "abort-silent-peer-no-data:443")
+            .await
+            .expect("open silent-peer stream 2");
+        let stream2 = Arc::new(QuicProxyStream::new(send2, recv2));
+        let tasks2 = stream2.pending_stop_task_counter();
+
+        let first2 = tokio::time::timeout(Duration::from_secs(5), stream2.recv())
+            .await
+            .expect("first chunk stream 2")
+            .unwrap();
+        assert_eq!(first2.as_ref(), b"first-chunk");
+
+        let reader2 = {
+            let s = stream2.clone();
+            tokio::spawn(async move { s.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        stream2.reset().await.unwrap();
+        assert!(reader2.await.unwrap().is_err());
+
+        let recv_ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("stream 2 server recv must observe RESET_STREAM(0x10c)")
+            .unwrap();
+        match recv_ev2 {
+            ServerEvent::AbortMidResponseRecv {
+                clean_eof,
+                remote_terminate_code,
+            } => {
+                assert!(!clean_eof);
+                assert_eq!(
+                    remote_terminate_code,
+                    Some(h3::error::Code::H3_REQUEST_CANCELLED)
+                );
+            }
+            other => panic!("unexpected event for stream 2: {other:?}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tasks2.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pending-stop flush task for no-data silent peer must exit with 0 tasks leaked");
+
+        sibling
+            .send(Bytes::from_static(b"sib-post-silent"))
+            .await
+            .unwrap();
+        assert_eq!(sibling.recv().await.unwrap().as_ref(), b"sib-post-silent");
+        sibling.shutdown_write().await.unwrap();
+        assert!(sibling.recv().await.unwrap().is_empty());
+
+        drop((stream1, stream2, sibling, tunnel));
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn n8_quic_datagram_recv_datagram_distinguishes_zero_byte_packet_from_eof() {
+        let (tunnel, _ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+
+        let mut flow = tunnel
+            .open_datagram("zero-byte-udp:53")
+            .await
+            .expect("open CONNECT-UDP association");
+        flow.send(Bytes::from_static(b"go"))
+            .await
+            .expect("trigger server datagrams");
+
+        let d1 = tokio::time::timeout(Duration::from_secs(3), flow.recv_datagram())
+            .await
+            .expect("first datagram")
+            .expect("first datagram ok");
+        assert_eq!(d1, Some(Bytes::from_static(b"before-empty")));
+
+        // Genuine 0-byte UDP packet MUST arrive as `Ok(Some(empty))`, NOT `Ok(None)` EOF!
+        let d2 = tokio::time::timeout(Duration::from_secs(3), flow.recv_datagram())
+            .await
+            .expect("zero-byte datagram")
+            .expect("zero-byte datagram ok");
+        assert_eq!(
+            d2,
+            Some(Bytes::new()),
+            "zero-length UDP datagram must return Ok(Some(empty)), not Ok(None) EOF"
+        );
+
+        let d3 = tokio::time::timeout(Duration::from_secs(3), flow.recv_datagram())
+            .await
+            .expect("third datagram after empty")
+            .expect("third datagram ok");
+        assert_eq!(d3, Some(Bytes::from_static(b"after-empty")));
+
+        // Ack receipt so server closes the CONNECT-UDP stream cleanly -> typed `Ok(None)` EOF!
+        flow.send(Bytes::from_static(b"got-all-3")).await.unwrap();
+        let eof = tokio::time::timeout(Duration::from_secs(3), flow.recv_datagram())
+            .await
+            .expect("clean EOF after server close")
+            .expect("clean EOF ok");
+        assert_eq!(
+            eof, None,
+            "closed CONNECT-UDP association must return Ok(None)"
+        );
+
+        flow.close().await.unwrap();
+        drop(flow);
         drop(tunnel);
         srv_task.abort();
     }

@@ -97,7 +97,10 @@ use crate::egress::Egress;
 use crate::handshake::ServerCert;
 use crate::metrics::{MetricsSink, NoopMetricsSink};
 use crate::micro_pool::{MICRO_POOL_MAX_DATA_CHUNK, derive_resume_key};
-use crate::session_registry::LifecycleError;
+use crate::session_registry::{
+    LifecycleError, MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS, PreOpenBudget,
+    PreOpenPermit,
+};
 pub use crate::session_registry::{MigrationGuard, RegistryLimits, SessionRegistry};
 use crate::tunnel::{DEFAULT_POST_HANDSHAKE_TICKETS, establish_server, into_transport};
 use crate::user::{UserLimits, UserStore};
@@ -533,6 +536,7 @@ async fn serve_mux_streams(
     download_chunk: usize,
     metrics: Option<Arc<dyn MetricsSink>>,
     shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    pre_open_budget: Arc<PreOpenBudget>,
     egress_open_timeout: std::time::Duration,
     revoked_tx: tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
@@ -601,6 +605,7 @@ async fn serve_mux_streams(
         let stream_revoked_tx = revoked_tx.clone();
         let stream_revoked_rx = revoked_rx.clone();
         let stream_closed_rx = mux_closed_rx.clone();
+        let stream_pre_open_budget = pre_open_budget.clone();
         tokio::spawn(async move {
             let _stream_guard = stream_guard;
             let egress_permit = egress_permit;
@@ -614,6 +619,7 @@ async fn serve_mux_streams(
                     eg,
                     sink,
                     egress_open_timeout,
+                    &stream_pre_open_budget,
                     &stream_revoked_tx,
                     stream_revoked_rx,
                     stream_closed_rx,
@@ -640,6 +646,7 @@ async fn serve_mux_streams(
                     SERVER_HALF_CLOSE_IDLE_TIMEOUT,
                     SERVER_HALF_CLOSE_TOTAL_LIMIT,
                     egress_open_timeout,
+                    &stream_pre_open_budget,
                     &stream_revoked_tx,
                     stream_revoked_rx,
                     stream_closed_rx,
@@ -663,6 +670,7 @@ async fn serve_mux_streams(
                     eg,
                     sink,
                     egress_open_timeout,
+                    &stream_pre_open_budget,
                     &stream_revoked_tx,
                     stream_revoked_rx,
                     stream_closed_rx,
@@ -1210,6 +1218,11 @@ where
                                     }
                                 })
                             });
+                            let session_pre_open_budget = PreOpenBudget::with_parent(
+                                MAX_SESSION_PRE_OPEN_BYTES,
+                                MAX_SESSION_PRE_OPEN_CHUNKS,
+                                sessions.pre_open_budget(),
+                            );
                             let serve_res = serve_mux_streams(
                                 mux,
                                 short_id,
@@ -1219,6 +1232,7 @@ where
                                 download_chunk,
                                 metrics.clone(),
                                 shared_egress_semaphore.clone(),
+                                session_pre_open_budget,
                                 egress_open_timeout,
                                 revoked_tx.clone(),
                                 revoked_rx,
@@ -1253,8 +1267,11 @@ where
                         return Ok(());
                     }
 
-                    // RAII `MigrationGuard` guarantees `abort_resume_session` runs automatically on
-                    // drop/cancellation unless explicitly committed via `migration.commit()` (M3).
+                    // RAII `MigrationGuard` is transferred atomically into the continuity
+                    // coordinator's single carrier-activation step via
+                    // `accept_resumed_carrier_with_commit`, guaranteeing that dropping or
+                    // cancelling this task before reply can never desynchronize `SessionRegistry`
+                    // from `ContinuityController` (M3 / N5).
                     match sessions.begin_migration(
                         &token.session_id,
                         &short_id,
@@ -1262,22 +1279,32 @@ where
                     ) {
                         Ok(migration) => {
                             let controller = migration.controller().clone();
-                            match controller.accept_resumed_carrier(tr, tw, token).await {
-                                Ok(()) => match migration.commit() {
-                                    Ok(()) => {
-                                        outcome.mark_success();
-                                        sink.on_reconnect();
-                                        sink.on_resume_attempt(true);
+                            let revoked_mid_swap =
+                                Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let revoked_flag = revoked_mid_swap.clone();
+                            let commit_hook: leshiy_core::continuity::SwapCommitHook =
+                                Box::new(move || match migration.commit() {
+                                    Ok(()) => true,
+                                    Err(LifecycleError::Revoked) => {
+                                        revoked_flag
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        false
                                     }
-                                    Err(_) => {
-                                        // User was revoked while resume was in flight: shut down
-                                        // the newly attached carrier immediately.
-                                        controller.close().await;
-                                        sink.on_resume_attempt(false);
-                                    }
-                                },
+                                    Err(_) => false,
+                                });
+                            match controller
+                                .accept_resumed_carrier_with_commit(tr, tw, token, commit_hook)
+                                .await
+                            {
+                                Ok(()) => {
+                                    outcome.mark_success();
+                                    sink.on_reconnect();
+                                    sink.on_resume_attempt(true);
+                                }
                                 Err(_) => {
-                                    let _ = migration.abort();
+                                    if revoked_mid_swap.load(std::sync::atomic::Ordering::Acquire) {
+                                        controller.close().await;
+                                    }
                                     sink.on_resume_attempt(false);
                                 }
                             }
@@ -1342,6 +1369,11 @@ where
                 .await
                 .map_err(|e| crate::RealityError::Malformed(e.to_string()))?;
                 outcome.mark_success();
+                let session_pre_open_budget = PreOpenBudget::with_parent(
+                    MAX_SESSION_PRE_OPEN_BYTES,
+                    MAX_SESSION_PRE_OPEN_CHUNKS,
+                    sessions.pre_open_budget(),
+                );
                 let res = serve_mux_streams(
                     mux,
                     short_id,
@@ -1351,6 +1383,7 @@ where
                     leshiy_core::frame::MAX_FRAME_PAYLOAD,
                     metrics.clone(),
                     shared_egress_semaphore.clone(),
+                    session_pre_open_budget,
                     egress_open_timeout,
                     revoked_tx.clone(),
                     revoked_rx,
@@ -1443,14 +1476,21 @@ pub const SERVER_EGRESS_OPEN_TIMEOUT: std::time::Duration =
 /// Bounded pre-open client buffer so early client DATA/datagrams sent immediately after `OPEN`
 /// are preserved while watching the client stream for reset/close during `egress.open()`.
 const MAX_PRE_OPEN_BUFFER_BYTES: usize = 256 * 1024;
+/// Explicit cap on buffered pre-open chunks per stream so 1-byte chunks cannot inflate queue
+/// overhead (N4).
+const MAX_PRE_OPEN_CHUNKS: usize = 64;
+/// Cap on consecutive zero-length empty chunks received before egress opens (N4).
+const MAX_CONSECUTIVE_EMPTY_PRE_OPEN_CHUNKS: usize = 64;
 
-/// Await `fut`, applying `idle_limit` (per call) and `total_limit` (since `peer_done` flipped)
-/// once the opposite direction has cleanly half-closed.
+/// Await `fut`, applying `idle_limit` (per call, or anchored to `idle_anchor` when a pre-open
+/// `FIN` arrived before any data moved in this direction) and `total_limit` (since `peer_done`
+/// flipped) once the opposite direction has cleanly half-closed (N2).
 async fn await_half_close_step<F, T>(
     fut: F,
     peer_done: &tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
+    idle_anchor: Option<tokio::time::Instant>,
 ) -> std::result::Result<T, ()>
 where
     F: std::future::Future<Output = T>,
@@ -1460,12 +1500,16 @@ where
     loop {
         let done = *peer_done.borrow_and_update();
         if let Some(done_at) = done {
-            let total_rem =
-                (done_at + total_limit).saturating_duration_since(tokio::time::Instant::now());
-            if total_rem.is_zero() {
+            let now = tokio::time::Instant::now();
+            let total_rem = (done_at + total_limit).saturating_duration_since(now);
+            let idle_rem = match idle_anchor {
+                Some(anchor) => (anchor + idle_limit).saturating_duration_since(now),
+                None => idle_limit,
+            };
+            let budget = idle_rem.min(total_rem);
+            if budget.is_zero() {
                 return Err(());
             }
-            let budget = idle_limit.min(total_rem);
             return tokio::time::timeout(budget, &mut fut).await.map_err(|_| ());
         }
         tokio::select! {
@@ -1480,10 +1524,58 @@ where
     }
 }
 
+/// RAII-accounted pre-open client payload chunk. Dropping this chunk (immediately upon flush to
+/// egress or upon stream cancellation/drop) returns its reserved bytes and chunk slot to the
+/// session and server-wide [`PreOpenBudget`] (N4).
+struct PreOpenChunk {
+    bytes: bytes::Bytes,
+    _permit: PreOpenPermit,
+}
+
+enum RelayChunk {
+    PreOpen(PreOpenChunk),
+    Live(bytes::Bytes),
+}
+
+impl RelayChunk {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::PreOpen(c) => c.bytes.as_ref(),
+            Self::Live(b) => b.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 #[derive(Default)]
 struct PreOpenClientData {
-    chunks: std::collections::VecDeque<bytes::Bytes>,
-    eof: bool,
+    chunks: std::collections::VecDeque<PreOpenChunk>,
+    buffered_bytes: usize,
+    /// Exact monotonic instant when client half-close `FIN` arrived during `egress.open()` (N2).
+    first_eof_at: Option<tokio::time::Instant>,
+}
+
+impl PreOpenClientData {
+    fn pop_front(&mut self) -> Option<PreOpenChunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(chunk.bytes.len());
+        Some(chunk)
+    }
+
+    #[cfg(test)]
+    fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg(test)]
+    fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
 }
 
 enum OpenEgressOutcome<T> {
@@ -1496,9 +1588,11 @@ enum OpenEgressOutcome<T> {
 
 /// Check authorization BEFORE dialing egress, race the egress open future against an overall
 /// dial deadline, instant revocation + periodic `UserStore::still_allowed` ticks, MUX session
-/// closure, and client stream reset/close (buffering any valid early client data or half-close
-/// FIN), then re-check authorization and client liveness immediately AFTER egress open returns
-/// so shared egress slots release promptly on client departure or revocation (M2).
+/// closure, single-stream remote reset (even after client `FIN` or pre-open buffer cap), and
+/// bounded early client data buffering (bytes + chunk count + empty-chunk rejection + RAII
+/// session/global pre-open budget), then re-check authorization and client liveness immediately
+/// AFTER egress open returns so shared egress slots release promptly on client departure or
+/// revocation (M2 / N2 / N4).
 #[allow(clippy::too_many_arguments)]
 async fn open_egress_with_guards<F, T>(
     make_open: impl FnOnce() -> F,
@@ -1506,6 +1600,40 @@ async fn open_egress_with_guards<F, T>(
     short_id: &[u8; 8],
     store: &dyn UserStore,
     open_timeout: std::time::Duration,
+    pre_open_budget: &Arc<PreOpenBudget>,
+    revoked_tx: &tokio::sync::watch::Sender<bool>,
+    revoked_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mux_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> OpenEgressOutcome<T>
+where
+    F: std::future::Future<Output = crate::Result<T>>,
+{
+    open_egress_with_guards_and_caps(
+        make_open,
+        stream,
+        short_id,
+        store,
+        open_timeout,
+        pre_open_budget,
+        MAX_PRE_OPEN_BUFFER_BYTES,
+        MAX_PRE_OPEN_CHUNKS,
+        revoked_tx,
+        revoked_rx,
+        mux_closed_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_egress_with_guards_and_caps<F, T>(
+    make_open: impl FnOnce() -> F,
+    stream: &leshiy_core::mux::Stream,
+    short_id: &[u8; 8],
+    store: &dyn UserStore,
+    open_timeout: std::time::Duration,
+    pre_open_budget: &Arc<PreOpenBudget>,
+    max_stream_bytes: usize,
+    max_stream_chunks: usize,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     revoked_rx: &mut tokio::sync::watch::Receiver<bool>,
     mux_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -1517,7 +1645,7 @@ where
         let _ = revoked_tx.send(true);
         return OpenEgressOutcome::PolicyDenied;
     }
-    if *mux_closed_rx.borrow_and_update() {
+    if *mux_closed_rx.borrow_and_update() || stream.is_remote_reset() {
         return OpenEgressOutcome::ClientClosed;
     }
 
@@ -1533,14 +1661,32 @@ where
 
     let half_close = stream.supports_half_close();
     let mut pre_open = PreOpenClientData::default();
-    let mut pre_open_bytes = 0usize;
+    let mut consecutive_empty_chunks = 0usize;
+    // Leave at least one full `MAX_FRAME_PAYLOAD` of headroom before polling `recv_chunk()` when
+    // the cap is at least a frame wide so legitimate pipelined uploads park cleanly in MUX RX
+    // backpressure instead of aborting on a tail frame; strict pre-push checks still guarantee the
+    // exact byte/chunk caps are NEVER exceeded under any frame size or concurrency race (N4).
+    let min_next_bytes = if max_stream_bytes >= leshiy_core::frame::MAX_FRAME_PAYLOAD {
+        leshiy_core::frame::MAX_FRAME_PAYLOAD
+    } else {
+        1
+    };
 
     let opened = loop {
-        let watch_client = !pre_open.eof && pre_open_bytes < MAX_PRE_OPEN_BUFFER_BYTES;
+        let watch_client = pre_open.first_eof_at.is_none()
+            && pre_open.chunks.len() < max_stream_chunks
+            && pre_open
+                .buffered_bytes
+                .checked_add(min_next_bytes)
+                .is_some_and(|next| next <= max_stream_bytes)
+            && pre_open_budget.has_headroom(min_next_bytes, 1);
         tokio::select! {
             biased;
             () = wait_for_revoked(revoked_rx) => return OpenEgressOutcome::PolicyDenied,
             () = wait_for_revoked(mux_closed_rx) => return OpenEgressOutcome::ClientClosed,
+            // Always watch single-stream remote reset/close — even after client FIN or pre-open
+            // buffer/chunk saturation while the MUX session stays alive (N2).
+            () = stream.wait_remote_reset() => return OpenEgressOutcome::ClientClosed,
             _ = revoke_tick.tick() => {
                 if !store.still_allowed(short_id, now_secs()) {
                     let _ = revoked_tx.send(true);
@@ -1556,12 +1702,36 @@ where
                 }
             } => match recv {
                 Ok(Some(chunk)) => {
-                    pre_open_bytes = pre_open_bytes.saturating_add(chunk.len());
-                    pre_open.chunks.push_back(chunk);
+                    if chunk.is_empty() {
+                        // Ignore zero-length chunks without pushing into VecDeque; abort if an
+                        // abusive peer floods consecutive empty chunks (N4).
+                        consecutive_empty_chunks += 1;
+                        if consecutive_empty_chunks > MAX_CONSECUTIVE_EMPTY_PRE_OPEN_CHUNKS {
+                            return OpenEgressOutcome::ClientClosed;
+                        }
+                        continue;
+                    }
+                    consecutive_empty_chunks = 0;
+                    let Some(next_bytes) = pre_open.buffered_bytes.checked_add(chunk.len()) else {
+                        return OpenEgressOutcome::ClientClosed;
+                    };
+                    if pre_open.chunks.len() >= max_stream_chunks || next_bytes > max_stream_bytes {
+                        return OpenEgressOutcome::ClientClosed;
+                    }
+                    let Some(permit) = pre_open_budget.try_reserve(chunk.len(), 1) else {
+                        return OpenEgressOutcome::ClientClosed;
+                    };
+                    pre_open.buffered_bytes = next_bytes;
+                    pre_open.chunks.push_back(PreOpenChunk {
+                        bytes: chunk,
+                        _permit: permit,
+                    });
                 }
                 Ok(None) => {
                     if half_close {
-                        pre_open.eof = true;
+                        pre_open
+                            .first_eof_at
+                            .get_or_insert_with(tokio::time::Instant::now);
                     } else {
                         return OpenEgressOutcome::ClientClosed;
                     }
@@ -1577,7 +1747,7 @@ where
         drop(opened);
         return OpenEgressOutcome::PolicyDenied;
     }
-    if *mux_closed_rx.borrow_and_update() {
+    if *mux_closed_rx.borrow_and_update() || stream.is_remote_reset() {
         drop(opened);
         return OpenEgressOutcome::ClientClosed;
     }
@@ -1601,6 +1771,7 @@ async fn relay_stream(
 ) -> crate::Result<()> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
     let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let budget = PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
     relay_stream_chunked_with_revocation(
         stream,
         short_id,
@@ -1612,6 +1783,7 @@ async fn relay_stream(
         SERVER_HALF_CLOSE_IDLE_TIMEOUT,
         SERVER_HALF_CLOSE_TOTAL_LIMIT,
         SERVER_EGRESS_OPEN_TIMEOUT,
+        &budget,
         &revoked_tx,
         revoked_rx,
         closed_rx,
@@ -1635,6 +1807,7 @@ async fn relay_stream_chunked_with_limits(
 ) -> crate::Result<RelayTermination> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
     let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let budget = PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
     relay_stream_chunked_with_revocation(
         stream,
         short_id,
@@ -1646,6 +1819,7 @@ async fn relay_stream_chunked_with_limits(
         idle_limit,
         total_limit,
         SERVER_EGRESS_OPEN_TIMEOUT,
+        &budget,
         &revoked_tx,
         revoked_rx,
         closed_rx,
@@ -1665,6 +1839,7 @@ async fn relay_stream_chunked_with_revocation(
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
     egress_open_timeout: std::time::Duration,
+    pre_open_budget: &Arc<PreOpenBudget>,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
     mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
@@ -1676,6 +1851,7 @@ async fn relay_stream_chunked_with_revocation(
         &short_id,
         &*store,
         egress_open_timeout,
+        pre_open_budget,
         revoked_tx,
         &mut revoked_rx,
         &mut mux_closed_rx,
@@ -1724,8 +1900,13 @@ async fn relay_stream_chunked_with_revocation(
     };
 
     let outcome: crate::Result<RelayTermination> = if half_close {
+        // N2: Seed `peer_done_tx` immediately with any pre-open `FIN` instant so EVERY
+        // `TokenBucket::consume`, `write_all`, `uw.shutdown`, and reverse `ur.read` while flushing
+        // `pre_open.chunks` is governed by the exact 30s idle / 600s total post-FIN deadlines from
+        // the true pre-open `FIN` timestamp.
+        let pre_open_eof_at = pre_open.first_eof_at;
         let (peer_done_tx, peer_done_rx) =
-            tokio::sync::watch::channel::<Option<tokio::time::Instant>>(None);
+            tokio::sync::watch::channel::<Option<tokio::time::Instant>>(pre_open_eof_at);
         let mark_done = || {
             peer_done_tx.send_if_modified(|slot| {
                 if slot.is_none() {
@@ -1739,16 +1920,21 @@ async fn relay_stream_chunked_with_revocation(
 
         let upload = async {
             // client → target = UP
+            let mut up_idle_anchor = pre_open_eof_at;
             loop {
-                let chunk = if let Some(b) = pre_open.chunks.pop_front() {
-                    b
-                } else if pre_open.eof {
+                let chunk = if let Some(pre) = pre_open.pop_front() {
+                    if stream.is_remote_reset() {
+                        return Err(RelayTermination::TransportError);
+                    }
+                    RelayChunk::PreOpen(pre)
+                } else if pre_open_eof_at.is_some() {
                     mark_done();
                     match await_half_close_step(
                         uw.shutdown(),
                         &peer_done_rx,
                         idle_limit,
                         total_limit,
+                        up_idle_anchor,
                     )
                     .await
                     {
@@ -1762,10 +1948,11 @@ async fn relay_stream_chunked_with_revocation(
                         &peer_done_rx,
                         idle_limit,
                         total_limit,
+                        up_idle_anchor,
                     )
                     .await
                     {
-                        Ok(Ok(Some(b))) => b,
+                        Ok(Ok(Some(b))) => RelayChunk::Live(b),
                         Ok(Ok(None)) => {
                             // P0.2: record first EOF BEFORE calling `uw.shutdown()` so both
                             // egress shutdown and the reverse download drain are strictly bounded,
@@ -1776,6 +1963,7 @@ async fn relay_stream_chunked_with_revocation(
                                 &peer_done_rx,
                                 idle_limit,
                                 total_limit,
+                                up_idle_anchor,
                             )
                             .await
                             {
@@ -1795,6 +1983,7 @@ async fn relay_stream_chunked_with_revocation(
                         &peer_done_rx,
                         idle_limit,
                         total_limit,
+                        up_idle_anchor,
                     )
                     .await
                     .is_err()
@@ -1802,17 +1991,23 @@ async fn relay_stream_chunked_with_revocation(
                     return Err(RelayTermination::DrainTimeout);
                 }
                 match await_half_close_step(
-                    uw.write_all(&chunk),
+                    uw.write_all(chunk.as_slice()),
                     &peer_done_rx,
                     idle_limit,
                     total_limit,
+                    up_idle_anchor,
                 )
                 .await
                 {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        up_idle_anchor = None;
+                    }
                     Ok(Err(_)) => return Err(RelayTermination::EgressError),
                     Err(()) => return Err(RelayTermination::DrainTimeout),
                 }
+                // Explicitly drop `chunk` right after flush so any pre-open RAII permit releases
+                // immediately.
+                drop(chunk);
                 metrics.on_bytes_transferred(blen, 0);
                 acc_up += blen;
                 if acc_up >= FLUSH {
@@ -1826,6 +2021,7 @@ async fn relay_stream_chunked_with_revocation(
         };
         let download = async {
             // target → client = DOWN
+            let mut down_idle_anchor = pre_open_eof_at;
             loop {
                 let mut b = vec![0u8; download_chunk];
                 let n = match await_half_close_step(
@@ -1833,6 +2029,7 @@ async fn relay_stream_chunked_with_revocation(
                     &peer_done_rx,
                     idle_limit,
                     total_limit,
+                    down_idle_anchor,
                 )
                 .await
                 {
@@ -1851,6 +2048,7 @@ async fn relay_stream_chunked_with_revocation(
                         &peer_done_rx,
                         idle_limit,
                         total_limit,
+                        down_idle_anchor,
                     )
                     .await
                     {
@@ -1866,6 +2064,7 @@ async fn relay_stream_chunked_with_revocation(
                         &peer_done_rx,
                         idle_limit,
                         total_limit,
+                        down_idle_anchor,
                     )
                     .await
                     .is_err()
@@ -1877,10 +2076,13 @@ async fn relay_stream_chunked_with_revocation(
                     &peer_done_rx,
                     idle_limit,
                     total_limit,
+                    down_idle_anchor,
                 )
                 .await
                 {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        down_idle_anchor = None;
+                    }
                     Ok(Err(_)) => return Err(RelayTermination::TransportError),
                     Err(()) => return Err(RelayTermination::DrainTimeout),
                 }
@@ -1909,20 +2111,27 @@ async fn relay_stream_chunked_with_revocation(
         // loss.
         let upload = async {
             loop {
-                let next = if let Some(b) = pre_open.chunks.pop_front() {
-                    Ok(Some(b))
+                let next = if let Some(pre) = pre_open.pop_front() {
+                    if stream.is_remote_reset() {
+                        return RelayTermination::TransportError;
+                    }
+                    Ok(Some(RelayChunk::PreOpen(pre)))
                 } else {
-                    stream.recv_chunk().await
+                    stream
+                        .recv_chunk()
+                        .await
+                        .map(|opt| opt.map(RelayChunk::Live))
                 };
                 match next {
-                    Ok(Some(b)) => {
-                        let blen = b.len() as u64;
+                    Ok(Some(chunk)) => {
+                        let blen = chunk.len() as u64;
                         if let Some(tb) = &limits.up {
                             tb.consume(blen).await;
                         }
-                        if uw.write_all(&b).await.is_err() {
+                        if uw.write_all(chunk.as_slice()).await.is_err() {
                             return RelayTermination::EgressError;
                         }
+                        drop(chunk);
                         metrics.on_bytes_transferred(blen, 0);
                         acc_up += blen;
                         if acc_up >= FLUSH {
@@ -2003,6 +2212,7 @@ async fn relay_datagram(
 ) -> crate::Result<()> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
     let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let budget = PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
     match relay_datagram_with_revocation(
         stream,
         short_id,
@@ -2011,6 +2221,7 @@ async fn relay_datagram(
         egress,
         metrics,
         SERVER_EGRESS_OPEN_TIMEOUT,
+        &budget,
         &revoked_tx,
         revoked_rx,
         closed_rx,
@@ -2036,6 +2247,7 @@ async fn relay_datagram_with_revocation(
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
     egress_open_timeout: std::time::Duration,
+    pre_open_budget: &Arc<PreOpenBudget>,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
     mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
@@ -2046,6 +2258,7 @@ async fn relay_datagram_with_revocation(
         &short_id,
         &*store,
         egress_open_timeout,
+        pre_open_budget,
         revoked_tx,
         &mut revoked_rx,
         &mut mux_closed_rx,
@@ -2062,19 +2275,23 @@ async fn relay_datagram_with_revocation(
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let upload = async {
         loop {
-            let b = if let Some(b) = pre_open.chunks.pop_front() {
-                b
+            let chunk = if let Some(pre) = pre_open.pop_front() {
+                if stream.is_remote_reset() {
+                    return Ok(RelayTermination::TransportError);
+                }
+                RelayChunk::PreOpen(pre)
             } else {
                 match stream.recv().await {
-                    Ok(b) => b,
+                    Ok(b) => RelayChunk::Live(b),
                     Err(_) => break,
                 }
             };
             *activity.lock().unwrap() = tokio::time::Instant::now();
             if let Some(tb) = &limits.up {
-                tb.consume(b.len() as u64).await;
+                tb.consume(chunk.len() as u64).await;
             }
-            if let Ok(n) = udp.send(&b).await {
+            if let Ok(n) = udp.send(chunk.as_slice()).await {
+                drop(chunk);
                 store.add_usage(&short_id, n as u64, 0);
                 metrics.on_bytes_transferred(n as u64, 0);
                 if !store.still_allowed(&short_id, now_secs()) {
@@ -2148,6 +2365,7 @@ async fn relay_icmp_with_revocation(
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
     egress_open_timeout: std::time::Duration,
+    pre_open_budget: &Arc<PreOpenBudget>,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
     mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
@@ -2163,6 +2381,7 @@ async fn relay_icmp_with_revocation(
         &short_id,
         &*store,
         egress_open_timeout,
+        pre_open_budget,
         revoked_tx,
         &mut revoked_rx,
         &mut mux_closed_rx,
@@ -2180,23 +2399,27 @@ async fn relay_icmp_with_revocation(
     let last_id = std::sync::Mutex::new(None);
     let upload = async {
         loop {
-            let b = if let Some(b) = pre_open.chunks.pop_front() {
-                b
+            let chunk = if let Some(pre) = pre_open.pop_front() {
+                if stream.is_remote_reset() {
+                    return Ok(RelayTermination::TransportError);
+                }
+                RelayChunk::PreOpen(pre)
             } else {
                 match stream.recv().await {
-                    Ok(b) => b,
+                    Ok(b) => RelayChunk::Live(b),
                     Err(_) => break,
                 }
             };
-            let Some(echo) = leshiy_core::icmp::parse_echo_request(&b, v6) else {
+            let Some(echo) = leshiy_core::icmp::parse_echo_request(chunk.as_slice(), v6) else {
                 continue;
             };
             *activity.lock().unwrap() = tokio::time::Instant::now();
             *last_id.lock().unwrap() = Some(echo.id);
             if let Some(tb) = &limits.up {
-                tb.consume(b.len() as u64).await;
+                tb.consume(chunk.len() as u64).await;
             }
-            if let Ok(n) = icmp.send(&b).await {
+            if let Ok(n) = icmp.send(chunk.as_slice()).await {
+                drop(chunk);
                 store.add_usage(&short_id, n as u64, 0);
                 metrics.on_bytes_transferred(n as u64, 0);
                 if !store.still_allowed(&short_id, now_secs()) {
@@ -5273,5 +5496,1127 @@ mod tests {
 
         srv_task.abort();
         dest_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn n2_pre_open_fin_governs_30s_idle_and_600s_total_deadlines_and_releases_permit() {
+        use crate::ratelimit::TokenBucket;
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        enum ReverseMode {
+            Silent,
+            TrickleEvery(Duration),
+        }
+
+        struct ScriptedRead {
+            mode: ReverseMode,
+        }
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for ScriptedRead {
+            async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.mode {
+                    ReverseMode::Silent => std::future::pending().await,
+                    ReverseMode::TrickleEvery(step) => {
+                        tokio::time::sleep(step).await;
+                        buf[0] = 0x7F;
+                        Ok(1)
+                    }
+                }
+            }
+        }
+
+        struct ScriptedWrite {
+            hang: bool,
+            written: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for ScriptedWrite {
+            async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                self.written
+                    .fetch_add(buf.len(), std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct DelayedEgress {
+            dial_delay: Duration,
+            reverse_mode: fn() -> ReverseMode,
+            hang_write: bool,
+            written: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Egress for DelayedEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                tokio::time::sleep(self.dial_delay).await;
+                Ok((
+                    Box::new(ScriptedRead {
+                        mode: (self.reverse_mode)(),
+                    }),
+                    Box::new(ScriptedWrite {
+                        hang: self.hang_write,
+                        written: self.written.clone(),
+                    }),
+                ))
+            }
+        }
+
+        let sid = [0xE2u8; 8];
+        let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+        let dial_delay = Duration::from_secs(5);
+
+        // 1A. DATA(1024B) + FIN before dial completes, silent reverse + 1 B/s TokenBucket ->
+        //     30s idle fires from the true pre-open FIN instant (t0 + 30s, NOT t0 + 35s or 1023s),
+        //     releasing both the shared egress permit and pre-open byte budget.
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("n2-silent-tb:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0xAA; 1024]))
+                .await
+                .unwrap();
+            cli.shutdown_write().await.unwrap();
+
+            let permit_sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = permit_sem.clone().try_acquire_owned().unwrap();
+            let budget =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(DelayedEgress {
+                dial_delay,
+                reverse_mode: || ReverseMode::Silent,
+                hang_write: false,
+                written: written.clone(),
+            });
+            let (rev_tx, rev_rx) = tokio::sync::watch::channel(false);
+            let (_cl_tx, cl_rx) = tokio::sync::watch::channel(false);
+
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_revocation(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: Some(Arc::new(TokenBucket::new(1))),
+                    down: None,
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                SERVER_EGRESS_OPEN_TIMEOUT,
+                &budget,
+                &rev_tx,
+                rev_rx,
+                cl_rx,
+            )
+            .await
+            .unwrap();
+            drop(permit);
+
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                "30s idle deadline must fire from pre-open FIN instant (not post-dial or 1023s)"
+            );
+            assert_eq!(permit_sem.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+            drop((cli, srv, a, b));
+        }
+
+        // 1B. DATA(1024B) + FIN before dial completes, active trickling reverse + 1 B/s
+        //     TokenBucket -> proves upload's own TokenBucket::consume enforces 30s from pre-open FIN.
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("n2-trickle-tb:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0xBB; 1024]))
+                .await
+                .unwrap();
+            cli.shutdown_write().await.unwrap();
+            let cli_drain =
+                tokio::spawn(async move { while let Ok(Some(_)) = cli.recv_chunk().await {} });
+
+            let permit_sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = permit_sem.clone().try_acquire_owned().unwrap();
+            let budget =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(DelayedEgress {
+                dial_delay,
+                reverse_mode: || ReverseMode::TrickleEvery(Duration::from_secs(10)),
+                hang_write: false,
+                written: written.clone(),
+            });
+            let (rev_tx, rev_rx) = tokio::sync::watch::channel(false);
+            let (_cl_tx, cl_rx) = tokio::sync::watch::channel(false);
+
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_revocation(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: Some(Arc::new(TokenBucket::new(1))),
+                    down: None,
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                SERVER_EGRESS_OPEN_TIMEOUT,
+                &budget,
+                &rev_tx,
+                rev_rx,
+                cl_rx,
+            )
+            .await
+            .unwrap();
+            drop(permit);
+
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                "upload TokenBucket::consume during pre-open flush must hit 30s from pre-open FIN"
+            );
+            assert_eq!(permit_sem.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+            cli_drain.abort();
+            drop((srv, a, b));
+        }
+
+        // 1C. DATA(1024B) + FIN before dial completes, active trickling reverse + hung `write_all`
+        //     -> proves `write_all` during pre-open flush hits 30s idle from pre-open FIN instant.
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("n2-hung-write:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0xCC; 1024]))
+                .await
+                .unwrap();
+            cli.shutdown_write().await.unwrap();
+            let cli_drain =
+                tokio::spawn(async move { while let Ok(Some(_)) = cli.recv_chunk().await {} });
+
+            let permit_sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = permit_sem.clone().try_acquire_owned().unwrap();
+            let budget =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(DelayedEgress {
+                dial_delay,
+                reverse_mode: || ReverseMode::TrickleEvery(Duration::from_secs(10)),
+                hang_write: true,
+                written: written.clone(),
+            });
+            let (rev_tx, rev_rx) = tokio::sync::watch::channel(false);
+            let (_cl_tx, cl_rx) = tokio::sync::watch::channel(false);
+
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_revocation(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: None,
+                    down: None,
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                SERVER_EGRESS_OPEN_TIMEOUT,
+                &budget,
+                &rev_tx,
+                rev_rx,
+                cl_rx,
+            )
+            .await
+            .unwrap();
+            drop(permit);
+
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                "hung write_all during pre-open flush must hit 30s idle from pre-open FIN"
+            );
+            assert_eq!(permit_sem.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+            cli_drain.abort();
+            drop((srv, a, b));
+        }
+
+        // 1D. 40 x 20B pre-open chunks + FIN before 5s dial completes, 1 B/s TokenBucket (20s per
+        //     chunk < 30s idle, 800s > 600s total) -> hits 600s total from true pre-open FIN!
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("n2-total-600s:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            for _ in 0..40 {
+                cli.send(bytes::Bytes::from(vec![0xDD; 20])).await.unwrap();
+            }
+            cli.shutdown_write().await.unwrap();
+            let cli_drain =
+                tokio::spawn(async move { while let Ok(Some(_)) = cli.recv_chunk().await {} });
+
+            let permit_sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = permit_sem.clone().try_acquire_owned().unwrap();
+            let budget =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(DelayedEgress {
+                dial_delay,
+                reverse_mode: || ReverseMode::TrickleEvery(Duration::from_secs(15)),
+                hang_write: false,
+                written: written.clone(),
+            });
+            let (rev_tx, rev_rx) = tokio::sync::watch::channel(false);
+            let (_cl_tx, cl_rx) = tokio::sync::watch::channel(false);
+
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_revocation(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: Some(Arc::new(TokenBucket::new(1))),
+                    down: None,
+                },
+                store,
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                SERVER_EGRESS_OPEN_TIMEOUT,
+                &budget,
+                &rev_tx,
+                rev_rx,
+                cl_rx,
+            )
+            .await
+            .unwrap();
+            drop(permit);
+
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                "600s total deadline must fire from pre-open FIN instant (595s after 5s dial)"
+            );
+            assert!(
+                written.load(std::sync::atomic::Ordering::Acquire) > 0,
+                "pre-open chunks should trickle until hitting 600s total ceiling"
+            );
+            assert_eq!(permit_sem.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+            cli_drain.abort();
+            drop((srv, a, b));
+        }
+    }
+
+    #[tokio::test]
+    async fn n2_single_stream_reset_after_fin_and_buffer_cap_cancels_dial_with_zero_egress_bytes() {
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_EXTENDED_WINDOW, CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        struct PendingRead;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for PendingRead {
+            async fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+
+        struct CountingWrite(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for CountingWrite {
+            async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+                self.0
+                    .fetch_add(buf.len(), std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct GatedEgress {
+            gate: Arc<tokio::sync::Notify>,
+            written: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Egress for GatedEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                self.gate.notified().await;
+                Ok((
+                    Box::new(PendingRead),
+                    Box::new(CountingWrite(self.written.clone())),
+                ))
+            }
+        }
+
+        let sid = [0xE3u8; 8];
+        let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW);
+
+        let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (a, b) = tokio::join!(
+            Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+            Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+        );
+        let mut a = a.unwrap();
+        let mut b = b.unwrap();
+        let mux_closed_rx = b.closed_receiver();
+
+        // Keep a sibling stream alive on the exact same MUX throughout both single-stream resets.
+        let sib_cli = a.open("sibling:443").await.unwrap();
+        let sib_srv = b.accept().await.unwrap();
+
+        let shared_egress = Arc::new(tokio::sync::Semaphore::new(1));
+        let budget = PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+        let (rev_tx, rev_rx) = tokio::sync::watch::channel(false);
+
+        // --- Case A: Single-stream reset AFTER pre-open DATA + FIN (watch_client == false) ---
+        {
+            let cli = a.open("reset-after-fin:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(GatedEgress {
+                gate: gate.clone(),
+                written: written.clone(),
+            });
+
+            let permit = shared_egress.clone().try_acquire_owned().unwrap();
+            let relay_handle = tokio::spawn({
+                let store = store.clone();
+                let budget = budget.clone();
+                let rev_tx = rev_tx.clone();
+                let rev_rx = rev_rx.clone();
+                let mux_closed_rx = mux_closed_rx.clone();
+                async move {
+                    let _permit = permit;
+                    relay_stream_chunked_with_revocation(
+                        &mut srv,
+                        sid,
+                        UserLimits {
+                            up: None,
+                            down: None,
+                        },
+                        store,
+                        egress,
+                        leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                        &NOOP_METRICS,
+                        SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                        SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                        Duration::from_secs(30),
+                        &budget,
+                        &rev_tx,
+                        rev_rx,
+                        mux_closed_rx,
+                    )
+                    .await
+                }
+            });
+
+            cli.send(bytes::Bytes::from(vec![0x55; 4096]))
+                .await
+                .unwrap();
+            cli.shutdown_write().await.unwrap();
+
+            // Wait until server buffered the 4096B + FIN into pre-open (watch_client = false).
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while budget.used_bytes() < 4096 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("pre-open DATA should be buffered during hung dial");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Single-stream reset while MUX stays alive!
+            cli.reset().await.unwrap();
+            let term = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+                .await
+                .expect("single-stream reset after FIN must cancel dial immediately")
+                .unwrap()
+                .unwrap();
+            assert_eq!(term, RelayTermination::TransportError);
+            assert_eq!(
+                written.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "ZERO pre-open bytes may reach egress after single-stream reset post-FIN"
+            );
+            assert_eq!(shared_egress.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+        }
+
+        // --- Case B: Single-stream reset AFTER pre-open buffer cap (watch_client == false) ---
+        {
+            let cli = a.open("reset-after-cap:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let egress: Arc<dyn Egress> = Arc::new(GatedEgress {
+                gate: gate.clone(),
+                written: written.clone(),
+            });
+
+            let permit = shared_egress.clone().try_acquire_owned().unwrap();
+            let relay_handle = tokio::spawn({
+                let store = store.clone();
+                let budget = budget.clone();
+                let rev_tx = rev_tx.clone();
+                let rev_rx = rev_rx.clone();
+                let mux_closed_rx = mux_closed_rx.clone();
+                async move {
+                    let _permit = permit;
+                    relay_stream_chunked_with_revocation(
+                        &mut srv,
+                        sid,
+                        UserLimits {
+                            up: None,
+                            down: None,
+                        },
+                        store,
+                        egress,
+                        leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                        &NOOP_METRICS,
+                        SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                        SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                        Duration::from_secs(30),
+                        &budget,
+                        &rev_tx,
+                        rev_rx,
+                        mux_closed_rx,
+                    )
+                    .await
+                }
+            });
+
+            // Push 300 KiB so pre-open fills up to its exact <= 256 KiB cap and disables
+            // `watch_client`.
+            cli.send(bytes::Bytes::from(vec![0x66; 300 * 1024]))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while budget.used_bytes() < 240 * 1024 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("pre-open buffer should saturate near 256 KiB");
+            assert!(
+                budget.used_bytes() <= MAX_PRE_OPEN_BUFFER_BYTES,
+                "pre-open bytes must never exceed exact 256 KiB cap"
+            );
+
+            // Reset single stream while MUX stays alive!
+            cli.reset().await.unwrap();
+            let term = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+                .await
+                .expect("single-stream reset after pre-open cap must cancel dial immediately")
+                .unwrap()
+                .unwrap();
+            assert_eq!(term, RelayTermination::TransportError);
+            assert_eq!(
+                written.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "ZERO pre-open bytes may reach egress after single-stream reset post-cap"
+            );
+            assert_eq!(shared_egress.available_permits(), 1);
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_chunks(), 0);
+        }
+
+        // Sibling stream on the same MUX must still be completely healthy.
+        sib_cli
+            .send(bytes::Bytes::from_static(b"sibling-alive"))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), sib_srv.recv_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), b"sibling-alive");
+        assert!(!*mux_closed_rx.borrow());
+        drop((sib_cli, sib_srv, a, b));
+    }
+
+    #[tokio::test]
+    async fn n4_pre_open_memory_accounting_empty_tiny_exact_cap_and_raii_release() {
+        use leshiy_core::{
+            frame::{Frame, FrameType},
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_EXTENDED_WINDOW, CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        let sid = [0xE4u8; 8];
+        let store = InMemoryUserStore::from_short_ids([sid]);
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE | CAP_EXTENDED_WINDOW);
+
+        // --- 1. Empty chunks are ignored without pushing into VecDeque (and budget stays 0) ---
+        {
+            let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+            let hello_f = Frame {
+                stream_id: 0,
+                ftype: FrameType::Hello as u8,
+                payload: bytes::Bytes::from(hello.encode()),
+            };
+            in_tx.send(hello_f).unwrap();
+            in_tx
+                .send(Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Open as u8,
+                    payload: bytes::Bytes::from_static(b"empty-test:443"),
+                })
+                .unwrap();
+            for _ in 0..10 {
+                in_tx
+                    .send(Frame {
+                        stream_id: 1,
+                        ftype: FrameType::Data as u8,
+                        payload: bytes::Bytes::new(),
+                    })
+                    .unwrap();
+            }
+            in_tx
+                .send(Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: bytes::Bytes::from_static(b"real"),
+                })
+                .unwrap();
+
+            let mut srv_mux =
+                Mux::start(ChanReader(in_rx), ChanWriter(out_tx), hello, Role::Server)
+                    .await
+                    .unwrap();
+            let srv = srv_mux.accept().await.unwrap();
+            let mut mux_closed_rx = srv_mux.closed_receiver();
+            let (rev_tx, mut rev_rx) = tokio::sync::watch::channel(false);
+            let global =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let session = PreOpenBudget::with_parent(
+                MAX_SESSION_PRE_OPEN_BYTES,
+                MAX_SESSION_PRE_OPEN_CHUNKS,
+                global.clone(),
+            );
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_c = gate.clone();
+            let session_c = session.clone();
+            let open_task = tokio::spawn(async move {
+                open_egress_with_guards(
+                    || async move {
+                        gate_c.notified().await;
+                        Ok(())
+                    },
+                    &srv,
+                    &sid,
+                    &store,
+                    Duration::from_secs(5),
+                    &session_c,
+                    &rev_tx,
+                    &mut rev_rx,
+                    &mut mux_closed_rx,
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while session.used_bytes() != 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("real chunk buffered while empty chunks skipped");
+            gate.notify_one();
+
+            let outcome = open_task.await.unwrap();
+            let mut pre_open = match outcome {
+                OpenEgressOutcome::Opened((), pre) => pre,
+                _ => panic!("expected Opened outcome"),
+            };
+            assert_eq!(pre_open.chunk_count(), 1, "empty chunks must not be pushed");
+            assert_eq!(pre_open.buffered_bytes(), 4);
+            assert_eq!(session.used_bytes(), 4);
+            assert_eq!(session.used_chunks(), 1);
+            assert_eq!(global.used_bytes(), 4);
+            assert_eq!(global.used_chunks(), 1);
+
+            let flushed = pre_open.pop_front().unwrap();
+            assert_eq!(flushed.bytes.as_ref(), b"real");
+            assert_eq!(
+                session.used_bytes(),
+                4,
+                "permit held until chunk drops on flush"
+            );
+            drop(flushed);
+            assert_eq!(session.used_bytes(), 0);
+            assert_eq!(session.used_chunks(), 0);
+            assert_eq!(global.used_bytes(), 0);
+            assert_eq!(global.used_chunks(), 0);
+            drop(srv_mux);
+        }
+
+        // --- 2. Tiny 1-byte chunks hit explicit MAX_PRE_OPEN_CHUNKS (64) cap cleanly ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("tiny-chunks:443").await.unwrap();
+            let srv = b.accept().await.unwrap();
+            for i in 0u8..80 {
+                cli.send(bytes::Bytes::from(vec![i])).await.unwrap();
+            }
+
+            let mut mux_closed_rx = b.closed_receiver();
+            let (rev_tx, mut rev_rx) = tokio::sync::watch::channel(false);
+            let session =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_c = gate.clone();
+            let session_c = session.clone();
+            let store_local = InMemoryUserStore::from_short_ids([sid]);
+            let open_task = tokio::spawn(async move {
+                let res = open_egress_with_guards(
+                    || async move {
+                        gate_c.notified().await;
+                        Ok(())
+                    },
+                    &srv,
+                    &sid,
+                    &store_local,
+                    Duration::from_secs(5),
+                    &session_c,
+                    &rev_tx,
+                    &mut rev_rx,
+                    &mut mux_closed_rx,
+                )
+                .await;
+                (res, srv)
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while session.used_chunks() < MAX_PRE_OPEN_CHUNKS {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("64 tiny 1-byte chunks should hit MAX_PRE_OPEN_CHUNKS");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(session.used_chunks(), MAX_PRE_OPEN_CHUNKS);
+            assert_eq!(session.used_bytes(), MAX_PRE_OPEN_CHUNKS);
+
+            gate.notify_one();
+            let (outcome, srv) = open_task.await.unwrap();
+            let mut pre_open = match outcome {
+                OpenEgressOutcome::Opened((), pre) => pre,
+                _ => panic!("expected Opened after chunk cap"),
+            };
+            assert_eq!(pre_open.chunk_count(), MAX_PRE_OPEN_CHUNKS);
+            assert_eq!(pre_open.buffered_bytes(), MAX_PRE_OPEN_CHUNKS);
+
+            // Drain all 64 buffered + 16 remaining MUX chunks -> 0 loss, full budget release.
+            let mut collected = Vec::with_capacity(80);
+            while let Some(chunk) = pre_open.pop_front() {
+                collected.extend_from_slice(&chunk.bytes);
+            }
+            assert_eq!(session.used_bytes(), 0);
+            assert_eq!(session.used_chunks(), 0);
+            while collected.len() < 80 {
+                let b = srv.recv_chunk().await.unwrap().unwrap();
+                collected.extend_from_slice(&b);
+            }
+            assert_eq!(collected, (0u8..80).collect::<Vec<u8>>());
+            drop((cli, srv, a, b));
+        }
+
+        // --- 3. Exact byte cap never exceeded by tail chunk + full RAII release on drop/cancel ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("tail-overflow:443").await.unwrap();
+            let srv = b.accept().await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0x11; 150])).await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0x22; 100])).await.unwrap();
+
+            let mut mux_closed_rx = b.closed_receiver();
+            let (rev_tx, mut rev_rx) = tokio::sync::watch::channel(false);
+            let global = PreOpenBudget::new(200, 16);
+            let session = PreOpenBudget::with_parent(200, 16, global.clone());
+            let store_local = InMemoryUserStore::from_short_ids([sid]);
+            // 150B + 100B tail chunk exceeds exact 200B cap -> rejected BEFORE pushing!
+            let outcome = open_egress_with_guards_and_caps(
+                std::future::pending::<crate::Result<()>>,
+                &srv,
+                &sid,
+                &store_local,
+                Duration::from_secs(5),
+                &session,
+                200,
+                16,
+                &rev_tx,
+                &mut rev_rx,
+                &mut mux_closed_rx,
+            )
+            .await;
+            assert!(matches!(outcome, OpenEgressOutcome::ClientClosed));
+            assert_eq!(session.used_bytes(), 0);
+            assert_eq!(session.used_chunks(), 0);
+            assert_eq!(global.used_bytes(), 0);
+            assert_eq!(global.used_chunks(), 0);
+            drop((cli, srv, a, b));
+        }
+
+        // --- 4. Dropping/cancelling `open_egress_with_guards` mid-dial releases 100% of budget ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("cancel-drop:443").await.unwrap();
+            let srv = b.accept().await.unwrap();
+            cli.send(bytes::Bytes::from(vec![0x33; 12_000]))
+                .await
+                .unwrap();
+
+            let mut mux_closed_rx = b.closed_receiver();
+            let (rev_tx, mut rev_rx) = tokio::sync::watch::channel(false);
+            let global =
+                PreOpenBudget::new(MAX_SESSION_PRE_OPEN_BYTES, MAX_SESSION_PRE_OPEN_CHUNKS);
+            let session = PreOpenBudget::with_parent(
+                MAX_SESSION_PRE_OPEN_BYTES,
+                MAX_SESSION_PRE_OPEN_CHUNKS,
+                global.clone(),
+            );
+            let store_local = InMemoryUserStore::from_short_ids([sid]);
+            let session_c = session.clone();
+            let task = tokio::spawn(async move {
+                let _ = open_egress_with_guards(
+                    std::future::pending::<crate::Result<()>>,
+                    &srv,
+                    &sid,
+                    &store_local,
+                    Duration::from_secs(30),
+                    &session_c,
+                    &rev_tx,
+                    &mut rev_rx,
+                    &mut mux_closed_rx,
+                )
+                .await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while session.used_bytes() < 12_000 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("12000B buffered before cancellation");
+            assert_eq!(global.used_bytes(), 12_000);
+            assert_eq!(global.used_chunks(), 1);
+
+            task.abort();
+            let _ = task.await;
+            assert_eq!(session.used_bytes(), 0);
+            assert_eq!(session.used_chunks(), 0);
+            assert_eq!(global.used_bytes(), 0);
+            assert_eq!(global.used_chunks(), 0);
+            drop((cli, a, b));
+        }
+    }
+
+    #[tokio::test]
+    async fn n5_migration_caller_drop_after_swap_received_keeps_registry_and_controller_consistent()
+    {
+        use crate::session_registry::SessionState;
+        use leshiy_core::continuity::{ContinuityConfig, ContinuityTransport, SessionId};
+        use tokio::sync::oneshot;
+
+        struct ChanRead(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanRead {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct OkWrite;
+        impl FrameWrite for OkWrite {
+            async fn write_frame(&mut self, _: &Frame) -> leshiy_core::Result<()> {
+                Ok(())
+            }
+        }
+        struct BarrierWrite {
+            entered: Option<oneshot::Sender<()>>,
+            release: Option<oneshot::Receiver<()>>,
+        }
+        impl FrameWrite for BarrierWrite {
+            async fn write_frame(&mut self, _: &Frame) -> leshiy_core::Result<()> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.await;
+                }
+                Ok(())
+            }
+        }
+
+        let sid = SessionId::generate();
+        let user_id = [0x55u8; 8];
+        let key = [0x99u8; 32];
+        let sessions =
+            SessionRegistry::from_resource_profile(leshiy_core::ResourceProfile::SmallVps);
+
+        let (c0_tx, c0_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = ContinuityConfig::new(sid, key, Role::Server);
+        cfg.migrate_timeout = Duration::from_secs(10);
+        let (_cr, _cw, controller) =
+            ContinuityTransport::new(ChanRead(c0_rx), OkWrite, cfg).into_parts();
+        sessions
+            .try_register(sid, user_id, controller.clone())
+            .unwrap();
+
+        // Carrier 0 drops -> WaitingForCarrier { epoch: 0 } -> detach in SessionRegistry.
+        let mut st_rx = controller.state_receiver();
+        drop(c0_tx);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            st_rx.wait_for(|s| *s == ContinuityState::WaitingForCarrier { epoch: 0 }),
+        )
+        .await
+        .expect("controller enters WaitingForCarrier")
+        .unwrap();
+        let _ticket = sessions.detach_session(&sid, 4096).unwrap();
+        let gen_before = sessions.session_generation(&sid).unwrap();
+        assert_eq!(sessions.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(sessions.active_orphans(), 1);
+        assert_eq!(sessions.orphan_buffer_bytes(), 4096);
+
+        // Begin migration at epoch 1 and transfer MigrationGuard into `accept_resumed_carrier_with_commit`.
+        let migration = sessions.begin_migration(&sid, &user_id, 1).unwrap();
+        assert_eq!(sessions.lifecycle_state(&sid), Some(SessionState::Resuming));
+        let token1 = ResumeToken::sign(&key, sid, 1, 0);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (_c1_tx, c1_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let caller = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                let commit_hook: leshiy_core::continuity::SwapCommitHook =
+                    Box::new(move || migration.commit().is_ok());
+                controller
+                    .accept_resumed_carrier_with_commit(
+                        ChanRead(c1_rx),
+                        BarrierWrite {
+                            entered: Some(entered_tx),
+                            release: Some(release_rx),
+                        },
+                        token1,
+                        commit_hook,
+                    )
+                    .await
+            }
+        });
+
+        // Deterministic barrier: wait until coordinator has received `Swap` and started writing
+        // `ResumeAck`, BEFORE any oneshot reply is sent.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("coordinator must receive Swap and hit barrier")
+            .unwrap();
+
+        // Drop the caller task while coordinator holds the Swap!
+        caller.abort();
+        let _ = caller.await;
+        let _ = release_tx.send(());
+
+        // Coordinator must roll back the uninvoked MigrationGuard cleanly -> Detached, epoch 0,
+        // single generation, single active OrphanLease, 100% consistent registry + controller!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sessions.lifecycle_state(&sid) != Some(SessionState::Detached) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropped MigrationGuard must abort back to Detached");
+
+        assert_eq!(controller.epoch(), 0);
+        assert_eq!(
+            controller.state(),
+            ContinuityState::WaitingForCarrier { epoch: 0 }
+        );
+        assert_eq!(sessions.session_active_epoch(&sid), Some(0));
+        assert_eq!(sessions.session_generation(&sid), Some(gen_before));
+        assert_eq!(sessions.active_orphans(), 1);
+        assert_eq!(sessions.orphan_buffer_bytes(), 4096);
+
+        // Retry migration at epoch 1 succeeds cleanly, bumps generation once, and releases lease.
+        let migration_retry = sessions.begin_migration(&sid, &user_id, 1).unwrap();
+        let (c2_tx, c2_rx) = tokio::sync::mpsc::unbounded_channel();
+        controller
+            .accept_resumed_carrier_with_commit(
+                ChanRead(c2_rx),
+                OkWrite,
+                token1,
+                Box::new(move || migration_retry.commit().is_ok()),
+            )
+            .await
+            .expect("retry epoch-1 migration must succeed cleanly");
+
+        assert_eq!(controller.epoch(), 1);
+        assert_eq!(controller.state(), ContinuityState::Connected { epoch: 1 });
+        assert_eq!(sessions.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(sessions.session_active_epoch(&sid), Some(1));
+        assert_eq!(sessions.session_generation(&sid), Some(gen_before + 1));
+        assert_eq!(sessions.active_orphans(), 0);
+        assert_eq!(sessions.orphan_buffer_bytes(), 0);
+
+        // Close session -> full registry + orphan + buffer quota return.
+        drop(c2_tx);
+        controller.close().await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            st_rx.wait_for(|s| *s == ContinuityState::Closed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(sessions.total_buffer_bytes(), 0);
+        assert_eq!(sessions.active_orphans(), 0);
+        assert_eq!(sessions.orphan_buffer_bytes(), 0);
     }
 }
