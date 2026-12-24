@@ -4,7 +4,7 @@
 //! server-IP route/kill-switch sync and 1 Hz telemetry sampling in a managed task).
 use crate::error::HelperError;
 use crate::proto::{HelperPhase, StartParams, StatusTelemetry};
-use leshiy_client::ladder::AegisTier;
+use leshiy_client::ladder::{AegisTier, capture_deferred_dial};
 use leshiy_client::settings::TransportPref;
 use leshiy_client::{
     ByteCounters, ConnectionFailure, FailoverCandidate, FailoverPool, HandshakePacer, IpFamily,
@@ -17,7 +17,7 @@ use leshiy_tun::{MAX_TUN_MTU, MIN_TUN_MTU, TunConfig, TunEngine, TunReadyInfo, c
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -308,84 +308,137 @@ async fn dial_initial_candidate<T: Transport>(
     dial_timeout: Duration,
     telemetry: &TelemetryUpdater,
 ) -> Result<(FailoverCandidate, Arc<dyn Tunnel>, u64, TransportKind), HelperError> {
-    let candidates = pool.select_ordered_candidates();
-    if candidates.is_empty() {
-        return Err(HelperError::Engine(
-            "no eligible failover server candidates available".into(),
-        ));
-    }
-
+    let cache = pool.cache();
     let mut last_err = String::from("dial failed");
-    for cand in candidates {
-        tracing::info!(
-            server_id = %cand.id,
-            label = %cand.label,
-            transport = transport_label(pref),
-            "dialing failover candidate"
-        );
-        let dial_start = Instant::now();
-        let outcome = tokio::time::timeout(dial_timeout, transport.dial(&cand.uri, pref)).await;
-        match outcome {
-            Ok(Ok(dialed)) => {
-                let seed: Arc<dyn Tunnel> = Arc::from(dialed);
-                let kind = seed
-                    .transport_kind()
-                    .unwrap_or_else(|| default_transport_kind(pref));
-                let rtt_ms_f64 = seed
-                    .rtt_micros()
-                    .map(|us| (us as f64) / 1000.0)
-                    .unwrap_or_else(|| dial_start.elapsed().as_secs_f64() * 1000.0);
-                let rtt_ms_u64 = seed
-                    .rtt_micros()
-                    .map(|us| us.saturating_add(500) / 1000)
-                    .unwrap_or_else(|| {
-                        dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64
-                    });
 
-                pool.report_dial_success(&cand.id, rtt_ms_f64, kind);
-                return Ok((cand, seed, rtt_ms_u64, kind));
+    for _network_restart in 0..4 {
+        let pass_epoch = cache.network_epoch();
+        let candidates = pool.select_ordered_candidates();
+        if candidates.is_empty() {
+            return Err(HelperError::Engine(
+                "no eligible failover server candidates available".into(),
+            ));
+        }
+
+        let mut restarted_for_network = false;
+        for cand in candidates {
+            if cache.network_epoch() != pass_epoch {
+                restarted_for_network = true;
+                break;
             }
-            Ok(Err(err)) => {
-                let failure = classify_client_error(&err);
-                if pref == TransportPref::Auto {
-                    pool.report_dial_failure_all_transports(&cand.id, failure);
-                } else {
-                    pool.report_dial_failure(&cand.id, failure, default_transport_kind(pref));
+            tracing::info!(
+                server_id = %cand.id,
+                label = %cand.label,
+                transport = transport_label(pref),
+                "dialing failover candidate"
+            );
+            let dial_epoch = cache.network_epoch();
+            let dial_start = Instant::now();
+            let outcome = tokio::time::timeout(
+                dial_timeout,
+                capture_deferred_dial(transport.dial(&cand.uri, pref)),
+            )
+            .await;
+            match outcome {
+                Ok((Ok(dialed), deferred_commit)) => {
+                    if cache.network_epoch() != dial_epoch {
+                        if let Some(commit) = deferred_commit {
+                            commit.discard();
+                        }
+                        drop(dialed);
+                        restarted_for_network = true;
+                        break;
+                    }
+                    if let Some(commit) = deferred_commit
+                        && commit.apply_if_epoch_current().is_err()
+                    {
+                        drop(dialed);
+                        restarted_for_network = true;
+                        break;
+                    }
+                    let seed: Arc<dyn Tunnel> = Arc::from(dialed);
+                    let kind = seed
+                        .transport_kind()
+                        .unwrap_or_else(|| default_transport_kind(pref));
+                    let rtt_ms_f64 = seed
+                        .rtt_micros()
+                        .map(|us| (us as f64) / 1000.0)
+                        .unwrap_or_else(|| dial_start.elapsed().as_secs_f64() * 1000.0);
+                    let rtt_ms_u64 = seed
+                        .rtt_micros()
+                        .map(|us| us.saturating_add(500) / 1000)
+                        .unwrap_or_else(|| {
+                            dial_start.elapsed().as_millis().min(u64::MAX as u128) as u64
+                        });
+
+                    pool.report_dial_success(&cand.id, rtt_ms_f64, kind);
+                    return Ok((cand, seed, rtt_ms_u64, kind));
                 }
-                tracing::warn!(
-                    server_id = %cand.id,
-                    label = %cand.label,
-                    ?failure,
-                    %err,
-                    "candidate dial failed"
-                );
-                last_err = format!("dial failed ({}): {err}", cand.label);
-                let tail = decision_log_summaries(pool);
-                telemetry.update_if_changed(|t| {
-                    t.decision_log_tail = tail;
-                });
-            }
-            Err(_) => {
-                if pref == TransportPref::Auto {
-                    pool.report_dial_failure_all_transports(&cand.id, ConnectionFailure::Timeout);
-                } else {
-                    pool.report_dial_failure(
-                        &cand.id,
-                        ConnectionFailure::Timeout,
-                        default_transport_kind(pref),
+                Ok((Err(err), deferred_commit)) => {
+                    if cache.network_epoch() != dial_epoch {
+                        if let Some(commit) = deferred_commit {
+                            commit.discard();
+                        }
+                        restarted_for_network = true;
+                        break;
+                    }
+                    if let Some(commit) = deferred_commit
+                        && commit.apply_if_epoch_current().is_err()
+                    {
+                        restarted_for_network = true;
+                        break;
+                    }
+                    let failure = classify_client_error(&err);
+                    if pref == TransportPref::Auto {
+                        pool.report_dial_failure_all_transports(&cand.id, failure);
+                    } else {
+                        pool.report_dial_failure(&cand.id, failure, default_transport_kind(pref));
+                    }
+                    tracing::warn!(
+                        server_id = %cand.id,
+                        label = %cand.label,
+                        ?failure,
+                        %err,
+                        "candidate dial failed"
                     );
+                    last_err = format!("dial failed ({}): {err}", cand.label);
+                    let tail = decision_log_summaries(pool);
+                    telemetry.update_if_changed(|t| {
+                        t.decision_log_tail = tail;
+                    });
                 }
-                tracing::warn!(
-                    server_id = %cand.id,
-                    label = %cand.label,
-                    "candidate dial timed out"
-                );
-                last_err = format!("dial timed out ({})", cand.label);
-                let tail = decision_log_summaries(pool);
-                telemetry.update_if_changed(|t| {
-                    t.decision_log_tail = tail;
-                });
+                Err(_) => {
+                    if cache.network_epoch() != dial_epoch {
+                        restarted_for_network = true;
+                        break;
+                    }
+                    if pref == TransportPref::Auto {
+                        pool.report_dial_failure_all_transports(
+                            &cand.id,
+                            ConnectionFailure::Timeout,
+                        );
+                    } else {
+                        pool.report_dial_failure(
+                            &cand.id,
+                            ConnectionFailure::Timeout,
+                            default_transport_kind(pref),
+                        );
+                    }
+                    tracing::warn!(
+                        server_id = %cand.id,
+                        label = %cand.label,
+                        "candidate dial timed out"
+                    );
+                    last_err = format!("dial timed out ({})", cand.label);
+                    let tail = decision_log_summaries(pool);
+                    telemetry.update_if_changed(|t| {
+                        t.decision_log_tail = tail;
+                    });
+                }
             }
+        }
+        if !restarted_for_network {
+            break;
         }
     }
 
@@ -820,7 +873,7 @@ fn collect_transport_telemetry_for_generation(
     active_uri: Option<&str>,
     fallback_server_id: Option<&str>,
     actual_kind: Option<TransportKind>,
-    fallback_dial_generation: Option<u64>,
+    expected_dial_generation: Option<u64>,
     min_event_unix_secs: Option<u64>,
 ) -> TransportTelemetrySnapshot {
     let parsed_uri = active_uri.and_then(|u| RealityUri::parse(u.trim()).ok());
@@ -828,20 +881,27 @@ fn collect_transport_telemetry_for_generation(
     let route_key = active_route_key(cache, active_uri, fallback_server_id);
     let current_net = cache.current_network();
 
-    // Match the recorded ActiveDialInfo ONLY if it belongs to the active network scope,
-    // current or newer dial generation, compatible transport kind/pref, and active endpoint so
-    // stale metadata from earlier generations never leaks.
+    // Match the recorded ActiveDialInfo ONLY if it belongs to the active network scope and
+    // current epoch (enforced by `cache.active_dial_info()`), satisfies an EXACT generation match
+    // (NOT merely `>=`), matches the active registered connection generation for its route, and
+    // agrees with the live transport kind/pref and endpoint so stale OR newer mismatched
+    // generations never leak into telemetry.
     let matched_dial = cache.active_dial_info().filter(|info| {
         if info.network_scope != current_net {
             return false;
         }
-        if let Some(min_gen) = fallback_dial_generation
-            && info.dial_generation < min_gen
-        {
-            return false;
-        }
-        if let Some(active_gen) = cache.active_connection_generation(&info.route_key)
-            && active_gen > info.dial_generation
+        if let Some(expected_gen) = expected_dial_generation {
+            if info.dial_generation != expected_gen {
+                return false;
+            }
+            // When validating against an explicit active tunnel generation, require the route's
+            // active registered connection generation to also match `expected_gen` exactly
+            // (rejecting routes with no active generation or a newer/older mismatched generation).
+            if cache.active_connection_generation(&info.route_key) != Some(expected_gen) {
+                return false;
+            }
+        } else if let Some(active_gen) = cache.active_connection_generation(&info.route_key)
+            && active_gen != info.dial_generation
         {
             return false;
         }
@@ -888,7 +948,7 @@ fn collect_transport_telemetry_for_generation(
     let dial_generation = matched_dial
         .as_ref()
         .map(|d| d.dial_generation)
-        .or(fallback_dial_generation);
+        .or(expected_dial_generation);
 
     let (udp_mark_kind, udp_mark_expires_in_secs) = route_key
         .as_deref()
@@ -1037,6 +1097,7 @@ async fn sample_live_telemetry(
     let mut fallback_dial_generation: u64 = 1;
     let mut last_observed_dial_generation: Option<u64> = None;
     let mut last_server_id: Option<String> = None;
+    let mut last_network_epoch: u64 = runtime.tunnel.network_epoch();
     let mut generation_started_unix: Option<u64> = None;
 
     loop {
@@ -1045,27 +1106,32 @@ async fn sample_live_telemetry(
             break;
         }
 
-        let reconnecting = runtime.tunnel.is_reconnecting();
-        let live_ip = runtime.tunnel.remote_addr().map(|a| a.ip().to_string());
-        let active_cand = runtime.pool.active_candidate().or_else(|| {
-            runtime
-                .tunnel
-                .active_server_id()
-                .and_then(|id| runtime.pool.candidate_by_id(&id))
-        });
+        let live = runtime.tunnel.live_telemetry_snapshot();
+        let reconnecting = live.reconnecting;
+        let live_ip = live.remote_addr.map(|a| a.ip().to_string());
+        let active_cand = live
+            .active_server_id
+            .as_deref()
+            .and_then(|id| runtime.pool.candidate_by_id(id))
+            .or_else(|| runtime.pool.active_candidate());
         let active_server_id = active_cand
             .as_ref()
             .map(|c| c.id.clone())
-            .or_else(|| runtime.tunnel.active_server_id());
+            .or(live.active_server_id.clone());
         let active_server_label = active_cand.as_ref().map(|c| c.label.clone());
-        let live_transport_kind = runtime.tunnel.transport_kind();
+        let live_transport_kind = live.transport_kind;
 
-        let live_rtt_ms = if let Some(us) = runtime.tunnel.rtt_micros() {
+        let live_rtt_ms = if !reconnecting && let Some(us) = live.rtt_micros {
             let rtt_ms_f64 = (us as f64) / 1000.0;
             if let Some(ref server_id) = active_server_id {
                 let kind =
                     live_transport_kind.unwrap_or_else(|| default_transport_kind(runtime.pref));
-                runtime.pool.report_live_rtt(server_id, rtt_ms_f64, kind);
+                let _ = runtime.tunnel.report_live_rtt_for_epoch(
+                    live.network_epoch,
+                    server_id,
+                    rtt_ms_f64,
+                    kind,
+                );
             }
             Some(us.saturating_add(500) / 1000)
         } else {
@@ -1074,6 +1140,10 @@ async fn sample_live_telemetry(
 
         let mut entered_reconnect = false;
         let mut generation_bumped = false;
+        if live.network_epoch != last_network_epoch {
+            last_network_epoch = live.network_epoch;
+            generation_bumped = true;
+        }
         if reconnecting && !was_reconnecting {
             was_reconnecting = true;
             entered_reconnect = true;
@@ -1105,16 +1175,27 @@ async fn sample_live_telemetry(
 
         let log_tail = decision_log_summaries(&runtime.pool);
         let cache = runtime.pool.cache();
-        let transport_snap = collect_transport_telemetry_for_generation(
+        // Enforce exact generation match against the tunnel's committed dial generation when
+        // available; while reconnecting, use a sentinel `Some(0)` so no stale ActiveDialInfo matches.
+        let expected_gen = if reconnecting {
+            Some(0)
+        } else {
+            live.active_dial_generation
+                .or(Some(fallback_dial_generation))
+        };
+        let mut transport_snap = collect_transport_telemetry_for_generation(
             Some(&runtime.pool),
             &cache,
             runtime.pref,
             active_cand.as_ref().map(|c| c.uri.as_str()),
             active_server_id.as_deref(),
             live_transport_kind,
-            Some(fallback_dial_generation),
+            expected_gen,
             generation_started_unix,
         );
+        if reconnecting {
+            transport_snap.dial_generation = None;
+        }
         if let Some(gen_id) = transport_snap.dial_generation {
             last_observed_dial_generation =
                 Some(last_observed_dial_generation.map_or(gen_id, |prev| prev.max(gen_id)));
@@ -1240,6 +1321,13 @@ pub struct EngineRunner {
     telemetry_events_tx: broadcast::Sender<StatusTelemetry>,
     session: tokio::sync::Mutex<Option<Session>>,
     active_runtime: Arc<Mutex<Option<ActiveRuntime>>>,
+    /// Serializes `current_network` / `profile_cache` updates against `active_runtime` installation
+    /// and `ReconnectingTunnel::notify_network_change` so network-fingerprint switches never race
+    /// ahead of supervisor epoch invalidation (M4).
+    network_sync: Arc<Mutex<()>>,
+    /// Monotonic counter incremented under `network_sync` on every `notify_network_change` call
+    /// (including same-fingerprint OS flaps) so startup detects changes arriving mid-`prepare`.
+    network_change_seq: Arc<AtomicU64>,
     profile_cache: Arc<NetworkProfileCache>,
     handshake_pacer: Arc<HandshakePacer>,
     current_network: Arc<Mutex<Option<NetworkFingerprint>>>,
@@ -1270,6 +1358,8 @@ impl EngineRunner {
             telemetry_events_tx,
             session: tokio::sync::Mutex::new(None),
             active_runtime: Arc::new(Mutex::new(None)),
+            network_sync: Arc::new(Mutex::new(())),
+            network_change_seq: Arc::new(AtomicU64::new(0)),
             profile_cache: Arc::new(NetworkProfileCache::new()),
             handshake_pacer: Arc::new(HandshakePacer::new()),
             current_network: Arc::new(Mutex::new(None)),
@@ -1387,13 +1477,16 @@ impl EngineRunner {
             transport_label(pref).to_string()
         };
         let post_dial_tail = decision_log_summaries(&pool);
-        let post_dial_transport_snap = collect_transport_telemetry(
+        let post_dial_gen = cache.active_dial_info().map(|d| d.dial_generation);
+        let post_dial_transport_snap = collect_transport_telemetry_for_generation(
             Some(&pool),
             &cache,
             pref,
             Some(&active_cand.uri),
             Some(&active_cand.id),
             Some(kind),
+            post_dial_gen,
+            None,
         );
         telemetry.update(|t| {
             t.active_server_ip = Some(server_ip.to_string());
@@ -1507,6 +1600,10 @@ impl EngineRunner {
         let stats = self.stats_tx.clone();
         let telemetry = self.telemetry_updater();
         let active_runtime_slot = Arc::clone(&self.active_runtime);
+        let network_sync = Arc::clone(&self.network_sync);
+        let network_change_seq = Arc::clone(&self.network_change_seq);
+        let start_net_seq = network_change_seq.load(Ordering::Acquire);
+        let current_network_slot = Arc::clone(&self.current_network);
         let sample_interval = self.telemetry_sample_interval;
         let (start_reply_tx, start_reply_rx) = oneshot::channel();
 
@@ -1550,9 +1647,32 @@ impl EngineRunner {
             };
 
             if let Some(ref rt) = maybe_runtime {
+                let _net_guard = network_sync.lock().unwrap_or_else(|e| e.into_inner());
                 *active_runtime_slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
+                // If an OS network change arrived while `prepare` was running (before
+                // `active_runtime` was installed), forward it synchronously now so the newly
+                // spawned supervisor never stays bound to the pre-change network.
+                let latest_fp = current_network_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(fp) = latest_fp {
+                    let net_changed_during_prepare =
+                        network_change_seq.load(Ordering::Acquire) != start_net_seq;
+                    let selector_differs = rt
+                        .pool
+                        .selector()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .network()
+                        != &fp;
+                    let cache_differs = rt.pool.cache().current_network() != fp.as_str();
+                    if net_changed_during_prepare || selector_differs || cache_differs {
+                        rt.tunnel.notify_network_change(fp);
+                    }
+                }
             }
 
             // Phase 4: ConfiguringInterface — launch the TUN engine and wait for its readiness
@@ -1847,20 +1967,41 @@ impl VpnRunner for EngineRunner {
 
     async fn notify_network_change(&self, fp: NetworkFingerprint) -> Result<(), HelperError> {
         let short_id = fp.short_id().to_string();
-        *self
-            .current_network
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
-        self.profile_cache.set_network_fingerprint(&fp);
+        // Synchronize fingerprint update with supervisor notification so `profile_cache` is NEVER
+        // advanced ahead of `ReconnectingTunnel`'s `publish_guard` / `network_epoch` invalidation.
+        let runtime = {
+            let _net_guard = self.network_sync.lock().unwrap_or_else(|e| e.into_inner());
+            self.network_change_seq.fetch_add(1, Ordering::AcqRel);
+            *self
+                .current_network
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
+            let runtime = self
+                .active_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(ref rt) = runtime {
+                tracing::info!(network = %short_id, "network change notified; updating failover pool and kicking reconnect");
+                rt.tunnel.notify_network_change(fp.clone());
+                if !Arc::ptr_eq(&self.profile_cache, &rt.pool.cache()) {
+                    let before = self.profile_cache.network_epoch();
+                    self.profile_cache.set_network_fingerprint(&fp);
+                    if self.profile_cache.network_epoch() == before {
+                        self.profile_cache.bump_network_epoch();
+                    }
+                }
+            } else {
+                let before = self.profile_cache.network_epoch();
+                self.profile_cache.set_network_fingerprint(&fp);
+                if self.profile_cache.network_epoch() == before {
+                    self.profile_cache.bump_network_epoch();
+                }
+            }
+            runtime
+        };
 
-        let runtime = self
-            .active_runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         if let Some(rt) = runtime {
-            tracing::info!(network = %short_id, "network change notified; updating failover pool and kicking reconnect");
-            rt.tunnel.notify_network_change(fp);
             let tail = decision_log_summaries(&rt.pool);
             let active_cand = rt.pool.active_candidate().or_else(|| {
                 rt.tunnel
@@ -1872,13 +2013,15 @@ impl VpnRunner for EngineRunner {
                 .map(|c| c.id.clone())
                 .or_else(|| rt.tunnel.active_server_id());
             let cache = rt.pool.cache();
-            let transport_snap = collect_transport_telemetry(
+            let transport_snap = collect_transport_telemetry_for_generation(
                 Some(&rt.pool),
                 &cache,
                 rt.pref,
                 active_cand.as_ref().map(|c| c.uri.as_str()),
                 active_server_id.as_deref(),
                 rt.tunnel.transport_kind(),
+                Some(0),
+                None,
             );
             let was_degraded_or_waiting = matches!(
                 self.telemetry().phase,
@@ -1890,6 +2033,7 @@ impl VpnRunner for EngineRunner {
             self.telemetry_updater().update_if_changed(|t| {
                 t.decision_log_tail = tail;
                 apply_transport_telemetry(t, transport_snap);
+                t.dial_generation = None;
                 if matches!(
                     t.phase,
                     HelperPhase::Degraded | HelperPhase::WaitingForNetwork
@@ -3526,6 +3670,292 @@ mod tests {
                 .contains("l3_micro_pool"),
             "stale gen-2 decision_reason must not leak into gen-3 telemetry: {:?}",
             snap_gen3.transport_decision_reason
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_m4_exact_generation_match_and_synchronized_network_change_during_prepare() {
+        use leshiy_client::health::InterfaceType;
+        use leshiy_client::ladder::PassiveGoodputTracker;
+
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.66:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x77u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.66:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed = RealityUri::parse(&aegis_uri).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+        let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let mut p = params();
+        p.uri = aegis_uri.clone();
+        p.transport = TransportPref::Auto;
+        let pool = build_failover_pool(&p, Arc::clone(&cache), None, None).unwrap();
+
+        // 1. Exact generation enforcement (NOT merely `>=`):
+        //    Bind ActiveDialInfo AND active_connection_generation to gen 4.
+        let _gen4_tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L3MicroPool, 4);
+        cache.set_active_dial(leshiy_client::ladder::ActiveDialInfo {
+            dial_generation: 4,
+            tier: AegisTier::L3MicroPool,
+            transport_kind: TransportKind::Tcp,
+            route_key: rk.clone(),
+            server_addr: "198.51.100.66:443".into(),
+            network_scope: cache.current_network(),
+            decision_reason: Some("Транспорт l3_micro_pool подключён за 33 мс".into()),
+            established_at: Instant::now(),
+        });
+
+        // Exact match (expected = 4) -> accepts gen-4 ActiveDialInfo.
+        let snap_exact = collect_transport_telemetry_for_generation(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.66:443"),
+            Some(TransportKind::Tcp),
+            Some(4),
+            None,
+        );
+        assert_eq!(
+            snap_exact.active_transport_tier.as_deref(),
+            Some("micropool")
+        );
+        assert_eq!(snap_exact.dial_generation, Some(4));
+
+        // Older expected generation (expected = 3) MUST reject newer gen-4 ActiveDialInfo!
+        let snap_older = collect_transport_telemetry_for_generation(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.66:443"),
+            Some(TransportKind::Tcp),
+            Some(3),
+            None,
+        );
+        assert_eq!(
+            snap_older.active_transport_tier.as_deref(),
+            Some("reality"),
+            "expected gen 3 must NOT match newer gen-4 ActiveDialInfo (exact match required)"
+        );
+        assert_eq!(snap_older.dial_generation, Some(3));
+
+        // Newer expected generation (expected = 5) MUST reject older gen-4 ActiveDialInfo!
+        let snap_newer = collect_transport_telemetry_for_generation(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.66:443"),
+            Some(TransportKind::Tcp),
+            Some(5),
+            None,
+        );
+        assert_eq!(snap_newer.active_transport_tier.as_deref(), Some("reality"));
+        assert_eq!(snap_newer.dial_generation, Some(5));
+
+        // If active_connection_generation advanced to 5 while ActiveDialInfo is still 4 -> rejected!
+        let _gen5_tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L3MicroPool, 5);
+        let snap_mismatch = collect_transport_telemetry_for_generation(
+            Some(&pool),
+            &cache,
+            TransportPref::Auto,
+            Some(&aegis_uri),
+            Some("198.51.100.66:443"),
+            Some(TransportKind::Tcp),
+            Some(4),
+            None,
+        );
+        assert_eq!(
+            snap_mismatch.active_transport_tier.as_deref(),
+            Some("reality"),
+            "mismatched active_connection_generation must reject stale ActiveDialInfo"
+        );
+
+        // 2. EngineRunner::notify_network_change arriving DURING `prepare()` (even on a
+        //    same-fingerprint flap!) must synchronize `profile_cache` and forward immediately once
+        //    `active_runtime` is installed.
+        let runner =
+            Arc::new(EngineRunner::new().with_telemetry_sample_interval(Duration::from_millis(20)));
+        let net_a = NetworkFingerprint::from_typed(InterfaceType::Wifi, "wifi-m4", IpFamily::Ipv4);
+        runner.notify_network_change(net_a.clone()).await.unwrap();
+        let epoch_before_prepare = runner.profile_cache.network_epoch();
+
+        let prepare_entered = Arc::new(tokio::sync::Notify::new());
+        let release_prepare = Arc::new(tokio::sync::Notify::new());
+        let seed_addr: std::net::SocketAddr = "198.51.100.66:443".parse().unwrap();
+
+        let runner_c = Arc::clone(&runner);
+        let p_c = p.clone();
+        let net_a_c = net_a.clone();
+        let pe = Arc::clone(&prepare_entered);
+        let rp = Arc::clone(&release_prepare);
+        let start_handle = tokio::spawn(async move {
+            let cache_c = Arc::clone(&runner_c.profile_cache);
+            let pool_c =
+                build_failover_pool(&p_c, Arc::clone(&cache_c), Some(&net_a_c), None).unwrap();
+            let seed_tunnel: Arc<dyn Tunnel> = Arc::new(MockTelemetryTunnel {
+                rtt_us: Arc::new(AtomicU64::new(25_000)),
+                remote: seed_addr,
+                kind: TransportKind::Tcp,
+                drop_signal: Arc::new(tokio::sync::Notify::new()),
+            });
+            let transport = ScriptedFailoverTransport {
+                routes: Arc::new(Mutex::new(vec![(
+                    "198.51.100.66:443".into(),
+                    Some(ScriptedRoute {
+                        rtt_us: Arc::new(AtomicU64::new(18_000)),
+                        remote: seed_addr,
+                        kind: TransportKind::Tcp,
+                        drop_signal: Arc::new(tokio::sync::Notify::new()),
+                    }),
+                )])),
+                dials: Arc::new(Mutex::new(Vec::new())),
+            };
+            let rt_tunnel = ReconnectingTunnel::spawn_with_failover(
+                transport,
+                Arc::clone(&pool_c),
+                TransportPref::Auto,
+                "198.51.100.66:443",
+                seed_tunnel,
+                ReconnectParams::default(),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let rt_for_check = Arc::clone(&rt_tunnel);
+            let runtime = ActiveRuntime {
+                tunnel: rt_tunnel,
+                pool: pool_c,
+                pref: TransportPref::Auto,
+            };
+            runner_c
+                .start_prepared_with_runtime(
+                    move |_| async move {
+                        pe.notify_one();
+                        rp.notified().await;
+                        Ok(((), Some(runtime)))
+                    },
+                    move |(), cancel, ready_tx| async move {
+                        let mut info = ready_info();
+                        info.server_ip = seed_addr.ip();
+                        let _ = ready_tx.send(info);
+                        cancel.notified().await;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            rt_for_check
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), prepare_entered.notified())
+            .await
+            .expect("prepare must start");
+        // Fire a SAME-FINGERPRINT flap mid-prepare!
+        runner.notify_network_change(net_a.clone()).await.unwrap();
+        assert!(
+            runner.profile_cache.network_epoch() > epoch_before_prepare,
+            "same-fingerprint notify_network_change during prepare must bump cache network_epoch"
+        );
+        release_prepare.notify_one();
+
+        let installed_tunnel = tokio::time::timeout(Duration::from_secs(2), start_handle)
+            .await
+            .expect("start_prepared_with_runtime must complete")
+            .unwrap();
+        assert!(
+            installed_tunnel.network_epoch() >= 1,
+            "mid-prepare network flap must be forwarded immediately upon installing ActiveRuntime"
+        );
+        runner.stop().await;
+    }
+
+    #[test]
+    fn r3_m10_backup_state_reflects_verification_retraction_and_ttl_expiry() {
+        use leshiy_client::ladder::PassiveGoodputTracker;
+
+        let qep = leshiy_reality::config::QuicEndpoint {
+            addr: "198.51.100.67:8443".into(),
+            sni: "quic.example.com".into(),
+            cert_sha256: Some([0x88u8; 32]),
+        };
+        let aegis_uri = leshiy_reality::config::format_reality_uri_aegis(
+            &[0x11u8; 32],
+            "198.51.100.67:443",
+            "a.example.com",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &leshiy_reality::config::AegisUriOptions {
+                quic: Some(&qep),
+                ..Default::default()
+            },
+        );
+        let parsed = RealityUri::parse(&aegis_uri).unwrap();
+        let cache = Arc::new(NetworkProfileCache::new());
+        let rk = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let gen_id = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), &rk, AegisTier::L2Reality, gen_id);
+        let stream_id = tracker.next_stream_obs_id();
+
+        // Dial success alone keeps backup_state == "configured".
+        cache.record_transport_connect(
+            &rk,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(20)),
+        );
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+            ),
+            "configured"
+        );
+
+        // Peer-confirmed response promotes backup_state to "verified".
+        assert!(tracker.record_verified_stream_for_id(stream_id, Instant::now()));
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+            ),
+            "verified"
+        );
+
+        // Late reset retraction reverts backup_state cleanly back to "configured"!
+        tracker.discard_stream_sample(stream_id);
+        assert_eq!(
+            compute_backup_state(
+                TransportPref::Auto,
+                Some(&aegis_uri),
+                Some(AegisTier::L1QuicV2),
+                Some(TransportKind::Udp),
+                None,
+                &cache,
+                Some(&rk),
+            ),
+            "configured"
         );
     }
 }

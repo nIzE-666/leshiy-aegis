@@ -46,6 +46,21 @@ pub trait Tunnel: Send + Sync {
     fn transport_kind(&self) -> Option<crate::health::TransportKind> {
         None
     }
+
+    /// Whether [`Self::probe_liveness`] performs an active carrier round-trip check (e.g. REALITY
+    /// MUX `Ping` → `Pong`) that can definitively distinguish a silently frozen outer TCP carrier
+    /// from a slow origin server.
+    fn supports_liveness_probe(&self) -> bool {
+        false
+    }
+
+    /// Actively probe whether the outer tunnel carrier is still alive within `timeout`.
+    ///
+    /// Returns `Some(true)` if the peer answered, `Some(false)` if the outer carrier failed to
+    /// answer (silently blackholed/closed), or `None` if unsupported by this transport.
+    async fn probe_liveness(&self, _timeout: std::time::Duration) -> Option<bool> {
+        None
+    }
 }
 
 /// Dials a `leshiy://` URI and returns a live tunnel, or `ClientError::ConnectFailed`.

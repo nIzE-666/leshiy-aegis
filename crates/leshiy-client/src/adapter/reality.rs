@@ -127,6 +127,12 @@ impl Tunnel for RealityTunnel {
     fn transport_kind(&self) -> Option<crate::health::TransportKind> {
         Some(crate::health::TransportKind::Tcp)
     }
+    fn supports_liveness_probe(&self) -> bool {
+        true
+    }
+    async fn probe_liveness(&self, timeout: std::time::Duration) -> Option<bool> {
+        Some(self.conn.probe_liveness(timeout).await)
+    }
 }
 
 #[cfg(test)]

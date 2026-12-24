@@ -17,9 +17,10 @@ use crate::failure::{ConnectionFailure, classify_client_error, classify_error, c
 use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
 use crate::ladder::{
     ActiveDialInfo, AegisTier, DEFAULT_FREEZE_MAX_BYTES, DEFAULT_FREEZE_MIN_BYTES,
-    DEFAULT_FREEZE_STALL_TIMEOUT, DirectionalGoodputWindow, FreezeCooldownGuard, HandshakePacer,
-    NetworkProfileCache, PassiveGoodputTracker, RouteKey, SilentFreezeDetector, TransferDirection,
-    UDP_UNCERTAIN_TTL,
+    DEFAULT_FREEZE_STALL_TIMEOUT, DeferredDialCommit, DeferredDialSuccess,
+    DeferredRealityHealthUpdates, DeferredUdpAction, DialSnapshot, DirectionalGoodputWindow,
+    FreezeCooldownGuard, HandshakePacer, NetworkProfileCache, PassiveGoodputTracker, RouteKey,
+    SilentFreezeDetector, TransferDirection, UDP_UNCERTAIN_TTL, stage_or_commit_deferred_dial,
 };
 use crate::settings::TransportPref;
 use crate::stream::{DatagramFlow, ProxyStream};
@@ -77,8 +78,8 @@ fn default_decision_log() -> Arc<Mutex<DecisionLog>> {
 // Organic 16 KiB Silent-Freeze Detection Wrapper (Stage 5.2)
 // ============================================================================
 
-#[derive(Default)]
 struct StreamFreezeInfo {
+    detector: SilentFreezeDetector,
     bytes_sent: u64,
     bytes_recv: u64,
     sent_since_last_recv: u64,
@@ -87,17 +88,7 @@ struct StreamFreezeInfo {
     read_wait_started_at: Option<Instant>,
 }
 
-struct FreezeTracker {
-    detector: SilentFreezeDetector,
-    bytes_sent: u64,
-    bytes_recv: u64,
-    sent_since_last_recv: u64,
-    closed_non_post_upload_sent: u64,
-    streams: HashMap<u64, StreamFreezeInfo>,
-    last_progress: Instant,
-}
-
-impl FreezeTracker {
+impl StreamFreezeInfo {
     fn new(min_bytes: u64, max_bytes: u64, stall_timeout: Duration, now: Instant) -> Self {
         let mut detector =
             SilentFreezeDetector::with_thresholds_at(min_bytes, max_bytes, stall_timeout, now);
@@ -107,50 +98,64 @@ impl FreezeTracker {
             bytes_sent: 0,
             bytes_recv: 0,
             sent_since_last_recv: 0,
-            closed_non_post_upload_sent: 0,
+            write_finished: false,
+            pending_reads: 0,
+            read_wait_started_at: None,
+        }
+    }
+}
+
+struct FreezeTracker {
+    min_bytes: u64,
+    max_bytes: u64,
+    stall_timeout: Duration,
+    /// Cumulative verified inbound bytes across the tunnel. Once `> max_bytes`, the shared outer
+    /// TCP connection has escaped TSPU's 16 KiB freeze corridor.
+    bytes_recv: u64,
+    /// Timestamp of the most recent verified inbound data from the peer on ANY stream of this
+    /// tunnel (proving the shared outer TCP connection is alive; sibling local TX writes never
+    /// advance this timestamp).
+    last_recv_at: Option<Instant>,
+    streams: HashMap<u64, StreamFreezeInfo>,
+}
+
+impl FreezeTracker {
+    fn new(min_bytes: u64, max_bytes: u64, stall_timeout: Duration, _now: Instant) -> Self {
+        let (lo, hi) = if min_bytes <= max_bytes {
+            (min_bytes, max_bytes)
+        } else {
+            (max_bytes, min_bytes)
+        };
+        Self {
+            min_bytes: lo,
+            max_bytes: hi,
+            stall_timeout,
+            bytes_recv: 0,
+            last_recv_at: None,
             streams: HashMap::new(),
-            last_progress: now,
         }
     }
 
-    fn is_post_upload_pause(&self, s: &StreamFreezeInfo) -> bool {
-        // Distinguish a legitimate completed large upload (`bytes_sent > max_bytes` with clean
-        // write finish via `shutdown_write()`) awaiting server processing from the TSPU 16 KiB
-        // initial-flow silent freeze corridor.
-        s.write_finished && s.bytes_sent > self.detector.max_bytes
+    fn stream_entry_mut(&mut self, stream_id: u64, now: Instant) -> &mut StreamFreezeInfo {
+        let (min_b, max_b, stall) = (self.min_bytes, self.max_bytes, self.stall_timeout);
+        self.streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamFreezeInfo::new(min_b, max_b, stall, now))
     }
 
     fn record_send_stream(&mut self, stream_id: u64, bytes: u64, now: Instant) {
         if bytes == 0 {
             return;
         }
-        self.bytes_sent = self.bytes_sent.saturating_add(bytes);
-        self.sent_since_last_recv = self.sent_since_last_recv.saturating_add(bytes);
-        let entry = self.streams.entry(stream_id).or_default();
+        let entry = self.stream_entry_mut(stream_id, now);
         entry.bytes_sent = entry.bytes_sent.saturating_add(bytes);
         entry.sent_since_last_recv = entry.sent_since_last_recv.saturating_add(bytes);
-
-        // Keep `SilentFreezeDetector` within the freeze corridor until verified server replies
-        // (`bytes_recv`) actually cross `max_bytes`, so local kernel TCP send-buffer queuing
-        // cannot mask a genuine 16 KiB TSPU stall — while still advancing `last_progress` on
-        // confirmed ongoing TX writes so legitimate long unidirectional uploads (e.g. 4–8 MiB
-        // POST bodies before server reply) never trigger a false freeze (M12).
-        if self.bytes_recv <= self.detector.max_bytes {
-            let room = self
-                .detector
-                .max_bytes
-                .saturating_sub(self.detector.bytes_moved());
-            let feed = bytes.min(room);
-            if feed > 0 {
-                self.detector.record_bytes(feed, now);
-            } else {
-                self.detector.touch_progress(now);
-            }
-        } else {
-            self.detector.record_bytes(bytes, now);
-        }
-
-        self.last_progress = now;
+        // Track each stream's own exact byte volume without clamping into `[min_bytes, max_bytes]`
+        // and without advancing any sibling stream's progress timer:
+        // - A stream whose own volume exceeds `max_bytes` (e.g. HTTP `Content-Length` POST body
+        //   with or without TCP FIN) naturally exits the `[min_bytes, max_bytes]` 16 KiB corridor.
+        // - A sibling's local TX writes cannot mask a genuinely stalled stream inside the corridor.
+        entry.detector.record_bytes(bytes, now);
     }
 
     #[cfg(test)]
@@ -163,25 +168,24 @@ impl FreezeTracker {
             return;
         }
         self.bytes_recv = self.bytes_recv.saturating_add(bytes);
-        self.sent_since_last_recv = self.sent_since_last_recv.saturating_sub(bytes);
-        let entry = self.streams.entry(stream_id).or_default();
+        self.last_recv_at = Some(match self.last_recv_at {
+            Some(prev) => prev.max(now),
+            None => now,
+        });
+        let entry = self.stream_entry_mut(stream_id, now);
         entry.bytes_recv = entry.bytes_recv.saturating_add(bytes);
         entry.sent_since_last_recv = entry.sent_since_last_recv.saturating_sub(bytes);
-        self.detector.record_bytes(bytes, now);
-        self.last_progress = now;
+        entry.detector.record_bytes(bytes, now);
     }
 
     fn record_write_finished_stream(&mut self, stream_id: u64, now: Instant) {
-        let entry = self.streams.entry(stream_id).or_default();
+        let entry = self.stream_entry_mut(stream_id, now);
         entry.write_finished = true;
-        self.detector.touch_progress(now);
-        if now > self.last_progress {
-            self.last_progress = now;
-        }
+        entry.detector.touch_progress(now);
     }
 
     fn enter_read_stream(&mut self, stream_id: u64, now: Instant) {
-        let entry = self.streams.entry(stream_id).or_default();
+        let entry = self.stream_entry_mut(stream_id, now);
         if entry.pending_reads == 0 {
             entry.read_wait_started_at = Some(now);
         }
@@ -203,95 +207,96 @@ impl FreezeTracker {
     }
 
     fn remove_stream(&mut self, stream_id: u64) {
-        if let Some(removed) = self.streams.remove(&stream_id)
-            && !self.is_post_upload_pause(&removed)
-        {
-            self.closed_non_post_upload_sent = self
-                .closed_non_post_upload_sent
-                .saturating_add(removed.bytes_sent);
-        }
+        // Never aggregate closed/completed prior stream writes into future unrelated streams.
+        self.streams.remove(&stream_id);
     }
 
-    /// Returns `true` only when real outbound data (`>= min_bytes`) has been written on
-    /// non-post-upload streams with unanswered bytes still expected and at least one waiting
-    /// stream read while verified inbound traffic has not escaped the `max_bytes` 16 KiB freeze
-    /// corridor.
-    ///
-    /// Guarantees zero false triggers on:
-    /// - Idle SSH / WebSocket connections with 0 or `< min_bytes` sent;
-    /// - Connections where the server already replied to everything sent;
-    /// - Connections with no active stalled reader;
-    /// - Connections that already received `> max_bytes` (past the TSPU 16 KiB corridor);
-    /// - Legitimate post-upload server processing pauses (`bytes_sent > max_bytes` after clean
-    ///   `shutdown_write()`), even when another idle/healthy stream is open on the same tunnel.
-    fn is_corridor_armed(&self) -> bool {
-        if self.bytes_recv > self.detector.max_bytes {
+    /// Returns `true` iff this specific stream `s` matches the characteristic 16 KiB TSPU silent
+    /// freeze corridor on its own:
+    /// - The shared tunnel has not yet received `> max_bytes` verified inbound bytes;
+    /// - `s` has an active waiting reader (`pending_reads > 0`) expecting unanswered outbound data;
+    /// - When `has_active_probe` is `true` (e.g. REALITY MUX `Ping` → `Pong`), any stream with
+    ///   `bytes_moved >= min_bytes` is eligible for active outer-carrier verification so both a
+    ///   40 KiB write buffered locally over a 16 KiB TSPU blackhole (probe fails → genuine freeze)
+    ///   and a slow HTTP `Content-Length` POST without FIN (probe succeeds → no false freeze) are
+    ///   classified with protocol certainty;
+    /// - When `has_active_probe` is `false` (tunnels/mocks without active liveness probes), `s`'s
+    ///   own transferred byte volume must lie inside `[min_bytes, max_bytes]` (`10 KiB..=32 KiB`).
+    fn is_stream_armed(&self, s: &StreamFreezeInfo, has_active_probe: bool) -> bool {
+        if self.bytes_recv > self.max_bytes {
             return false;
         }
-        let mut non_post_upload_sent = self.closed_non_post_upload_sent;
-        let mut has_waiting_unanswered_stream = false;
-        for s in self.streams.values() {
-            if self.is_post_upload_pause(s) {
-                continue;
-            }
-            non_post_upload_sent = non_post_upload_sent.saturating_add(s.bytes_sent);
-            let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
-            if s.pending_reads > 0 && s.bytes_sent > 0 && unanswered {
-                has_waiting_unanswered_stream = true;
-            }
+        if s.pending_reads == 0 || s.bytes_sent == 0 {
+            return false;
         }
-        has_waiting_unanswered_stream && non_post_upload_sent >= self.detector.min_bytes
-    }
-
-    fn stall_reference(&self) -> Instant {
-        let mut earliest_armed_wait: Option<Instant> = None;
-        for s in self.streams.values() {
-            if self.is_post_upload_pause(s) {
-                continue;
-            }
-            let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
-            if s.pending_reads > 0
-                && s.bytes_sent > 0
-                && unanswered
-                && let Some(started) = s.read_wait_started_at
-            {
-                earliest_armed_wait = Some(match earliest_armed_wait {
-                    Some(prev) => prev.min(started),
-                    None => started,
-                });
-            }
+        let unanswered = s.sent_since_last_recv > 0 || s.bytes_sent > s.bytes_recv;
+        if !unanswered {
+            return false;
         }
-        match earliest_armed_wait {
-            Some(started) => self.last_progress.max(started),
-            None => self.last_progress,
+        let moved = s.detector.bytes_moved();
+        if has_active_probe {
+            moved >= self.min_bytes
+        } else {
+            moved >= self.min_bytes && moved <= self.max_bytes
         }
     }
 
+    fn is_corridor_armed(&self, has_active_probe: bool) -> bool {
+        self.streams
+            .values()
+            .any(|s| self.is_stream_armed(s, has_active_probe))
+    }
+
+    fn stream_stall_reference(&self, s: &StreamFreezeInfo) -> Instant {
+        let mut reference = s.detector.last_progress();
+        if let Some(started) = s.read_wait_started_at {
+            reference = reference.max(started);
+        }
+        // Verified inbound RX (or active outer-carrier `Pong`) proves the shared outer TCP
+        // connection is alive and moving frames from the server; sibling local TX writes never
+        // advance this.
+        if let Some(last_rx) = self.last_recv_at {
+            reference = reference.max(last_rx);
+        }
+        reference
+    }
+
+    fn record_liveness_confirmed(&mut self, now: Instant) {
+        self.last_recv_at = Some(match self.last_recv_at {
+            Some(prev) => prev.max(now),
+            None => now,
+        });
+    }
+
+    fn is_frozen_at_mode(&self, now: Instant, has_active_probe: bool) -> bool {
+        if self.bytes_recv > self.max_bytes {
+            return false;
+        }
+        self.streams.values().any(|s| {
+            self.is_stream_armed(s, has_active_probe)
+                && now.saturating_duration_since(self.stream_stall_reference(s))
+                    > self.stall_timeout
+        })
+    }
+
+    #[cfg(test)]
     fn is_frozen_at(&self, now: Instant) -> bool {
-        if !self.is_corridor_armed() {
-            return false;
-        }
-        let reference = self.stall_reference();
-        if now.saturating_duration_since(reference) <= self.detector.stall_timeout {
-            return false;
-        }
-        if self.detector.is_16kb_frozen(now) {
-            return true;
-        }
-        // Handle large buffered writes (e.g. 40 KiB queued locally without write finish) where
-        // verified replies stalled inside [0..=max_bytes].
-        self.detector.handshake_completed()
-            && self.bytes_sent >= self.detector.min_bytes
-            && self.bytes_recv <= self.detector.max_bytes
+        self.is_frozen_at_mode(now, false)
     }
 
-    fn next_check_delay(&self, now: Instant) -> Option<Duration> {
-        if !self.is_corridor_armed() {
+    fn next_check_delay(&self, now: Instant, has_active_probe: bool) -> Option<Duration> {
+        if self.bytes_recv > self.max_bytes {
             return None;
         }
-        let deadline =
-            self.stall_reference() + self.detector.stall_timeout + Duration::from_millis(1);
-        Some(deadline.saturating_duration_since(now))
+        self.streams
+            .values()
+            .filter(|s| self.is_stream_armed(s, has_active_probe))
+            .map(|s| {
+                let deadline =
+                    self.stream_stall_reference(s) + self.stall_timeout + Duration::from_millis(1);
+                deadline.saturating_duration_since(now)
+            })
+            .min()
     }
 }
 
@@ -303,6 +308,10 @@ struct FreezeState {
     activity_notify: Notify,
     next_stream_id: AtomicU64,
     tracker: Mutex<FreezeTracker>,
+    inner: std::sync::Weak<dyn Tunnel>,
+    has_active_probe: bool,
+    stall_timeout: Duration,
+    probe_lock: tokio::sync::Mutex<()>,
 }
 
 impl FreezeState {
@@ -312,6 +321,8 @@ impl FreezeState {
         min_bytes: u64,
         max_bytes: u64,
         stall_timeout: Duration,
+        inner: std::sync::Weak<dyn Tunnel>,
+        has_active_probe: bool,
     ) -> Self {
         Self {
             cache,
@@ -326,6 +337,10 @@ impl FreezeState {
                 stall_timeout,
                 Instant::now(),
             )),
+            inner,
+            has_active_probe,
+            stall_timeout,
+            probe_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -341,13 +356,14 @@ impl FreezeState {
         if bytes == 0 {
             return;
         }
-        let transition = {
+        let notify = {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let was_armed = tracker.is_corridor_armed();
+            let was_armed = tracker.is_corridor_armed(self.has_active_probe);
             tracker.record_send_stream(stream_id, bytes, Instant::now());
-            was_armed != tracker.is_corridor_armed()
+            let is_armed = tracker.is_corridor_armed(self.has_active_probe);
+            was_armed != is_armed || is_armed
         };
-        if transition {
+        if notify {
             self.activity_notify.notify_waiters();
         }
     }
@@ -356,13 +372,15 @@ impl FreezeState {
         if bytes == 0 {
             return;
         }
-        let disarmed = {
+        let notify = {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let was_armed = tracker.is_corridor_armed();
+            let was_armed = tracker.is_corridor_armed(self.has_active_probe);
             tracker.record_recv_stream(stream_id, bytes, Instant::now());
-            was_armed && !tracker.is_corridor_armed()
+            // Wake waiting readers whenever the corridor was armed so they observe either
+            // disarming or a shifted verified-RX stall deadline immediately.
+            was_armed
         };
-        if disarmed {
+        if notify {
             self.activity_notify.notify_waiters();
         }
     }
@@ -370,21 +388,29 @@ impl FreezeState {
     fn record_write_finished(&self, stream_id: u64) {
         let transition = {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let was_armed = tracker.is_corridor_armed();
+            let was_armed = tracker.is_corridor_armed(self.has_active_probe);
             tracker.record_write_finished_stream(stream_id, Instant::now());
-            was_armed != tracker.is_corridor_armed()
+            was_armed != tracker.is_corridor_armed(self.has_active_probe)
         };
         if transition {
             self.activity_notify.notify_waiters();
         }
     }
 
+    fn record_liveness_confirmed(&self) {
+        {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.record_liveness_confirmed(Instant::now());
+        }
+        self.activity_notify.notify_waiters();
+    }
+
     fn remove_stream(&self, stream_id: u64) {
         let transition = {
             let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let was_armed = tracker.is_corridor_armed();
+            let was_armed = tracker.is_corridor_armed(self.has_active_probe);
             tracker.remove_stream(stream_id);
-            was_armed != tracker.is_corridor_armed()
+            was_armed != tracker.is_corridor_armed(self.has_active_probe)
         };
         if transition {
             self.activity_notify.notify_waiters();
@@ -393,7 +419,7 @@ impl FreezeState {
 
     fn next_check_delay(&self) -> Option<Duration> {
         let tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.next_check_delay(Instant::now())
+        tracker.next_check_delay(Instant::now(), self.has_active_probe)
     }
 
     /// Check stall elapsed and mark `frozen` atomically under the same `tracker` mutex lock so a
@@ -408,7 +434,7 @@ impl FreezeState {
             if self.frozen.load(Ordering::Acquire) {
                 return true;
             }
-            if tracker.is_frozen_at(Instant::now()) {
+            if tracker.is_frozen_at_mode(Instant::now(), self.has_active_probe) {
                 !self.frozen.swap(true, Ordering::AcqRel)
             } else {
                 false
@@ -426,6 +452,42 @@ impl FreezeState {
             return true;
         }
         self.is_frozen()
+    }
+
+    /// Verify outer-carrier liveness (when supported) before declaring a 16 KiB silent freeze.
+    ///
+    /// Serialized by `probe_lock` so concurrent stalled streams share one `Ping` → `Pong` check.
+    /// If the outer carrier answers `Pong`, refreshes the stall clock and returns `false` (zero
+    /// false freeze on slow HTTP `Content-Length` POSTs without FIN); if the outer carrier fails
+    /// to answer `Pong`, marks the tunnel frozen even if the app wrote `> max_bytes` into local
+    /// send buffers.
+    async fn verify_or_mark_frozen(&self) -> bool {
+        if self.is_frozen() {
+            return true;
+        }
+        if !self.has_active_probe {
+            return self.check_and_mark_frozen();
+        }
+        let _probe_guard = self.probe_lock.lock().await;
+        if self.is_frozen() {
+            return true;
+        }
+        let still_stalled = {
+            let tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.is_frozen_at_mode(Instant::now(), true)
+        };
+        if !still_stalled {
+            return false;
+        }
+        let probe_timeout =
+            Duration::from_secs(2).min(self.stall_timeout.max(Duration::from_millis(50)));
+        if let Some(inner) = self.inner.upgrade()
+            && inner.probe_liveness(probe_timeout).await == Some(true)
+        {
+            self.record_liveness_confirmed();
+            return false;
+        }
+        self.check_and_mark_frozen()
     }
 }
 
@@ -506,7 +568,9 @@ impl ProxyStream for FreezeDetectingStream {
             tokio::pin!(activity_notified);
             activity_notified.as_mut().enable();
 
-            if self.state.check_and_mark_frozen() {
+            if self.state.is_frozen()
+                || (!self.state.has_active_probe && self.state.check_and_mark_frozen())
+            {
                 return Err(ClientError::Io(std::io::Error::new(
                     ErrorKind::TimedOut,
                     "16 KiB silent TCP freeze detected",
@@ -536,6 +600,12 @@ impl ProxyStream for FreezeDetectingStream {
                     }
                 }
                 Some(wait_dur) => {
+                    let stall_check = async {
+                        if !wait_dur.is_zero() {
+                            tokio::time::sleep(wait_dur).await;
+                        }
+                        self.state.verify_or_mark_frozen().await
+                    };
                     tokio::select! {
                         biased;
                         () = &mut frozen_notified => {
@@ -553,8 +623,8 @@ impl ProxyStream for FreezeDetectingStream {
                         () = &mut activity_notified => {
                             continue;
                         }
-                        () = tokio::time::sleep(wait_dur) => {
-                            if self.state.check_and_mark_frozen() {
+                        frozen = stall_check => {
+                            if frozen {
                                 return Err(ClientError::Io(std::io::Error::new(
                                     ErrorKind::TimedOut,
                                     "16 KiB silent TCP freeze detected",
@@ -616,7 +686,7 @@ impl ProxyStream for FreezeDetectingStream {
 /// 3. Fails the stalled stream with `ClientError::Io(ErrorKind::TimedOut)` (and subsequent
 ///    operations with `ErrorKind::BrokenPipe`).
 pub struct FreezeDetectingTunnel {
-    inner: Box<dyn Tunnel>,
+    inner: Arc<dyn Tunnel>,
     state: Arc<FreezeState>,
 }
 
@@ -646,16 +716,18 @@ impl FreezeDetectingTunnel {
         max_bytes: u64,
         stall_timeout: Duration,
     ) -> Self {
-        Self {
-            inner,
-            state: Arc::new(FreezeState::new(
-                cache,
-                route_key.into(),
-                min_bytes,
-                max_bytes,
-                stall_timeout,
-            )),
-        }
+        let inner: Arc<dyn Tunnel> = Arc::from(inner);
+        let has_active_probe = inner.supports_liveness_probe();
+        let state = Arc::new(FreezeState::new(
+            cache,
+            route_key.into(),
+            min_bytes,
+            max_bytes,
+            stall_timeout,
+            Arc::downgrade(&inner),
+            has_active_probe,
+        ));
+        Self { inner, state }
     }
 
     /// Returns `true` once an organic 16 KiB silent freeze has been detected on this tunnel.
@@ -759,49 +831,75 @@ impl Tunnel for FreezeDetectingTunnel {
     fn transport_kind(&self) -> Option<TransportKind> {
         self.inner.transport_kind()
     }
+
+    fn supports_liveness_probe(&self) -> bool {
+        self.inner.supports_liveness_probe()
+    }
+
+    async fn probe_liveness(&self, timeout: Duration) -> Option<bool> {
+        self.inner.probe_liveness(timeout).await
+    }
 }
 
 // ============================================================================
 // Passive Goodput Observation Wrapper (P1.3 / M11)
 // ============================================================================
 
+struct StreamGoodputState {
+    download: DirectionalGoodputWindow,
+    upload: DirectionalGoodputWindow,
+    errored_or_reset: bool,
+    download_completed: bool,
+    upload_completed: bool,
+    download_committed: bool,
+    upload_committed: bool,
+    peer_confirmed: bool,
+}
+
 struct GoodputObservingStream {
     inner: Box<dyn ProxyStream>,
     tracker: Arc<PassiveGoodputTracker>,
     stream_obs_id: u64,
-    download: Mutex<DirectionalGoodputWindow>,
-    upload: Mutex<DirectionalGoodputWindow>,
-    errored_or_reset: AtomicBool,
-    download_completed: AtomicBool,
-    upload_completed: AtomicBool,
+    /// Single synchronous mutex serializing window updates, provisional records, final sample
+    /// commits, peer-confirmation updates, and `reset()` / `Drop` retractions so a concurrent
+    /// `reset()` can NEVER race between flag inspection and final commit. Never held across `.await`.
+    state: Mutex<StreamGoodputState>,
 }
 
 impl GoodputObservingStream {
-    fn new(inner: Box<dyn ProxyStream>, tracker: Arc<PassiveGoodputTracker>) -> Self {
-        let stream_obs_id = tracker.next_stream_obs_id();
+    fn with_obs_id(
+        inner: Box<dyn ProxyStream>,
+        tracker: Arc<PassiveGoodputTracker>,
+        stream_obs_id: u64,
+        peer_confirmed: bool,
+    ) -> Self {
         Self {
             inner,
             tracker,
             stream_obs_id,
-            download: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Download)),
-            upload: Mutex::new(DirectionalGoodputWindow::new(TransferDirection::Upload)),
-            errored_or_reset: AtomicBool::new(false),
-            download_completed: AtomicBool::new(false),
-            upload_completed: AtomicBool::new(false),
+            state: Mutex::new(StreamGoodputState {
+                download: DirectionalGoodputWindow::new(TransferDirection::Download),
+                upload: DirectionalGoodputWindow::new(TransferDirection::Upload),
+                errored_or_reset: false,
+                download_completed: false,
+                upload_completed: false,
+                download_committed: false,
+                upload_committed: false,
+                peer_confirmed,
+            }),
         }
     }
 
-    fn discard_all(&self) {
-        self.errored_or_reset.store(true, Ordering::Release);
-        self.download
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
-        self.upload
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
+    fn discard_all_locked(&self, st: &mut StreamGoodputState) {
+        st.errored_or_reset = true;
+        st.download.reset();
+        st.upload.reset();
         self.tracker.discard_stream_sample(self.stream_obs_id);
+    }
+
+    fn discard_all(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.discard_all_locked(&mut st);
     }
 
     fn record_io(
@@ -811,24 +909,28 @@ impl GoodputObservingStream {
         op_start: Instant,
         op_end: Instant,
     ) {
-        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
-            self.discard_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.errored_or_reset || !self.tracker.is_valid() {
+            self.discard_all_locked(&mut st);
             return;
         }
+        // For L2/L3/L4 (where `open()` only enqueued `OPEN` locally), receiving real non-empty
+        // inbound payload bytes is the first peer-confirmed response proving bidirectional flow.
+        if direction == TransferDirection::Download
+            && bytes > 0
+            && !st.peer_confirmed
+            && self
+                .tracker
+                .record_verified_stream_for_id(self.stream_obs_id, op_end)
+        {
+            st.peer_confirmed = true;
+        }
         let sample = match direction {
-            TransferDirection::Download => self
-                .download
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_io(bytes, op_start, op_end),
-            TransferDirection::Upload => self
-                .upload
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_io(bytes, op_start, op_end),
+            TransferDirection::Download => st.download.record_io(bytes, op_start, op_end),
+            TransferDirection::Upload => st.upload.record_io(bytes, op_start, op_end),
         };
         if let Some((sample_bytes, sample_dur)) = sample
-            && !self.tracker.commit_stream_sample(
+            && !self.tracker.record_provisional_stream_sample(
                 direction,
                 self.stream_obs_id,
                 sample_bytes,
@@ -836,63 +938,61 @@ impl GoodputObservingStream {
                 op_end,
             )
         {
-            self.discard_all();
+            self.discard_all_locked(&mut st);
         }
     }
 
-    fn flush_direction(&self, direction: TransferDirection) {
-        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
-            self.discard_all();
+    fn finalize_direction_locked(
+        &self,
+        st: &mut StreamGoodputState,
+        direction: TransferDirection,
+        now: Instant,
+    ) {
+        if st.errored_or_reset || !self.tracker.is_valid() {
+            self.discard_all_locked(st);
             return;
         }
-        let sample = match direction {
-            TransferDirection::Download => self
-                .download
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish(),
-            TransferDirection::Upload => self
-                .upload
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish(),
+        let (tail, already_committed) = match direction {
+            TransferDirection::Download => (st.download.finish(), st.download_committed),
+            TransferDirection::Upload => (st.upload.finish(), st.upload_committed),
         };
-        if let Some((sample_bytes, sample_dur)) = sample {
-            let _ = self.tracker.commit_stream_sample(
-                direction,
-                self.stream_obs_id,
-                sample_bytes,
-                sample_dur,
-                Instant::now(),
-            );
+        if already_committed {
+            return;
+        }
+        let _ = self
+            .tracker
+            .finalize_stream_sample(direction, self.stream_obs_id, tail, now);
+        match direction {
+            TransferDirection::Download => st.download_committed = true,
+            TransferDirection::Upload => st.upload_committed = true,
         }
     }
 }
 
 impl Drop for GoodputObservingStream {
     fn drop(&mut self) {
-        if self.errored_or_reset.load(Ordering::Acquire) || !self.tracker.is_valid() {
-            self.discard_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.errored_or_reset || !self.tracker.is_valid() {
+            self.discard_all_locked(&mut st);
             return;
         }
-        // Only flush directions that reached clean completion (`close()`, `shutdown_write()`, or
-        // clean EOF). Dropping a stream mid-flight without clean completion is an abort/cancel and
-        // MUST NOT flush an incomplete sample into transport history.
-        if self.upload_completed.load(Ordering::Acquire) {
-            self.flush_direction(TransferDirection::Upload);
+        let now = Instant::now();
+        // Only finalize directions that reached clean completion (`close()`, `shutdown_write()`,
+        // or clean EOF). Dropping a stream mid-flight without clean completion retracts all
+        // provisional/uncommitted samples (and any dependent positive events/timestamps).
+        if st.upload_completed {
+            self.finalize_direction_locked(&mut st, TransferDirection::Upload, now);
         } else {
-            self.upload
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            st.upload.reset();
+            self.tracker
+                .discard_stream_direction(self.stream_obs_id, TransferDirection::Upload);
         }
-        if self.download_completed.load(Ordering::Acquire) {
-            self.flush_direction(TransferDirection::Download);
+        if st.download_completed {
+            self.finalize_direction_locked(&mut st, TransferDirection::Download, now);
         } else {
-            self.download
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
+            st.download.reset();
+            self.tracker
+                .discard_stream_direction(self.stream_obs_id, TransferDirection::Download);
         }
     }
 }
@@ -915,8 +1015,14 @@ impl ProxyStream for GoodputObservingStream {
         let res = self.inner.recv().await;
         match &res {
             Ok(chunk) if chunk.is_empty() => {
-                self.download_completed.store(true, Ordering::Release);
-                self.flush_direction(TransferDirection::Download);
+                let now = Instant::now();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.errored_or_reset || !self.tracker.is_valid() {
+                    self.discard_all_locked(&mut st);
+                } else {
+                    st.download_completed = true;
+                    self.finalize_direction_locked(&mut st, TransferDirection::Download, now);
+                }
             }
             Ok(chunk) => self.record_io(
                 TransferDirection::Download,
@@ -932,8 +1038,14 @@ impl ProxyStream for GoodputObservingStream {
     async fn shutdown_write(&self) -> Result<()> {
         let res = self.inner.shutdown_write().await;
         if res.is_ok() {
-            self.upload_completed.store(true, Ordering::Release);
-            self.flush_direction(TransferDirection::Upload);
+            let now = Instant::now();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.errored_or_reset || !self.tracker.is_valid() {
+                self.discard_all_locked(&mut st);
+            } else {
+                st.upload_completed = true;
+                self.finalize_direction_locked(&mut st, TransferDirection::Upload, now);
+            }
         } else {
             self.discard_all();
         }
@@ -943,10 +1055,16 @@ impl ProxyStream for GoodputObservingStream {
     async fn close(&self) -> Result<()> {
         let res = self.inner.close().await;
         if res.is_ok() {
-            self.upload_completed.store(true, Ordering::Release);
-            self.download_completed.store(true, Ordering::Release);
-            self.flush_direction(TransferDirection::Upload);
-            self.flush_direction(TransferDirection::Download);
+            let now = Instant::now();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.errored_or_reset || !self.tracker.is_valid() {
+                self.discard_all_locked(&mut st);
+            } else {
+                st.upload_completed = true;
+                st.download_completed = true;
+                self.finalize_direction_locked(&mut st, TransferDirection::Upload, now);
+                self.finalize_direction_locked(&mut st, TransferDirection::Download, now);
+            }
         } else {
             self.discard_all();
         }
@@ -972,11 +1090,17 @@ struct GoodputObservingDatagram {
     errored_or_reset: bool,
     download_completed: bool,
     upload_completed: bool,
+    download_committed: bool,
+    upload_committed: bool,
+    peer_confirmed: bool,
 }
 
 impl GoodputObservingDatagram {
-    fn new(inner: Box<dyn DatagramFlow>, tracker: Arc<PassiveGoodputTracker>) -> Self {
-        let stream_obs_id = tracker.next_stream_obs_id();
+    fn with_obs_id(
+        inner: Box<dyn DatagramFlow>,
+        tracker: Arc<PassiveGoodputTracker>,
+        stream_obs_id: u64,
+    ) -> Self {
         Self {
             inner,
             tracker,
@@ -986,6 +1110,9 @@ impl GoodputObservingDatagram {
             errored_or_reset: false,
             download_completed: false,
             upload_completed: false,
+            download_committed: false,
+            upload_committed: false,
+            peer_confirmed: false,
         }
     }
 
@@ -1003,30 +1130,36 @@ impl GoodputObservingDatagram {
         }
         let now = Instant::now();
         if self.upload_completed {
-            if let Some((b, d)) = self.upload.finish() {
-                let _ = self.tracker.commit_stream_sample(
+            if !self.upload_committed {
+                let tail = self.upload.finish();
+                let _ = self.tracker.finalize_stream_sample(
                     TransferDirection::Upload,
                     self.stream_obs_id,
-                    b,
-                    d,
+                    tail,
                     now,
                 );
+                self.upload_committed = true;
             }
         } else {
             self.upload.reset();
+            self.tracker
+                .discard_stream_direction(self.stream_obs_id, TransferDirection::Upload);
         }
         if self.download_completed {
-            if let Some((b, d)) = self.download.finish() {
-                let _ = self.tracker.commit_stream_sample(
+            if !self.download_committed {
+                let tail = self.download.finish();
+                let _ = self.tracker.finalize_stream_sample(
                     TransferDirection::Download,
                     self.stream_obs_id,
-                    b,
-                    d,
+                    tail,
                     now,
                 );
+                self.download_committed = true;
             }
         } else {
             self.download.reset();
+            self.tracker
+                .discard_stream_direction(self.stream_obs_id, TransferDirection::Download);
         }
     }
 }
@@ -1050,7 +1183,7 @@ impl DatagramFlow for GoodputObservingDatagram {
                 } else {
                     let op_end = Instant::now();
                     if let Some((b, d)) = self.upload.record_io(len, op_start, op_end)
-                        && !self.tracker.commit_stream_sample(
+                        && !self.tracker.record_provisional_stream_sample(
                             TransferDirection::Upload,
                             self.stream_obs_id,
                             b,
@@ -1074,14 +1207,15 @@ impl DatagramFlow for GoodputObservingDatagram {
             Ok(chunk) if chunk.is_empty() => {
                 self.download_completed = true;
                 if !self.errored_or_reset && self.tracker.is_valid() {
-                    if let Some((b, d)) = self.download.finish() {
-                        let _ = self.tracker.commit_stream_sample(
+                    if !self.download_committed {
+                        let tail = self.download.finish();
+                        let _ = self.tracker.finalize_stream_sample(
                             TransferDirection::Download,
                             self.stream_obs_id,
-                            b,
-                            d,
+                            tail,
                             Instant::now(),
                         );
+                        self.download_committed = true;
                     }
                 } else {
                     self.discard_all();
@@ -1092,10 +1226,19 @@ impl DatagramFlow for GoodputObservingDatagram {
                     self.discard_all();
                 } else {
                     let op_end = Instant::now();
+                    // Receiving an actual non-empty return datagram proves end-to-end return
+                    // datagram delivery (for both L1 QUIC CONNECT-UDP and L2/L3/L4 mux UDP).
+                    if !self.peer_confirmed
+                        && self
+                            .tracker
+                            .record_verified_stream_for_id(self.stream_obs_id, op_end)
+                    {
+                        self.peer_confirmed = true;
+                    }
                     if let Some((b, d)) =
                         self.download
                             .record_io(chunk.len() as u64, op_start, op_end)
-                        && !self.tracker.commit_stream_sample(
+                        && !self.tracker.record_provisional_stream_sample(
                             TransferDirection::Download,
                             self.stream_obs_id,
                             b,
@@ -1115,9 +1258,11 @@ impl DatagramFlow for GoodputObservingDatagram {
     async fn close(&mut self) -> Result<()> {
         let res = self.inner.close().await;
         if res.is_ok() {
-            self.upload_completed = true;
-            self.download_completed = true;
-            self.flush_completed();
+            if !self.errored_or_reset {
+                self.upload_completed = true;
+                self.download_completed = true;
+                self.flush_completed();
+            }
         } else {
             self.discard_all();
         }
@@ -1134,22 +1279,11 @@ impl DatagramFlow for GoodputObservingDatagram {
 pub(crate) struct GoodputObservingTunnel {
     inner: Box<dyn Tunnel>,
     tracker: Arc<PassiveGoodputTracker>,
-    stream_verified: AtomicBool,
 }
 
 impl GoodputObservingTunnel {
     pub(crate) fn new(inner: Box<dyn Tunnel>, tracker: Arc<PassiveGoodputTracker>) -> Self {
-        Self {
-            inner,
-            tracker,
-            stream_verified: AtomicBool::new(false),
-        }
-    }
-
-    fn mark_verified_stream_once(&self) {
-        if !self.stream_verified.swap(true, Ordering::AcqRel) {
-            let _ = self.tracker.record_verified_stream(Instant::now());
-        }
+        Self { inner, tracker }
     }
 }
 
@@ -1163,28 +1297,41 @@ impl Drop for GoodputObservingTunnel {
 impl Tunnel for GoodputObservingTunnel {
     async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
         let stream = self.inner.open(target).await?;
-        self.mark_verified_stream_once();
-        Ok(Box::new(GoodputObservingStream::new(
+        let stream_obs_id = self.tracker.next_stream_obs_id();
+        // L1 QUICv2 `open()` completes an HTTP/3 `CONNECT` -> `200 OK` round-trip with the peer.
+        // L2 REALITY / L3 MicroPool / L4 DNS `open()` only enqueues a local mux `OPEN` frame
+        // prior to peer acceptance, so verification MUST wait for the first peer response bytes.
+        let peer_confirmed_on_open = self.tracker.binding().tier == AegisTier::L1QuicV2
+            && self
+                .tracker
+                .record_verified_stream_for_id(stream_obs_id, Instant::now());
+        Ok(Box::new(GoodputObservingStream::with_obs_id(
             stream,
             Arc::clone(&self.tracker),
+            stream_obs_id,
+            peer_confirmed_on_open,
         )))
     }
 
     async fn open_datagram(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
         let flow = self.inner.open_datagram(target).await?;
-        self.mark_verified_stream_once();
-        Ok(Box::new(GoodputObservingDatagram::new(
+        let stream_obs_id = self.tracker.next_stream_obs_id();
+        // Neither L1 CONNECT-UDP 200 OK nor L2 local OPEN proves return datagram delivery:
+        // defer verification until `GoodputObservingDatagram::recv()` yields a return datagram.
+        Ok(Box::new(GoodputObservingDatagram::with_obs_id(
             flow,
             Arc::clone(&self.tracker),
+            stream_obs_id,
         )))
     }
 
     async fn open_icmp(&self, target: &str) -> Result<Box<dyn DatagramFlow>> {
         let flow = self.inner.open_icmp(target).await?;
-        self.mark_verified_stream_once();
-        Ok(Box::new(GoodputObservingDatagram::new(
+        let stream_obs_id = self.tracker.next_stream_obs_id();
+        Ok(Box::new(GoodputObservingDatagram::with_obs_id(
             flow,
             Arc::clone(&self.tracker),
+            stream_obs_id,
         )))
     }
 
@@ -1203,6 +1350,14 @@ impl Tunnel for GoodputObservingTunnel {
 
     fn transport_kind(&self) -> Option<TransportKind> {
         self.inner.transport_kind()
+    }
+
+    fn supports_liveness_probe(&self) -> bool {
+        self.inner.supports_liveness_probe()
+    }
+
+    async fn probe_liveness(&self, timeout: Duration) -> Option<bool> {
+        self.inner.probe_liveness(timeout).await
     }
 }
 
@@ -1340,20 +1495,15 @@ impl RealTransport {
         let pacer = self.pacer();
         let decision_log = self.decision_log();
         let budget = self.dial_budget();
-        let route_key = self.route_key_for_uri(&parsed).as_key();
+        // Snapshot `(network_scope, network_epoch, route_key, attempt_id, observed_udp_mark_token)`
+        // atomically at dial start so ALL resulting side effects can be deferred and committed
+        // strictly under `network_epoch` validation.
+        let snapshot = cache.snapshot_dial_context(&parsed, self.network_id.as_deref());
+        let route_key = snapshot.route_key.clone();
 
         match pref {
             TransportPref::Auto => {
-                dial_auto(
-                    parsed,
-                    route_key,
-                    cache,
-                    pacer,
-                    decision_log,
-                    budget,
-                    cancel,
-                )
-                .await
+                dial_auto(parsed, snapshot, cache, pacer, decision_log, budget, cancel).await
             }
             TransportPref::Quic => {
                 let res = tokio::select! {
@@ -1362,10 +1512,9 @@ impl RealTransport {
                     res = dial_quic_classified(&parsed, QUIC_EXPLICIT_TIMEOUT) => res,
                 };
                 if let Ok(ref tunnel) = res {
-                    record_manual_active_dial(
+                    stage_manual_active_dial(
                         &cache,
-                        &route_key,
-                        &parsed.server_addr,
+                        snapshot,
                         AegisTier::L1QuicV2,
                         tunnel.transport_kind().unwrap_or(TransportKind::Udp),
                     );
@@ -1379,10 +1528,9 @@ impl RealTransport {
                     res = dial_reality_direct_classified(&parsed, &route_key, &cache, &pacer) => res,
                 };
                 if let Ok(ref tunnel) = res {
-                    record_manual_active_dial(
+                    stage_manual_active_dial(
                         &cache,
-                        &route_key,
-                        &parsed.server_addr,
+                        snapshot,
                         AegisTier::L2Reality,
                         tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
                     );
@@ -1396,10 +1544,9 @@ impl RealTransport {
                     res = dial_micro_pool_classified(&parsed, &route_key, &cache, &pacer) => res,
                 };
                 if let Ok(ref tunnel) = res {
-                    record_manual_active_dial(
+                    stage_manual_active_dial(
                         &cache,
-                        &route_key,
-                        &parsed.server_addr,
+                        snapshot,
                         AegisTier::L3MicroPool,
                         tunnel.transport_kind().unwrap_or(TransportKind::Tcp),
                     );
@@ -1413,10 +1560,9 @@ impl RealTransport {
                     res = dial_dns_classified(&parsed) => res,
                 };
                 if let Ok(ref tunnel) = res {
-                    record_manual_active_dial(
+                    stage_manual_active_dial(
                         &cache,
-                        &route_key,
-                        &parsed.server_addr,
+                        snapshot,
                         AegisTier::L4DnsEmergency,
                         tunnel.transport_kind().unwrap_or(TransportKind::Udp),
                     );
@@ -1623,6 +1769,7 @@ async fn dial_reality_adaptive_classified(
     route_key: &str,
     cache: &Arc<NetworkProfileCache>,
     pacer: &HandshakePacer,
+    deferred_updates: &Arc<Mutex<DeferredRealityHealthUpdates>>,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
     let guard = FreezeCooldownGuard::new(Arc::clone(cache), route_key);
     let initial_opts = ClientDialOptions {
@@ -1677,9 +1824,12 @@ async fn dial_reality_adaptive_classified(
     }
 
     let next_sni = if has_alt_sni {
-        cache.advance_sni(route_key);
+        deferred_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advance_sni = true;
         cache
-            .select_sni(route_key, &parsed.sni_pool, &parsed.client.sni)
+            .select_sni_with_offset(route_key, &parsed.sni_pool, &parsed.client.sni, 1)
             .to_string()
     } else {
         initial_sni.clone()
@@ -1701,7 +1851,10 @@ async fn dial_reality_adaptive_classified(
         .await
         {
             Ok(tunnel) => {
-                cache.mark_sni_rst(route_key);
+                deferred_updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_sni_rst = true;
                 return Ok(Box::new(FreezeDetectingTunnel::new(
                     Box::new(tunnel),
                     Arc::clone(cache),
@@ -1751,11 +1904,14 @@ async fn dial_reality_adaptive_classified(
         .await
         {
             Ok(tunnel) => {
-                if fell_back_classic {
-                    cache.mark_pq_dropped(route_key);
-                }
-                if escalated_desync {
-                    cache.mark_sni_rst(route_key);
+                {
+                    let mut u = deferred_updates.lock().unwrap_or_else(|e| e.into_inner());
+                    if fell_back_classic {
+                        u.mark_pq_dropped = true;
+                    }
+                    if escalated_desync {
+                        u.mark_sni_rst = true;
+                    }
                 }
                 return Ok(Box::new(FreezeDetectingTunnel::new(
                     Box::new(tunnel),
@@ -2039,54 +2195,57 @@ fn push_decision(
         });
 }
 
-/// Record the UDP health mark for a race-budget `TimedOut` L1 QUIC attempt:
-/// - If UDP never started (e.g. still resolving DNS when race budget expired): leave UDP cache
-///   unchanged.
-/// - If UDP dwelled for `< min_udp_dead_dwell`: mark short 45s `udp_uncertain` instead of 10m
-///   `udp_dead` so a short race budget cannot poison QUIC for 10 minutes.
-/// - Otherwise (`dwell >= min_udp_dead_dwell`): mark confirmed 10m `udp_dead`.
-fn extract_server_addr_from_route_key(route_key: &str) -> String {
-    let without_net = route_key
-        .split_once("::")
-        .map_or(route_key, |(_, rest)| rest);
-    without_net
-        .split_once("|q=")
-        .map_or(without_net, |(tcp, _)| tcp)
-        .to_string()
-}
-
-fn record_manual_active_dial(
-    cache: &NetworkProfileCache,
-    route_key: &str,
-    server_addr: &str,
+fn stage_manual_active_dial(
+    cache: &Arc<NetworkProfileCache>,
+    snapshot: DialSnapshot,
     tier: AegisTier,
     transport_kind: TransportKind,
 ) {
     let dial_generation = cache.next_connection_generation();
-    cache.set_active_dial(ActiveDialInfo {
+    let active_dial = ActiveDialInfo {
         dial_generation,
         tier,
         transport_kind,
-        route_key: route_key.to_string(),
-        server_addr: server_addr.to_string(),
-        network_scope: cache.current_network(),
+        route_key: snapshot.route_key.clone(),
+        server_addr: snapshot.server_addr.clone(),
+        network_scope: snapshot.network_scope.clone(),
         decision_reason: Some(format!(
             "Ручной выбор транспорта: {}",
             tier.short_tier_str()
         )),
         established_at: Instant::now(),
-    });
+    };
+    let commit = DeferredDialCommit {
+        cache: Arc::clone(cache),
+        decision_log: None,
+        staged_decisions: Vec::new(),
+        snapshot,
+        connect_records: Vec::new(),
+        udp_action: DeferredUdpAction::None,
+        reality_updates: DeferredRealityHealthUpdates::default(),
+        success: Some(DeferredDialSuccess {
+            tracker: None,
+            active_dial,
+            register_generation: true,
+        }),
+    };
+    let _ = stage_or_commit_deferred_dial(commit);
 }
 
-fn handle_l1_budget_timeout(
+/// Classify the deferred UDP health mark for a race-budget `TimedOut` L1 QUIC attempt:
+/// - If UDP never started (e.g. still resolving DNS when race budget expired): leave UDP cache
+///   unchanged.
+/// - If UDP dwelled for `< min_udp_dead_dwell`: mark short 45s `udp_uncertain` instead of 10m
+///   `udp_dead` so a short race budget cannot poison QUIC for 10 minutes.
+/// - Otherwise (`dwell >= min_udp_dead_dwell`): mark confirmed 10m `udp_dead`.
+fn classify_l1_budget_timeout(
     route_key: &str,
-    cache: &NetworkProfileCache,
-    decision_log: &Arc<Mutex<DecisionLog>>,
+    staged_log: &Arc<Mutex<DecisionLog>>,
     udp_started: bool,
     udp_dwell: Option<Duration>,
     min_udp_dead_dwell: Duration,
     winner_name: Option<&str>,
-) -> String {
+) -> (DeferredUdpAction, String) {
     if !udp_started {
         tracing::debug!(
             route = route_key,
@@ -2096,13 +2255,13 @@ fn handle_l1_budget_timeout(
             "Бюджет подключения истёк до отправки UDP-пакетов L1 QUICv2; кэш UDP не изменён"
                 .to_string();
         push_decision(
-            decision_log,
+            staged_log,
             "udp_failure_non_blackhole",
             summary.clone(),
             Some(AegisTier::L1QuicV2.as_str().to_string()),
             None,
         );
-        return summary;
+        return (DeferredUdpAction::None, summary);
     }
 
     let dwell = udp_dwell.unwrap_or(Duration::ZERO);
@@ -2113,14 +2272,13 @@ fn handle_l1_budget_timeout(
             min_dead_dwell_ms = min_udp_dead_dwell.as_millis(),
             "overall race budget expired before L1 QUIC reached full UDP dwell; marking udp_uncertain instead of udp_dead"
         );
-        cache.mark_udp_uncertain(route_key);
         let summary = format!(
             "Бюджет подключения истёк до полного таймаута L1 QUICv2 ({} мс); UDP помечен неопределённым на {} с",
             dwell.as_millis(),
             UDP_UNCERTAIN_TTL.as_secs()
         );
         push_decision(
-            decision_log,
+            staged_log,
             "udp_marked_uncertain",
             summary.clone(),
             winner_name
@@ -2128,7 +2286,7 @@ fn handle_l1_budget_timeout(
                 .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
             winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
         );
-        return summary;
+        return (DeferredUdpAction::MarkUncertain, summary);
     }
 
     tracing::debug!(
@@ -2137,7 +2295,6 @@ fn handle_l1_budget_timeout(
         ?winner_name,
         "L1 QUICv2 timed out after sufficient UDP dwell; caching udp_dead for 10m"
     );
-    cache.mark_udp_dead(route_key);
     let summary = match winner_name {
         Some(w) => format!(
             "L1 QUICv2 не ответил по UDP к дедлайну (выбран {w}); UDP помечен недоступным на 10 мин"
@@ -2147,7 +2304,7 @@ fn handle_l1_budget_timeout(
         }
     };
     push_decision(
-        decision_log,
+        staged_log,
         "udp_marked_dead",
         summary.clone(),
         winner_name
@@ -2155,32 +2312,26 @@ fn handle_l1_budget_timeout(
             .or_else(|| Some(AegisTier::L1QuicV2.as_str().to_string())),
         winner_name.map(|_| AegisTier::L1QuicV2.as_str().to_string()),
     );
-    summary
+    (DeferredUdpAction::MarkDead, summary)
 }
 
 /// Core staggered transport racing driver invoked by [`dial_auto`].
 ///
-/// Runs [`ConnectionManager::race_transports`] with `budget` (default: 8s total, 600ms stagger,
-/// 2 max concurrent), records human-readable [`DecisionEvent`]s into `decision_log`, updates
-/// per-`(network, server, transport)` passive connect history, and distinguishes:
-/// - `L1QuicV2` winner -> clears any UDP mark (`clear_udp_marks`).
-/// - `L1QuicV2` [`CandidateStatus::CancelledByWinner`] -> marks only short 45s `udp_uncertain`
-///   (if UDP packets started) and NEVER 10-minute `udp_dead`.
-/// - `L1QuicV2` [`CandidateStatus::TimedOut`] -> marks `udp_uncertain` when race budget expired
-///   before QUIC had sufficient UDP dwell (`< min_udp_dead_dwell`), leaves cache unchanged if UDP
-///   never started (e.g. still resolving DNS), and marks 10-minute `udp_dead` only after full dwell.
-/// - `L1QuicV2` [`CandidateStatus::ExplicitError`] with `failure.should_mark_udp_dead()` and
-///   confirmed UDP start -> marks 10-minute `udp_dead`.
+/// Snapshots `DialSnapshot` at dial start and defers ALL side effects (connect history,
+/// token-guarded UDP mark transitions, REALITY health marks, active generation binding,
+/// `ActiveDialInfo`, and `DecisionLog` events) into a single [`DeferredDialCommit`] applied
+/// atomically only if `network_epoch` is still current when publishing.
 #[allow(clippy::too_many_arguments)]
 async fn race_auto_candidates_tracked<F, Fut>(
     candidates: Vec<TransportCandidate>,
-    route_key: &str,
+    snapshot: DialSnapshot,
     cache: &Arc<NetworkProfileCache>,
     decision_log: &Arc<Mutex<DecisionLog>>,
     budget: DialBudget,
     cancel: CancelToken,
     quic_tracker: QuicAttemptTracker,
     legacy_udp_started: Option<Arc<AtomicBool>>,
+    reality_updates: Option<Arc<Mutex<DeferredRealityHealthUpdates>>>,
     min_udp_dead_dwell: Duration,
     dial_tier: F,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure>
@@ -2188,10 +2339,14 @@ where
     F: Fn(TransportCandidate) -> Fut,
     Fut: Future<Output = std::result::Result<Box<dyn Tunnel>, ConnectionFailure>> + Send + 'static,
 {
+    let route_key = snapshot.route_key.clone();
     let had_quic = candidates
         .iter()
         .any(|c| c.tier == Some(AegisTier::L1QuicV2));
-    let manager = ConnectionManager::with_decision_log(budget, Arc::clone(decision_log));
+    // Stage all DecisionEvents locally during the race so a cancelled or stale-epoch dial
+    // NEVER leaks events into the shared DecisionLog.
+    let staged_log = Arc::new(Mutex::new(DecisionLog::new()));
+    let manager = ConnectionManager::with_decision_log(budget, Arc::clone(&staged_log));
 
     let resolve_udp_state = |attempt_dwell: Option<Duration>| -> (bool, Option<Duration>) {
         if quic_tracker.udp_started() {
@@ -2213,43 +2368,42 @@ where
                 Some(CandidateStatus::Succeeded(d)) => Some(d),
                 _ => Some(outcome.elapsed),
             };
+            let mut connect_records = Vec::new();
             if let Some(tier) = winner_tier {
-                cache.record_transport_connect(route_key, tier, true, winner_elapsed);
+                connect_records.push((tier, true, winner_elapsed));
             }
             for attempt in &outcome.attempts {
                 if let CandidateStatus::ExplicitError(failure) = attempt.status
                     && failure.penalizes_endpoint()
                     && let Some(tier) = tier_from_name(&attempt.candidate_name)
                 {
-                    cache.record_transport_connect(route_key, tier, false, None);
+                    connect_records.push((tier, false, None));
                 }
             }
 
             let mut dial_decision_reason: Option<String> = None;
+            let mut udp_action = DeferredUdpAction::None;
 
             if winner_tier == Some(AegisTier::L1QuicV2) {
-                // Defer full UDP mark clearing until the first user stream/datagram open succeeds
-                // on `GoodputObservingTunnel` (downgrading `udp_dead` -> `udp_uncertain` on
-                // handshake win so a handshake whose first `CONNECT` fails cannot falsely claim
-                // UDP is verified/healthy).
-                cache.downgrade_udp_dead_to_uncertain(route_key);
+                // Defer full UDP mark clearing until the first peer-confirmed stream/return
+                // datagram on `GoodputObservingTunnel`, and downgrade `udp_dead` -> `udp_uncertain`
+                // ONLY if the exact `observed_udp_mark_token` from dial start is still current.
+                udp_action = DeferredUdpAction::DowngradeDeadToUncertain;
             } else if had_quic {
                 let l1_attempt = outcome.attempt_of(AegisTier::L1QuicV2.as_str());
                 let (udp_started, udp_dwell) =
                     resolve_udp_state(l1_attempt.and_then(|a| a.dwell_elapsed));
                 match l1_attempt.map(|a| a.status) {
                     Some(CandidateStatus::CancelledByWinner) => {
-                        // Losing a staggered race to a faster fallback is NOT confirmed UDP
-                        // blackout: record a short 45s uncertainty mark and keep L1 eligible.
                         if udp_started {
                             tracing::debug!(
-                                route = route_key,
+                                route = %route_key,
                                 winner = %outcome.winner_name,
                                 elapsed_ms = outcome.elapsed.as_millis(),
                                 "L1 QUICv2 cancelled by faster fallback winner; caching udp_uncertain for {}s",
                                 UDP_UNCERTAIN_TTL.as_secs()
                             );
-                            cache.mark_udp_uncertain(route_key);
+                            udp_action = DeferredUdpAction::MarkUncertain;
                             let summary = format!(
                                 "L1 QUICv2 отменён после победы {} ({} мс); UDP помечен неопределённым на {} с",
                                 outcome.winner_name,
@@ -2257,7 +2411,7 @@ where
                                 UDP_UNCERTAIN_TTL.as_secs()
                             );
                             push_decision(
-                                decision_log,
+                                &staged_log,
                                 "udp_marked_uncertain",
                                 summary.clone(),
                                 Some(outcome.winner_name.clone()),
@@ -2267,32 +2421,32 @@ where
                         }
                     }
                     Some(CandidateStatus::TimedOut) => {
-                        let summary = handle_l1_budget_timeout(
-                            route_key,
-                            cache,
-                            decision_log,
+                        let (action, summary) = classify_l1_budget_timeout(
+                            &route_key,
+                            &staged_log,
                             udp_started,
                             udp_dwell,
                             min_udp_dead_dwell,
                             Some(&outcome.winner_name),
                         );
+                        udp_action = action;
                         dial_decision_reason = Some(summary);
                     }
                     Some(CandidateStatus::ExplicitError(failure)) => {
                         if failure.should_mark_udp_dead() && udp_started {
                             tracing::debug!(
-                                route = route_key,
+                                route = %route_key,
                                 ?failure,
                                 winner = %outcome.winner_name,
                                 "L1 QUICv2 failed with confirmed UDP blackout signature; caching udp_dead for 10m"
                             );
-                            cache.mark_udp_dead(route_key);
+                            udp_action = DeferredUdpAction::MarkDead;
                             let summary = format!(
                                 "L1 QUICv2 не отвечает по UDP ({}); UDP помечен недоступным на 10 мин",
                                 failure.as_str()
                             );
                             push_decision(
-                                decision_log,
+                                &staged_log,
                                 "udp_marked_dead",
                                 summary.clone(),
                                 Some(outcome.winner_name.clone()),
@@ -2301,7 +2455,7 @@ where
                             dial_decision_reason = Some(summary);
                         } else {
                             tracing::debug!(
-                                route = route_key,
+                                route = %route_key,
                                 ?failure,
                                 udp_started,
                                 "L1 QUICv2 failed without confirmed UDP blackout; leaving UDP cache unchanged"
@@ -2311,7 +2465,7 @@ where
                                 failure.as_str()
                             );
                             push_decision(
-                                decision_log,
+                                &staged_log,
                                 "udp_failure_non_blackhole",
                                 summary.clone(),
                                 Some(AegisTier::L1QuicV2.as_str().to_string()),
@@ -2328,7 +2482,20 @@ where
                     | None => {}
                 }
             }
-            let wrapped = if let Some(tier) = winner_tier {
+
+            let staged_decisions: Vec<_> = staged_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries()
+                .iter()
+                .cloned()
+                .collect();
+            let reality_updates_val = reality_updates
+                .as_ref()
+                .map(|u| *u.lock().unwrap_or_else(|e| e.into_inner()))
+                .unwrap_or_default();
+
+            let (wrapped, success_binding) = if let Some(tier) = winner_tier {
                 let conn_gen = cache.next_connection_generation();
                 let transport_kind = outcome.value.transport_kind().unwrap_or(match tier {
                     AegisTier::L1QuicV2 | AegisTier::L4DnsEmergency => TransportKind::Udp,
@@ -2341,28 +2508,54 @@ where
                         winner_elapsed.unwrap_or(outcome.elapsed).as_millis()
                     )
                 });
-                let tracker =
-                    PassiveGoodputTracker::bind(Arc::clone(cache), route_key, tier, conn_gen);
-                cache.set_active_dial(ActiveDialInfo {
+                // Create tracker in pending (unactivated) state so active_route_generations is
+                // NEVER mutated before `DeferredDialCommit` verifies `network_epoch` atomically.
+                let tracker = PassiveGoodputTracker::new_pending(
+                    Arc::clone(cache),
+                    &snapshot,
+                    tier,
+                    conn_gen,
+                );
+                let active_dial = ActiveDialInfo {
                     dial_generation: conn_gen,
                     tier,
                     transport_kind,
-                    route_key: tracker.binding().route_key.clone(),
-                    server_addr: extract_server_addr_from_route_key(route_key),
-                    network_scope: tracker.binding().network_scope.clone(),
+                    route_key: snapshot.route_key.clone(),
+                    server_addr: snapshot.server_addr.clone(),
+                    network_scope: snapshot.network_scope.clone(),
                     decision_reason: Some(reason),
                     established_at: Instant::now(),
-                });
-                Box::new(GoodputObservingTunnel::new(outcome.value, tracker)) as Box<dyn Tunnel>
+                };
+                let wrapped = Box::new(GoodputObservingTunnel::new(
+                    outcome.value,
+                    Arc::clone(&tracker),
+                )) as Box<dyn Tunnel>;
+                (
+                    wrapped,
+                    Some(DeferredDialSuccess {
+                        tracker: Some(tracker),
+                        active_dial,
+                        register_generation: true,
+                    }),
+                )
             } else {
-                outcome.value
+                (outcome.value, None)
             };
+
+            let commit = DeferredDialCommit {
+                cache: Arc::clone(cache),
+                decision_log: Some(Arc::clone(decision_log)),
+                staged_decisions,
+                snapshot,
+                connect_records,
+                udp_action,
+                reality_updates: reality_updates_val,
+                success: success_binding,
+            };
+            let _ = stage_or_commit_deferred_dial(commit);
             Ok(wrapped)
         }
         Err(race_err) => {
-            // Only mark udp_dead on an all-failed race if L1 hit a confirmed UDP blackout
-            // (after sufficient UDP dwell or explicit UDP blackout error) AND no candidate
-            // observed a local offline or DNS outage.
             let local_outage = race_err.attempts.iter().any(|a| {
                 matches!(
                     a.status,
@@ -2372,6 +2565,8 @@ where
                     )
                 )
             });
+            let mut connect_records = Vec::new();
+            let mut udp_action = DeferredUdpAction::None;
             if !local_outage {
                 for attempt in &race_err.attempts {
                     let penalize = match attempt.status {
@@ -2383,7 +2578,7 @@ where
                         | CandidateStatus::CancelledExternally => false,
                     };
                     if penalize && let Some(tier) = tier_from_name(&attempt.candidate_name) {
-                        cache.record_transport_connect(route_key, tier, false, None);
+                        connect_records.push((tier, false, None));
                     }
                 }
                 if had_quic {
@@ -2392,21 +2587,21 @@ where
                         resolve_udp_state(l1_attempt.and_then(|a| a.dwell_elapsed));
                     match l1_attempt.map(|a| a.status) {
                         Some(CandidateStatus::TimedOut) => {
-                            let _ = handle_l1_budget_timeout(
-                                route_key,
-                                cache,
-                                decision_log,
+                            let (action, _) = classify_l1_budget_timeout(
+                                &route_key,
+                                &staged_log,
                                 udp_started,
                                 udp_dwell,
                                 min_udp_dead_dwell,
                                 None,
                             );
+                            udp_action = action;
                         }
                         Some(CandidateStatus::ExplicitError(failure)) => {
                             if failure.should_mark_udp_dead() && udp_started {
-                                cache.mark_udp_dead(route_key);
+                                udp_action = DeferredUdpAction::MarkDead;
                                 push_decision(
-                                    decision_log,
+                                    &staged_log,
                                     "udp_marked_dead",
                                     format!(
                                         "L1 QUICv2 не отвечает по UDP ({}); UDP помечен недоступным на 10 мин",
@@ -2417,7 +2612,7 @@ where
                                 );
                             } else {
                                 push_decision(
-                                    decision_log,
+                                    &staged_log,
                                     "udp_failure_non_blackhole",
                                     format!(
                                         "Сбой L1 QUICv2 ({}); кэш UDP не изменён",
@@ -2438,6 +2633,32 @@ where
                     }
                 }
             }
+            let staged_decisions: Vec<_> = staged_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries()
+                .iter()
+                .cloned()
+                .collect();
+            let reality_updates_val = if local_outage {
+                DeferredRealityHealthUpdates::default()
+            } else {
+                reality_updates
+                    .as_ref()
+                    .map(|u| *u.lock().unwrap_or_else(|e| e.into_inner()))
+                    .unwrap_or_default()
+            };
+            let commit = DeferredDialCommit {
+                cache: Arc::clone(cache),
+                decision_log: Some(Arc::clone(decision_log)),
+                staged_decisions,
+                snapshot,
+                connect_records,
+                udp_action,
+                reality_updates: reality_updates_val,
+                success: None,
+            };
+            let _ = stage_or_commit_deferred_dial(commit);
             Err(race_err.primary_failure)
         }
     }
@@ -2445,7 +2666,7 @@ where
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-async fn race_auto_candidates<F, Fut>(
+pub(crate) async fn race_auto_candidates<F, Fut>(
     candidates: Vec<TransportCandidate>,
     route_key: &str,
     cache: &Arc<NetworkProfileCache>,
@@ -2459,15 +2680,17 @@ where
     F: Fn(TransportCandidate) -> Fut,
     Fut: Future<Output = std::result::Result<Box<dyn Tunnel>, ConnectionFailure>> + Send + 'static,
 {
+    let snapshot = cache.snapshot_dial_context_for_key(route_key);
     race_auto_candidates_tracked(
         candidates,
-        route_key,
+        snapshot,
         cache,
         decision_log,
         budget,
         cancel,
         QuicAttemptTracker::new(),
         Some(quic_udp_started),
+        None,
         QUIC_MIN_UDP_DEAD_DWELL,
         dial_tier,
     )
@@ -2476,33 +2699,36 @@ where
 
 async fn dial_auto(
     parsed: RealityUri,
-    route_key: String,
+    snapshot: DialSnapshot,
     cache: Arc<NetworkProfileCache>,
     pacer: Arc<HandshakePacer>,
     decision_log: Arc<Mutex<DecisionLog>>,
     budget: DialBudget,
     cancel: CancelToken,
 ) -> std::result::Result<Box<dyn Tunnel>, ConnectionFailure> {
-    let candidates = build_auto_candidates(&cache, &route_key, &parsed);
+    let candidates = build_auto_candidates(&cache, &snapshot.route_key, &parsed);
     let parsed = Arc::new(parsed);
-    let route_key_arc = Arc::new(route_key);
+    let route_key_arc = Arc::new(snapshot.route_key.clone());
     let quic_tracker = QuicAttemptTracker::new();
+    let reality_updates = Arc::new(Mutex::new(DeferredRealityHealthUpdates::default()));
 
     let cache_for_dial = Arc::clone(&cache);
     let pacer_for_dial = Arc::clone(&pacer);
     let route_for_dial = Arc::clone(&route_key_arc);
     let parsed_for_dial = Arc::clone(&parsed);
     let quic_tracker_for_dial = quic_tracker.clone();
+    let reality_updates_for_dial = Arc::clone(&reality_updates);
 
     race_auto_candidates_tracked(
         candidates,
-        &route_key_arc,
+        snapshot,
         &cache,
         &decision_log,
         budget,
         cancel,
         quic_tracker,
         None,
+        Some(reality_updates),
         QUIC_MIN_UDP_DEAD_DWELL,
         move |cand| {
             let parsed = Arc::clone(&parsed_for_dial);
@@ -2510,6 +2736,7 @@ async fn dial_auto(
             let cache = Arc::clone(&cache_for_dial);
             let pacer = Arc::clone(&pacer_for_dial);
             let quic_t = quic_tracker_for_dial.clone();
+            let r_updates = Arc::clone(&reality_updates_for_dial);
 
             async move {
                 match cand.tier {
@@ -2517,7 +2744,10 @@ async fn dial_auto(
                         dial_quic_classified_tracked(&parsed, QUIC_AUTO_TIMEOUT, Some(quic_t)).await
                     }
                     Some(AegisTier::L2Reality) => {
-                        dial_reality_adaptive_classified(&parsed, &route_key, &cache, &pacer).await
+                        dial_reality_adaptive_classified(
+                            &parsed, &route_key, &cache, &pacer, &r_updates,
+                        )
+                        .await
                     }
                     Some(AegisTier::L3MicroPool) => {
                         dial_micro_pool_classified(&parsed, &route_key, &cache, &pacer).await
@@ -4493,7 +4723,7 @@ mod tests {
         let dns_stuck_tracker = QuicAttemptTracker::new();
         let err = race_auto_candidates_tracked(
             build_auto_candidates(&cache, &route_key, &parsed),
-            &route_key,
+            cache.snapshot_dial_context_for_key(&route_key),
             &cache,
             &decision_log,
             DialBudget {
@@ -4503,6 +4733,7 @@ mod tests {
             },
             CancelToken::new(),
             dns_stuck_tracker,
+            None,
             None,
             Duration::from_millis(80),
             |_cand| async move {
@@ -4523,7 +4754,7 @@ mod tests {
         let full_dwell_ref = full_dwell_tracker.clone();
         let err2 = race_auto_candidates_tracked(
             build_auto_candidates(&cache, &route_key, &parsed),
-            &route_key,
+            cache.snapshot_dial_context_for_key(&route_key),
             &cache,
             &decision_log,
             DialBudget {
@@ -4533,6 +4764,7 @@ mod tests {
             },
             CancelToken::new(),
             full_dwell_tracker,
+            None,
             None,
             Duration::from_millis(80),
             move |cand| {
@@ -4663,12 +4895,23 @@ mod tests {
                 i * 50 + 40
             );
         }
-        // Genuine stall AFTER upload stops (zero TX and zero RX for > 4s, still 0 bytes recv):
+        // M9: After an 8 MiB Content-Length POST finishes flushing WITHOUT TCP FIN, waiting > 4s
+        // for the server's HTTP response is OUTSIDE the [10 KiB..=32 KiB] corridor and MUST NOT
+        // falsely freeze the tunnel!
         let last_tx = t0 + Duration::from_millis(127 * 50);
+        assert!(
+            !tracker
+                .is_frozen_at(last_tx + DEFAULT_FREEZE_STALL_TIMEOUT + Duration::from_millis(10)),
+            "8 MiB POST without FIN waiting >4s for server reply must NOT falsely trigger 16 KiB freeze"
+        );
+        // Meanwhile a separate stream stalling genuinely INSIDE the [10 KiB..=32 KiB] corridor
+        // MUST trigger freeze!
+        tracker.record_send_stream(1, 16 * 1024, last_tx);
+        tracker.enter_read_stream(1, last_tx);
         assert!(
             tracker
                 .is_frozen_at(last_tx + DEFAULT_FREEZE_STALL_TIMEOUT + Duration::from_millis(10)),
-            "genuine stall with zero TX and zero RX after burst must still trigger freeze"
+            "genuine 16 KiB corridor stall must still trigger freeze"
         );
 
         // 2. Live async >5s unidirectional upload through FreezeDetectingTunnel::new (default 4s
@@ -5540,5 +5783,1165 @@ mod tests {
             cache.has_verified_live_tier(&route_key, AegisTier::L1QuicV2),
             "first successful stream open must mark L1 as verified"
         );
+    }
+
+    #[tokio::test]
+    async fn r3_m4_late_successful_dial_racing_fresh_udp_error_never_wipes_newer_token() {
+        use crate::ladder::capture_deferred_dial;
+
+        struct SimpleOkTunnel {
+            addr: SocketAddr,
+            kind: TransportKind,
+        }
+
+        #[async_trait]
+        impl Tunnel for SimpleOkTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(StallingStream))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+            fn remote_addr(&self) -> Option<SocketAddr> {
+                Some(self.addr)
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(self.kind)
+            }
+        }
+
+        let cache = Arc::new(NetworkProfileCache::new());
+        let log = Arc::new(Mutex::new(DecisionLog::new()));
+        let parsed = sample_pinned_aegis_uri("198.51.100.140:443", "198.51.100.140:8443");
+        let route_key = cache.scoped_route_key_for_uri(&parsed).as_key();
+        let quic_addr: SocketAddr = "198.51.100.140:8443".parse().unwrap();
+
+        // Case 1: Concurrent fresh UDP error arrives DURING dial (same network_epoch) after dial
+        // snapshotted token T1. Applying the deferred commit MUST NOT downgrade T2, and first
+        // stream open MUST NOT wipe T2!
+        cache.mark_udp_dead(&route_key);
+        let tok1 = cache.udp_mark_token(&route_key);
+        let (res, commit) = capture_deferred_dial(race_auto_candidates(
+            vec![
+                TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+                TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            ],
+            &route_key,
+            &cache,
+            &log,
+            DialBudget {
+                total: Duration::from_secs(2),
+                stagger_delay: Duration::from_millis(200),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            Arc::new(AtomicBool::new(true)),
+            move |cand| async move {
+                if cand.tier == Some(AegisTier::L1QuicV2) {
+                    Ok(Box::new(SimpleOkTunnel {
+                        addr: quic_addr,
+                        kind: TransportKind::Udp,
+                    }) as Box<dyn Tunnel>)
+                } else {
+                    std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>(
+                    )
+                    .await
+                }
+            },
+        ))
+        .await;
+        let l1_tunnel = res.expect("L1 race must succeed");
+        let commit = commit.expect("deferred dial commit must be captured");
+        assert_eq!(commit.snapshot.observed_udp_mark_token, tok1);
+
+        // Fresh concurrent UDP failure bumps token from T1 -> T2 before commit applies!
+        cache.mark_udp_dead(&route_key);
+        let tok2 = cache.udp_mark_token(&route_key);
+        assert_ne!(tok1, tok2);
+
+        commit
+            .apply_if_epoch_current()
+            .expect("same epoch must commit");
+        assert!(
+            cache.is_udp_dead(&route_key),
+            "late dial observing T1 MUST NOT downgrade fresher concurrent udp_dead T2"
+        );
+        let _s = l1_tunnel.open("after-t2.example:443").await.unwrap();
+        assert!(
+            cache.is_udp_dead(&route_key),
+            "stream open on dial that lost UDP token race MUST NOT clear fresher udp_dead T2"
+        );
+
+        // Case 2: Dial observes T2, commits cleanly (downgrading T2 -> udp_uncertain T3), then a
+        // fresh concurrent udp_dead (T4) lands BEFORE first stream open -> open() MUST NOT wipe T4!
+        let (res2, commit2) = capture_deferred_dial(race_auto_candidates(
+            vec![
+                TransportCandidate::from_tier(AegisTier::L1QuicV2, 0),
+                TransportCandidate::from_tier(AegisTier::L2Reality, 1),
+            ],
+            &route_key,
+            &cache,
+            &log,
+            DialBudget {
+                total: Duration::from_secs(2),
+                stagger_delay: Duration::from_millis(200),
+                max_concurrent: 2,
+            },
+            CancelToken::new(),
+            Arc::new(AtomicBool::new(true)),
+            move |cand| async move {
+                if cand.tier == Some(AegisTier::L1QuicV2) {
+                    Ok(Box::new(SimpleOkTunnel {
+                        addr: quic_addr,
+                        kind: TransportKind::Udp,
+                    }) as Box<dyn Tunnel>)
+                } else {
+                    std::future::pending::<std::result::Result<Box<dyn Tunnel>, ConnectionFailure>>(
+                    )
+                    .await
+                }
+            },
+        ))
+        .await;
+        let l1_tunnel2 = res2.expect("L1 race #2 must succeed");
+        commit2
+            .expect("commit2 captured")
+            .apply_if_epoch_current()
+            .expect("commit2 applies");
+        assert!(!cache.is_udp_dead(&route_key));
+        assert!(cache.is_udp_uncertain(&route_key));
+
+        // Fresh udp_dead T4 lands between handshake commit and first stream open!
+        cache.mark_udp_dead(&route_key);
+        assert!(cache.is_udp_dead(&route_key));
+        let _s2 = l1_tunnel2.open("after-t4.example:443").await.unwrap();
+        assert!(
+            cache.is_udp_dead(&route_key),
+            "stream open MUST NOT clear fresher udp_dead T4 recorded after handshake"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r3_m8_stream_and_datagram_drop_at_1_1s_parallel_send_recv_and_reset_commit_race() {
+        struct PacedDatagramFlow {
+            remaining_chunks: usize,
+            chunk_size: usize,
+            recv_delay: Duration,
+        }
+
+        #[async_trait]
+        impl DatagramFlow for PacedDatagramFlow {
+            async fn send(&mut self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Bytes> {
+                if self.remaining_chunks == 0 {
+                    return Ok(Bytes::new());
+                }
+                self.remaining_chunks -= 1;
+                tokio::time::sleep(self.recv_delay).await;
+                Ok(Bytes::from(vec![0x6B; self.chunk_size]))
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct PacedBiStream {
+            remaining_recv: Mutex<usize>,
+            chunk_size: usize,
+            recv_delay: Duration,
+            send_delay: Duration,
+            reset_flag: AtomicBool,
+        }
+
+        #[async_trait]
+        impl ProxyStream for PacedBiStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                if self.reset_flag.load(Ordering::Acquire) {
+                    return Err(ClientError::ConnectFailed);
+                }
+                if !self.send_delay.is_zero() {
+                    tokio::time::sleep(self.send_delay).await;
+                }
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                if self.reset_flag.load(Ordering::Acquire) {
+                    return Err(ClientError::ConnectFailed);
+                }
+                let next = {
+                    let mut rem = self.remaining_recv.lock().unwrap();
+                    if *rem == 0 {
+                        0
+                    } else {
+                        *rem -= 1;
+                        1
+                    }
+                };
+                if next == 0 {
+                    return Ok(Bytes::new());
+                }
+                if !self.recv_delay.is_zero() {
+                    tokio::time::sleep(self.recv_delay).await;
+                }
+                Ok(Bytes::from(vec![0x5C; self.chunk_size]))
+            }
+            async fn shutdown_write(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn reset(&self) -> Result<()> {
+                self.reset_flag.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        struct PacedMultiTunnel {
+            chunks: usize,
+            chunk_size: usize,
+            recv_delay: Duration,
+            send_delay: Duration,
+        }
+
+        #[async_trait]
+        impl Tunnel for PacedMultiTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(PacedBiStream {
+                    remaining_recv: Mutex::new(self.chunks),
+                    chunk_size: self.chunk_size,
+                    recv_delay: self.recv_delay,
+                    send_delay: self.send_delay,
+                    reset_flag: AtomicBool::new(false),
+                }))
+            }
+            async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+                Ok(Box::new(PacedDatagramFlow {
+                    remaining_chunks: self.chunks,
+                    chunk_size: self.chunk_size,
+                    recv_delay: self.recv_delay,
+                }))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        // 1. TCP stream dropped after ~1.1s (triggers 1s periodic provisional sample) without EOF:
+        //    ZERO committed goodput samples and NO useful-data positive timestamp!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.141:443");
+            let gen1 = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen1);
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(PacedMultiTunnel {
+                    chunks: 40,
+                    chunk_size: 32 * 1024,
+                    recv_delay: Duration::from_millis(55),
+                    send_delay: Duration::ZERO,
+                }),
+                tracker,
+            );
+            let s = tunnel.open("drop-1-1s.example:443").await.unwrap();
+            // 21 chunks x 55ms ~= 1.15s (> 1s periodic provisional trigger), NO EOF!
+            for _ in 0..21 {
+                assert!(!s.recv().await.unwrap().is_empty());
+            }
+            drop(s);
+
+            let sum = cache.transport_history_summary(&key, AegisTier::L2Reality);
+            assert!(
+                sum.as_ref()
+                    .is_none_or(|s| s.download_goodput_sample_count == 0
+                        && s.goodput_sample_count == 0
+                        && s.last_useful_data_at.is_none()),
+                "TCP stream dropped at 1.1s without EOF must leave 0 committed goodput samples and no useful_data_at: {sum:?}"
+            );
+        }
+
+        // 2. Datagram flow dropped after ~1.1s without close()/EOF:
+        //    ZERO committed goodput samples and NO useful-data positive timestamp!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.142:8443");
+            let gen1 = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L1QuicV2, gen1);
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(PacedMultiTunnel {
+                    chunks: 40,
+                    chunk_size: 32 * 1024,
+                    recv_delay: Duration::from_millis(55),
+                    send_delay: Duration::ZERO,
+                }),
+                tracker,
+            );
+            let mut d = tunnel
+                .open_datagram("drop-dgram-1-1s.example:443")
+                .await
+                .unwrap();
+            for _ in 0..21 {
+                assert!(!d.recv().await.unwrap().is_empty());
+            }
+            drop(d);
+
+            let sum = cache.transport_history_summary(&key, AegisTier::L1QuicV2);
+            assert!(
+                sum.as_ref()
+                    .is_none_or(|s| s.download_goodput_sample_count == 0
+                        && s.goodput_sample_count == 0
+                        && s.last_useful_data_at.is_none()),
+                "Datagram flow dropped at 1.1s without close/EOF must leave 0 committed goodput samples: {sum:?}"
+            );
+        }
+
+        // 3. Parallel send/recv on one stream:
+        //    - Both directions finish cleanly -> max 1 upload vote + max 1 download vote.
+        //    - Upload finishes cleanly via shutdown_write while download drops mid-stream ->
+        //      exactly 1 upload vote and 0 download votes!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.143:443");
+            let gen1 = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen1);
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(PacedMultiTunnel {
+                    chunks: 12,
+                    chunk_size: 32 * 1024,
+                    recv_delay: Duration::from_millis(2),
+                    send_delay: Duration::from_millis(2),
+                }),
+                tracker,
+            );
+            let s: Arc<Box<dyn ProxyStream>> =
+                Arc::new(tunnel.open("bi-clean.example:443").await.unwrap());
+            let s_tx = Arc::clone(&s);
+            let s_rx = Arc::clone(&s);
+            let tx_task = tokio::spawn(async move {
+                for _ in 0..12 {
+                    s_tx.send(Bytes::from(vec![0x11; 32 * 1024])).await.unwrap();
+                }
+                s_tx.shutdown_write().await.unwrap();
+            });
+            let rx_task =
+                tokio::spawn(async move { while !s_rx.recv().await.unwrap().is_empty() {} });
+            tx_task.await.unwrap();
+            rx_task.await.unwrap();
+            s.close().await.unwrap();
+            drop(s);
+
+            let sum = cache
+                .transport_history_summary(&key, AegisTier::L2Reality)
+                .expect("clean bidirectional stream must commit samples");
+            assert_eq!(sum.upload_goodput_sample_count, 1);
+            assert_eq!(sum.download_goodput_sample_count, 1);
+
+            // Second stream: upload completes cleanly via shutdown_write(), download aborts mid-way!
+            let key2 = cache.scoped_route_key("198.51.100.144:443");
+            let gen2 = cache.next_connection_generation();
+            let tracker2 =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key2, AegisTier::L2Reality, gen2);
+            let tunnel2 = GoodputObservingTunnel::new(
+                Box::new(PacedMultiTunnel {
+                    chunks: 20,
+                    chunk_size: 32 * 1024,
+                    recv_delay: Duration::from_millis(2),
+                    send_delay: Duration::from_millis(2),
+                }),
+                tracker2,
+            );
+            let s2: Arc<Box<dyn ProxyStream>> =
+                Arc::new(tunnel2.open("bi-half.example:443").await.unwrap());
+            let s2_tx = Arc::clone(&s2);
+            let s2_rx = Arc::clone(&s2);
+            let tx2 = tokio::spawn(async move {
+                for _ in 0..12 {
+                    s2_tx
+                        .send(Bytes::from(vec![0x22; 32 * 1024]))
+                        .await
+                        .unwrap();
+                }
+                s2_tx.shutdown_write().await.unwrap();
+            });
+            let rx2 = tokio::spawn(async move {
+                // Read 10 chunks (320 KiB) then stop WITHOUT hitting EOF!
+                for _ in 0..10 {
+                    assert!(!s2_rx.recv().await.unwrap().is_empty());
+                }
+            });
+            tx2.await.unwrap();
+            rx2.await.unwrap();
+            drop(s2);
+
+            let sum2 = cache
+                .transport_history_summary(&key2, AegisTier::L2Reality)
+                .expect("clean upload half must commit");
+            assert_eq!(sum2.upload_goodput_sample_count, 1);
+            assert_eq!(
+                sum2.download_goodput_sample_count, 0,
+                "aborted download half must not commit while upload half succeeded"
+            );
+        }
+
+        // 4. Multi-threaded reset() racing against recv() EOF / shutdown_write() / close():
+        //    Because finalization and reset() share the same mutex, reset() MUST NEVER leave a
+        //    stale committed goodput sample or verified event behind across 60 iterations!
+        for iter in 0..60 {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key(&format!("198.51.100.{}:443", 150 + (iter % 50)));
+            let gen_i = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen_i);
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(PacedMultiTunnel {
+                    chunks: 10,
+                    chunk_size: 32 * 1024,
+                    recv_delay: Duration::from_millis(1),
+                    send_delay: Duration::from_millis(1),
+                }),
+                tracker,
+            );
+            let s: Arc<Box<dyn ProxyStream>> =
+                Arc::new(tunnel.open("race-reset.example:443").await.unwrap());
+            for _ in 0..10 {
+                s.send(Bytes::from(vec![0x33; 32 * 1024])).await.unwrap();
+                assert!(!s.recv().await.unwrap().is_empty());
+            }
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let s_reset = Arc::clone(&s);
+            let b_reset = Arc::clone(&barrier);
+            let t_reset = tokio::spawn(async move {
+                b_reset.wait().await;
+                let _ = s_reset.reset().await;
+            });
+            let s_eof = Arc::clone(&s);
+            let b_eof = Arc::clone(&barrier);
+            let t_eof = tokio::spawn(async move {
+                b_eof.wait().await;
+                let _ = s_eof.recv().await; // returns EOF if it wins before reset_flag
+            });
+            let s_sw = Arc::clone(&s);
+            let b_sw = Arc::clone(&barrier);
+            let t_sw = tokio::spawn(async move {
+                b_sw.wait().await;
+                let _ = s_sw.shutdown_write().await;
+            });
+            let s_cl = Arc::clone(&s);
+            let b_cl = Arc::clone(&barrier);
+            let t_cl = tokio::spawn(async move {
+                b_cl.wait().await;
+                let _ = s_cl.close().await;
+            });
+            t_reset.await.unwrap();
+            t_eof.await.unwrap();
+            t_sw.await.unwrap();
+            t_cl.await.unwrap();
+            drop(s);
+
+            let sum = cache.transport_history_summary(&key, AegisTier::L2Reality);
+            assert!(
+                sum.as_ref().is_none_or(|s| s.goodput_sample_count == 0
+                    && s.verified_streams == 0
+                    && s.last_useful_data_at.is_none()
+                    && s.last_peer_confirm_at.is_none()),
+                "iter {iter}: reset() racing EOF/shutdown_write/close left stale positive state: {sum:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_m9_http_post_without_fin_with_fin_siblings_and_genuine_stall() {
+        // 1. Deterministic FreezeTracker unit check at > 4s (default 4s threshold):
+        //    An HTTP Content-Length POST (> 32 KiB, e.g. 64 KiB) waiting 5s WITHOUT FIN
+        //    (shutdown_write NOT called) MUST NOT trigger false freeze!
+        {
+            let t0 = Instant::now();
+            let mut tracker = FreezeTracker::new(
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                DEFAULT_FREEZE_STALL_TIMEOUT,
+                t0,
+            );
+            let post_id = 1u64;
+            tracker.record_send_stream(post_id, 64 * 1024, t0 + Duration::from_millis(50));
+            tracker.enter_read_stream(post_id, t0 + Duration::from_millis(60));
+            assert!(
+                !tracker.is_frozen_at(t0 + Duration::from_secs(5)),
+                "64 KiB HTTP POST without FIN waiting >4s must NOT falsely trigger 16 KiB freeze"
+            );
+            tracker.exit_read_stream(post_id);
+            tracker.remove_stream(post_id);
+        }
+
+        // Helper stream whose reply triggers after `trigger` Notify + `reply_after` delay
+        // (WITHOUT requiring shutdown_write / FIN!).
+        struct ContentLengthPostStream {
+            trigger: Arc<Notify>,
+            reply_after: Duration,
+            reply_body: Bytes,
+        }
+
+        #[async_trait]
+        impl ProxyStream for ContentLengthPostStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                self.trigger.notified().await;
+                tokio::time::sleep(self.reply_after).await;
+                Ok(self.reply_body.clone())
+            }
+            async fn shutdown_write(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct PeriodicRxStream {
+            chunks: Mutex<usize>,
+            interval: Duration,
+        }
+
+        #[async_trait]
+        impl ProxyStream for PeriodicRxStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                let rem = {
+                    let mut c = self.chunks.lock().unwrap();
+                    if *c == 0 {
+                        0
+                    } else {
+                        *c -= 1;
+                        *c + 1
+                    }
+                };
+                if rem == 0 {
+                    return Ok(Bytes::new());
+                }
+                tokio::time::sleep(self.interval).await;
+                Ok(Bytes::from(vec![0x42; 512]))
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct M9MuxTunnel {
+            post_trigger: Arc<Notify>,
+            reply_after: Duration,
+            sibling_interval: Duration,
+        }
+
+        #[async_trait]
+        impl Tunnel for M9MuxTunnel {
+            async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+                if target.starts_with("post") {
+                    Ok(Box::new(ContentLengthPostStream {
+                        trigger: Arc::clone(&self.post_trigger),
+                        reply_after: self.reply_after,
+                        reply_body: Bytes::from_static(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+                        ),
+                    }))
+                } else if target.starts_with("healthy-rx") {
+                    Ok(Box::new(PeriodicRxStream {
+                        chunks: Mutex::new(10),
+                        interval: self.sibling_interval,
+                    }))
+                } else {
+                    Ok(Box::new(StallingStream))
+                }
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let stall = Duration::from_millis(80);
+
+        // 2. HTTP Content-Length POST (128 KiB) waiting > 3x stall_timeout WITHOUT FIN -> NO freeze!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.160:443");
+            let post_trigger = Arc::new(Notify::new());
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(M9MuxTunnel {
+                    post_trigger: Arc::clone(&post_trigger),
+                    reply_after: Duration::from_millis(280),
+                    sibling_interval: Duration::from_millis(30),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                stall,
+            );
+            let s = Arc::new(tunnel.open("post-no-fin.example:443").await.unwrap());
+            let s_rx = Arc::clone(&s);
+            let rx_task = tokio::spawn(async move { s_rx.recv().await });
+            for _ in 0..4 {
+                s.send(Bytes::from(vec![0x55; 32 * 1024])).await.unwrap();
+            }
+            // Do NOT call shutdown_write() — HTTP keep-alive POST leaves write half open!
+            post_trigger.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(2), rx_task)
+                .await
+                .expect("HTTP POST without FIN must not time out")
+                .unwrap()
+                .expect("HTTP POST without FIN waiting >3x stall_timeout must NOT falsely freeze");
+            assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+        }
+
+        // 3. HTTP POST waiting > 3x stall_timeout WITH FIN -> NO freeze!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.161:443");
+            let post_trigger = Arc::new(Notify::new());
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(M9MuxTunnel {
+                    post_trigger: Arc::clone(&post_trigger),
+                    reply_after: Duration::from_millis(280),
+                    sibling_interval: Duration::from_millis(30),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                stall,
+            );
+            let s = Arc::new(tunnel.open("post-with-fin.example:443").await.unwrap());
+            let s_rx = Arc::clone(&s);
+            let rx_task = tokio::spawn(async move { s_rx.recv().await });
+            for _ in 0..4 {
+                s.send(Bytes::from(vec![0x66; 32 * 1024])).await.unwrap();
+            }
+            s.shutdown_write().await.unwrap();
+            post_trigger.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(2), rx_task)
+                .await
+                .expect("HTTP POST with FIN must not time out")
+                .unwrap()
+                .expect("HTTP POST with FIN must NOT falsely freeze");
+            assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+        }
+
+        // 4. Simultaneous healthy sibling RX transfer prevents false freeze on a slow 16 KiB request.
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.162:443");
+            let post_trigger = Arc::new(Notify::new());
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(M9MuxTunnel {
+                    post_trigger: Arc::clone(&post_trigger),
+                    reply_after: Duration::from_millis(260),
+                    sibling_interval: Duration::from_millis(30),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                stall,
+            );
+            let slow_req = Arc::new(tunnel.open("post-16k.example:443").await.unwrap());
+            let healthy_sib = Arc::new(tunnel.open("healthy-rx.example:443").await.unwrap());
+            slow_req
+                .send(Bytes::from(vec![0x77; 16 * 1024]))
+                .await
+                .unwrap();
+            post_trigger.notify_one();
+
+            let slow_rx = {
+                let s = Arc::clone(&slow_req);
+                tokio::spawn(async move { s.recv().await })
+            };
+            let sib_rx = {
+                let s = Arc::clone(&healthy_sib);
+                tokio::spawn(async move {
+                    let mut n = 0usize;
+                    while !s.recv().await.unwrap().is_empty() {
+                        n += 1;
+                    }
+                    n
+                })
+            };
+
+            let reply = tokio::time::timeout(Duration::from_secs(2), slow_rx)
+                .await
+                .expect("slow request must finish alongside healthy sibling")
+                .unwrap()
+                .expect("healthy sibling RX proves tunnel is alive -> no false freeze");
+            assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+            assert_eq!(sib_rx.await.unwrap(), 10);
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+        }
+
+        // 5. Prior completed stream's 20 KiB upload MUST NOT pollute a new short 2 KiB stream
+        //    into the [10 KiB..=32 KiB] freeze corridor!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.163:443");
+            let post_trigger = Arc::new(Notify::new());
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(M9MuxTunnel {
+                    post_trigger: Arc::clone(&post_trigger),
+                    reply_after: Duration::from_millis(260),
+                    sibling_interval: Duration::from_millis(30),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                stall,
+            );
+            let prior = tunnel.open("prior.example:443").await.unwrap();
+            prior
+                .send(Bytes::from(vec![0x11; 20 * 1024]))
+                .await
+                .unwrap();
+            prior.close().await.unwrap();
+            drop(prior);
+
+            let short_req = Arc::new(tunnel.open("post-short.example:443").await.unwrap());
+            short_req
+                .send(Bytes::from(vec![0x22; 2 * 1024]))
+                .await
+                .unwrap();
+            post_trigger.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(2), short_req.recv())
+                .await
+                .expect("short 2 KiB request must not freeze")
+                .expect(
+                    "prior completed stream writes must NOT pull a 2 KiB stream into the corridor",
+                );
+            assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+        }
+
+        // 6. Sibling local TX-only writes MUST NOT mask a genuine 16 KiB stall on Stream 1!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.164:443");
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(StallingTunnel),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                stall,
+            );
+            let stalled = tunnel.open("stalled-16k.example:443").await.unwrap();
+            let tx_only_sib = Arc::new(tunnel.open("tx-noise.example:443").await.unwrap());
+            stalled
+                .send(Bytes::from(vec![0x88; 16 * 1024]))
+                .await
+                .unwrap();
+
+            let sib_clone = Arc::clone(&tx_only_sib);
+            let noise_task = tokio::spawn(async move {
+                for _ in 0..20 {
+                    if sib_clone.send(Bytes::from(vec![0x99; 512])).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+
+            let err = tokio::time::timeout(Duration::from_secs(2), stalled.recv())
+                .await
+                .expect("genuine 16 KiB stall must NOT be masked by sibling local TX writes")
+                .expect_err("genuine stall inside freeze corridor must trigger freeze");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tunnel.is_frozen());
+            assert!(cache.is_16kb_cut(&key));
+            let _ = noise_task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_m10_l2_local_open_rejected_not_verified_and_l1_udp_requires_return_datagram() {
+        struct ScriptedPeerStream {
+            replies: Mutex<Vec<Result<Bytes>>>,
+        }
+
+        #[async_trait]
+        impl ProxyStream for ScriptedPeerStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                let mut q = self.replies.lock().unwrap();
+                if q.is_empty() {
+                    Ok(Bytes::new())
+                } else {
+                    q.remove(0)
+                }
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn reset(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ScriptedDatagramFlow {
+            replies: Vec<Result<Bytes>>,
+        }
+
+        #[async_trait]
+        impl DatagramFlow for ScriptedDatagramFlow {
+            async fn send(&mut self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Bytes> {
+                if self.replies.is_empty() {
+                    std::future::pending::<Result<Bytes>>().await
+                } else {
+                    self.replies.remove(0)
+                }
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ScriptedPeerTunnel {
+            reject_open_targets: Vec<String>,
+            datagram_returns_reply: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Tunnel for ScriptedPeerTunnel {
+            async fn open(&self, target: &str) -> Result<Box<dyn ProxyStream>> {
+                // Locally enqueuing OPEN succeeds for L2 even if peer later rejects!
+                let replies = if self.reject_open_targets.iter().any(|t| target.contains(t)) {
+                    vec![Err(ClientError::ConnectFailed)]
+                } else {
+                    vec![
+                        Ok(Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n")),
+                        Ok(Bytes::from_static(b"body-chunk")),
+                        Ok(Bytes::new()),
+                    ]
+                };
+                Ok(Box::new(ScriptedPeerStream {
+                    replies: Mutex::new(replies),
+                }))
+            }
+            async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+                // Simulates CONNECT-UDP 200 OK succeeding locally before any return datagram!
+                let replies = if self.datagram_returns_reply.load(Ordering::Acquire) {
+                    vec![
+                        Ok(Bytes::from_static(b"dns-reply-1")),
+                        Ok(Bytes::from_static(b"dns-reply-2")),
+                    ]
+                } else {
+                    vec![]
+                };
+                Ok(Box::new(ScriptedDatagramFlow { replies }))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        // Part A: L2 REALITY — locally-enqueued OPEN later rejected by peer MUST NOT verify!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.170:443");
+            let gen_l2 = cache.next_connection_generation();
+            let tracker =
+                PassiveGoodputTracker::bind(Arc::clone(&cache), &key, AegisTier::L2Reality, gen_l2);
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(ScriptedPeerTunnel {
+                    reject_open_targets: vec!["rejected".into()],
+                    datagram_returns_reply: AtomicBool::new(false),
+                }),
+                tracker,
+            );
+
+            // Local OPEN succeeds, peer has not answered yet -> MUST NOT be verified!
+            let rejected_stream = tunnel.open("rejected.example:443").await.unwrap();
+            assert!(
+                !cache.has_verified_live_tier(&key, AegisTier::L2Reality),
+                "L2 local OPEN enqueue alone MUST NOT mark L2 verified before peer response"
+            );
+            // Peer rejects the stream -> STILL unverified!
+            assert!(rejected_stream.recv().await.is_err());
+            drop(rejected_stream);
+            assert!(
+                !cache.has_verified_live_tier(&key, AegisTier::L2Reality),
+                "L2 stream rejected by peer MUST remain unverified"
+            );
+
+            // Accepted stream delivers inbound response bytes -> NOW verified (deduped to 1)!
+            let ok_stream = tunnel.open("accepted.example:443").await.unwrap();
+            assert!(!cache.has_verified_live_tier(&key, AegisTier::L2Reality));
+            assert_eq!(
+                ok_stream.recv().await.unwrap().as_ref(),
+                b"HTTP/1.1 200 OK\r\n\r\n"
+            );
+            assert_eq!(ok_stream.recv().await.unwrap().as_ref(), b"body-chunk");
+            assert!(cache.has_verified_live_tier(&key, AegisTier::L2Reality));
+            let sum = cache
+                .transport_history_summary(&key, AegisTier::L2Reality)
+                .unwrap();
+            assert_eq!(
+                sum.verified_streams, 1,
+                "multiple inbound chunks on same stream must deduplicate verified_streams to 1"
+            );
+            assert!(sum.last_peer_confirm_at.is_some());
+            assert_eq!(
+                sum.last_useful_data_at, None,
+                "small peer reply (<256 KiB) sets peer_confirm_at without faking useful_data_at"
+            );
+
+            // Late reset() on that stream retracts its verification cleanly!
+            ok_stream.reset().await.unwrap();
+            drop(ok_stream);
+            assert!(
+                !cache.has_verified_live_tier(&key, AegisTier::L2Reality),
+                "late reset() on sole verified L2 stream must retract verification"
+            );
+        }
+
+        // Part B: L1 UDP CONNECT-UDP 200 OK with NO return datagram MUST NOT verify or clear UDP mark!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.171:8443");
+            cache.mark_udp_uncertain(&key);
+            let tok = cache.udp_mark_token(&key);
+            let snapshot = cache.snapshot_dial_context_for_key(&key);
+            assert_eq!(snapshot.observed_udp_mark_token, tok);
+            let gen_l1 = cache.next_connection_generation();
+            let tracker = PassiveGoodputTracker::new_pending(
+                Arc::clone(&cache),
+                &snapshot,
+                AegisTier::L1QuicV2,
+                gen_l1,
+            );
+            // Commit through real DeferredDialCommit so generation registration and owned UDP token
+            // activation match production L1 handshake behavior.
+            let commit = DeferredDialCommit {
+                cache: Arc::clone(&cache),
+                decision_log: None,
+                staged_decisions: Vec::new(),
+                snapshot: snapshot.clone(),
+                connect_records: vec![(AegisTier::L1QuicV2, true, Some(Duration::from_millis(15)))],
+                udp_action: DeferredUdpAction::DowngradeDeadToUncertain,
+                reality_updates: DeferredRealityHealthUpdates::default(),
+                success: Some(DeferredDialSuccess {
+                    tracker: Some(Arc::clone(&tracker)),
+                    active_dial: ActiveDialInfo {
+                        dial_generation: gen_l1,
+                        tier: AegisTier::L1QuicV2,
+                        transport_kind: TransportKind::Udp,
+                        route_key: snapshot.route_key.clone(),
+                        server_addr: snapshot.server_addr.clone(),
+                        network_scope: snapshot.network_scope.clone(),
+                        decision_reason: None,
+                        established_at: Instant::now(),
+                    },
+                    register_generation: true,
+                }),
+            };
+            commit
+                .apply_if_epoch_current()
+                .expect("L1 deferred commit must activate tracker");
+
+            let returns_reply = Arc::new(AtomicBool::new(false));
+            struct ToggleDatagramTunnel {
+                returns_reply: Arc<AtomicBool>,
+            }
+            #[async_trait]
+            impl Tunnel for ToggleDatagramTunnel {
+                async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                    Ok(Box::new(StallingStream))
+                }
+                async fn open_datagram(&self, _target: &str) -> Result<Box<dyn DatagramFlow>> {
+                    let replies = if self.returns_reply.load(Ordering::Acquire) {
+                        vec![
+                            Ok(Bytes::from_static(b"udp-return-1")),
+                            Ok(Bytes::from_static(b"udp-return-2")),
+                        ]
+                    } else {
+                        vec![]
+                    };
+                    Ok(Box::new(ScriptedDatagramFlow { replies }))
+                }
+                async fn closed(&self) {
+                    std::future::pending::<()>().await;
+                }
+            }
+
+            let tunnel = GoodputObservingTunnel::new(
+                Box::new(ToggleDatagramTunnel {
+                    returns_reply: Arc::clone(&returns_reply),
+                }),
+                tracker,
+            );
+
+            // CONNECT-UDP 200 succeeds + outbound send succeeds, but NO return datagram arrives:
+            let mut silent_flow = tunnel.open_datagram("198.51.100.53:53").await.unwrap();
+            silent_flow
+                .send(Bytes::from_static(b"dns-query"))
+                .await
+                .unwrap();
+            assert!(
+                !cache.has_verified_live_tier(&key, AegisTier::L1QuicV2),
+                "CONNECT-UDP 200 OK + outbound send alone MUST NOT verify L1 without a return datagram"
+            );
+            assert!(
+                cache.is_udp_uncertain(&key),
+                "CONNECT-UDP 200 OK alone MUST NOT clear udp_uncertain before return datagram arrives"
+            );
+            drop(silent_flow);
+
+            // Now peer delivers actual return datagrams -> verifies L1 (deduped to 1) AND clears udp_uncertain!
+            returns_reply.store(true, Ordering::Release);
+            let mut reply_flow = tunnel.open_datagram("198.51.100.53:53").await.unwrap();
+            reply_flow
+                .send(Bytes::from_static(b"dns-query"))
+                .await
+                .unwrap();
+            assert_eq!(reply_flow.recv().await.unwrap().as_ref(), b"udp-return-1");
+            assert_eq!(reply_flow.recv().await.unwrap().as_ref(), b"udp-return-2");
+            assert!(
+                cache.has_verified_live_tier(&key, AegisTier::L1QuicV2),
+                "actual return datagram MUST verify L1"
+            );
+            assert!(
+                !cache.is_udp_uncertain(&key),
+                "actual return datagram MUST clear owned udp_uncertain mark"
+            );
+            let sum = cache
+                .transport_history_summary(&key, AegisTier::L1QuicV2)
+                .unwrap();
+            assert_eq!(
+                sum.verified_streams, 1,
+                "multiple return datagrams on one flow must deduplicate verified_streams to 1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_m9_liveness_probe_distinguishes_alive_post_from_40kib_buffered_16kb_freeze() {
+        struct DelayedReplyStream {
+            delay: Duration,
+            reply: Bytes,
+        }
+        #[async_trait]
+        impl ProxyStream for DelayedReplyStream {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<Bytes> {
+                tokio::time::sleep(self.delay).await;
+                Ok(self.reply.clone())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        struct ProbeableTunnel {
+            alive: Arc<AtomicBool>,
+            probes: Arc<AtomicUsize>,
+            reply_delay: Duration,
+        }
+        #[async_trait]
+        impl Tunnel for ProbeableTunnel {
+            async fn open(&self, _target: &str) -> Result<Box<dyn ProxyStream>> {
+                Ok(Box::new(DelayedReplyStream {
+                    delay: self.reply_delay,
+                    reply: Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"),
+                }))
+            }
+            async fn closed(&self) {
+                std::future::pending::<()>().await;
+            }
+            fn supports_liveness_probe(&self) -> bool {
+                true
+            }
+            async fn probe_liveness(&self, _timeout: Duration) -> Option<bool> {
+                self.probes.fetch_add(1, Ordering::AcqRel);
+                Some(self.alive.load(Ordering::Acquire))
+            }
+        }
+
+        // Case 1: Alive outer TCP carrier (probe returns Some(true)) — BOTH a 16 KiB request AND
+        // a 128 KiB HTTP Content-Length POST waiting > 3x stall_timeout WITHOUT FIN must survive
+        // with ZERO false freezes!
+        for payload_len in [16 * 1024usize, 128 * 1024usize] {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.170:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(ProbeableTunnel {
+                    alive: Arc::new(AtomicBool::new(true)),
+                    probes: Arc::clone(&probes),
+                    reply_delay: Duration::from_millis(260),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(70),
+            );
+            let s = tunnel.open("slow-post.example:443").await.unwrap();
+            s.send(Bytes::from(vec![0xAB; payload_len])).await.unwrap();
+            let resp = s.recv().await.expect("alive outer carrier must not freeze");
+            assert!(resp.ends_with(b"OK"));
+            assert!(!tunnel.is_frozen());
+            assert!(!cache.is_16kb_cut(&key));
+            assert!(
+                probes.load(Ordering::Acquire) >= 1,
+                "active liveness probe should have verified outer carrier for {payload_len}B POST"
+            );
+        }
+
+        // Case 2: Dead/blackholed outer TCP carrier (probe returns Some(false)) — even when the
+        // client buffered 40 KiB (> 32 KiB max_bytes) locally before realizing the outer TCP froze
+        // at 16 KiB, active liveness probe confirms freeze and marks cut_16kb!
+        {
+            let cache = Arc::new(NetworkProfileCache::new());
+            let key = cache.scoped_route_key("198.51.100.171:443");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let tunnel = FreezeDetectingTunnel::with_thresholds(
+                Box::new(ProbeableTunnel {
+                    alive: Arc::new(AtomicBool::new(false)),
+                    probes: Arc::clone(&probes),
+                    reply_delay: Duration::from_secs(30),
+                }),
+                Arc::clone(&cache),
+                &key,
+                DEFAULT_FREEZE_MIN_BYTES,
+                DEFAULT_FREEZE_MAX_BYTES,
+                Duration::from_millis(70),
+            );
+            let s = tunnel.open("frozen-40k.example:443").await.unwrap();
+            s.send(Bytes::from(vec![0xCD; 40 * 1024])).await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(3), s.recv())
+                .await
+                .expect("40 KiB write over blackholed 16 KiB carrier must not time out test")
+                .expect_err("blackholed outer carrier must declare 16 KiB freeze");
+            assert!(matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::TimedOut));
+            assert!(tunnel.is_frozen());
+            assert!(cache.is_16kb_cut(&key));
+            assert_eq!(probes.load(Ordering::Acquire), 1);
+        }
     }
 }

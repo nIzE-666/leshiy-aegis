@@ -9,13 +9,14 @@
 //!    Continuity defeating TSPU's 16 KiB mid-stream TCP freeze.
 //! 4. [`AegisTier::L4DnsEmergency`] — Multipath UDP/53 + RFC 7766 TCP/53 emergency tunnel.
 
-use crate::health::{NetworkFingerprint, TransportKind};
+use crate::health::{DecisionEvent, DecisionLog, NetworkFingerprint, TransportKind};
 use leshiy_reality::config::RealityUri;
 use leshiy_tls::desync::DesyncMode;
 use leshiy_tls::fingerprint::Profile;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -198,9 +199,13 @@ impl RouteHealth {
     }
 }
 
+/// Maximum number of in-flight provisional goodput entries retained per `(route, tier)`.
+const MAX_PROVISIONAL_GOODPUT_SAMPLES: usize = 128;
+
 #[derive(Clone, Debug)]
 struct RouteHealthRecord {
     health: RouteHealth,
+    udp_mark_token: u64,
     last_touched: Instant,
 }
 
@@ -208,6 +213,7 @@ impl RouteHealthRecord {
     fn new(now: Instant) -> Self {
         Self {
             health: RouteHealth::default(),
+            udp_mark_token: 0,
             last_touched: now,
         }
     }
@@ -363,12 +369,17 @@ impl DirectionalGoodputWindow {
         let op_dur = op_end.saturating_duration_since(op_start);
         let mut emitted = None;
 
-        // If an existing window was interrupted by an idle gap or exceeded the max trickle window,
+        // If an existing window was interrupted by an app idle gap between calls, long peer
+        // silence inside an already-blocked download `recv()`, or exceeded the max trickle window,
         // flush it if it already reached >= 256 KiB; otherwise discard it as idle/interactive.
         if let (Some(win_start), Some(last_act)) = (self.window_start, self.last_activity) {
-            let idle_gap = op_start.saturating_duration_since(last_act);
+            let app_idle_gap = op_start.saturating_duration_since(last_act);
             let window_age = op_end.saturating_duration_since(win_start);
-            if idle_gap > PASSIVE_GOODPUT_IDLE_GAP
+            let peer_silence = self.direction == TransferDirection::Download
+                && op_dur > PASSIVE_GOODPUT_IDLE_GAP
+                && bytes < MIN_PASSIVE_GOODPUT_BYTES;
+            if app_idle_gap > PASSIVE_GOODPUT_IDLE_GAP
+                || peer_silence
                 || (window_age > PASSIVE_GOODPUT_MAX_WINDOW
                     && self.bytes < MIN_PASSIVE_GOODPUT_BYTES)
             {
@@ -409,10 +420,15 @@ impl DirectionalGoodputWindow {
                     }
                 }
             }
-        } else if let Some(last_act) = self.last_activity {
-            let step = op_end.saturating_duration_since(last_act);
+        } else if self.last_activity.is_some() {
+            // Only count the active I/O duration `op_dur` of this call rather than `op_end - last_act`
+            // so application idle time between consecutive I/O calls never contaminates measured
+            // transport throughput while genuine in-call peer/network wait (`<= IDLE_GAP`) does.
+            if self.bytes == 0 {
+                self.window_start = Some(op_start);
+            }
             self.bytes = self.bytes.saturating_add(bytes);
-            self.active_elapsed = self.active_elapsed.saturating_add(step);
+            self.active_elapsed = self.active_elapsed.saturating_add(op_dur);
             self.last_activity = Some(op_end);
         }
 
@@ -440,7 +456,12 @@ impl DirectionalGoodputWindow {
 pub struct PassiveGoodputTracker {
     cache: Arc<NetworkProfileCache>,
     binding: GoodputBinding,
-    invalidated: std::sync::atomic::AtomicBool,
+    activated: AtomicBool,
+    invalidated: AtomicBool,
+    /// Exact UDP mark token owned by this connection generation (if any), ensuring first
+    /// verified stream/datagram only clears the exact mark observed/downgraded by this dial and
+    /// never wipes a fresher concurrent UDP failure.
+    expected_udp_mark_token: Mutex<Option<u64>>,
 }
 
 impl PassiveGoodputTracker {
@@ -455,7 +476,12 @@ impl PassiveGoodputTracker {
     ) -> Arc<Self> {
         let resolved_route = cache.resolve_key(&route_key.into());
         let (network_scope, network_epoch) = cache.current_network_state();
-        cache.register_active_connection_generation(&resolved_route, connection_generation);
+        let observed_udp_token = cache.udp_mark_token(&resolved_route);
+        cache.register_active_connection_generation(
+            &resolved_route,
+            connection_generation,
+            network_epoch,
+        );
         Arc::new(Self {
             cache,
             binding: GoodputBinding {
@@ -465,8 +491,43 @@ impl PassiveGoodputTracker {
                 tier,
                 connection_generation,
             },
-            invalidated: std::sync::atomic::AtomicBool::new(false),
+            activated: AtomicBool::new(true),
+            invalidated: AtomicBool::new(false),
+            expected_udp_mark_token: Mutex::new(Some(observed_udp_token)),
         })
+    }
+
+    /// Construct a deferred (unactivated) tracker bound to the exact `(network_scope,
+    /// network_epoch, route_key)` snapshotted at dial start without mutating cache state yet.
+    /// Activated atomically only when the corresponding [`DeferredDialCommit`] is committed inside
+    /// `publish_guard`.
+    pub fn new_pending(
+        cache: Arc<NetworkProfileCache>,
+        snapshot: &DialSnapshot,
+        tier: AegisTier,
+        connection_generation: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            binding: GoodputBinding {
+                network_scope: snapshot.network_scope.clone(),
+                network_epoch: snapshot.network_epoch,
+                route_key: snapshot.route_key.clone(),
+                tier,
+                connection_generation,
+            },
+            activated: AtomicBool::new(false),
+            invalidated: AtomicBool::new(false),
+            expected_udp_mark_token: Mutex::new(None),
+        })
+    }
+
+    fn activate(&self, expected_udp_mark_token: Option<u64>) {
+        *self
+            .expected_udp_mark_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = expected_udp_mark_token;
+        self.activated.store(true, Ordering::Release);
     }
 
     pub fn binding(&self) -> &GoodputBinding {
@@ -479,10 +540,10 @@ impl PassiveGoodputTracker {
         self.invalidated.store(true, Ordering::Release);
     }
 
-    /// Returns `true` iff this connection generation is still live on the exact network scope and
-    /// epoch it was bound to.
+    /// Returns `true` iff this connection generation is activated and still live on the exact
+    /// network scope and epoch it was bound to.
     pub fn is_valid(&self) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
             return false;
         }
         self.cache.is_goodput_binding_valid(&self.binding)
@@ -502,7 +563,7 @@ impl PassiveGoodputTracker {
         duration: Duration,
         now: Instant,
     ) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
             return false;
         }
         self.cache
@@ -519,7 +580,7 @@ impl PassiveGoodputTracker {
         duration: Duration,
         now: Instant,
     ) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
             return false;
         }
         self.cache.record_transport_goodput_bound_stream(
@@ -532,21 +593,97 @@ impl PassiveGoodputTracker {
         )
     }
 
-    /// Remove any earlier periodic sample emitted by `stream_obs_id` when that stream errors or
-    /// resets before clean completion.
+    /// Record a tentative/provisional in-flight periodic goodput chunk for `(stream_obs_id,
+    /// direction)` WITHOUT promoting it into ranking samples or positive timestamps until the
+    /// direction reaches clean completion via [`Self::finalize_stream_sample`].
+    pub fn record_provisional_stream_sample(
+        &self,
+        direction: TransferDirection,
+        stream_obs_id: u64,
+        bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.record_provisional_goodput_bound_stream(
+            &self.binding,
+            direction,
+            stream_obs_id,
+            bytes,
+            duration,
+            now,
+        )
+    }
+
+    /// Promote any provisional in-flight goodput accumulated for `(stream_obs_id, direction)`
+    /// combined with an optional final tail window into at most ONE committed ranking vote on
+    /// clean direction completion (EOF / `shutdown_write` / `close`).
+    pub fn finalize_stream_sample(
+        &self,
+        direction: TransferDirection,
+        stream_obs_id: u64,
+        tail: Option<(u64, Duration)>,
+        now: Instant,
+    ) -> bool {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache
+            .finalize_stream_goodput_bound(&self.binding, direction, stream_obs_id, tail, now)
+    }
+
+    /// Retract any provisional or committed goodput sample (and any goodput-dependent positive
+    /// event/timestamp attributed solely to `stream_obs_id`) for an incomplete direction dropped
+    /// abnormally without clean EOF / write-finish.
+    pub fn discard_stream_direction(&self, stream_obs_id: u64, direction: TransferDirection) {
+        self.cache
+            .discard_stream_direction_bound(&self.binding, stream_obs_id, direction);
+    }
+
+    /// Remove any provisional or committed sample AND any dependent positive/verified event
+    /// attributed to `stream_obs_id` when that stream errors or resets.
     pub fn discard_stream_sample(&self, stream_obs_id: u64) {
         self.cache
             .discard_stream_goodput_bound(&self.binding, stream_obs_id);
     }
 
+    /// Record a peer-confirmed verified stream/datagram exchange on this live tunnel connection,
+    /// deduplicated per unique `stream_obs_id`, promoting the tier to verified live status and
+    /// (for L1 QUICv2) clearing ONLY the exact UDP mark token observed/owned by this connection.
+    pub fn record_verified_stream_for_id(&self, stream_obs_id: u64, now: Instant) -> bool {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        let expected_token = *self
+            .expected_udp_mark_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.cache.record_transport_verified_stream_bound_for_id(
+            &self.binding,
+            Some(stream_obs_id),
+            expected_token,
+            now,
+        )
+    }
+
     /// Record the first verified stream/datagram open on this live tunnel connection, promoting
     /// the tier to verified live status and (for L1 QUICv2) clearing deferred UDP marks.
     pub fn record_verified_stream(&self, now: Instant) -> bool {
-        if self.invalidated.load(Ordering::Acquire) {
+        if !self.activated.load(Ordering::Acquire) || self.invalidated.load(Ordering::Acquire) {
             return false;
         }
-        self.cache
-            .record_transport_verified_stream_bound(&self.binding, now)
+        let expected_token = *self
+            .expected_udp_mark_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.cache.record_transport_verified_stream_bound_for_id(
+            &self.binding,
+            None,
+            expected_token,
+            now,
+        )
     }
 }
 
@@ -558,6 +695,12 @@ pub struct GoodputSample {
     pub stream_obs_id: Option<u64>,
     pub bytes: u64,
     pub duration: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamAttributedTimestamp {
+    stream_obs_id: Option<u64>,
+    timestamp: Instant,
 }
 
 /// Bounded per-`(network, server, transport)` passive observation record stored inside
@@ -572,10 +715,15 @@ pub struct TransportHistoryEntry {
     pub upload_goodput_samples: VecDeque<GoodputSample>,
     pub last_updated: Instant,
     pub last_positive_at: Option<Instant>,
+    pub last_dial_at: Option<Instant>,
+    pub last_peer_confirm_at: Option<Instant>,
+    pub last_useful_data_at: Option<Instant>,
+    provisional_goodput_samples: HashMap<(u64, TransferDirection), GoodputSample>,
     connect_success_events: VecDeque<Instant>,
     connect_failure_events: VecDeque<Instant>,
     stall_events: VecDeque<Instant>,
-    verified_stream_events: VecDeque<Instant>,
+    verified_stream_events: VecDeque<StreamAttributedTimestamp>,
+    useful_data_events: VecDeque<StreamAttributedTimestamp>,
     connect_rtt_updated_at: Option<Instant>,
 }
 
@@ -599,10 +747,15 @@ impl TransportHistoryEntry {
             upload_goodput_samples: VecDeque::with_capacity(TRANSPORT_HISTORY_MAX_SAMPLES),
             last_updated: now,
             last_positive_at: None,
+            last_dial_at: None,
+            last_peer_confirm_at: None,
+            last_useful_data_at: None,
+            provisional_goodput_samples: HashMap::new(),
             connect_success_events: VecDeque::with_capacity(8),
             connect_failure_events: VecDeque::with_capacity(8),
             stall_events: VecDeque::with_capacity(4),
             verified_stream_events: VecDeque::with_capacity(8),
+            useful_data_events: VecDeque::with_capacity(8),
             connect_rtt_updated_at: None,
         }
     }
@@ -621,11 +774,98 @@ impl TransportHistoryEntry {
         }
     }
 
+    fn prune_attributed_queue(q: &mut VecDeque<StreamAttributedTimestamp>, now: Instant) {
+        q.retain(|ev| now.saturating_duration_since(ev.timestamp) < TRANSPORT_HISTORY_TTL);
+    }
+
     fn push_ts_bounded(q: &mut VecDeque<Instant>, ts: Instant) {
         while q.len() >= TRANSPORT_HISTORY_MAX_EVENTS {
             q.pop_front();
         }
         q.push_back(ts);
+    }
+
+    fn upsert_attributed_ts(
+        q: &mut VecDeque<StreamAttributedTimestamp>,
+        stream_obs_id: Option<u64>,
+        ts: Instant,
+    ) {
+        if let Some(id) = stream_obs_id
+            && let Some(pos) = q.iter().position(|ev| ev.stream_obs_id == Some(id))
+        {
+            q.remove(pos);
+        }
+        while q.len() >= TRANSPORT_HISTORY_MAX_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(StreamAttributedTimestamp {
+            stream_obs_id,
+            timestamp: ts,
+        });
+    }
+
+    fn recompute_timestamps(&mut self) {
+        self.last_dial_at = self.connect_success_events.iter().copied().max();
+        self.last_peer_confirm_at = self
+            .verified_stream_events
+            .iter()
+            .map(|ev| ev.timestamp)
+            .max();
+        self.last_useful_data_at = self.useful_data_events.iter().map(|ev| ev.timestamp).max();
+        self.last_positive_at = match (self.last_peer_confirm_at, self.last_useful_data_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    fn upsert_provisional_sample(
+        &mut self,
+        stream_obs_id: u64,
+        direction: TransferDirection,
+        transferred_bytes: u64,
+        duration: Duration,
+        mbps: f64,
+        now: Instant,
+    ) {
+        let key = (stream_obs_id, direction);
+        if let Some(existing) = self.provisional_goodput_samples.get_mut(&key) {
+            existing.bytes = existing.bytes.saturating_add(transferred_bytes);
+            existing.duration = existing.duration.saturating_add(duration);
+            if !existing.duration.is_zero() {
+                let combined_mbps =
+                    (existing.bytes as f64) * 8.0 / existing.duration.as_secs_f64() / 1_000_000.0;
+                if combined_mbps.is_finite() && combined_mbps > 0.0 {
+                    existing.mbps = combined_mbps;
+                }
+            }
+            existing.timestamp = now;
+            return;
+        }
+        if self.provisional_goodput_samples.len() >= MAX_PROVISIONAL_GOODPUT_SAMPLES {
+            self.provisional_goodput_samples
+                .retain(|_, s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
+            while self.provisional_goodput_samples.len() >= MAX_PROVISIONAL_GOODPUT_SAMPLES {
+                let Some(oldest) = self
+                    .provisional_goodput_samples
+                    .iter()
+                    .min_by_key(|(_, s)| s.timestamp)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.provisional_goodput_samples.remove(&oldest);
+            }
+        }
+        self.provisional_goodput_samples.insert(
+            key,
+            GoodputSample {
+                timestamp: now,
+                mbps,
+                stream_obs_id: Some(stream_obs_id),
+                bytes: transferred_bytes,
+                duration,
+            },
+        );
     }
 
     fn upsert_directional_sample(
@@ -665,11 +905,52 @@ impl TransportHistoryEntry {
         });
     }
 
+    fn remove_stream_direction_samples(
+        &mut self,
+        stream_obs_id: u64,
+        direction: TransferDirection,
+    ) {
+        self.provisional_goodput_samples
+            .remove(&(stream_obs_id, direction));
+        match direction {
+            TransferDirection::Download => {
+                self.download_goodput_samples
+                    .retain(|s| s.stream_obs_id != Some(stream_obs_id));
+            }
+            TransferDirection::Upload => {
+                self.upload_goodput_samples
+                    .retain(|s| s.stream_obs_id != Some(stream_obs_id));
+            }
+        }
+        let still_has_committed = self
+            .download_goodput_samples
+            .iter()
+            .any(|s| s.stream_obs_id == Some(stream_obs_id))
+            || self
+                .upload_goodput_samples
+                .iter()
+                .any(|s| s.stream_obs_id == Some(stream_obs_id));
+        if !still_has_committed {
+            self.useful_data_events
+                .retain(|ev| ev.stream_obs_id != Some(stream_obs_id));
+        }
+        self.recompute_timestamps();
+    }
+
     fn remove_stream_samples(&mut self, stream_obs_id: u64) {
+        self.provisional_goodput_samples
+            .remove(&(stream_obs_id, TransferDirection::Download));
+        self.provisional_goodput_samples
+            .remove(&(stream_obs_id, TransferDirection::Upload));
         self.download_goodput_samples
             .retain(|s| s.stream_obs_id != Some(stream_obs_id));
         self.upload_goodput_samples
             .retain(|s| s.stream_obs_id != Some(stream_obs_id));
+        self.useful_data_events
+            .retain(|ev| ev.stream_obs_id != Some(stream_obs_id));
+        self.verified_stream_events
+            .retain(|ev| ev.stream_obs_id != Some(stream_obs_id));
+        self.recompute_timestamps();
     }
 
     fn prune_samples(&mut self, now: Instant) {
@@ -677,16 +958,13 @@ impl TransportHistoryEntry {
             .retain(|s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
         self.upload_goodput_samples
             .retain(|s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
+        self.provisional_goodput_samples
+            .retain(|_, s| now.saturating_duration_since(s.timestamp) < TRANSPORT_HISTORY_TTL);
         Self::prune_ts_queue(&mut self.connect_success_events, now);
         Self::prune_ts_queue(&mut self.connect_failure_events, now);
         Self::prune_ts_queue(&mut self.stall_events, now);
-        Self::prune_ts_queue(&mut self.verified_stream_events, now);
-        if self
-            .last_positive_at
-            .is_some_and(|ts| now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL)
-        {
-            self.last_positive_at = None;
-        }
+        Self::prune_attributed_queue(&mut self.verified_stream_events, now);
+        Self::prune_attributed_queue(&mut self.useful_data_events, now);
         if self
             .connect_rtt_updated_at
             .is_some_and(|ts| now.saturating_duration_since(ts) >= TRANSPORT_HISTORY_TTL)
@@ -697,12 +975,36 @@ impl TransportHistoryEntry {
         self.connect_successes = self.connect_success_events.len() as u32;
         self.connect_failures = self.connect_failure_events.len() as u32;
         self.stalls = self.stall_events.len() as u32;
+        self.recompute_timestamps();
     }
 
     fn active_event_count(q: &VecDeque<Instant>, now: Instant) -> u32 {
         q.iter()
             .filter(|&&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
             .count() as u32
+    }
+
+    fn active_attributed_count(q: &VecDeque<StreamAttributedTimestamp>, now: Instant) -> u32 {
+        q.iter()
+            .filter(|ev| now.saturating_duration_since(ev.timestamp) < TRANSPORT_HISTORY_TTL)
+            .count() as u32
+    }
+
+    fn latest_active_ts(q: &VecDeque<Instant>, now: Instant) -> Option<Instant> {
+        q.iter()
+            .copied()
+            .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
+            .max()
+    }
+
+    fn latest_active_attributed_ts(
+        q: &VecDeque<StreamAttributedTimestamp>,
+        now: Instant,
+    ) -> Option<Instant> {
+        q.iter()
+            .map(|ev| ev.timestamp)
+            .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
+            .max()
     }
 
     fn active_directional_samples(samples: &VecDeque<GoodputSample>, now: Instant) -> Vec<f64> {
@@ -741,7 +1043,14 @@ impl TransportHistoryEntry {
         let active_successes = Self::active_event_count(&self.connect_success_events, now);
         let active_failures = Self::active_event_count(&self.connect_failure_events, now);
         let active_stalls = Self::active_event_count(&self.stall_events, now);
-        let active_verified_streams = Self::active_event_count(&self.verified_stream_events, now);
+        let active_verified_streams =
+            Self::active_attributed_count(&self.verified_stream_events, now);
+        let active_useful_data_events =
+            Self::active_attributed_count(&self.useful_data_events, now);
+        let last_dial_at = Self::latest_active_ts(&self.connect_success_events, now);
+        let last_peer_confirm_at =
+            Self::latest_active_attributed_ts(&self.verified_stream_events, now);
+        let last_useful_data_at = Self::latest_active_attributed_ts(&self.useful_data_events, now);
         let active_rtt = self
             .connect_rtt_updated_at
             .filter(|&ts| now.saturating_duration_since(ts) < TRANSPORT_HISTORY_TTL)
@@ -769,7 +1078,7 @@ impl TransportHistoryEntry {
             .saturating_add(active_failures)
             .saturating_add(active_stalls)
             .saturating_add(goodput_sample_count as u32);
-        if observations == 0 && active_verified_streams == 0 {
+        if observations == 0 && active_verified_streams == 0 && active_useful_data_events == 0 {
             return None;
         }
 
@@ -836,6 +1145,9 @@ impl TransportHistoryEntry {
             download_goodput_sample_count,
             median_upload_goodput_mbps,
             upload_goodput_sample_count,
+            last_dial_at,
+            last_peer_confirm_at,
+            last_useful_data_at,
             score,
         };
         Some(DetailedTransportSummary {
@@ -868,6 +1180,9 @@ pub struct TransportHistorySummary {
     pub download_goodput_sample_count: usize,
     pub median_upload_goodput_mbps: Option<f64>,
     pub upload_goodput_sample_count: usize,
+    pub last_dial_at: Option<Instant>,
+    pub last_peer_confirm_at: Option<Instant>,
+    pub last_useful_data_at: Option<Instant>,
     pub score: f64,
 }
 
@@ -901,6 +1216,151 @@ pub struct ActiveDialInfo {
     pub established_at: Instant,
 }
 
+/// Immutable context snapshotted atomically at the start of a dial attempt so all resulting
+/// cache/history/UDP-mark/generation side effects can be deferred and committed atomically only
+/// if the snapshotted `network_epoch` (and observed UDP mark token) are still current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialSnapshot {
+    pub network_scope: String,
+    pub network_epoch: u64,
+    pub route_key: String,
+    pub server_addr: String,
+    pub attempt_id: u64,
+    pub observed_udp_mark_token: u64,
+}
+
+/// Deferred UDP route-health transition produced by an Auto race dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredUdpAction {
+    None,
+    /// L1 handshake succeeded: downgrade `udp_dead` -> `udp_uncertain` ONLY if the route's
+    /// current UDP mark token still equals `snapshot.observed_udp_mark_token`.
+    DowngradeDeadToUncertain,
+    /// L1 lost race or short-dwell budget expired: mark 45s `udp_uncertain`.
+    MarkUncertain,
+    /// L1 confirmed UDP blackout after sufficient dwell or blackout error: mark 10m `udp_dead`.
+    MarkDead,
+}
+
+/// Deferred REALITY TLS/DPI health observations collected during an adaptive L2 dial.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeferredRealityHealthUpdates {
+    pub advance_sni: bool,
+    pub mark_sni_rst: bool,
+    pub mark_pq_dropped: bool,
+}
+
+/// Deferred live-tunnel binding state applied atomically upon dial publication.
+#[derive(Clone, Debug)]
+pub struct DeferredDialSuccess {
+    pub tracker: Option<Arc<PassiveGoodputTracker>>,
+    pub active_dial: ActiveDialInfo,
+    pub register_generation: bool,
+}
+
+/// Self-contained bundle of ALL side effects produced by a single dial attempt (connect history,
+/// token-guarded UDP mark transitions, REALITY health marks, active route generation binding,
+/// `ActiveDialInfo`, and staged `DecisionLog` events).
+///
+/// Deferred inside [`capture_deferred_dial`] so [`crate::ReconnectingTunnel`] (and `runner.rs`)
+/// can commit them atomically under `publish_guard` iff `network_epoch` has not changed, or
+/// discard them completely without mutating any shared state if stale.
+pub struct DeferredDialCommit {
+    pub cache: Arc<NetworkProfileCache>,
+    pub decision_log: Option<Arc<Mutex<DecisionLog>>>,
+    pub staged_decisions: Vec<DecisionEvent>,
+    pub snapshot: DialSnapshot,
+    pub connect_records: Vec<(AegisTier, bool, Option<Duration>)>,
+    pub udp_action: DeferredUdpAction,
+    pub reality_updates: DeferredRealityHealthUpdates,
+    pub success: Option<DeferredDialSuccess>,
+}
+
+/// Error returned by [`DeferredDialCommit::apply_if_epoch_current`] when the cache's
+/// `network_epoch` advanced before the staged dial result could be committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleDialEpoch;
+
+impl fmt::Display for StaleDialEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("dial result discarded because network_epoch advanced")
+    }
+}
+
+impl std::error::Error for StaleDialEpoch {}
+
+impl DeferredDialCommit {
+    /// Atomically validate `snapshot.network_epoch` and commit all staged side effects under
+    /// `NetworkProfileCache`'s strict lock hierarchy.
+    ///
+    /// Returns:
+    /// - `Ok(Some(dial_generation))` when a successful dial committed;
+    /// - `Ok(None)` when a failed dial's side effects committed on the current epoch;
+    /// - `Err(StaleDialEpoch)` when `network_epoch` had already advanced (ZERO side effects
+    ///   applied and any pending goodput tracker invalidated).
+    pub fn apply_if_epoch_current(self) -> std::result::Result<Option<u64>, StaleDialEpoch> {
+        let cache = Arc::clone(&self.cache);
+        cache.apply_deferred_dial_commit(self)
+    }
+
+    /// Discard all staged side effects without mutating any cache or log state and invalidate any
+    /// pending [`PassiveGoodputTracker`].
+    pub fn discard(self) {
+        if let Some(success) = self.success
+            && let Some(tracker) = success.tracker
+        {
+            tracker.invalidate();
+        }
+    }
+}
+
+tokio::task_local! {
+    static DEFERRED_DIAL_SLOT: Arc<Mutex<Option<DeferredDialCommit>>>;
+}
+
+/// Execute `fut` inside a task-local deferred-dial capture scope so any [`RealTransport`] dial
+/// inside `fut` stages its [`DeferredDialCommit`] instead of mutating [`NetworkProfileCache`] /
+/// [`DecisionLog`] eagerly before the caller's `publish_guard` verifies `network_epoch`.
+pub async fn capture_deferred_dial<F, R>(fut: F) -> (R, Option<DeferredDialCommit>)
+where
+    F: Future<Output = R>,
+{
+    let slot: Arc<Mutex<Option<DeferredDialCommit>>> = Arc::new(Mutex::new(None));
+    let res = DEFERRED_DIAL_SLOT.scope(Arc::clone(&slot), fut).await;
+    let commit = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    (res, commit)
+}
+
+/// Stage `commit` into the enclosing [`capture_deferred_dial`] scope when present, or apply it
+/// immediately (for standalone callers dialing outside `ReconnectingTunnel`), still enforcing
+/// atomic `network_epoch` and UDP-token validation.
+pub fn stage_or_commit_deferred_dial(
+    commit: DeferredDialCommit,
+) -> std::result::Result<Option<u64>, StaleDialEpoch> {
+    let mut commit_opt = Some(commit);
+    let captured = DEFERRED_DIAL_SLOT.try_with(|slot| {
+        if let Some(c) = commit_opt.take() {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(c) {
+                prev.discard();
+            }
+        }
+    });
+    if captured.is_ok() {
+        return Ok(None);
+    }
+    match commit_opt {
+        Some(c) => c.apply_if_epoch_current(),
+        None => Ok(None),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredActiveDial {
+    info: ActiveDialInfo,
+    network_epoch: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct NetworkProfileCache {
     entries: Arc<Mutex<HashMap<String, RouteHealthRecord>>>,
@@ -910,8 +1370,10 @@ pub struct NetworkProfileCache {
     network_epoch: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     stream_observation_id: Arc<AtomicU64>,
-    active_route_generations: Arc<Mutex<HashMap<String, u64>>>,
-    active_dial: Arc<Mutex<Option<ActiveDialInfo>>>,
+    udp_mark_seq: Arc<AtomicU64>,
+    dial_attempt_id: Arc<AtomicU64>,
+    active_route_generations: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    active_dial: Arc<Mutex<Option<StoredActiveDial>>>,
 }
 
 impl Default for NetworkProfileCache {
@@ -930,22 +1392,37 @@ impl NetworkProfileCache {
             network_epoch: Arc::new(AtomicU64::new(0)),
             connection_generation: Arc::new(AtomicU64::new(0)),
             stream_observation_id: Arc::new(AtomicU64::new(0)),
+            udp_mark_seq: Arc::new(AtomicU64::new(0)),
+            dial_attempt_id: Arc::new(AtomicU64::new(0)),
             active_route_generations: Arc::new(Mutex::new(HashMap::new())),
             active_dial: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Record the latest established dial snapshot (exact tier, generation, route, and reason).
+    /// Record the latest established dial snapshot (exact tier, generation, route, and reason)
+    /// stamped with the cache's current `network_epoch`.
     pub fn set_active_dial(&self, info: ActiveDialInfo) {
-        *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = self.network_epoch.load(Ordering::Acquire);
+        *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) = Some(StoredActiveDial {
+            info,
+            network_epoch: epoch,
+        });
     }
 
-    /// Return the latest established dial snapshot, if any.
+    /// Return the latest established dial snapshot, if any and still belonging to the current
+    /// `network_epoch` (preventing `A -> B -> A` re-appearance of stale epoch-0 dial metadata).
     pub fn active_dial_info(&self) -> Option<ActiveDialInfo> {
+        let current_epoch = self.network_epoch.load(Ordering::Acquire);
         self.active_dial
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .filter(|stored| stored.network_epoch == current_epoch)
+            .map(|stored| stored.info.clone())
     }
 
     /// Clear the active dial snapshot (e.g. on disconnect).
@@ -953,9 +1430,25 @@ impl NetworkProfileCache {
         *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Return the current monotonic network scope change epoch (incremented on every scope switch).
+    /// Return the current monotonic network scope change epoch (incremented on every scope switch
+    /// or explicit [`Self::bump_network_epoch`]).
     pub fn network_epoch(&self) -> u64 {
         self.network_epoch.load(Ordering::Acquire)
+    }
+
+    /// Unconditionally advance the monotonic `network_epoch` under the `transport_history` lock
+    /// (e.g., on same-fingerprint OS network flap / DHCP renewal) so in-flight dials and stale
+    /// `ActiveDialInfo` snapshots are invalidated cleanly.
+    pub fn bump_network_epoch(&self) -> u64 {
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _active = self
+            .active_network
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Atomically snapshot `(active_network_scope, network_epoch)`.
@@ -978,9 +1471,125 @@ impl NetworkProfileCache {
         self.stream_observation_id.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    fn register_active_connection_generation(&self, resolved_route: &str, gen_id: u64) {
-        // Follow strict lock order: transport_history -> active_network -> active_route_generations
-        // so superseding a connection generation is strictly serialized with atomic goodput commits.
+    /// Allocate the next monotonic dial attempt identifier (`>= 1`).
+    pub fn next_dial_attempt_id(&self) -> u64 {
+        self.dial_attempt_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn next_udp_mark_token(&self) -> u64 {
+        self.udp_mark_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn udp_mark_token_locked(map: &HashMap<String, RouteHealthRecord>, resolved: &str) -> u64 {
+        if let Some(rec) = map.get(resolved) {
+            return rec.udp_mark_token;
+        }
+        if resolved.contains("|q=") {
+            return 0;
+        }
+        let prefix = format!("{resolved}|q=");
+        map.iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, r)| r.udp_mark_token)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Return the current monotonic UDP mark token for `key` (`0` if no UDP mark was recorded).
+    pub fn udp_mark_token(&self, key: &str) -> u64 {
+        let resolved = self.resolve_key(key);
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::udp_mark_token_locked(&map, &resolved)
+    }
+
+    /// Atomically snapshot `(network_scope, network_epoch, route_key, server_addr, attempt_id,
+    /// observed_udp_mark_token)` at dial start under the cache's strict lock hierarchy.
+    pub fn snapshot_dial_context(
+        &self,
+        uri: &RealityUri,
+        explicit_network: Option<&str>,
+    ) -> DialSnapshot {
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let (active_scope, network_epoch) = self.current_network_state();
+        let network_scope = explicit_network
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(active_scope);
+        let route_key = RouteKey::from_uri(&network_scope, uri).as_key();
+        let observed_udp_mark_token = Self::udp_mark_token_locked(&entries, &route_key);
+        let attempt_id = self.next_dial_attempt_id();
+        DialSnapshot {
+            network_scope,
+            network_epoch,
+            route_key,
+            server_addr: uri.server_addr.clone(),
+            attempt_id,
+            observed_udp_mark_token,
+        }
+    }
+
+    /// Atomically snapshot dial context for a caller-provided route key string (used by test
+    /// harnesses and direct race callers that do not pass a full [`RealityUri`]).
+    pub fn snapshot_dial_context_for_key(&self, route_key: &str) -> DialSnapshot {
+        let _hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let (active_scope, network_epoch) = self.current_network_state();
+        let (network_scope, resolved) = if let Some((scope, _)) = route_key.split_once("::") {
+            (scope.to_string(), route_key.to_string())
+        } else {
+            (
+                active_scope.clone(),
+                Self::route_key(Some(&active_scope), route_key),
+            )
+        };
+        let without_net = resolved
+            .split_once("::")
+            .map_or(resolved.as_str(), |(_, rest)| rest);
+        let server_addr = without_net
+            .split_once("|q=")
+            .map_or(without_net, |(tcp, _)| tcp)
+            .to_string();
+        let observed_udp_mark_token = Self::udp_mark_token_locked(&entries, &resolved);
+        let attempt_id = self.next_dial_attempt_id();
+        DialSnapshot {
+            network_scope,
+            network_epoch,
+            route_key: resolved,
+            server_addr,
+            attempt_id,
+            observed_udp_mark_token,
+        }
+    }
+
+    fn insert_active_route_generation_locked(
+        map: &mut HashMap<String, (u64, u64)>,
+        resolved_route: &str,
+        gen_id: u64,
+        epoch: u64,
+    ) {
+        if map.len() >= MAX_ROUTE_HEALTH_ENTRIES
+            && !map.contains_key(resolved_route)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (g, _))| *g)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(resolved_route.to_string(), (gen_id, epoch));
+    }
+
+    fn register_active_connection_generation(&self, resolved_route: &str, gen_id: u64, epoch: u64) {
+        // Follow strict lock order: transport_history -> entries -> active_network ->
+        // active_route_generations -> active_dial.
         let _hist = self
             .transport_history
             .lock()
@@ -989,28 +1598,30 @@ impl NetworkProfileCache {
             .active_route_generations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_ROUTE_HEALTH_ENTRIES
-            && !map.contains_key(resolved_route)
-            && let Some(oldest) = map.iter().min_by_key(|(_, g)| **g).map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(resolved_route.to_string(), gen_id);
+        Self::insert_active_route_generation_locked(&mut map, resolved_route, gen_id, epoch);
     }
 
-    /// Return the currently registered active connection generation for `route_key`, if any.
+    /// Return the currently registered active connection generation for `route_key` on the
+    /// current `network_epoch`, if any.
     pub fn active_connection_generation(&self, route_key: &str) -> Option<u64> {
         let resolved = self.resolve_key(route_key);
+        let current_epoch = self.network_epoch.load(Ordering::Acquire);
         self.active_route_generations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&resolved)
             .copied()
+            .filter(|&(_, epoch)| epoch == current_epoch)
+            .map(|(gen_id, _)| gen_id)
     }
 
     fn is_goodput_binding_valid_locked(&self, binding: &GoodputBinding) -> bool {
         let (scope, epoch) = self.current_network_state();
-        if epoch != binding.network_epoch || scope != binding.network_scope {
+        if epoch != binding.network_epoch {
+            return false;
+        }
+        // If route_key is scoped to the active network, ensure scope matches too.
+        if binding.route_key.starts_with(&format!("{scope}::")) && scope != binding.network_scope {
             return false;
         }
         self.active_route_generations
@@ -1018,7 +1629,7 @@ impl NetworkProfileCache {
             .unwrap_or_else(|e| e.into_inner())
             .get(&binding.route_key)
             .copied()
-            == Some(binding.connection_generation)
+            == Some((binding.connection_generation, binding.network_epoch))
     }
 
     fn is_goodput_binding_valid(&self, binding: &GoodputBinding) -> bool {
@@ -1042,11 +1653,11 @@ impl NetworkProfileCache {
         }
     }
 
-    fn touch_route_health_mut(
+    fn touch_route_health_record_mut(
         map: &mut HashMap<String, RouteHealthRecord>,
         resolved: String,
         now: Instant,
-    ) -> &mut RouteHealth {
+    ) -> &mut RouteHealthRecord {
         if !map.contains_key(&resolved) {
             Self::evict_route_health_if_needed(map, now);
         }
@@ -1054,7 +1665,15 @@ impl NetworkProfileCache {
             .entry(resolved)
             .or_insert_with(|| RouteHealthRecord::new(now));
         rec.last_touched = now;
-        &mut rec.health
+        rec
+    }
+
+    fn touch_route_health_mut(
+        map: &mut HashMap<String, RouteHealthRecord>,
+        resolved: String,
+        now: Instant,
+    ) -> &mut RouteHealth {
+        &mut Self::touch_route_health_record_mut(map, resolved, now).health
     }
 
     /// Build a canonical cache key from an optional network signature (e.g. anonymized
@@ -1198,9 +1817,10 @@ impl NetworkProfileCache {
     pub fn mark_udp_dead_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let health = Self::touch_route_health_mut(&mut map, resolved, now);
-        health.udp_dead_until = Some(now + UDP_DEAD_TTL);
-        health.udp_uncertain_until = None;
+        let rec = Self::touch_route_health_record_mut(&mut map, resolved, now);
+        rec.health.udp_dead_until = Some(now + UDP_DEAD_TTL);
+        rec.health.udp_uncertain_until = None;
+        rec.udp_mark_token = self.next_udp_mark_token();
     }
 
     /// Record that UDP/QUIC lost a staggered race (cancelled by a faster fallback winner)
@@ -1213,8 +1833,101 @@ impl NetworkProfileCache {
     pub fn mark_udp_uncertain_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let health = Self::touch_route_health_mut(&mut map, resolved, now);
-        health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+        let rec = Self::touch_route_health_record_mut(&mut map, resolved, now);
+        rec.health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+        rec.udp_mark_token = self.next_udp_mark_token();
+    }
+
+    fn downgrade_udp_dead_if_token_locked(
+        &self,
+        map: &mut HashMap<String, RouteHealthRecord>,
+        resolved: &str,
+        observed_token: u64,
+        now: Instant,
+    ) -> Option<u64> {
+        let current_token = Self::udp_mark_token_locked(map, resolved);
+        if current_token != observed_token {
+            // A fresher UDP failure/mark was recorded concurrently after this dial started:
+            // never downgrade or clear it!
+            return None;
+        }
+        let mut new_token: Option<u64> = None;
+        let mut downgrade_rec = |rec: &mut RouteHealthRecord| {
+            if rec.udp_mark_token == observed_token && rec.health.is_udp_dead(now) {
+                rec.health.udp_dead_until = None;
+                rec.health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+                let tok = *new_token.get_or_insert_with(|| self.next_udp_mark_token());
+                rec.udp_mark_token = tok;
+                rec.last_touched = now;
+            }
+        };
+        if let Some(rec) = map.get_mut(resolved) {
+            downgrade_rec(rec);
+        }
+        if !resolved.contains("|q=") {
+            let prefix = format!("{resolved}|q=");
+            for (k, rec) in map.iter_mut() {
+                if k.starts_with(&prefix) {
+                    downgrade_rec(rec);
+                }
+            }
+        }
+        Some(new_token.unwrap_or(observed_token))
+    }
+
+    fn clear_udp_marks_if_token_locked(
+        &self,
+        map: &mut HashMap<String, RouteHealthRecord>,
+        resolved: &str,
+        expected_token: u64,
+    ) -> bool {
+        let mut cleared = false;
+        let mut next_tok: Option<u64> = None;
+        let mut clear_rec = |rec: &mut RouteHealthRecord| {
+            if rec.udp_mark_token == expected_token
+                && (rec.health.udp_dead_until.is_some() || rec.health.udp_uncertain_until.is_some())
+            {
+                rec.health.udp_dead_until = None;
+                rec.health.udp_uncertain_until = None;
+                let tok = *next_tok.get_or_insert_with(|| self.next_udp_mark_token());
+                rec.udp_mark_token = tok;
+                cleared = true;
+            }
+        };
+        if let Some(rec) = map.get_mut(resolved) {
+            clear_rec(rec);
+        }
+        if !resolved.contains("|q=") {
+            let prefix = format!("{resolved}|q=");
+            for (k, rec) in map.iter_mut() {
+                if k.starts_with(&prefix) {
+                    clear_rec(rec);
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Downgrade any active `udp_dead` mark on `key` to short `udp_uncertain` ONLY if the
+    /// current UDP mark token still matches `observed_token`. Returns the resulting owned token
+    /// on match, or `None` if a fresher UDP mark was recorded concurrently.
+    pub fn downgrade_udp_dead_to_uncertain_if_token_at(
+        &self,
+        key: &str,
+        observed_token: u64,
+        now: Instant,
+    ) -> Option<u64> {
+        let resolved = self.resolve_key(key);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.downgrade_udp_dead_if_token_locked(&mut map, &resolved, observed_token, now)
+    }
+
+    /// Clear `udp_dead` / `udp_uncertain` marks for `key` ONLY if the current UDP mark token
+    /// still matches `expected_token`, never wiping a fresher concurrent UDP failure.
+    pub fn clear_udp_marks_if_token(&self, key: &str, expected_token: u64) -> bool {
+        let resolved = self.resolve_key(key);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_udp_marks_if_token_locked(&mut map, &resolved, expected_token)
     }
 
     /// Downgrade any active `udp_dead` mark on `key` to short `udp_uncertain` (preserving an
@@ -1227,10 +1940,13 @@ impl NetworkProfileCache {
     pub fn downgrade_udp_dead_to_uncertain_at(&self, key: &str, now: Instant) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let downgrade_rec = |rec: &mut RouteHealthRecord| {
+        let mut new_tok: Option<u64> = None;
+        let mut downgrade_rec = |rec: &mut RouteHealthRecord| {
             if rec.health.is_udp_dead(now) {
                 rec.health.udp_dead_until = None;
                 rec.health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+                let tok = *new_tok.get_or_insert_with(|| self.next_udp_mark_token());
+                rec.udp_mark_token = tok;
                 rec.last_touched = now;
             }
         };
@@ -1252,16 +1968,23 @@ impl NetworkProfileCache {
     pub fn clear_udp_marks(&self, key: &str) {
         let resolved = self.resolve_key(key);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new_tok: Option<u64> = None;
+        let mut clear_rec = |rec: &mut RouteHealthRecord| {
+            if rec.health.udp_dead_until.is_some() || rec.health.udp_uncertain_until.is_some() {
+                rec.health.udp_dead_until = None;
+                rec.health.udp_uncertain_until = None;
+                let tok = *new_tok.get_or_insert_with(|| self.next_udp_mark_token());
+                rec.udp_mark_token = tok;
+            }
+        };
         if let Some(rec) = map.get_mut(&resolved) {
-            rec.health.udp_dead_until = None;
-            rec.health.udp_uncertain_until = None;
+            clear_rec(rec);
         }
         if !resolved.contains("|q=") {
             let prefix = format!("{resolved}|q=");
             for (k, rec) in map.iter_mut() {
                 if k.starts_with(&prefix) {
-                    rec.health.udp_dead_until = None;
-                    rec.health.udp_uncertain_until = None;
+                    clear_rec(rec);
                 }
             }
         }
@@ -1468,7 +2191,10 @@ impl NetworkProfileCache {
         }
         {
             let mut active = self.active_dial.lock().unwrap_or_else(|e| e.into_inner());
-            if active.as_ref().is_some_and(|info| matches(&info.route_key)) {
+            if active
+                .as_ref()
+                .is_some_and(|stored| matches(&stored.info.route_key))
+            {
                 *active = None;
             }
         }
@@ -1528,22 +2254,17 @@ impl NetworkProfileCache {
         );
     }
 
-    pub fn record_transport_connect_at(
-        &self,
-        route_key: &str,
+    fn record_connect_locked(
+        hist: &mut HashMap<(String, AegisTier), TransportHistoryEntry>,
+        resolved: String,
         tier: AegisTier,
         succeeded: bool,
         handshake_elapsed: Option<Duration>,
         now: Instant,
     ) {
-        let resolved = self.resolve_key(route_key);
         let key = (resolved, tier);
-        let mut hist = self
-            .transport_history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if !hist.contains_key(&key) {
-            Self::evict_history_if_needed(&mut hist, now);
+            Self::evict_history_if_needed(hist, now);
         }
         let entry = hist
             .entry(key)
@@ -1570,6 +2291,138 @@ impl NetworkProfileCache {
             TransportHistoryEntry::push_ts_bounded(&mut entry.connect_failure_events, now);
             entry.connect_failures = entry.connect_failure_events.len() as u32;
         }
+        entry.recompute_timestamps();
+    }
+
+    fn apply_deferred_dial_commit(
+        &self,
+        commit: DeferredDialCommit,
+    ) -> std::result::Result<Option<u64>, StaleDialEpoch> {
+        let now = Instant::now();
+        let committed_gen = {
+            // Strict lock order: transport_history -> entries -> active_network ->
+            // active_route_generations -> active_dial.
+            let mut hist = self
+                .transport_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.network_epoch.load(Ordering::Acquire) != commit.snapshot.network_epoch {
+                if let Some(success) = commit.success
+                    && let Some(tracker) = success.tracker
+                {
+                    tracker.invalidate();
+                }
+                return Err(StaleDialEpoch);
+            }
+
+            let resolved = commit.snapshot.route_key.clone();
+            for (tier, succeeded, elapsed) in commit.connect_records {
+                Self::record_connect_locked(
+                    &mut hist,
+                    resolved.clone(),
+                    tier,
+                    succeeded,
+                    elapsed,
+                    now,
+                );
+            }
+
+            if commit.reality_updates.advance_sni
+                || commit.reality_updates.mark_sni_rst
+                || commit.reality_updates.mark_pq_dropped
+            {
+                let health = Self::touch_route_health_mut(&mut entries, resolved.clone(), now);
+                if commit.reality_updates.advance_sni {
+                    health.sni_cursor = health.sni_cursor.wrapping_add(1);
+                }
+                if commit.reality_updates.mark_sni_rst {
+                    health.sni_rst_until = Some(now + SNI_RST_TTL);
+                }
+                if commit.reality_updates.mark_pq_dropped {
+                    health.pq_dropped_until = Some(now + PQ_DROPPED_TTL);
+                }
+            }
+
+            let resulting_udp_token = match commit.udp_action {
+                DeferredUdpAction::None => None,
+                DeferredUdpAction::DowngradeDeadToUncertain => self
+                    .downgrade_udp_dead_if_token_locked(
+                        &mut entries,
+                        &resolved,
+                        commit.snapshot.observed_udp_mark_token,
+                        now,
+                    ),
+                DeferredUdpAction::MarkUncertain => {
+                    let rec =
+                        Self::touch_route_health_record_mut(&mut entries, resolved.clone(), now);
+                    rec.health.udp_uncertain_until = Some(now + UDP_UNCERTAIN_TTL);
+                    rec.udp_mark_token = self.next_udp_mark_token();
+                    None
+                }
+                DeferredUdpAction::MarkDead => {
+                    let rec =
+                        Self::touch_route_health_record_mut(&mut entries, resolved.clone(), now);
+                    rec.health.udp_dead_until = Some(now + UDP_DEAD_TTL);
+                    rec.health.udp_uncertain_until = None;
+                    rec.udp_mark_token = self.next_udp_mark_token();
+                    None
+                }
+            };
+
+            if let Some(success) = commit.success {
+                let dial_gen = success.active_dial.dial_generation;
+                if success.register_generation {
+                    let mut gens = self
+                        .active_route_generations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    Self::insert_active_route_generation_locked(
+                        &mut gens,
+                        &resolved,
+                        dial_gen,
+                        commit.snapshot.network_epoch,
+                    );
+                }
+                if let Some(tracker) = success.tracker {
+                    tracker.activate(resulting_udp_token);
+                }
+                *self.active_dial.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(StoredActiveDial {
+                        info: success.active_dial,
+                        network_epoch: commit.snapshot.network_epoch,
+                    });
+                Some(dial_gen)
+            } else {
+                None
+            }
+        };
+
+        if let Some(log) = commit.decision_log
+            && !commit.staged_decisions.is_empty()
+        {
+            let mut guard = log.lock().unwrap_or_else(|e| e.into_inner());
+            for ev in commit.staged_decisions {
+                guard.push(ev);
+            }
+        }
+        Ok(committed_gen)
+    }
+
+    pub fn record_transport_connect_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        succeeded: bool,
+        handshake_elapsed: Option<Duration>,
+        now: Instant,
+    ) {
+        let resolved = self.resolve_key(route_key);
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::record_connect_locked(&mut hist, resolved, tier, succeeded, handshake_elapsed, now);
     }
 
     /// Record a passive stream/tunnel stall observation for `(route_key, tier)`.
@@ -1630,13 +2483,17 @@ impl NetworkProfileCache {
             sample.mbps,
             now,
         );
-        TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
-        entry.last_positive_at = Some(now);
+        TransportHistoryEntry::upsert_attributed_ts(
+            &mut entry.useful_data_events,
+            sample.stream_obs_id,
+            now,
+        );
+        entry.recompute_timestamps();
         entry.last_updated = now;
     }
 
     /// Record a verified stream/datagram open on `(route_key, tier)` proving the tier carried a
-    /// real user `CONNECT` / datagram flow beyond the initial transport handshake.
+    /// real peer-confirmed user `CONNECT` / datagram exchange beyond the initial handshake.
     pub fn record_transport_verified_stream(&self, route_key: &str, tier: AegisTier) {
         self.record_transport_verified_stream_at(route_key, tier, Instant::now());
     }
@@ -1645,6 +2502,18 @@ impl NetworkProfileCache {
         &self,
         route_key: &str,
         tier: AegisTier,
+        now: Instant,
+    ) {
+        self.record_transport_verified_stream_for_id_at(route_key, tier, None, now);
+    }
+
+    /// Record a peer-confirmed verified stream/datagram event deduplicated by optional
+    /// `stream_obs_id`.
+    pub fn record_transport_verified_stream_for_id_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        stream_obs_id: Option<u64>,
         now: Instant,
     ) {
         let resolved = self.resolve_key(route_key);
@@ -1663,9 +2532,60 @@ impl NetworkProfileCache {
             *entry = TransportHistoryEntry::new(now);
         }
         entry.prune_samples(now);
-        TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
-        entry.last_positive_at = Some(now);
+        TransportHistoryEntry::upsert_attributed_ts(
+            &mut entry.verified_stream_events,
+            stream_obs_id,
+            now,
+        );
+        entry.recompute_timestamps();
         entry.last_updated = now;
+    }
+
+    /// Record a verified stream/datagram exchange strictly bound to a live [`GoodputBinding`],
+    /// validating epoch/scope/generation AND clearing ONLY the exact observed UDP mark token for
+    /// `L1QuicV2` atomically inside `transport_history -> entries`.
+    pub fn record_transport_verified_stream_bound_for_id(
+        &self,
+        binding: &GoodputBinding,
+        stream_obs_id: Option<u64>,
+        expected_udp_mark_token: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        // Strict lock order: transport_history -> entries -> active_network ->
+        // active_route_generations.
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_goodput_binding_valid_locked(binding) {
+            return false;
+        }
+        let key = (binding.route_key.clone(), binding.tier);
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(&mut hist, now);
+        }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        TransportHistoryEntry::upsert_attributed_ts(
+            &mut entry.verified_stream_events,
+            stream_obs_id,
+            now,
+        );
+        entry.recompute_timestamps();
+        entry.last_updated = now;
+
+        if binding.tier == AegisTier::L1QuicV2
+            && let Some(expected_tok) = expected_udp_mark_token
+        {
+            self.clear_udp_marks_if_token_locked(&mut entries, &binding.route_key, expected_tok);
+        }
+        true
     }
 
     /// Record a verified stream/datagram open strictly bound to a live [`GoodputBinding`],
@@ -1676,33 +2596,126 @@ impl NetworkProfileCache {
         binding: &GoodputBinding,
         now: Instant,
     ) -> bool {
-        {
-            let mut hist = self
-                .transport_history
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !self.is_goodput_binding_valid_locked(binding) {
-                return false;
-            }
-            let key = (binding.route_key.clone(), binding.tier);
-            if !hist.contains_key(&key) {
-                Self::evict_history_if_needed(&mut hist, now);
-            }
-            let entry = hist
-                .entry(key)
-                .or_insert_with(|| TransportHistoryEntry::new(now));
-            if entry.is_expired(now) {
-                *entry = TransportHistoryEntry::new(now);
-            }
-            entry.prune_samples(now);
-            TransportHistoryEntry::push_ts_bounded(&mut entry.verified_stream_events, now);
-            entry.last_positive_at = Some(now);
-            entry.last_updated = now;
+        let current_tok = self.udp_mark_token(&binding.route_key);
+        self.record_transport_verified_stream_bound_for_id(binding, None, Some(current_tok), now)
+    }
+
+    /// Record a tentative/provisional in-flight goodput chunk for `(stream_obs_id, direction)`
+    /// strictly bound to `binding`. Provisional samples NEVER participate in `rank_auto_tiers` or
+    /// `verified_stream_events` / `last_positive_at` until cleanly finalized via
+    /// [`Self::finalize_stream_goodput_bound`].
+    pub fn record_provisional_goodput_bound_stream(
+        &self,
+        binding: &GoodputBinding,
+        direction: TransferDirection,
+        stream_obs_id: u64,
+        transferred_bytes: u64,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        let Some(mbps) = Self::compute_qualified_goodput_mbps(transferred_bytes, duration) else {
+            return false;
+        };
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.is_goodput_binding_valid_locked(binding) {
+            return false;
         }
-        if binding.tier == AegisTier::L1QuicV2 {
-            self.clear_udp_marks(&binding.route_key);
+        let key = (binding.route_key.clone(), binding.tier);
+        if !hist.contains_key(&key) {
+            Self::evict_history_if_needed(&mut hist, now);
         }
+        let entry = hist
+            .entry(key)
+            .or_insert_with(|| TransportHistoryEntry::new(now));
+        if entry.is_expired(now) {
+            *entry = TransportHistoryEntry::new(now);
+        }
+        entry.prune_samples(now);
+        entry.upsert_provisional_sample(
+            stream_obs_id,
+            direction,
+            transferred_bytes,
+            duration,
+            mbps,
+            now,
+        );
         true
+    }
+
+    /// Finalize `(stream_obs_id, direction)` on clean stream completion (EOF / `shutdown_write` /
+    /// `close`): merges any provisional in-flight chunks with `tail` and commits AT MOST ONE
+    /// ranking vote into `download_goodput_samples` / `upload_goodput_samples` + `useful_data_events`.
+    pub fn finalize_stream_goodput_bound(
+        &self,
+        binding: &GoodputBinding,
+        direction: TransferDirection,
+        stream_obs_id: u64,
+        tail: Option<(u64, Duration)>,
+        now: Instant,
+    ) -> bool {
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.is_goodput_binding_valid_locked(binding) {
+            if let Some(entry) = hist.get_mut(&(binding.route_key.clone(), binding.tier)) {
+                entry
+                    .provisional_goodput_samples
+                    .remove(&(stream_obs_id, direction));
+            }
+            return false;
+        }
+        let key = (binding.route_key.clone(), binding.tier);
+        let provisional = hist.get_mut(&key).and_then(|e| {
+            e.provisional_goodput_samples
+                .remove(&(stream_obs_id, direction))
+        });
+
+        let (total_bytes, total_dur) = match (provisional, tail) {
+            (Some(p), Some((tb, td))) => {
+                (p.bytes.saturating_add(tb), p.duration.saturating_add(td))
+            }
+            (Some(p), None) => (p.bytes, p.duration),
+            (None, Some((tb, td))) => (tb, td),
+            (None, None) => return false,
+        };
+        let Some(mbps) = Self::compute_qualified_goodput_mbps(total_bytes, total_dur) else {
+            return false;
+        };
+        Self::insert_goodput_locked(
+            &mut hist,
+            binding.route_key.clone(),
+            binding.tier,
+            direction,
+            GoodputSample {
+                timestamp: now,
+                mbps,
+                stream_obs_id: Some(stream_obs_id),
+                bytes: total_bytes,
+                duration: total_dur,
+            },
+        );
+        true
+    }
+
+    /// Remove provisional/uncommitted samples (and any committed sample/useful-data event if no
+    /// other direction remains) for one direction of `stream_obs_id` on abnormal drop.
+    pub fn discard_stream_direction_bound(
+        &self,
+        binding: &GoodputBinding,
+        stream_obs_id: u64,
+        direction: TransferDirection,
+    ) {
+        let mut hist = self
+            .transport_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = hist.get_mut(&(binding.route_key.clone(), binding.tier)) {
+            entry.remove_stream_direction_samples(stream_obs_id, direction);
+        }
     }
 
     fn compute_qualified_goodput_mbps(transferred_bytes: u64, duration: Duration) -> Option<f64> {
@@ -1940,6 +2953,47 @@ impl NetworkProfileCache {
         self.transport_history_age_at(route_key, tier, Instant::now())
     }
 
+    /// Return elapsed age since the most recent successful dial (handshake) for `(route_key, tier)`.
+    pub fn transport_dial_age_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) -> Option<Duration> {
+        let sum = self.transport_history_summary_at(route_key, tier, now)?;
+        let ts = sum.last_dial_at?;
+        let age = now.saturating_duration_since(ts);
+        (age < TRANSPORT_HISTORY_TTL).then_some(age)
+    }
+
+    /// Return elapsed age since the most recent peer-confirmed stream/datagram event for
+    /// `(route_key, tier)`.
+    pub fn transport_peer_confirm_age_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) -> Option<Duration> {
+        let sum = self.transport_history_summary_at(route_key, tier, now)?;
+        let ts = sum.last_peer_confirm_at?;
+        let age = now.saturating_duration_since(ts);
+        (age < TRANSPORT_HISTORY_TTL).then_some(age)
+    }
+
+    /// Return elapsed age since the most recent committed useful-data goodput observation for
+    /// `(route_key, tier)`.
+    pub fn transport_useful_data_age_at(
+        &self,
+        route_key: &str,
+        tier: AegisTier,
+        now: Instant,
+    ) -> Option<Duration> {
+        let sum = self.transport_history_summary_at(route_key, tier, now)?;
+        let ts = sum.last_useful_data_at?;
+        let age = now.saturating_duration_since(ts);
+        (age < TRANSPORT_HISTORY_TTL).then_some(age)
+    }
+
     pub fn transport_history_age_at(
         &self,
         route_key: &str,
@@ -1952,14 +3006,21 @@ impl NetworkProfileCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entry = hist.get(&(resolved, tier))?;
-        let positive_at = entry.last_positive_at?;
+        let positive_at = match (
+            TransportHistoryEntry::latest_active_attributed_ts(&entry.verified_stream_events, now),
+            TransportHistoryEntry::latest_active_attributed_ts(&entry.useful_data_events, now),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }?;
         let age = now.saturating_duration_since(positive_at);
         (age < TRANSPORT_HISTORY_TTL).then_some(age)
     }
 
-    /// Returns `true` iff `tier` has at least one recent verified stream/data exchange within TTL
-    /// on `route_key` in the current network scope (handshake alone leaves the tier unverified so
-    /// backup state stays `"configured"` rather than `"verified"`).
+    /// Returns `true` iff `tier` has at least one recent verified peer-confirmed stream/datagram
+    /// or committed useful-data exchange within TTL on `route_key` in the current network scope
+    /// (handshake alone leaves the tier unverified so backup state stays `"configured"` rather
+    /// than `"verified"`).
     pub fn has_verified_live_tier(&self, route_key: &str, tier: AegisTier) -> bool {
         self.has_verified_live_tier_at(route_key, tier, Instant::now())
     }
@@ -1971,7 +3032,7 @@ impl NetworkProfileCache {
         now: Instant,
     ) -> bool {
         self.transport_history_summary_at(route_key, tier, now)
-            .is_some_and(|s| s.verified_streams > 0)
+            .is_some_and(|s| s.verified_streams > 0 || s.last_useful_data_at.is_some())
     }
 
     /// Rank `base_tiers` for the next `Auto` connection using bounded per-`(network, server, tier)`
@@ -2079,13 +3140,25 @@ impl NetworkProfileCache {
 
     /// Return the currently selected SNI for `key` from `sni_pool` (or `fallback` if empty).
     pub fn select_sni<'a>(&self, key: &str, sni_pool: &'a [String], fallback: &'a str) -> &'a str {
+        self.select_sni_with_offset(key, sni_pool, fallback, 0)
+    }
+
+    /// Read-only SNI selection at `cursor + offset` without mutating the cached `sni_cursor`
+    /// (allowing retry attempts to defer cursor advancement until dial commit).
+    pub fn select_sni_with_offset<'a>(
+        &self,
+        key: &str,
+        sni_pool: &'a [String],
+        fallback: &'a str,
+        offset: usize,
+    ) -> &'a str {
         if sni_pool.is_empty() {
             return fallback;
         }
         let resolved = self.resolve_key(key);
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let cursor = map.get(&resolved).map_or(0, |r| r.health.sni_cursor);
-        sni_pool[cursor % sni_pool.len()].as_str()
+        sni_pool[cursor.wrapping_add(offset) % sni_pool.len()].as_str()
     }
 
     /// Advance the rotating SNI cursor for `key` and return the new index.
@@ -3643,6 +4716,417 @@ mod tests {
             cache.transport_history_age_at(addr, AegisTier::L2Reality, t_fail),
             Some(Duration::from_secs(60)),
             "failure/stall updates must NOT reset positive transport_history_age"
+        );
+    }
+
+    #[test]
+    fn r3_m8_provisional_samples_at_1_1s_and_11s_retract_on_drop_and_distinguish_idle_vs_peer_silence()
+     {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let addr = "198.51.100.84:443";
+        let base = [AegisTier::L1QuicV2, AegisTier::L2Reality];
+        let t0 = Instant::now();
+
+        // Seed L2 with 3 fast committed downloads so any accidental L1 committed samples would
+        // threaten ranking.
+        for i in 0..3u64 {
+            let ti = t0 + Duration::from_secs(i);
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L1QuicV2,
+                true,
+                Some(Duration::from_millis(30)),
+                ti,
+            );
+            cache.record_transport_connect_at(
+                addr,
+                AegisTier::L2Reality,
+                true,
+                Some(Duration::from_millis(30)),
+                ti,
+            );
+            assert!(cache.record_transport_goodput_at(
+                addr,
+                AegisTier::L2Reality,
+                32 * 1024 * 1024,
+                Duration::from_secs(1),
+                ti,
+            ));
+        }
+
+        let gen_l1 = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L1QuicV2, gen_l1);
+
+        // 1. Simulate aborted long stream at 1.1s (triggers periodic 1s provisional emission,
+        //    then drops without EOF): MUST NOT affect committed counts, positive timestamps, or ranking!
+        let s_1_1 = tracker.next_stream_obs_id();
+        let mut win_1_1 = DirectionalGoodputWindow::new(TransferDirection::Download);
+        let mut prov_1_1 = 0usize;
+        for i in 0..22u64 {
+            let start = t0 + Duration::from_secs(10) + Duration::from_millis(i * 50);
+            let end = start + Duration::from_millis(50);
+            if let Some((b, d)) = win_1_1.record_io(32 * 1024, start, end) {
+                prov_1_1 += 1;
+                assert!(tracker.record_provisional_stream_sample(
+                    TransferDirection::Download,
+                    s_1_1,
+                    b,
+                    d,
+                    end,
+                ));
+            }
+        }
+        assert!(
+            prov_1_1 >= 1,
+            "1.1s transfer must produce at least one provisional sample"
+        );
+        let mid_sum = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t0 + Duration::from_secs(12))
+            .unwrap();
+        assert_eq!(
+            mid_sum.download_goodput_sample_count, 0,
+            "provisional in-flight samples must NOT appear in committed ranking samples"
+        );
+        assert_eq!(mid_sum.last_useful_data_at, None);
+        assert!(!cache.has_verified_live_tier_at(
+            addr,
+            AegisTier::L1QuicV2,
+            t0 + Duration::from_secs(12)
+        ));
+        // Retract on abnormal drop:
+        tracker.discard_stream_direction(s_1_1, TransferDirection::Download);
+
+        // 2. Simulate aborted long stream at 11s (> PASSIVE_GOODPUT_MAX_WINDOW = 10s, emitting
+        //    multiple provisional samples, then dropped abnormally): STILL zero committed samples!
+        let s_11 = tracker.next_stream_obs_id();
+        let mut win_11 = DirectionalGoodputWindow::new(TransferDirection::Download);
+        let mut prov_11 = 0usize;
+        for i in 0..220u64 {
+            let start = t0 + Duration::from_secs(20) + Duration::from_millis(i * 50);
+            let end = start + Duration::from_millis(50);
+            if let Some((b, d)) = win_11.record_io(32 * 1024, start, end) {
+                prov_11 += 1;
+                assert!(tracker.record_provisional_stream_sample(
+                    TransferDirection::Download,
+                    s_11,
+                    b,
+                    d,
+                    end,
+                ));
+            }
+        }
+        assert!(
+            prov_11 >= 9,
+            "11s stream must produce multiple provisional updates (got {prov_11})"
+        );
+        tracker.discard_stream_direction(s_11, TransferDirection::Download);
+
+        let after_aborts = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t0 + Duration::from_secs(35))
+            .unwrap();
+        assert_eq!(after_aborts.download_goodput_sample_count, 0);
+        assert_eq!(after_aborts.goodput_sample_count, 0);
+        assert_eq!(after_aborts.last_useful_data_at, None);
+        assert_eq!(
+            cache.rank_auto_tiers_at(addr, &base, t0 + Duration::from_secs(35)),
+            base
+        );
+
+        // 3. Clean 11s completion with multiple provisional updates collapses to MAX 1 committed vote!
+        let s_clean = tracker.next_stream_obs_id();
+        let mut win_clean = DirectionalGoodputWindow::new(TransferDirection::Download);
+        for i in 0..220u64 {
+            let start = t0 + Duration::from_secs(40) + Duration::from_millis(i * 50);
+            let end = start + Duration::from_millis(50);
+            if let Some((b, d)) = win_clean.record_io(32 * 1024, start, end) {
+                assert!(tracker.record_provisional_stream_sample(
+                    TransferDirection::Download,
+                    s_clean,
+                    b,
+                    d,
+                    end,
+                ));
+            }
+        }
+        let tail = win_clean.finish();
+        assert!(tracker.finalize_stream_sample(
+            TransferDirection::Download,
+            s_clean,
+            tail,
+            t0 + Duration::from_secs(52),
+        ));
+        let clean_sum = cache
+            .transport_history_summary_at(addr, AegisTier::L1QuicV2, t0 + Duration::from_secs(53))
+            .unwrap();
+        assert_eq!(
+            clean_sum.download_goodput_sample_count, 1,
+            "11s stream finalized cleanly must commit at most 1 vote per direction"
+        );
+        assert_eq!(
+            clean_sum.last_useful_data_at,
+            Some(t0 + Duration::from_secs(52))
+        );
+
+        // 4. App-idle vs peer-silence distinction in DirectionalGoodputWindow:
+        // 4a. App idle 500ms between two fast 20ms 128 KiB reads -> active duration is ONLY 40ms!
+        let mut app_idle_win = DirectionalGoodputWindow::new(TransferDirection::Download);
+        assert!(
+            app_idle_win
+                .record_io(128 * 1024, t0, t0 + Duration::from_millis(20))
+                .is_none()
+        );
+        let t_after_app_idle = t0 + Duration::from_millis(520);
+        assert!(
+            app_idle_win
+                .record_io(
+                    128 * 1024,
+                    t_after_app_idle,
+                    t_after_app_idle + Duration::from_millis(20)
+                )
+                .is_none()
+        );
+        let (b, d) = app_idle_win
+            .finish()
+            .expect("256 KiB across two fast reads must qualify");
+        assert_eq!(b, 256 * 1024);
+        assert_eq!(
+            d,
+            Duration::from_millis(40),
+            "500ms app idle time between recv() calls must NOT inflate active transfer duration"
+        );
+
+        // 4b. Peer silence > 2s inside an already-blocked recv() (app_idle_gap = 0, op_dur = 3s)
+        //     after a fast 512 KiB burst (100ms) MUST flush prior 512 KiB at true 100ms fast speed!
+        let mut peer_silence_win = DirectionalGoodputWindow::new(TransferDirection::Download);
+        for i in 0..8u64 {
+            let s = t0 + Duration::from_millis(i * 12);
+            let e = s + Duration::from_millis(12);
+            assert!(peer_silence_win.record_io(64 * 1024, s, e).is_none());
+        }
+        let silence_start = t0 + Duration::from_millis(96);
+        let silence_end = silence_start + Duration::from_secs(3);
+        let flushed = peer_silence_win
+            .record_io(16 * 1024, silence_start, silence_end)
+            .expect("prior >=256 KiB fast burst must flush cleanly when blocked recv hits >2s peer silence");
+        assert_eq!(flushed.0, 512 * 1024);
+        assert_eq!(
+            flushed.1,
+            Duration::from_millis(96),
+            "3s peer silence inside blocked recv() must NOT contaminate prior fast burst duration"
+        );
+
+        // 4c. Genuine slow peer inside blocked recv() (app_idle_gap = 0, op_dur = 500ms <= 2s)
+        //     IS counted faithfully in active transfer duration!
+        let mut slow_peer_win = DirectionalGoodputWindow::new(TransferDirection::Download);
+        // Fast initial anchor chunk (so TTFB check doesn't skip chunk 1).
+        assert!(
+            slow_peer_win
+                .record_io(64 * 1024, t0, t0 + Duration::from_millis(20))
+                .is_none()
+        );
+        let s1 = t0 + Duration::from_millis(20);
+        assert!(
+            slow_peer_win
+                .record_io(128 * 1024, s1, s1 + Duration::from_millis(500))
+                .is_none()
+        );
+        let s2 = s1 + Duration::from_millis(500);
+        // Total active duration reaches 1020ms (>= 1s periodic interval) with 320 KiB (>= 256 KiB),
+        // emitting the periodic sample with the exact full blocked-recv duration!
+        let (sb, sd) = slow_peer_win
+            .record_io(128 * 1024, s2, s2 + Duration::from_millis(500))
+            .expect("slow peer burst crossing 1s and 256 KiB emits exact active duration");
+        assert_eq!(sb, 320 * 1024);
+        assert_eq!(
+            sd,
+            Duration::from_millis(1020),
+            "genuine slow peer blocked recv() duration (<=2s) must be preserved accurately"
+        );
+    }
+
+    #[test]
+    fn r3_m10_separate_timestamps_stream_dedup_ttl_expiry_and_late_reset_retraction() {
+        let cache = Arc::new(NetworkProfileCache::new());
+        let addr = "198.51.100.85:443";
+        let t_dial = Instant::now();
+        let t_confirm1 = t_dial + Duration::from_secs(5);
+        let t_data1 = t_dial + Duration::from_secs(12);
+        let t_confirm2 = t_dial + Duration::from_secs(20);
+        let t_data2 = t_dial + Duration::from_secs(30);
+
+        // 1. Dial timestamp alone does NOT set peer-confirm or useful-data timestamps.
+        cache.record_transport_connect_at(
+            addr,
+            AegisTier::L2Reality,
+            true,
+            Some(Duration::from_millis(25)),
+            t_dial,
+        );
+        let s0 = cache
+            .transport_history_summary_at(addr, AegisTier::L2Reality, t_dial)
+            .unwrap();
+        assert_eq!(s0.last_dial_at, Some(t_dial));
+        assert_eq!(s0.last_peer_confirm_at, None);
+        assert_eq!(s0.last_useful_data_at, None);
+        assert_eq!(s0.verified_streams, 0);
+        assert!(!cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_dial));
+        assert_eq!(
+            cache.transport_dial_age_at(addr, AegisTier::L2Reality, t_confirm1),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            cache.transport_peer_confirm_age_at(addr, AegisTier::L2Reality, t_confirm1),
+            None
+        );
+        assert_eq!(
+            cache.transport_useful_data_age_at(addr, AegisTier::L2Reality, t_confirm1),
+            None
+        );
+
+        // 2. Peer-confirm deduplicates per unique stream_obs_id!
+        let sid1 = cache.next_stream_observation_id();
+        cache.record_transport_verified_stream_for_id_at(
+            addr,
+            AegisTier::L2Reality,
+            Some(sid1),
+            t_confirm1,
+        );
+        cache.record_transport_verified_stream_for_id_at(
+            addr,
+            AegisTier::L2Reality,
+            Some(sid1),
+            t_confirm1 + Duration::from_secs(1),
+        );
+        let s1 = cache
+            .transport_history_summary_at(
+                addr,
+                AegisTier::L2Reality,
+                t_confirm1 + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(
+            s1.verified_streams, 1,
+            "duplicate peer-confirm on same stream_obs_id must deduplicate to 1"
+        );
+        assert_eq!(s1.last_dial_at, Some(t_dial));
+        assert_eq!(
+            s1.last_peer_confirm_at,
+            Some(t_confirm1 + Duration::from_secs(1))
+        );
+        assert_eq!(s1.last_useful_data_at, None);
+
+        // 3. Useful-data timestamp is tracked distinctly from dial and peer-confirm.
+        let epoch = cache.network_epoch();
+        assert!(cache.record_transport_goodput_with_epoch(
+            addr,
+            AegisTier::L2Reality,
+            TransferDirection::Download,
+            epoch,
+            Some(sid1),
+            512 * 1024,
+            Duration::from_secs(1),
+            t_data1,
+        ));
+        let sid2 = cache.next_stream_observation_id();
+        cache.record_transport_verified_stream_for_id_at(
+            addr,
+            AegisTier::L2Reality,
+            Some(sid2),
+            t_confirm2,
+        );
+        assert!(cache.record_transport_goodput_with_epoch(
+            addr,
+            AegisTier::L2Reality,
+            TransferDirection::Download,
+            epoch,
+            Some(sid2),
+            512 * 1024,
+            Duration::from_secs(1),
+            t_data2,
+        ));
+        let s2 = cache
+            .transport_history_summary_at(
+                addr,
+                AegisTier::L2Reality,
+                t_data2 + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(s2.verified_streams, 2);
+        assert_eq!(s2.download_goodput_sample_count, 2);
+        assert_eq!(s2.last_dial_at, Some(t_dial));
+        assert_eq!(s2.last_peer_confirm_at, Some(t_confirm2));
+        assert_eq!(s2.last_useful_data_at, Some(t_data2));
+        assert_eq!(
+            cache.transport_peer_confirm_age_at(
+                addr,
+                AegisTier::L2Reality,
+                t_data2 + Duration::from_secs(5)
+            ),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            cache.transport_useful_data_age_at(
+                addr,
+                AegisTier::L2Reality,
+                t_data2 + Duration::from_secs(5)
+            ),
+            Some(Duration::from_secs(5))
+        );
+
+        // 4. Late reset on sid2 retracts ONLY sid2 and rolls timestamps back to sid1!
+        let gen_id = cache.next_connection_generation();
+        let tracker =
+            PassiveGoodputTracker::bind(Arc::clone(&cache), addr, AegisTier::L2Reality, gen_id);
+        tracker.discard_stream_sample(sid2);
+        let s_after_r2 = cache
+            .transport_history_summary_at(
+                addr,
+                AegisTier::L2Reality,
+                t_data2 + Duration::from_secs(6),
+            )
+            .unwrap();
+        assert_eq!(s_after_r2.verified_streams, 1);
+        assert_eq!(s_after_r2.download_goodput_sample_count, 1);
+        assert_eq!(
+            s_after_r2.last_peer_confirm_at,
+            Some(t_confirm1 + Duration::from_secs(1))
+        );
+        assert_eq!(s_after_r2.last_useful_data_at, Some(t_data1));
+
+        // 5. Positive verification TTL expiry: even if later dial/failure keeps entry alive,
+        //    sid1's peer-confirm and useful-data expire cleanly at TRANSPORT_HISTORY_TTL!
+        let t_later_fail = t_data1 + TRANSPORT_HISTORY_TTL - Duration::from_secs(60);
+        cache.record_transport_connect_at(addr, AegisTier::L2Reality, false, None, t_later_fail);
+        let t_expired = t_data1 + TRANSPORT_HISTORY_TTL + Duration::from_secs(1);
+        assert!(
+            !cache.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_expired),
+            "expired verification must NOT stay verified just because a later dial/failure refreshed last_updated"
+        );
+        assert_eq!(
+            cache.transport_peer_confirm_age_at(addr, AegisTier::L2Reality, t_expired),
+            None
+        );
+        assert_eq!(
+            cache.transport_useful_data_age_at(addr, AegisTier::L2Reality, t_expired),
+            None
+        );
+        assert_eq!(
+            cache.transport_history_age_at(addr, AegisTier::L2Reality, t_expired),
+            None
+        );
+
+        // 6. Late reset on sid1 retracts the final verification event immediately.
+        let cache2 = Arc::new(NetworkProfileCache::new());
+        let g2 = cache2.next_connection_generation();
+        let tr2 = PassiveGoodputTracker::bind(Arc::clone(&cache2), addr, AegisTier::L2Reality, g2);
+        let solo_id = tr2.next_stream_obs_id();
+        assert!(tr2.record_verified_stream_for_id(solo_id, t_dial));
+        assert!(cache2.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_dial));
+        tr2.discard_stream_sample(solo_id);
+        assert!(
+            !cache2.has_verified_live_tier_at(addr, AegisTier::L2Reality, t_dial),
+            "late reset of sole verified stream must immediately retract verification"
         );
     }
 }
