@@ -37,6 +37,15 @@ fn pending_stop_flush_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_STOP_FLUSH_TASKS)))
 }
 
+#[cfg(test)]
+static ACTIVE_PENDING_STOP_FLUSH_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn pending_stop_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 struct PendingStopTaskGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -44,6 +53,8 @@ struct PendingStopTaskGuard {
 impl PendingStopTaskGuard {
     fn enter(counter: Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        ACTIVE_PENDING_STOP_FLUSH_TASKS.fetch_add(1, Ordering::AcqRel);
         Self { counter }
     }
 }
@@ -51,6 +62,8 @@ impl PendingStopTaskGuard {
 impl Drop for PendingStopTaskGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        ACTIVE_PENDING_STOP_FLUSH_TASKS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -87,6 +100,8 @@ struct RecvHalf {
     /// guaranteed unparked before the first `recv()` or after `Ok(None)` / `Err(_)`.
     read_in_flight: bool,
     pending_stop_tasks: Arc<AtomicUsize>,
+    #[cfg(test)]
+    pending_stop_flush_timeout: Duration,
 }
 
 impl RecvHalf {
@@ -117,11 +132,14 @@ impl RecvHalf {
                     && let Ok(permit) = pending_stop_flush_semaphore().clone().try_acquire_owned()
                 {
                     let task_guard = PendingStopTaskGuard::enter(self.pending_stop_tasks.clone());
+                    #[cfg(test)]
+                    let flush_timeout = self.pending_stop_flush_timeout;
+                    #[cfg(not(test))]
+                    let flush_timeout = PENDING_STOP_FLUSH_TIMEOUT;
                     handle.spawn(async move {
                         let _permit = permit;
                         let _task_guard = task_guard;
-                        let _ =
-                            tokio::time::timeout(PENDING_STOP_FLUSH_TIMEOUT, r.recv_data()).await;
+                        let _ = tokio::time::timeout(flush_timeout, r.recv_data()).await;
                         r.stop_sending(H3_ABORT_CODE);
                         drop(r);
                     });
@@ -159,6 +177,23 @@ impl QuicProxyStream {
         send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
         recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     ) -> Self {
+        Self::new_inner(send, recv, PENDING_STOP_FLUSH_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    fn new_with_flush_timeout(
+        send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+        flush_timeout: Duration,
+    ) -> Self {
+        Self::new_inner(send, recv, flush_timeout)
+    }
+
+    fn new_inner(
+        send: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        recv: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+        #[allow(unused_variables)] flush_timeout: Duration,
+    ) -> Self {
         let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
         let pending_stop_tasks = Arc::new(AtomicUsize::new(0));
         Self {
@@ -173,6 +208,8 @@ impl QuicProxyStream {
                 reset: false,
                 read_in_flight: false,
                 pending_stop_tasks: pending_stop_tasks.clone(),
+                #[cfg(test)]
+                pending_stop_flush_timeout: flush_timeout,
             }),
             aborted: AtomicBool::new(false),
             abort_tx,
@@ -576,6 +613,18 @@ mod tests {
         Arc<Notify>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (tunnel, ev_rx, release_busy_read, _silent_tx, srv_task) =
+            spawn_test_h3_server_with_silent_gate().await;
+        (tunnel, ev_rx, release_busy_read, srv_task)
+    }
+
+    async fn spawn_test_h3_server_with_silent_gate() -> (
+        QuicTunnel,
+        mpsc::UnboundedReceiver<ServerEvent>,
+        Arc<Notify>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let rcgen::CertifiedKey { cert, key_pair } =
             rcgen::generate_simple_self_signed(vec!["quic-reset.test".into()]).unwrap();
         let cert_der = CertificateDer::from(cert.der().to_vec());
@@ -588,6 +637,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let release_busy_read = Arc::new(Notify::new());
         let release_busy_read_srv = release_busy_read.clone();
+        let (silent_gate_tx, silent_gate_rx) = tokio::sync::watch::channel(false);
 
         let srv_task = tokio::spawn(async move {
             let Some(incoming) = ep.accept().await else {
@@ -613,6 +663,7 @@ mod tests {
                     .unwrap_or_default();
                 let ev_tx = ev_tx.clone();
                 let release_busy_read = release_busy_read_srv.clone();
+                let mut silent_gate_rx = silent_gate_rx.clone();
                 let dgram_conn = dgram_conn.clone();
                 tokio::spawn(async move {
                     let stream_id = stream.id();
@@ -936,6 +987,142 @@ mod tests {
                             });
                             let _ = tokio::join!(r_task, s_task);
                         }
+                        "abort-silent-gated:443" => {
+                            // R4-12: send one initial chunk, then stay completely silent until
+                            // `silent_gate_rx` flips true, then attempt `send_data` so all 64/65
+                            // peers observe exact RESET_STREAM and STOP_SENDING error codes.
+                            if send
+                                .send_data(Bytes::from_static(b"first-chunk"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let ev_r = ev_tx.clone();
+                            let r_task = tokio::spawn(async move {
+                                loop {
+                                    match recv.recv_data().await {
+                                        Ok(Some(_)) => continue,
+                                        Ok(None) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: true,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: Some(code),
+                                            });
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let ev_s = ev_tx.clone();
+                            let s_task = tokio::spawn(async move {
+                                let _ = silent_gate_rx.wait_for(|&released| released).await;
+                                let mut stopped = false;
+                                let mut remote_terminate_code = None;
+                                for _ in 0..200 {
+                                    match send.send_data(Bytes::from(vec![0x45u8; 4096])).await {
+                                        Ok(()) => {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            stopped = true;
+                                            remote_terminate_code = Some(code);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend {
+                                    stopped,
+                                    remote_terminate_code,
+                                });
+                            });
+                            let _ = tokio::join!(r_task, s_task);
+                        }
+                        "abort-silent-exceed-timeout:443" => {
+                            // R4-12: send one initial chunk, then stay silent for 450ms (> 200ms
+                            // test flush timeout) before sending so we verify flush-task exit on
+                            // timeout + peer observation of RESET_STREAM(0x10c) & STOP_SENDING.
+                            if send
+                                .send_data(Bytes::from_static(b"first-chunk"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let ev_r = ev_tx.clone();
+                            let r_task = tokio::spawn(async move {
+                                loop {
+                                    match recv.recv_data().await {
+                                        Ok(Some(_)) => continue,
+                                        Ok(None) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: true,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: Some(code),
+                                            });
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let ev_s = ev_tx.clone();
+                            let s_task = tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                let mut stopped = false;
+                                let mut remote_terminate_code = None;
+                                for _ in 0..200 {
+                                    match send.send_data(Bytes::from(vec![0x46u8; 4096])).await {
+                                        Ok(()) => {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            stopped = true;
+                                            remote_terminate_code = Some(code);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend {
+                                    stopped,
+                                    remote_terminate_code,
+                                });
+                            });
+                            let _ = tokio::join!(r_task, s_task);
+                        }
                         "zero-byte-udp:53" => {
                             // N8: CONNECT-UDP server emitting non-empty -> genuine 0-byte ->
                             // non-empty HTTP/3 datagrams, then closing cleanly on client ack.
@@ -996,6 +1183,7 @@ mod tests {
             QuicTunnel::from_conn(conn),
             ev_rx,
             release_busy_read,
+            silent_gate_tx,
             srv_task,
         )
     }
@@ -1053,6 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn p11_l1_abortive_reset_mid_response_distinguished_from_clean_eof_and_sibling_healthy() {
+        let _sem_lock = pending_stop_test_lock().lock().await;
         let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
 
         // Open a sibling stream BEFORE the abort on the exact same QUIC connection.
@@ -1399,6 +1588,7 @@ mod tests {
     #[tokio::test]
     async fn p11_l1_reset_during_in_flight_recv_delivers_stop_sending_and_reset_stream_with_sibling_healthy()
      {
+        let _sem_lock = pending_stop_test_lock().lock().await;
         let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
 
         // Open sibling stream on the exact same QUIC connection before the in-flight abort.
@@ -1546,6 +1736,7 @@ mod tests {
     #[tokio::test]
     async fn p11_l1_reset_during_in_flight_recv_silent_peer_over_1s_delivers_stop_sending_and_leaks_zero_tasks()
      {
+        let _sem_lock = pending_stop_test_lock().lock().await;
         let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
 
         let sibling = tunnel.open("sibling-echo:443").await.unwrap();
@@ -1757,5 +1948,277 @@ mod tests {
         drop(flow);
         drop(tunnel);
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r5_r412_pending_stop_64_65_cap_and_timeout_exceeded_returns_all_permits_zero_leaks() {
+        let _sem_lock = pending_stop_test_lock().lock().await;
+        // Wait briefly for any prior unrelated test's cleanup tasks to return all 64 permits.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pending_stop_flush_semaphore().available_permits() != MAX_PENDING_STOP_FLUSH_TASKS
+                || ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire) != 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("semaphore must start clean at 64 permits and 0 active flush tasks");
+
+        // --- Part 1: Saturate all 64 MAX_PENDING_STOP_FLUSH_TASKS permits with silent peers,
+        //     trigger the 65th reset, verify cap <= 64, observe peer codes on both sides, release,
+        //     and assert 0 active tasks and all 64 permits returned! ---
+        {
+            let (tunnel, mut ev_rx, _rel, silent_gate_tx, srv_task) =
+                spawn_test_h3_server_with_silent_gate().await;
+
+            let sibling = tunnel.open("sibling-echo:443").await.unwrap();
+            sibling.send(Bytes::from_static(b"sib-64")).await.unwrap();
+            assert_eq!(sibling.recv().await.unwrap().as_ref(), b"sib-64");
+
+            let mut streams = Vec::with_capacity(MAX_PENDING_STOP_FLUSH_TASKS + 1);
+            let mut readers = Vec::with_capacity(MAX_PENDING_STOP_FLUSH_TASKS + 1);
+            for idx in 0..=MAX_PENDING_STOP_FLUSH_TASKS {
+                let (send, recv) = open_connect(tunnel.conn(), "abort-silent-gated:443")
+                    .await
+                    .unwrap_or_else(|e| panic!("open silent stream {idx}: {e}"));
+                let s = Arc::new(QuicProxyStream::new(send, recv));
+                let first = tokio::time::timeout(Duration::from_secs(5), s.recv())
+                    .await
+                    .expect("initial chunk")
+                    .unwrap();
+                assert_eq!(first.as_ref(), b"first-chunk");
+                let reader = {
+                    let s = s.clone();
+                    tokio::spawn(async move { s.recv().await })
+                };
+                streams.push(s);
+                readers.push(reader);
+            }
+            // Give all 65 readers time to park inside `h3_quinn::RecvStream::read_chunk_fut`.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Reset the first 64 streams -> saturates all 64 background flush permits!
+            for s in &streams[..MAX_PENDING_STOP_FLUSH_TASKS] {
+                tokio::time::timeout(Duration::from_millis(500), s.reset())
+                    .await
+                    .expect("reset stream in 0..64 must complete promptly")
+                    .unwrap();
+            }
+            assert_eq!(
+                ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire),
+                MAX_PENDING_STOP_FLUSH_TASKS,
+                "first 64 silent resets must occupy all 64 bounded flush task slots"
+            );
+            assert_eq!(
+                pending_stop_flush_semaphore().available_permits(),
+                0,
+                "all 64 process-wide permits must be in use"
+            );
+
+            // Trigger the 65th silent reset -> MUST NOT spawn a 65th task; falls back synchronously!
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                streams[MAX_PENDING_STOP_FLUSH_TASKS].reset(),
+            )
+            .await
+            .expect("65th reset under saturated semaphore must complete immediately")
+            .unwrap();
+            assert_eq!(
+                ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire),
+                MAX_PENDING_STOP_FLUSH_TASKS,
+                "active flush tasks must NEVER exceed MAX_PENDING_STOP_FLUSH_TASKS (64)"
+            );
+            assert_eq!(pending_stop_flush_semaphore().available_permits(), 0);
+            assert_eq!(
+                streams[MAX_PENDING_STOP_FLUSH_TASKS]
+                    .pending_stop_task_counter()
+                    .load(Ordering::Acquire),
+                0,
+                "65th stream must fall back without spawning a background task"
+            );
+
+            for reader in readers {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), reader)
+                        .await
+                        .expect("parked reader must unwind")
+                        .unwrap()
+                        .is_err()
+                );
+            }
+
+            // Release all 65 silent server peers so they attempt `send_data` and report codes.
+            let _ = silent_gate_tx.send(true);
+
+            let total_streams = MAX_PENDING_STOP_FLUSH_TASKS + 1;
+            let mut recv_cancelled_count = 0usize;
+            let mut send_stopped_count = 0usize;
+            let mut send_0x10c_count = 0usize;
+            let mut send_fallback_count = 0usize;
+            for _ in 0..(total_streams * 2) {
+                let ev = tokio::time::timeout(Duration::from_secs(10), ev_rx.recv())
+                    .await
+                    .expect("server must report RESET_STREAM and STOP_SENDING for all 65 streams")
+                    .unwrap();
+                match ev {
+                    ServerEvent::AbortMidResponseRecv {
+                        clean_eof,
+                        remote_terminate_code,
+                    } => {
+                        assert!(!clean_eof, "reset must never look like clean EOF");
+                        assert_eq!(
+                            remote_terminate_code,
+                            Some(h3::error::Code::H3_REQUEST_CANCELLED)
+                        );
+                        recv_cancelled_count += 1;
+                    }
+                    ServerEvent::AbortMidResponseSend {
+                        stopped,
+                        remote_terminate_code,
+                    } => {
+                        assert!(stopped, "server send must be stopped on all 65 streams");
+                        send_stopped_count += 1;
+                        if remote_terminate_code == Some(h3::error::Code::H3_REQUEST_CANCELLED) {
+                            send_0x10c_count += 1;
+                        } else {
+                            send_fallback_count += 1;
+                        }
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            assert_eq!(recv_cancelled_count, total_streams);
+            assert_eq!(send_stopped_count, total_streams);
+            assert_eq!(
+                send_0x10c_count, MAX_PENDING_STOP_FLUSH_TASKS,
+                "all 64 permit-backed streams must deliver exact STOP_SENDING(0x10c)"
+            );
+            assert_eq!(
+                send_fallback_count, 1,
+                "only the 65th overflow stream may use synchronous Drop fallback"
+            );
+
+            // All 64 flush tasks must exit cleanly and return 100% of semaphore permits!
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire) != 0
+                    || pending_stop_flush_semaphore().available_permits()
+                        != MAX_PENDING_STOP_FLUSH_TASKS
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all 64 flush tasks must exit cleanly and return all 64 permits");
+            assert_eq!(ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire), 0);
+            assert_eq!(
+                pending_stop_flush_semaphore().available_permits(),
+                MAX_PENDING_STOP_FLUSH_TASKS
+            );
+
+            // Sibling stream stays healthy throughout 64/65 saturation!
+            sibling
+                .send(Bytes::from_static(b"sib-post-65"))
+                .await
+                .unwrap();
+            assert_eq!(sibling.recv().await.unwrap().as_ref(), b"sib-post-65");
+            sibling.shutdown_write().await.unwrap();
+            assert!(sibling.recv().await.unwrap().is_empty());
+
+            drop((streams, sibling, tunnel));
+            srv_task.abort();
+        }
+
+        // --- Part 2: Silent peer exceeding `pending_stop_flush_timeout` (200ms test timeout with
+        //     450ms silent peer) -> flush task exits cleanly on timeout, peer receives
+        //     RESET_STREAM(0x10c) + fallback STOP_SENDING, active tasks == 0, permits == 64! ---
+        {
+            let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+            let (send, recv) = open_connect(tunnel.conn(), "abort-silent-exceed-timeout:443")
+                .await
+                .expect("open timeout-exceeded stream");
+            let stream = Arc::new(QuicProxyStream::new_with_flush_timeout(
+                send,
+                recv,
+                Duration::from_millis(200),
+            ));
+            let tasks = stream.pending_stop_task_counter();
+
+            let first = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .expect("first chunk")
+                .unwrap();
+            assert_eq!(first.as_ref(), b"first-chunk");
+
+            let reader = {
+                let s = stream.clone();
+                tokio::spawn(async move { s.recv().await })
+            };
+            tokio::time::sleep(Duration::from_millis(35)).await;
+
+            stream.reset().await.unwrap();
+            assert!(reader.await.unwrap().is_err());
+            assert_eq!(tasks.load(Ordering::Acquire), 1);
+            assert_eq!(
+                pending_stop_flush_semaphore().available_permits(),
+                MAX_PENDING_STOP_FLUSH_TASKS - 1
+            );
+
+            // Server recv immediately observes RESET_STREAM(0x10c).
+            let recv_ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+                .await
+                .expect("server recv observes RESET_STREAM(0x10c)")
+                .unwrap();
+            match recv_ev {
+                ServerEvent::AbortMidResponseRecv {
+                    clean_eof,
+                    remote_terminate_code,
+                } => {
+                    assert!(!clean_eof);
+                    assert_eq!(
+                        remote_terminate_code,
+                        Some(h3::error::Code::H3_REQUEST_CANCELLED)
+                    );
+                }
+                other => panic!("unexpected recv event: {other:?}"),
+            }
+
+            // Flush task MUST exit on its 200ms timeout (well before server wakes at 450ms!) and
+            // return its semaphore permit with 0 active tasks.
+            tokio::time::timeout(Duration::from_millis(380), async {
+                while tasks.load(Ordering::Acquire) != 0
+                    || ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire) != 0
+                    || pending_stop_flush_semaphore().available_permits()
+                        != MAX_PENDING_STOP_FLUSH_TASKS
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("flush task must exit cleanly at 200ms timeout and return all 64 permits");
+
+            // At 450ms, server attempts `send_data` and observes fallback STOP_SENDING (`stopped`).
+            let send_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .expect("server send must observe STOP_SENDING after timeout fallback")
+                .unwrap();
+            match send_ev {
+                ServerEvent::AbortMidResponseSend { stopped, .. } => {
+                    assert!(
+                        stopped,
+                        "server send must be stopped by fallback STOP_SENDING after timeout"
+                    );
+                }
+                other => panic!("unexpected send event: {other:?}"),
+            }
+
+            assert_eq!(ACTIVE_PENDING_STOP_FLUSH_TASKS.load(Ordering::Acquire), 0);
+            assert_eq!(
+                pending_stop_flush_semaphore().available_permits(),
+                MAX_PENDING_STOP_FLUSH_TASKS
+            );
+
+            drop((stream, tunnel));
+            srv_task.abort();
+        }
     }
 }

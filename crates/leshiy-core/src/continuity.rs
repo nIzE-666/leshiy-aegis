@@ -508,21 +508,49 @@ impl FrameWrite for ContinuityWriter {
     }
 }
 
-/// Atomic commit callback invoked by the continuity coordinator inside the single synchronous
-/// carrier-activation step (before bumping `epoch`, spawning carrier tasks, or publishing
-/// [`ContinuityState::Connected`]).
+/// Atomic commit callback invoked by the continuity coordinator BEFORE tearing down any live
+/// carrier and BEFORE writing `ResumeAck` on the wire (N5 / R4-04).
 ///
-/// Returning `false` aborts activation cleanly with zero epoch bump, task spawn, or `Connected`
-/// event. Dropping the hook without invoking it allows RAII guards captured inside the closure
-/// (such as `MigrationGuard`) to roll back deterministically on cancellation or failure (N5).
+/// Returning `false` aborts activation cleanly with zero wire `ResumeAck`, zero ring ack, zero
+/// epoch bump, zero task spawn, and leaves any active carrier intact. Dropping the hook without
+/// invoking it allows RAII guards captured inside the closure (such as `MigrationGuard`) to roll
+/// back deterministically on cancellation or failure.
 pub type SwapCommitHook = Box<dyn FnOnce() -> bool + Send>;
+
+/// Rollback callback invoked if `on_commit` already succeeded and the coordinator tore down any
+/// previous carrier, but writing `ResumeAck` or checking post-teardown ring continuity then failed
+/// before new-carrier activation (R4-04).
+pub type SwapRollbackHook = Box<dyn FnOnce() + Send>;
+
+/// Lifecycle callbacks transferred into the continuity coordinator for an atomic carrier swap
+/// (N5 / R4-04).
+#[derive(Default)]
+pub struct SwapHooks {
+    /// Invoked synchronously BEFORE stopping any active carrier and BEFORE writing `ResumeAck`
+    /// on the wire. Returning `false` aborts cleanly with zero `ResumeAck`, zero ring ack, zero
+    /// epoch bump, and preserves any live carrier.
+    pub on_commit: Option<SwapCommitHook>,
+    /// Invoked ONLY if `on_commit` returned `true` and subsequent post-teardown validation or
+    /// `ResumeAck` transmission failed before carrier activation.
+    pub on_rollback: Option<SwapRollbackHook>,
+}
+
+impl SwapHooks {
+    /// Wrap a single [`SwapCommitHook`] with no post-commit rollback hook.
+    pub fn with_commit(on_commit: SwapCommitHook) -> Self {
+        Self {
+            on_commit: Some(on_commit),
+            on_rollback: None,
+        }
+    }
+}
 
 enum SwapRequest {
     Swap {
         new_r: Box<dyn DynFrameRead>,
         new_w: Box<dyn DynFrameWrite>,
         pre_token: Option<ResumeToken>,
-        on_commit: Option<SwapCommitHook>,
+        hooks: SwapHooks,
         reply: oneshot::Sender<Result<()>>,
     },
     Close,
@@ -582,7 +610,7 @@ impl ContinuityController {
         new_reader: Box<dyn DynFrameRead>,
         new_writer: Box<dyn DynFrameWrite>,
         pre_token: Option<ResumeToken>,
-        on_commit: Option<SwapCommitHook>,
+        hooks: SwapHooks,
     ) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.swap_tx
@@ -590,7 +618,7 @@ impl ContinuityController {
                 new_r: new_reader,
                 new_w: new_writer,
                 pre_token,
-                on_commit,
+                hooks,
                 reply: reply_tx,
             })
             .await
@@ -617,8 +645,8 @@ impl ContinuityController {
     }
 
     /// Like [`Self::swap_carrier`], additionally transferring `on_commit` into the coordinator so
-    /// external state (e.g. a registry lease) commits atomically inside carrier activation and
-    /// aborts on drop if the caller cancels or the swap fails (N5).
+    /// external state (e.g. a registry lease) commits atomically before emitting `ResumeAck` and
+    /// aborts on drop if the caller cancels or the swap fails (N5 / R4-04).
     pub async fn swap_carrier_with_commit<R, W>(
         &self,
         new_reader: R,
@@ -633,13 +661,30 @@ impl ContinuityController {
             .await
     }
 
+    /// Like [`Self::swap_carrier_with_commit`], additionally allowing a rollback hook if carrier
+    /// teardown or `ResumeAck` transmission fails after `on_commit` succeeded (R4-04).
+    pub async fn swap_carrier_with_hooks<R, W>(
+        &self,
+        new_reader: R,
+        new_writer: W,
+        hooks: SwapHooks,
+    ) -> Result<()>
+    where
+        R: FrameRead + Send + 'static,
+        W: FrameWrite + Send + 'static,
+    {
+        self.swap_carrier_boxed_with_hooks(Box::new(new_reader), Box::new(new_writer), hooks)
+            .await
+    }
+
     /// Boxed variant of [`Self::swap_carrier`] for dynamic carrier types.
     pub async fn swap_carrier_boxed(
         &self,
         new_reader: Box<dyn DynFrameRead>,
         new_writer: Box<dyn DynFrameWrite>,
     ) -> Result<()> {
-        self.send_swap(new_reader, new_writer, None, None).await
+        self.send_swap(new_reader, new_writer, None, SwapHooks::default())
+            .await
     }
 
     /// Boxed variant of [`Self::swap_carrier_with_commit`] for dynamic carrier types.
@@ -649,8 +694,23 @@ impl ContinuityController {
         new_writer: Box<dyn DynFrameWrite>,
         on_commit: SwapCommitHook,
     ) -> Result<()> {
-        self.send_swap(new_reader, new_writer, None, Some(on_commit))
-            .await
+        self.send_swap(
+            new_reader,
+            new_writer,
+            None,
+            SwapHooks::with_commit(on_commit),
+        )
+        .await
+    }
+
+    /// Boxed variant of [`Self::swap_carrier_with_hooks`] for dynamic carrier types.
+    pub async fn swap_carrier_boxed_with_hooks(
+        &self,
+        new_reader: Box<dyn DynFrameRead>,
+        new_writer: Box<dyn DynFrameWrite>,
+        hooks: SwapHooks,
+    ) -> Result<()> {
+        self.send_swap(new_reader, new_writer, None, hooks).await
     }
 
     /// Server-side carrier swap when the accept loop already read and decoded the incoming
@@ -673,8 +733,8 @@ impl ContinuityController {
     }
 
     /// Like [`Self::accept_resumed_carrier`], transferring `on_commit` into the coordinator so
-    /// external registry reservations commit atomically with carrier activation and automatically
-    /// roll back if the caller task drops before reply (N5).
+    /// external registry reservations commit BEFORE emitting `ResumeAck` and automatically
+    /// roll back if the caller task drops before reply (N5 / R4-04).
     pub async fn accept_resumed_carrier_with_commit<R, W>(
         &self,
         new_reader: R,
@@ -695,6 +755,28 @@ impl ContinuityController {
         .await
     }
 
+    /// Like [`Self::accept_resumed_carrier_with_commit`], accepting full [`SwapHooks`] (both
+    /// pre-`ResumeAck` commit and post-teardown failure rollback) (R4-04).
+    pub async fn accept_resumed_carrier_with_hooks<R, W>(
+        &self,
+        new_reader: R,
+        new_writer: W,
+        token: ResumeToken,
+        hooks: SwapHooks,
+    ) -> Result<()>
+    where
+        R: FrameRead + Send + 'static,
+        W: FrameWrite + Send + 'static,
+    {
+        self.accept_resumed_carrier_boxed_with_hooks(
+            Box::new(new_reader),
+            Box::new(new_writer),
+            token,
+            hooks,
+        )
+        .await
+    }
+
     /// Boxed variant of [`Self::accept_resumed_carrier`].
     pub async fn accept_resumed_carrier_boxed(
         &self,
@@ -702,7 +784,7 @@ impl ContinuityController {
         new_writer: Box<dyn DynFrameWrite>,
         token: ResumeToken,
     ) -> Result<()> {
-        self.send_swap(new_reader, new_writer, Some(token), None)
+        self.send_swap(new_reader, new_writer, Some(token), SwapHooks::default())
             .await
     }
 
@@ -714,7 +796,24 @@ impl ContinuityController {
         token: ResumeToken,
         on_commit: SwapCommitHook,
     ) -> Result<()> {
-        self.send_swap(new_reader, new_writer, Some(token), Some(on_commit))
+        self.send_swap(
+            new_reader,
+            new_writer,
+            Some(token),
+            SwapHooks::with_commit(on_commit),
+        )
+        .await
+    }
+
+    /// Boxed variant of [`Self::accept_resumed_carrier_with_hooks`].
+    pub async fn accept_resumed_carrier_boxed_with_hooks(
+        &self,
+        new_reader: Box<dyn DynFrameRead>,
+        new_writer: Box<dyn DynFrameWrite>,
+        token: ResumeToken,
+        hooks: SwapHooks,
+    ) -> Result<()> {
+        self.send_swap(new_reader, new_writer, Some(token), hooks)
             .await
     }
 
@@ -851,6 +950,7 @@ fn spawn_carrier_tasks(
     retransmit: Vec<SeqEnvelope>,
     last_recv_seq_atomic: Arc<AtomicU64>,
     buffered_bytes_atomic: Arc<AtomicUsize>,
+    evicted_up_to_atomic: Arc<AtomicU64>,
 ) -> ActiveCarrier {
     let (cancel_tx, mut r_cancel) = watch::channel(false);
     let mut w_cancel = cancel_tx.subscribe();
@@ -950,6 +1050,7 @@ fn spawn_carrier_tasks(
                     // Insert into the ring BEFORE attempting carrier write so a mid-write
                     // failure still preserves the frame for instant retransmission.
                     if let Err(overflow) = ring.push(seq, frame.clone()) {
+                        evicted_up_to_atomic.store(overflow.evicted_up_to, Ordering::Release);
                         tracing::debug!(%overflow, "continuity retransmit ring evicted oldest frames");
                     }
                     buffered_bytes_atomic.store(ring.buffered_bytes(), Ordering::Release);
@@ -1056,6 +1157,7 @@ async fn run_coordinator(
     let mut controller_dropped = false;
 
     let ring = RetransmitRing::new(config.ring_capacity);
+    let evicted_up_to_atomic = Arc::new(AtomicU64::new(0));
     let mut active = Some(spawn_carrier_tasks(
         initial_r,
         initial_w,
@@ -1067,6 +1169,7 @@ async fn run_coordinator(
         Vec::new(),
         last_recv_seq_atomic.clone(),
         buffered_bytes_atomic.clone(),
+        evicted_up_to_atomic.clone(),
     ));
     let mut disconnected: Option<DisconnectedState> = None;
     let mut migrate_deadline: Option<tokio::time::Instant> = None;
@@ -1149,20 +1252,25 @@ async fn run_coordinator(
                 }
                 ActiveEvent::Swap(Some(SwapRequest::Swap {
                     mut new_r,
-                    new_w,
+                    mut new_w,
                     pre_token,
-                    on_commit,
+                    hooks,
                     mut reply,
                 })) => {
+                    let SwapHooks {
+                        on_commit,
+                        on_rollback,
+                    } = hooks;
+
                     if reply.is_closed() {
                         active = Some(carrier);
                         continue;
                     }
 
-                    // On the server, authenticate & anti-replay check the incoming ResumeToken
-                    // BEFORE cancelling the live carrier so a forged/replayed token cannot DoS
-                    // an active session.
-                    let validated_server_token = if config.role == Role::Server {
+                    // On the server, authenticate & anti-replay check the incoming ResumeToken,
+                    // pre-check ring continuity, and run `on_commit` BEFORE cancelling the live
+                    // carrier and BEFORE writing `ResumeAck` on the wire (N5 / R4-04).
+                    if config.role == Role::Server {
                         let token_res = match pre_token {
                             Some(t) => Ok(t),
                             None => tokio::select! {
@@ -1178,26 +1286,190 @@ async fn run_coordinator(
                                 ) => res.and_then(|f| ResumeToken::decode(&f.payload)),
                             },
                         };
-                        match token_res.and_then(|t| {
+                        let token = match token_res.and_then(|t| {
                             validate_server_token(&config, current_epoch, &t).map(|()| t)
                         }) {
-                            Ok(t) => Some(t),
+                            Ok(t) => t,
                             Err(e) => {
                                 let _ = reply.send(Err(e));
                                 active = Some(carrier);
                                 continue;
                             }
-                        }
-                    } else {
-                        None
-                    };
+                        };
 
-                    if reply.is_closed() {
-                        active = Some(carrier);
+                        if reply.is_closed() {
+                            active = Some(carrier);
+                            continue;
+                        }
+
+                        let evicted = evicted_up_to_atomic.load(Ordering::Acquire);
+                        if token.last_recv_seq < evicted {
+                            let nack = ResumeAckPayload {
+                                session_id: config.session_id,
+                                epoch: token.epoch,
+                                peer_last_recv_seq: last_recv_seq_atomic.load(Ordering::Acquire),
+                                accepted: false,
+                            };
+                            let _ = tokio::time::timeout(
+                                config.handshake_timeout,
+                                new_w.write_frame_boxed(&Frame {
+                                    stream_id: 0,
+                                    ftype: FrameType::ResumeAck as u8,
+                                    payload: Bytes::from(nack.encode()),
+                                }),
+                            )
+                            .await;
+                            let _ = reply.send(Err(Error::Protocol(format!(
+                                "server retransmit ring gap: client_last_recv_seq={} < evicted_up_to={evicted}",
+                                token.last_recv_seq,
+                            ))));
+                            active = Some(carrier);
+                            continue;
+                        }
+
+                        // Invoke `on_commit` BEFORE tearing down the live carrier AND BEFORE
+                        // emitting `ResumeAck` on the wire (R4-04). If it rejects, zero
+                        // `ResumeAck` leaves the server, the ring is untouched, and the live
+                        // carrier stays Active.
+                        if let Some(commit) = on_commit
+                            && !commit()
+                        {
+                            let _ = reply.send(Err(Error::Closed));
+                            active = Some(carrier);
+                            continue;
+                        }
+
+                        // Tear down the previous carrier so `last_recv_seq` and `ring` are exact.
+                        let _ = carrier.cancel_tx.send(true);
+                        let r_exit = match carrier.reader_task.await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                let _ = reply.send(Err(Error::Closed));
+                                break;
+                            }
+                        };
+                        let w_exit = match carrier.writer_task.await {
+                            Ok(w) => w,
+                            Err(_) => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                let _ = reply.send(Err(Error::Closed));
+                                break;
+                            }
+                        };
+                        last_recv_seq = r_exit.last_recv_seq;
+                        last_recv_seq_atomic.store(last_recv_seq, Ordering::Release);
+                        if r_exit.mux_closed || w_exit.mux_closed {
+                            if let Some(rb) = on_rollback {
+                                rb();
+                            }
+                            let _ = reply.send(Err(Error::Closed));
+                            break;
+                        }
+
+                        let mut state = DisconnectedState {
+                            out_rx: w_exit.out_rx,
+                            ring: w_exit.ring,
+                            next_seq: w_exit.next_seq,
+                        };
+
+                        if reply.is_closed() {
+                            if let Some(rb) = on_rollback {
+                                rb();
+                            }
+                            disconnected = Some(state);
+                            migrate_deadline =
+                                Some(tokio::time::Instant::now() + config.migrate_timeout);
+                            let _ = state_tx.send(ContinuityState::WaitingForCarrier {
+                                epoch: current_epoch,
+                            });
+                            continue;
+                        }
+
+                        let handshake_res = tokio::select! {
+                            biased;
+                            _ = reply.closed() => None,
+                            res = complete_server_resume_ack(
+                                &config,
+                                last_recv_seq,
+                                &state.ring,
+                                new_r,
+                                new_w,
+                                token,
+                            ) => Some(res),
+                        };
+
+                        match handshake_res {
+                            Some(Ok(prepared)) => {
+                                if reply.is_closed() {
+                                    if let Some(rb) = on_rollback {
+                                        rb();
+                                    }
+                                    disconnected = Some(state);
+                                    migrate_deadline =
+                                        Some(tokio::time::Instant::now() + config.migrate_timeout);
+                                    let _ = state_tx.send(ContinuityState::WaitingForCarrier {
+                                        epoch: current_epoch,
+                                    });
+                                    continue;
+                                }
+                                drop(on_rollback);
+                                current_epoch = prepared.next_epoch;
+                                epoch_atomic.store(current_epoch, Ordering::Release);
+                                state.ring.ack_up_to(prepared.peer_ack_seq);
+                                buffered_bytes_atomic
+                                    .store(state.ring.buffered_bytes(), Ordering::Release);
+                                active = Some(spawn_carrier_tasks(
+                                    prepared.ready_r,
+                                    prepared.ready_w,
+                                    in_tx.clone(),
+                                    state.out_rx,
+                                    state.ring,
+                                    state.next_seq,
+                                    last_recv_seq,
+                                    prepared.retransmit,
+                                    last_recv_seq_atomic.clone(),
+                                    buffered_bytes_atomic.clone(),
+                                    evicted_up_to_atomic.clone(),
+                                ));
+                                let _ = state_tx.send(ContinuityState::Connected {
+                                    epoch: current_epoch,
+                                });
+                                let _ = reply.send(Ok(()));
+                            }
+                            Some(Err(e)) => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                let _ = reply.send(Err(e));
+                                disconnected = Some(state);
+                                migrate_deadline =
+                                    Some(tokio::time::Instant::now() + config.migrate_timeout);
+                                let _ = state_tx.send(ContinuityState::WaitingForCarrier {
+                                    epoch: current_epoch,
+                                });
+                            }
+                            None => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                disconnected = Some(state);
+                                migrate_deadline =
+                                    Some(tokio::time::Instant::now() + config.migrate_timeout);
+                                let _ = state_tx.send(ContinuityState::WaitingForCarrier {
+                                    epoch: current_epoch,
+                                });
+                            }
+                        }
                         continue;
                     }
 
-                    // Tear down the previous carrier so `last_recv_seq` and `ring` are exact.
+                    // Client-side proactive swap: tear down old carrier so `last_recv_seq` and
+                    // `ring` are exact, perform Resume -> ResumeAck handshake, then commit.
                     let _ = carrier.cancel_tx.send(true);
                     let r_exit = match carrier.reader_task.await {
                         Ok(r) => r,
@@ -1239,22 +1511,18 @@ async fn run_coordinator(
                     let handshake_res = tokio::select! {
                         biased;
                         _ = reply.closed() => None,
-                        res = complete_migration_handshake(
+                        res = complete_client_migration_handshake(
                             &config,
                             current_epoch,
                             last_recv_seq,
                             &state.ring,
                             new_r,
                             new_w,
-                            validated_server_token,
                         ) => Some(res),
                     };
 
                     match handshake_res {
                         Some(Ok(prepared)) => {
-                            // Single synchronous atomic commit + carrier activation step (N5):
-                            // abort cleanly with zero epoch bump / task spawn / Connected event if
-                            // the caller dropped or the commit hook rejected activation.
                             if reply.is_closed() {
                                 disconnected = Some(state);
                                 migrate_deadline =
@@ -1276,6 +1544,7 @@ async fn run_coordinator(
                                 });
                                 continue;
                             }
+                            drop(on_rollback);
                             current_epoch = prepared.next_epoch;
                             epoch_atomic.store(current_epoch, Ordering::Release);
                             state.ring.ack_up_to(prepared.peer_ack_seq);
@@ -1292,6 +1561,7 @@ async fn run_coordinator(
                                 prepared.retransmit,
                                 last_recv_seq_atomic.clone(),
                                 buffered_bytes_atomic.clone(),
+                                evicted_up_to_atomic.clone(),
                             ));
                             let _ = state_tx.send(ContinuityState::Connected {
                                 epoch: current_epoch,
@@ -1350,17 +1620,22 @@ async fn run_coordinator(
                 WaitEvent::Swap(None) | WaitEvent::Swap(Some(SwapRequest::Close)) => break,
                 WaitEvent::Swap(Some(SwapRequest::Swap {
                     mut new_r,
-                    new_w,
+                    mut new_w,
                     pre_token,
-                    on_commit,
+                    hooks,
                     mut reply,
                 })) => {
+                    let SwapHooks {
+                        on_commit,
+                        on_rollback,
+                    } = hooks;
+
                     if reply.is_closed() {
                         disconnected = Some(state);
                         continue;
                     }
 
-                    let validated_server_token = if config.role == Role::Server {
+                    if config.role == Role::Server {
                         let token_res = match pre_token {
                             Some(t) => Ok(t),
                             None => tokio::select! {
@@ -1376,44 +1651,139 @@ async fn run_coordinator(
                                 ) => res.and_then(|f| ResumeToken::decode(&f.payload)),
                             },
                         };
-                        match token_res.and_then(|t| {
+                        let token = match token_res.and_then(|t| {
                             validate_server_token(&config, current_epoch, &t).map(|()| t)
                         }) {
-                            Ok(t) => Some(t),
+                            Ok(t) => t,
                             Err(e) => {
                                 let _ = reply.send(Err(e));
                                 disconnected = Some(state);
                                 continue;
                             }
-                        }
-                    } else {
-                        None
-                    };
+                        };
 
-                    if reply.is_closed() {
-                        disconnected = Some(state);
+                        if reply.is_closed() {
+                            disconnected = Some(state);
+                            continue;
+                        }
+
+                        // Check ring continuity BEFORE `on_commit` and BEFORE emitting `ResumeAck`
+                        // (R4-04).
+                        if state.ring.has_gap_for(token.last_recv_seq) {
+                            let nack = ResumeAckPayload {
+                                session_id: config.session_id,
+                                epoch: token.epoch,
+                                peer_last_recv_seq: last_recv_seq,
+                                accepted: false,
+                            };
+                            let _ = tokio::time::timeout(
+                                config.handshake_timeout,
+                                new_w.write_frame_boxed(&Frame {
+                                    stream_id: 0,
+                                    ftype: FrameType::ResumeAck as u8,
+                                    payload: Bytes::from(nack.encode()),
+                                }),
+                            )
+                            .await;
+                            let _ = reply.send(Err(Error::Protocol(format!(
+                                "server retransmit ring gap: client_last_recv_seq={} < evicted_up_to={}",
+                                token.last_recv_seq,
+                                state.ring.evicted_up_to()
+                            ))));
+                            disconnected = Some(state);
+                            continue;
+                        }
+
+                        // Invoke `on_commit` BEFORE writing `ResumeAck` on the wire (R4-04).
+                        // If rejected, zero `ResumeAck` is written, zero ring ack occurs, and
+                        // epoch stays unchanged.
+                        if let Some(commit) = on_commit
+                            && !commit()
+                        {
+                            let _ = reply.send(Err(Error::Closed));
+                            disconnected = Some(state);
+                            continue;
+                        }
+
+                        let handshake_res = tokio::select! {
+                            biased;
+                            _ = reply.closed() => None,
+                            res = complete_server_resume_ack(
+                                &config,
+                                last_recv_seq,
+                                &state.ring,
+                                new_r,
+                                new_w,
+                                token,
+                            ) => Some(res),
+                        };
+
+                        match handshake_res {
+                            Some(Ok(prepared)) => {
+                                if reply.is_closed() {
+                                    if let Some(rb) = on_rollback {
+                                        rb();
+                                    }
+                                    disconnected = Some(state);
+                                    continue;
+                                }
+                                drop(on_rollback);
+                                current_epoch = prepared.next_epoch;
+                                epoch_atomic.store(current_epoch, Ordering::Release);
+                                state.ring.ack_up_to(prepared.peer_ack_seq);
+                                buffered_bytes_atomic
+                                    .store(state.ring.buffered_bytes(), Ordering::Release);
+                                active = Some(spawn_carrier_tasks(
+                                    prepared.ready_r,
+                                    prepared.ready_w,
+                                    in_tx.clone(),
+                                    state.out_rx,
+                                    state.ring,
+                                    state.next_seq,
+                                    last_recv_seq,
+                                    prepared.retransmit,
+                                    last_recv_seq_atomic.clone(),
+                                    buffered_bytes_atomic.clone(),
+                                    evicted_up_to_atomic.clone(),
+                                ));
+                                migrate_deadline = None;
+                                let _ = state_tx.send(ContinuityState::Connected {
+                                    epoch: current_epoch,
+                                });
+                                let _ = reply.send(Ok(()));
+                            }
+                            Some(Err(e)) => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                let _ = reply.send(Err(e));
+                                disconnected = Some(state);
+                            }
+                            None => {
+                                if let Some(rb) = on_rollback {
+                                    rb();
+                                }
+                                disconnected = Some(state);
+                            }
+                        }
                         continue;
                     }
 
                     let handshake_res = tokio::select! {
                         biased;
                         _ = reply.closed() => None,
-                        res = complete_migration_handshake(
+                        res = complete_client_migration_handshake(
                             &config,
                             current_epoch,
                             last_recv_seq,
                             &state.ring,
                             new_r,
                             new_w,
-                            validated_server_token,
                         ) => Some(res),
                     };
 
                     match handshake_res {
                         Some(Ok(prepared)) => {
-                            // Single synchronous atomic commit + carrier activation step (N5):
-                            // abort cleanly with zero epoch bump / task spawn / Connected event if
-                            // the caller dropped or the commit hook rejected activation.
                             if reply.is_closed() {
                                 disconnected = Some(state);
                                 continue;
@@ -1425,6 +1795,7 @@ async fn run_coordinator(
                                 disconnected = Some(state);
                                 continue;
                             }
+                            drop(on_rollback);
                             current_epoch = prepared.next_epoch;
                             epoch_atomic.store(current_epoch, Ordering::Release);
                             state.ring.ack_up_to(prepared.peer_ack_seq);
@@ -1441,6 +1812,7 @@ async fn run_coordinator(
                                 prepared.retransmit,
                                 last_recv_seq_atomic.clone(),
                                 buffered_bytes_atomic.clone(),
+                                evicted_up_to_atomic.clone(),
                             ));
                             migrate_deadline = None;
                             let _ = state_tx.send(ContinuityState::Connected {
@@ -1476,120 +1848,119 @@ struct PreparedMigration {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn complete_migration_handshake(
+async fn complete_client_migration_handshake(
     config: &ContinuityConfig,
     current_epoch: u32,
     last_recv_seq: u64,
     ring: &RetransmitRing,
     mut new_r: Box<dyn DynFrameRead>,
     mut new_w: Box<dyn DynFrameWrite>,
-    validated_server_token: Option<ResumeToken>,
 ) -> Result<PreparedMigration> {
-    match config.role {
-        Role::Client => {
-            let next_epoch = current_epoch
-                .checked_add(1)
-                .ok_or_else(|| Error::Protocol("continuity epoch exhausted".into()))?;
+    let next_epoch = current_epoch
+        .checked_add(1)
+        .ok_or_else(|| Error::Protocol("continuity epoch exhausted".into()))?;
 
-            let token = ResumeToken::sign(
-                &config.resume_key[..],
-                config.session_id,
-                next_epoch,
-                last_recv_seq,
-            );
-            let resume_frame = Frame {
-                stream_id: 0,
-                ftype: FrameType::Resume as u8,
-                payload: Bytes::from(token.encode()),
-            };
-            tokio::time::timeout(
-                config.handshake_timeout,
-                new_w.write_frame_boxed(&resume_frame),
-            )
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let token = ResumeToken::sign(
+        &config.resume_key[..],
+        config.session_id,
+        next_epoch,
+        last_recv_seq,
+    );
+    let resume_frame = Frame {
+        stream_id: 0,
+        ftype: FrameType::Resume as u8,
+        payload: Bytes::from(token.encode()),
+    };
+    tokio::time::timeout(
+        config.handshake_timeout,
+        new_w.write_frame_boxed(&resume_frame),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
 
-            let ack_frame =
-                read_expected_frame(&mut new_r, FrameType::ResumeAck, config.handshake_timeout)
-                    .await?;
-            let ack = ResumeAckPayload::decode(&ack_frame.payload)?;
-            if ack.session_id != config.session_id || ack.epoch != next_epoch || !ack.accepted {
-                return Err(Error::Protocol(format!(
-                    "resume rejected by server (accepted={}, epoch={}, expected={next_epoch})",
-                    ack.accepted, ack.epoch
-                )));
-            }
-            if ring.has_gap_for(ack.peer_last_recv_seq) {
-                return Err(Error::Protocol(format!(
-                    "client retransmit ring gap: peer_last_recv_seq={} < evicted_up_to={}",
-                    ack.peer_last_recv_seq,
-                    ring.evicted_up_to()
-                )));
-            }
-            let retransmit = ring.unacked_since(ack.peer_last_recv_seq);
-            Ok(PreparedMigration {
-                ready_r: new_r,
-                ready_w: new_w,
-                next_epoch,
-                peer_ack_seq: ack.peer_last_recv_seq,
-                retransmit,
-            })
-        }
-        Role::Server => {
-            let token = validated_server_token
-                .ok_or_else(|| Error::Protocol("missing validated server ResumeToken".into()))?;
+    let ack_frame =
+        read_expected_frame(&mut new_r, FrameType::ResumeAck, config.handshake_timeout).await?;
+    let ack = ResumeAckPayload::decode(&ack_frame.payload)?;
+    if ack.session_id != config.session_id || ack.epoch != next_epoch || !ack.accepted {
+        return Err(Error::Protocol(format!(
+            "resume rejected by server (accepted={}, epoch={}, expected={next_epoch})",
+            ack.accepted, ack.epoch
+        )));
+    }
+    if ring.has_gap_for(ack.peer_last_recv_seq) {
+        return Err(Error::Protocol(format!(
+            "client retransmit ring gap: peer_last_recv_seq={} < evicted_up_to={}",
+            ack.peer_last_recv_seq,
+            ring.evicted_up_to()
+        )));
+    }
+    let retransmit = ring.unacked_since(ack.peer_last_recv_seq);
+    Ok(PreparedMigration {
+        ready_r: new_r,
+        ready_w: new_w,
+        next_epoch,
+        peer_ack_seq: ack.peer_last_recv_seq,
+        retransmit,
+    })
+}
 
-            if ring.has_gap_for(token.last_recv_seq) {
-                let nack = ResumeAckPayload {
-                    session_id: config.session_id,
-                    epoch: token.epoch,
-                    peer_last_recv_seq: last_recv_seq,
-                    accepted: false,
-                };
-                let _ = tokio::time::timeout(
-                    config.handshake_timeout,
-                    new_w.write_frame_boxed(&Frame {
-                        stream_id: 0,
-                        ftype: FrameType::ResumeAck as u8,
-                        payload: Bytes::from(nack.encode()),
-                    }),
-                )
-                .await;
-                return Err(Error::Protocol(format!(
-                    "server retransmit ring gap: client_last_recv_seq={} < evicted_up_to={}",
-                    token.last_recv_seq,
-                    ring.evicted_up_to()
-                )));
-            }
-
-            let ack = ResumeAckPayload {
-                session_id: config.session_id,
-                epoch: token.epoch,
-                peer_last_recv_seq: last_recv_seq,
-                accepted: true,
-            };
-            let ack_frame = Frame {
+async fn complete_server_resume_ack(
+    config: &ContinuityConfig,
+    last_recv_seq: u64,
+    ring: &RetransmitRing,
+    new_r: Box<dyn DynFrameRead>,
+    mut new_w: Box<dyn DynFrameWrite>,
+    token: ResumeToken,
+) -> Result<PreparedMigration> {
+    if ring.has_gap_for(token.last_recv_seq) {
+        let nack = ResumeAckPayload {
+            session_id: config.session_id,
+            epoch: token.epoch,
+            peer_last_recv_seq: last_recv_seq,
+            accepted: false,
+        };
+        let _ = tokio::time::timeout(
+            config.handshake_timeout,
+            new_w.write_frame_boxed(&Frame {
                 stream_id: 0,
                 ftype: FrameType::ResumeAck as u8,
-                payload: Bytes::from(ack.encode()),
-            };
-            tokio::time::timeout(
-                config.handshake_timeout,
-                new_w.write_frame_boxed(&ack_frame),
-            )
-            .await
-            .map_err(|_| Error::Timeout)??;
-
-            let retransmit = ring.unacked_since(token.last_recv_seq);
-            Ok(PreparedMigration {
-                ready_r: new_r,
-                ready_w: new_w,
-                next_epoch: token.epoch,
-                peer_ack_seq: token.last_recv_seq,
-                retransmit,
-            })
-        }
+                payload: Bytes::from(nack.encode()),
+            }),
+        )
+        .await;
+        return Err(Error::Protocol(format!(
+            "server retransmit ring gap: client_last_recv_seq={} < evicted_up_to={}",
+            token.last_recv_seq,
+            ring.evicted_up_to()
+        )));
     }
+
+    let ack = ResumeAckPayload {
+        session_id: config.session_id,
+        epoch: token.epoch,
+        peer_last_recv_seq: last_recv_seq,
+        accepted: true,
+    };
+    let ack_frame = Frame {
+        stream_id: 0,
+        ftype: FrameType::ResumeAck as u8,
+        payload: Bytes::from(ack.encode()),
+    };
+    tokio::time::timeout(
+        config.handshake_timeout,
+        new_w.write_frame_boxed(&ack_frame),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
+
+    let retransmit = ring.unacked_since(token.last_recv_seq);
+    Ok(PreparedMigration {
+        ready_r: new_r,
+        ready_w: new_w,
+        next_epoch: token.epoch,
+        peer_ack_seq: token.last_recv_seq,
+        retransmit,
+    })
 }
 
 #[cfg(test)]
@@ -2404,16 +2775,32 @@ mod tests {
             .unwrap();
     }
 
-    /// N5: Dropping the caller task AFTER the coordinator receives `Swap` (paused inside
-    /// `complete_migration_handshake` on a deterministic barrier) MUST abort activation with ZERO
-    /// epoch bump, ZERO task spawn, ZERO `Connected` event, and automatic RAII rollback of the
-    /// commit hook's owned guard; similarly, an `on_commit` hook returning `false` MUST abort
-    /// activation cleanly without bumping `epoch` or emitting `Connected`.
+    /// N5 / R4-04: Dropping the caller task AFTER the coordinator receives `Swap` (paused before
+    /// `on_commit` on a deterministic read barrier) MUST abort activation with ZERO `ResumeAck`
+    /// written, ZERO epoch bump, ZERO task spawn, ZERO `Connected` event, and automatic RAII
+    /// rollback of the commit hook's owned guard; similarly, an `on_commit` hook returning `false`
+    /// MUST abort cleanly BEFORE emitting any `ResumeAck` on the wire, without bumping `epoch` or
+    /// emitting `Connected`.
     #[tokio::test]
     async fn n5_swap_commit_hook_aborts_cleanly_on_caller_drop_or_false_commit() {
         struct PendingRead;
         impl FrameRead for PendingRead {
             async fn read_frame(&mut self) -> Result<Frame> {
+                std::future::pending().await
+            }
+        }
+        struct BarrierRead {
+            entered: Option<oneshot::Sender<()>>,
+            release: Option<oneshot::Receiver<()>>,
+        }
+        impl FrameRead for BarrierRead {
+            async fn read_frame(&mut self) -> Result<Frame> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.await;
+                }
                 std::future::pending().await
             }
         }
@@ -2429,20 +2816,12 @@ mod tests {
                 Ok(())
             }
         }
-        struct BarrierWrite {
-            entered: Option<oneshot::Sender<()>>,
-            release: Option<oneshot::Receiver<()>>,
+        struct CountingWrite {
             writes: Arc<AtomicUsize>,
         }
-        impl FrameWrite for BarrierWrite {
+        impl FrameWrite for CountingWrite {
             async fn write_frame(&mut self, _: &Frame) -> Result<()> {
                 self.writes.fetch_add(1, Ordering::AcqRel);
-                if let Some(tx) = self.entered.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = self.release.take() {
-                    let _ = rx.await;
-                }
                 Ok(())
             }
         }
@@ -2478,7 +2857,8 @@ mod tests {
         .expect("server enters WaitingForCarrier")
         .unwrap();
 
-        // 1. Caller drops AFTER coordinator received Swap and entered `write_frame` barrier.
+        // 1. Caller drops AFTER coordinator received Swap and paused reading ResumeToken
+        //    (BEFORE `on_commit` and BEFORE any `ResumeAck` write!).
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let aborted = Arc::new(AtomicBool::new(false));
@@ -2495,14 +2875,12 @@ mod tests {
             let ctrl = ctrl.clone();
             let writes = writes.clone();
             async move {
-                ctrl.accept_resumed_carrier_with_commit(
-                    PendingRead,
-                    BarrierWrite {
+                ctrl.swap_carrier_with_commit(
+                    BarrierRead {
                         entered: Some(entered_tx),
                         release: Some(release_rx),
-                        writes,
                     },
-                    token1,
+                    CountingWrite { writes },
                     Box::new(move || {
                         commit_called_c.store(true, Ordering::Release);
                         guard.commit();
@@ -2515,9 +2893,9 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
             .await
-            .expect("coordinator must receive Swap and reach write_frame barrier")
+            .expect("coordinator must receive Swap and reach read_frame barrier")
             .unwrap();
-        assert_eq!(writes.load(Ordering::Acquire), 1);
+        assert_eq!(writes.load(Ordering::Acquire), 0);
 
         // Abort/drop caller BEFORE oneshot reply arrives!
         caller.abort();
@@ -2537,6 +2915,11 @@ mod tests {
             !commit_called.load(Ordering::Acquire),
             "commit hook must NOT be called when caller dropped before activation"
         );
+        assert_eq!(
+            writes.load(Ordering::Acquire),
+            0,
+            "ZERO ResumeAck frames may be written when caller drops before commit"
+        );
         assert_eq!(ctrl.epoch(), 0, "dropped Swap must NOT bump epoch");
         assert_eq!(
             ctrl.state(),
@@ -2544,13 +2927,17 @@ mod tests {
             "dropped Swap must NOT emit Connected"
         );
 
-        // 2. Commit hook returning `false` also aborts cleanly with zero epoch bump / Connected.
+        // 2. Commit hook returning `false` also aborts cleanly BEFORE writing any `ResumeAck`,
+        //    with zero epoch bump / Connected.
         let hook_ran = Arc::new(AtomicBool::new(false));
         let hook_ran_c = hook_ran.clone();
+        let reject_writes = Arc::new(AtomicUsize::new(0));
         let reject_res = ctrl
             .accept_resumed_carrier_with_commit(
                 PendingRead,
-                OkWrite,
+                CountingWrite {
+                    writes: reject_writes.clone(),
+                },
                 token1,
                 Box::new(move || {
                     hook_ran_c.store(true, Ordering::Release);
@@ -2560,6 +2947,11 @@ mod tests {
             .await;
         assert!(matches!(reject_res, Err(Error::Closed)));
         assert!(hook_ran.load(Ordering::Acquire));
+        assert_eq!(
+            reject_writes.load(Ordering::Acquire),
+            0,
+            "ZERO ResumeAck frames may be sent when on_commit returns false (R4-04)"
+        );
         assert_eq!(ctrl.epoch(), 0, "false commit must NOT bump epoch");
         assert_eq!(
             ctrl.state(),
@@ -2584,6 +2976,232 @@ mod tests {
         assert!(ok_ran.load(Ordering::Acquire));
         assert_eq!(ctrl.epoch(), 1);
         assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 1 });
+        ctrl.close().await;
+    }
+
+    /// R4-04: On an ALREADY `Connected` (Active) server session:
+    /// 1. Dropping a proactive swap caller before commit OR returning `false` from `on_commit`
+    ///    sends ZERO `ResumeAck` on the wire, does NOT ack the outbound `RetransmitRing`, leaves
+    ///    the original carrier completely live & forwarding, and preserves epoch 0.
+    /// 2. If `on_commit` returns `true` and the old carrier stops, then writing `ResumeAck` fails
+    ///    with I/O error -> `on_rollback` runs, ring is NOT acked, server enters
+    ///    `WaitingForCarrier { epoch: 0 }`, and a retry at epoch 1 succeeds cleanly once.
+    #[tokio::test]
+    async fn r5_r404_active_session_swap_cancel_and_false_commit_preserve_live_carrier_zero_resume_ack()
+     {
+        struct ChanRead(mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanRead {
+            async fn read_frame(&mut self) -> Result<Frame> {
+                self.0.recv().await.ok_or(Error::Closed)
+            }
+        }
+        struct ChanWrite(mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWrite {
+            async fn write_frame(&mut self, frame: &Frame) -> Result<()> {
+                self.0.send(frame.clone()).map_err(|_| Error::Closed)
+            }
+        }
+        struct FailWrite;
+        impl FrameWrite for FailWrite {
+            async fn write_frame(&mut self, _: &Frame) -> Result<()> {
+                Err(Error::Closed)
+            }
+        }
+        struct BarrierRead {
+            entered: Option<oneshot::Sender<()>>,
+            release: Option<oneshot::Receiver<()>>,
+        }
+        impl FrameRead for BarrierRead {
+            async fn read_frame(&mut self) -> Result<Frame> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.await;
+                }
+                std::future::pending().await
+            }
+        }
+
+        let sid = SessionId::generate();
+        let key = test_key();
+        let mut cfg = ContinuityConfig::new(sid, key, Role::Server);
+        cfg.migrate_timeout = Duration::from_secs(10);
+
+        let (c0_in_tx, c0_in_rx) = mpsc::unbounded_channel();
+        let (c0_out_tx, mut c0_out_rx) = mpsc::unbounded_channel();
+        let (mut cr, mut cw, ctrl) =
+            ContinuityTransport::new(ChanRead(c0_in_rx), ChanWrite(c0_out_tx), cfg).into_parts();
+
+        // Write 2 outbound sequenced frames on carrier 0 so `RetransmitRing` is non-empty!
+        for seq_idx in 0u8..2 {
+            cw.write_frame(&Frame {
+                stream_id: 1,
+                ftype: FrameType::Data as u8,
+                payload: Bytes::from(vec![seq_idx; 64]),
+            })
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), c0_out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let ring_bytes_before = ctrl.buffered_bytes();
+        assert!(
+            ring_bytes_before >= 128,
+            "outbound ring must retain unacked frames before migration"
+        );
+
+        // 1. Caller drops while coordinator is reading ResumeToken on an Active session ->
+        //    ZERO ResumeAck sent, ring NOT acked, old carrier 0 stays completely live!
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (c1_out_tx, mut c1_out_rx) = mpsc::unbounded_channel();
+        let c1_caller = tokio::spawn({
+            let ctrl = ctrl.clone();
+            async move {
+                ctrl.swap_carrier_with_commit(
+                    BarrierRead {
+                        entered: Some(entered_tx),
+                        release: Some(release_rx),
+                    },
+                    ChanWrite(c1_out_tx),
+                    Box::new(|| panic!("on_commit must NOT run when caller dropped early")),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        c1_caller.abort();
+        let _ = c1_caller.await;
+        let _ = release_tx.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            c1_out_rx.try_recv().is_err(),
+            "peer must receive ZERO ResumeAck when proactive swap cancels"
+        );
+        assert_eq!(ctrl.epoch(), 0);
+        assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 0 });
+        assert_eq!(
+            ctrl.buffered_bytes(),
+            ring_bytes_before,
+            "ring must NOT be acked when proactive swap cancels"
+        );
+
+        // 2. `on_commit` returns `false` on Active session with `last_recv_seq = 2` ->
+        //    ZERO ResumeAck sent, ring NOT acked, live carrier 0 STILL forwards frames!
+        let token1 = ResumeToken::sign(&key, sid, 1, 2);
+        let (_c2_in_tx, c2_in_rx) = mpsc::unbounded_channel();
+        let (c2_out_tx, mut c2_out_rx) = mpsc::unbounded_channel();
+        let reject_res = ctrl
+            .accept_resumed_carrier_with_commit(
+                ChanRead(c2_in_rx),
+                ChanWrite(c2_out_tx),
+                token1,
+                Box::new(|| false),
+            )
+            .await;
+        assert!(matches!(reject_res, Err(Error::Closed)));
+        assert!(
+            c2_out_rx.try_recv().is_err(),
+            "peer must receive ZERO ResumeAck when on_commit returns false"
+        );
+        assert_eq!(ctrl.epoch(), 0);
+        assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 0 });
+        assert_eq!(
+            ctrl.buffered_bytes(),
+            ring_bytes_before,
+            "ring must NOT be acked when on_commit returns false"
+        );
+
+        // Prove original carrier 0 is STILL live and forwarding bidirectionally!
+        c0_in_tx
+            .send(Frame {
+                stream_id: 1,
+                ftype: FrameType::Data as u8,
+                payload: Bytes::from_static(b"still-on-carrier-0"),
+            })
+            .unwrap();
+        let got0 = tokio::time::timeout(Duration::from_secs(2), cr.read_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got0.payload.as_ref(), b"still-on-carrier-0");
+
+        // 3. `on_commit` returns `true` -> old carrier stops -> `write_frame(ResumeAck)` fails
+        //    -> `on_rollback` runs, ring NOT acked, controller enters WaitingForCarrier { 0 }!
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let rolled_back_c = rolled_back.clone();
+        let (_c3_in_tx, c3_in_rx) = mpsc::unbounded_channel();
+        let fail_res = ctrl
+            .accept_resumed_carrier_with_hooks(
+                ChanRead(c3_in_rx),
+                FailWrite,
+                token1,
+                SwapHooks {
+                    on_commit: Some(Box::new(|| true)),
+                    on_rollback: Some(Box::new(move || {
+                        rolled_back_c.store(true, Ordering::Release);
+                    })),
+                },
+            )
+            .await;
+        assert!(fail_res.is_err());
+        assert!(
+            rolled_back.load(Ordering::Acquire),
+            "on_rollback must run when post-stop ResumeAck write fails"
+        );
+        assert_eq!(ctrl.epoch(), 0);
+        assert_eq!(
+            ctrl.state(),
+            ContinuityState::WaitingForCarrier { epoch: 0 }
+        );
+        assert_eq!(
+            ctrl.buffered_bytes(),
+            ring_bytes_before,
+            "ring must NOT be acked when ResumeAck write fails"
+        );
+
+        // 4. Subsequent real migration at epoch 1 succeeds ONCE, sends ResumeAck, and acks ring!
+        let (c4_in_tx, c4_in_rx) = mpsc::unbounded_channel();
+        let (c4_out_tx, mut c4_out_rx) = mpsc::unbounded_channel();
+        let rb_not_called = Arc::new(AtomicBool::new(false));
+        let rb_not_called_c = rb_not_called.clone();
+        ctrl.accept_resumed_carrier_with_hooks(
+            ChanRead(c4_in_rx),
+            ChanWrite(c4_out_tx),
+            token1,
+            SwapHooks {
+                on_commit: Some(Box::new(|| true)),
+                on_rollback: Some(Box::new(move || {
+                    rb_not_called_c.store(true, Ordering::Release);
+                })),
+            },
+        )
+        .await
+        .expect("real migration at epoch 1 must succeed once");
+        assert!(!rb_not_called.load(Ordering::Acquire));
+        assert_eq!(ctrl.epoch(), 1);
+        assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 1 });
+        assert_eq!(ctrl.buffered_bytes(), 0, "ring acked after epoch 1 commit");
+
+        let ack_frame = tokio::time::timeout(Duration::from_secs(2), c4_out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(base_type(ack_frame.ftype), FrameType::ResumeAck as u8);
+        let ack = ResumeAckPayload::decode(&ack_frame.payload).unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.epoch, 1);
+
+        drop((c0_in_tx, c4_in_tx));
         ctrl.close().await;
     }
 }

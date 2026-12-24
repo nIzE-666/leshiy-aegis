@@ -4123,9 +4123,11 @@ mod tests {
                 Some(SessionState::Resuming)
             );
         }
+        // R4-04: dropping an uncommitted proactive MigrationGuard while the live carrier is still
+        // Active restores SessionState::Active (no TTL eviction ticket on a healthy live carrier).
         assert_eq!(
             sessions.lifecycle_state(&l2_sid),
-            Some(SessionState::Detached)
+            Some(SessionState::Active)
         );
 
         for expected_epoch in [2u32, 3u32] {

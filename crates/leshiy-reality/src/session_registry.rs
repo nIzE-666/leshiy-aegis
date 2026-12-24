@@ -23,7 +23,10 @@ pub use leshiy_core::session_lifecycle::{
     SessionState,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -41,19 +44,29 @@ pub(crate) const MAX_SESSION_PRE_OPEN_CHUNKS: usize = 256;
 
 #[derive(Debug, Default)]
 struct PreOpenBudgetState {
+    /// Committed buffered payload bytes currently held in queued `PreOpenChunk`s.
     used_bytes: usize,
+    /// Committed buffered chunk slots currently held in queued `PreOpenChunk`s.
     used_chunks: usize,
+    /// In-flight worst-case pre-reservations held while awaiting `recv_chunk()` (R4-03).
+    /// Enforced against `max_bytes` / `max_chunks` (`used + pending <= max`) so concurrent
+    /// streams can never TOCTOU-oversubscribe the budget while `used_bytes()` / `used_chunks()`
+    /// continue to reflect actual buffered occupancy.
+    pending_bytes: usize,
+    pending_chunks: usize,
 }
 
 /// Hierarchical RAII byte + chunk-count budget bounding pre-open client buffers before egress open
-/// completes (N4). Every reserved chunk returns an owned [`PreOpenPermit`] that decrements both
-/// this budget and any parent (server-wide) budget immediately on flush or drop/cancellation.
+/// completes (N4 / R4-03). Every reserved chunk returns an owned [`PreOpenPermit`] that decrements
+/// both this budget and any parent (server-wide) budget immediately on shrink, flush, or
+/// drop/cancellation and wakes waiters via [`tokio::sync::Notify`].
 #[derive(Debug)]
 pub(crate) struct PreOpenBudget {
     state: Mutex<PreOpenBudgetState>,
     max_bytes: usize,
     max_chunks: usize,
     parent: Option<Arc<PreOpenBudget>>,
+    notify: tokio::sync::Notify,
 }
 
 /// RAII reservation of pre-open bytes and chunk count against a [`PreOpenBudget`].
@@ -62,6 +75,9 @@ pub(crate) struct PreOpenPermit {
     budget: Arc<PreOpenBudget>,
     bytes: usize,
     chunks: usize,
+    /// `true` while reserved in-flight before `recv_chunk()` returns; becomes `false` once
+    /// [`Self::commit_bytes`] commits the actual chunk size into `used_bytes`/`used_chunks`.
+    pending: bool,
 }
 
 impl PreOpenBudget {
@@ -71,6 +87,7 @@ impl PreOpenBudget {
             max_bytes,
             max_chunks,
             parent: None,
+            notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -79,23 +96,49 @@ impl PreOpenBudget {
         max_chunks: usize,
         parent: Arc<PreOpenBudget>,
     ) -> Arc<Self> {
+        debug_assert!(
+            parent.parent.is_none(),
+            "PreOpenBudget hierarchy is at most two levels (session -> server)"
+        );
         Arc::new(Self {
             state: Mutex::new(PreOpenBudgetState::default()),
             max_bytes,
             max_chunks,
             parent: Some(parent),
+            notify: tokio::sync::Notify::new(),
         })
     }
 
+    pub(crate) fn can_fit(&self, bytes: usize, chunks: usize) -> bool {
+        bytes <= self.max_bytes
+            && chunks <= self.max_chunks
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|p| p.can_fit(bytes, chunks))
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(crate) fn parent_notified(&self) -> Option<tokio::sync::futures::Notified<'_>> {
+        self.parent.as_ref().map(|p| p.notify.notified())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn has_headroom(&self, bytes: usize, chunks: usize) -> bool {
         let ok_here = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.used_bytes
-                .checked_add(bytes)
+                .checked_add(st.pending_bytes)
+                .and_then(|total| total.checked_add(bytes))
                 .is_some_and(|b| b <= self.max_bytes)
                 && st
                     .used_chunks
-                    .checked_add(chunks)
+                    .checked_add(st.pending_chunks)
+                    .and_then(|total| total.checked_add(chunks))
                     .is_some_and(|c| c <= self.max_chunks)
         };
         ok_here
@@ -105,61 +148,114 @@ impl PreOpenBudget {
                 .is_none_or(|p| p.has_headroom(bytes, chunks))
     }
 
-    fn try_reserve_raw(&self, bytes: usize, chunks: usize) -> bool {
-        let reserved_here = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(next_bytes) = st.used_bytes.checked_add(bytes) else {
-                return false;
-            };
-            let Some(next_chunks) = st.used_chunks.checked_add(chunks) else {
-                return false;
-            };
-            if next_bytes > self.max_bytes || next_chunks > self.max_chunks {
-                return false;
-            }
-            st.used_bytes = next_bytes;
-            st.used_chunks = next_chunks;
-            true
+    fn try_reserve_raw(&self, bytes: usize, chunks: usize, pending: bool) -> bool {
+        // Strict child -> parent lock order guarantees deadlock-free atomic admission across
+        // session and server budgets with zero tentative rollback and zero spurious wakeups (R4-03).
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next_bytes) = st
+            .used_bytes
+            .checked_add(st.pending_bytes)
+            .and_then(|total| total.checked_add(bytes))
+        else {
+            return false;
         };
-        if !reserved_here {
+        let Some(next_chunks) = st
+            .used_chunks
+            .checked_add(st.pending_chunks)
+            .and_then(|total| total.checked_add(chunks))
+        else {
+            return false;
+        };
+        if next_bytes > self.max_bytes || next_chunks > self.max_chunks {
             return false;
         }
         if let Some(parent) = &self.parent
-            && !parent.try_reserve_raw(bytes, chunks)
+            && !parent.try_reserve_raw(bytes, chunks, pending)
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.used_bytes = st.used_bytes.saturating_sub(bytes);
-            st.used_chunks = st.used_chunks.saturating_sub(chunks);
             return false;
+        }
+        if pending {
+            st.pending_bytes += bytes;
+            st.pending_chunks += chunks;
+        } else {
+            st.used_bytes += bytes;
+            st.used_chunks += chunks;
         }
         true
     }
 
-    pub(crate) fn try_reserve(
+    /// Atomically reserve an in-flight pre-open permit BEFORE calling `stream.recv_chunk()`,
+    /// preventing concurrent streams from racing between a headroom check and reservation (R4-03).
+    pub(crate) fn try_reserve_pending(
         self: &Arc<Self>,
         bytes: usize,
         chunks: usize,
     ) -> Option<PreOpenPermit> {
-        if self.try_reserve_raw(bytes, chunks) {
+        if self.try_reserve_raw(bytes, chunks, true) {
             Some(PreOpenPermit {
                 budget: Arc::clone(self),
                 bytes,
                 chunks,
+                pending: true,
             })
         } else {
             None
         }
     }
 
-    fn release_raw(&self, bytes: usize, chunks: usize) {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn try_reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+        chunks: usize,
+    ) -> Option<PreOpenPermit> {
+        if self.try_reserve_raw(bytes, chunks, false) {
+            Some(PreOpenPermit {
+                budget: Arc::clone(self),
+                bytes,
+                chunks,
+                pending: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn commit_pending_shrink_raw(&self, old_bytes: usize, actual_bytes: usize, chunks: usize) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.used_bytes = st.used_bytes.saturating_sub(bytes);
-            st.used_chunks = st.used_chunks.saturating_sub(chunks);
+            st.pending_bytes = st.pending_bytes.saturating_sub(old_bytes);
+            st.pending_chunks = st.pending_chunks.saturating_sub(chunks);
+            st.used_bytes += actual_bytes;
+            st.used_chunks += chunks;
         }
         if let Some(parent) = &self.parent {
-            parent.release_raw(bytes, chunks);
+            parent.commit_pending_shrink_raw(old_bytes, actual_bytes, chunks);
         }
+        if old_bytes > actual_bytes {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn release_raw(&self, bytes: usize, chunks: usize, pending: bool) {
+        if bytes == 0 && chunks == 0 {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if pending {
+                st.pending_bytes = st.pending_bytes.saturating_sub(bytes);
+                st.pending_chunks = st.pending_chunks.saturating_sub(chunks);
+            } else {
+                st.used_bytes = st.used_bytes.saturating_sub(bytes);
+                st.used_chunks = st.used_chunks.saturating_sub(chunks);
+            }
+        }
+        if let Some(parent) = &self.parent {
+            parent.release_raw(bytes, chunks, pending);
+        }
+        self.notify.notify_waiters();
     }
 
     pub(crate) fn used_bytes(&self) -> usize {
@@ -175,12 +271,71 @@ impl PreOpenBudget {
             .unwrap_or_else(|e| e.into_inner())
             .used_chunks
     }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.used_bytes.saturating_add(st.pending_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_chunks(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.used_chunks.saturating_add(st.pending_chunks)
+    }
+}
+
+impl PreOpenPermit {
+    /// Shrink this permit's byte reservation down to `actual_bytes` (`<= self.bytes`), returning
+    /// unused bytes immediately to this budget and any parent budget and waking waiting streams
+    /// (R4-03).
+    #[allow(dead_code)]
+    pub(crate) fn shrink_bytes(&mut self, actual_bytes: usize) {
+        debug_assert!(actual_bytes <= self.bytes);
+        let excess = self.bytes.saturating_sub(actual_bytes);
+        if excess > 0 {
+            self.bytes -= excess;
+            self.budget.release_raw(excess, 0, self.pending);
+        }
+    }
+
+    /// Atomically commit an in-flight pre-reservation to `actual_bytes` (shrinking and waking
+    /// waiters when `actual_bytes <= self.bytes`, or expanding if a synthetic sub-frame stream cap
+    /// reserved fewer bytes than `actual_bytes`) (R4-03). Returns `false` without mutating
+    /// committed counters if expansion exceeds the budget.
+    pub(crate) fn commit_bytes(&mut self, actual_bytes: usize) -> bool {
+        if !self.pending {
+            if actual_bytes <= self.bytes {
+                self.shrink_bytes(actual_bytes);
+                return true;
+            }
+            let extra = actual_bytes - self.bytes;
+            if !self.budget.try_reserve_raw(extra, 0, false) {
+                return false;
+            }
+            self.bytes = actual_bytes;
+            return true;
+        }
+        if actual_bytes > self.bytes {
+            let extra = actual_bytes - self.bytes;
+            if !self.budget.try_reserve_raw(extra, 0, true) {
+                return false;
+            }
+            self.bytes = actual_bytes;
+        }
+        self.budget
+            .commit_pending_shrink_raw(self.bytes, actual_bytes, self.chunks);
+        self.bytes = actual_bytes;
+        self.pending = false;
+        true
+    }
 }
 
 impl Drop for PreOpenPermit {
     fn drop(&mut self) {
         if self.bytes > 0 || self.chunks > 0 {
-            self.budget.release_raw(self.bytes, self.chunks);
+            self.budget
+                .release_raw(self.bytes, self.chunks, self.pending);
             self.bytes = 0;
             self.chunks = 0;
         }
@@ -350,6 +505,18 @@ struct TerminalRecord {
     revoked: bool,
 }
 
+struct PriorActiveSnapshot {
+    reservation: ResumeReservation,
+    lifecycle: SessionLifecycle,
+    old_carrier_stopped: bool,
+}
+
+struct CommittedResumeRollback {
+    reservation: ResumeReservation,
+    detached_lifecycle: SessionLifecycle,
+    buffered_bytes: usize,
+}
+
 struct SessionEntry {
     short_id: [u8; 8],
     controller: ContinuityController,
@@ -357,6 +524,14 @@ struct SessionEntry {
     lifecycle: SessionLifecycle,
     orphan_lease: Option<OrphanLease>,
     reap_ticket: Option<ReapTicket>,
+    /// Pre-migration `Active` lifecycle saved during proactive make-before-break migration so an
+    /// early abort (before the live carrier stops) restores `Active` with no TTL reap ticket
+    /// instead of stranding a live session in `Detached` (R4-04).
+    prior_active: Option<PriorActiveSnapshot>,
+    /// Pre-commit `Detached` lifecycle saved during `commit_resume_session` so a post-commit
+    /// teardown or `ResumeAck` write failure can roll the registry back to `Detached` at the
+    /// previous epoch without losing orphan accounting or sticky revocation (R4-04).
+    committed_rollback: Option<CommittedResumeRollback>,
 }
 
 struct RegistryState {
@@ -415,16 +590,18 @@ pub struct SessionRegistry {
     pre_open_budget: Arc<PreOpenBudget>,
 }
 
-/// RAII guard owning an exclusive in-flight [`ResumeReservation`] for carrier migration (M3).
+/// RAII guard owning an exclusive in-flight [`ResumeReservation`] for carrier migration (M3 / R4-04).
 ///
-/// Automatically calls [`SessionRegistry::abort_resume_session`] on [`Drop`] unless explicitly
-/// disarmed via [`Self::commit`] (or [`Self::abort`]), guaranteeing that dropping or cancelling a
-/// migration future between `begin_migration`, controller carrier swap, and `commit` can never
-/// leave a session permanently stuck in [`SessionState::Resuming`].
+/// Automatically aborts the reservation on [`Drop`] unless explicitly disarmed via
+/// [`Self::commit`] (or [`Self::abort`]), restoring [`SessionState::Active`] (with no TTL reap
+/// ticket) when a proactive migration from `Active` cancels BEFORE the previous carrier stopped,
+/// or [`SessionState::Detached`] when the session was already detached or its old carrier stopped.
 pub struct MigrationGuard {
     registry: SessionRegistry,
     reservation: Option<ResumeReservation>,
     controller: ContinuityController,
+    prior_was_active: bool,
+    old_carrier_stopped: Arc<AtomicBool>,
 }
 
 impl MigrationGuard {
@@ -438,6 +615,21 @@ impl MigrationGuard {
         self.reservation
     }
 
+    /// Returns `true` if this migration started proactively while the session was still `Active`.
+    pub fn prior_was_active(&self) -> bool {
+        self.prior_was_active
+    }
+
+    /// Record that the previous live carrier has actually stopped so any subsequent abort
+    /// transitions the registry to [`SessionState::Detached`] rather than restoring `Active`
+    /// (R4-04).
+    pub fn mark_old_carrier_stopped(&self) {
+        self.old_carrier_stopped.store(true, Ordering::Release);
+        if let Some(reservation) = self.reservation {
+            self.registry.mark_resume_old_carrier_stopped(reservation);
+        }
+    }
+
     /// Commit the migration (`Resuming -> Active`), releasing any held [`OrphanLease`] and
     /// disarming automatic abort on drop.
     pub fn commit(mut self) -> Result<(), LifecycleError> {
@@ -448,20 +640,62 @@ impl MigrationGuard {
         self.registry.commit_resume_session(reservation)
     }
 
-    /// Explicitly abort the migration (`Resuming -> Detached`), disarming automatic abort on drop.
+    /// Explicitly abort the migration (`Resuming -> Active` if `prior_was_active &&
+    /// !old_carrier_stopped`, else `Resuming -> Detached`), disarming automatic abort on drop.
     pub fn abort(mut self) -> Result<(), LifecycleError> {
         let reservation = self
             .reservation
             .take()
             .ok_or(LifecycleError::StaleReservation)?;
-        self.registry.abort_resume_session(reservation)
+        let old_stopped = self.old_carrier_stopped.load(Ordering::Acquire);
+        self.registry
+            .abort_resume_session_with_carrier_state(reservation, old_stopped)
+    }
+
+    /// Convert this guard into [`leshiy_core::continuity::SwapHooks`] plus a sticky
+    /// `revoked_mid_swap` flag for [`ContinuityController::accept_resumed_carrier_with_hooks`]
+    /// (R4-04):
+    /// - If dropped before `on_commit` runs, [`Drop`] restores `Active` (when proactive and old
+    ///   carrier never stopped) or `Detached`.
+    /// - `on_commit` runs BEFORE stopping any live carrier and BEFORE writing `ResumeAck`.
+    /// - `on_rollback` runs ONLY if `on_commit` succeeded and subsequent carrier teardown or
+    ///   `ResumeAck` transmission failed, rolling back to `Detached` at the previous epoch.
+    pub fn into_swap_hooks(self) -> (leshiy_core::continuity::SwapHooks, Arc<AtomicBool>) {
+        let registry = self.registry.clone();
+        let reservation = self.reservation;
+        let revoked_mid_swap = Arc::new(AtomicBool::new(false));
+        let revoked_flag = revoked_mid_swap.clone();
+        let on_commit: leshiy_core::continuity::SwapCommitHook =
+            Box::new(move || match self.commit() {
+                Ok(()) => true,
+                Err(LifecycleError::Revoked) => {
+                    revoked_flag.store(true, Ordering::Release);
+                    false
+                }
+                Err(_) => false,
+            });
+        let on_rollback: leshiy_core::continuity::SwapRollbackHook = Box::new(move || {
+            if let Some(res) = reservation {
+                let _ = registry.rollback_committed_resume_to_detached(res);
+            }
+        });
+        (
+            leshiy_core::continuity::SwapHooks {
+                on_commit: Some(on_commit),
+                on_rollback: Some(on_rollback),
+            },
+            revoked_mid_swap,
+        )
     }
 }
 
 impl Drop for MigrationGuard {
     fn drop(&mut self) {
         if let Some(reservation) = self.reservation.take() {
-            let _ = self.registry.abort_resume_session(reservation);
+            let old_stopped = self.old_carrier_stopped.load(Ordering::Acquire);
+            let _ = self
+                .registry
+                .abort_resume_session_with_carrier_state(reservation, old_stopped);
         }
     }
 }
@@ -747,6 +981,8 @@ impl SessionRegistry {
                             entry.lifecycle.set_buffered_bytes(buffered);
                             entry.orphan_lease = Some(lease);
                             entry.reap_ticket = Some(ticket);
+                            entry.prior_active = None;
+                            entry.committed_rollback = None;
                         } else {
                             drop(lease);
                         }
@@ -892,6 +1128,8 @@ impl SessionRegistry {
                                 lifecycle,
                                 orphan_lease,
                                 reap_ticket,
+                                prior_active: None,
+                                committed_rollback: None,
                             },
                         );
                         Ok(())
@@ -944,6 +1182,8 @@ impl SessionRegistry {
                 entry.lifecycle.set_buffered_bytes(buffered_bytes);
                 entry.orphan_lease = Some(lease);
                 entry.reap_ticket = Some(ticket);
+                entry.prior_active = None;
+                entry.committed_rollback = None;
                 Ok(ticket)
             })();
             (res, evicted)
@@ -952,23 +1192,58 @@ impl SessionRegistry {
         result
     }
 
-    /// Atomically begin resuming a session belonging to `short_id` at `next_epoch`, returning
-    /// an exclusive [`ResumeReservation`] and the session's [`ContinuityController`].
-    ///
-    /// Enforces all Qeli safety invariants:
-    /// - Rejects concurrent double-resume with [`LifecycleError::ResumeInProgress`].
-    /// - Rejects revoked sessions with [`LifecycleError::Revoked`].
-    /// - Rejects expired sessions with [`LifecycleError::SessionExpired`].
-    /// - Rejects cross-user hijack attempts (`short_id` mismatch) without mutating state.
-    /// - Rejects non-monotonic epochs with [`LifecycleError::StaleEpoch`].
-    /// - Supports proactive make-before-break migration from `Active` (validating epoch
-    ///   monotonicity first, then transitioning `Active -> Detached -> Resuming` atomically).
-    pub fn begin_resume_session(
+    /// Ensure an already-`Detached` session holds an [`OrphanLease`] (admitting through
+    /// [`OrphanLimiter`] if none is held yet) and return its current generation-bound
+    /// [`ReapTicket`] so orphan watchers can arm TTL reaping even after a post-stop migration
+    /// rollback already placed the session in `Detached` (R4-04).
+    pub fn ensure_detached_reap_ticket(
+        &self,
+        session_id: &SessionId,
+        buffered_bytes: usize,
+    ) -> Result<ReapTicket, LifecycleError> {
+        let now = Instant::now();
+        let (result, evicted) = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let evicted = Self::prune_expired_locked(&mut state, now);
+            let res = (|| {
+                let Some(entry) = state.sessions.get_mut(session_id) else {
+                    return Err(state.missing_session_error(session_id));
+                };
+                if entry.lifecycle.is_revoked() {
+                    return Err(LifecycleError::Revoked);
+                }
+                if entry.lifecycle.state() != SessionState::Detached {
+                    return Err(LifecycleError::InvalidTransition {
+                        from: entry.lifecycle.state(),
+                        to: SessionState::Detached,
+                    });
+                }
+                if entry.orphan_lease.is_none() {
+                    let lease = self
+                        .orphan_limiter
+                        .try_admit(entry.short_id, buffered_bytes)?;
+                    entry.lifecycle.set_buffered_bytes(buffered_bytes);
+                    entry.orphan_lease = Some(lease);
+                }
+                let ticket = entry
+                    .reap_ticket
+                    .or_else(|| entry.lifecycle.current_reap_ticket())
+                    .ok_or(LifecycleError::SessionClosed)?;
+                entry.reap_ticket = Some(ticket);
+                Ok(ticket)
+            })();
+            (res, evicted)
+        };
+        spawn_close_all(evicted);
+        result
+    }
+
+    fn begin_resume_session_inner(
         &self,
         session_id: &SessionId,
         short_id: &[u8; 8],
         next_epoch: u64,
-    ) -> Result<(ResumeReservation, ContinuityController), LifecycleError> {
+    ) -> Result<(ResumeReservation, ContinuityController, bool), LifecycleError> {
         let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.sessions.get_mut(session_id) else {
@@ -998,39 +1273,88 @@ impl SessionRegistry {
 
         // Support proactive make-before-break carrier rotation (e.g. micro-pool rotation or
         // Wi-Fi -> 4G handover) when the previous carrier is still Active. Validate epoch
-        // monotonicity before transitioning so stale/replayed epochs never disturb Active state.
-        if entry.lifecycle.state() == SessionState::Active {
+        // monotonicity and snapshot the Active lifecycle BEFORE transitioning so an early abort
+        // (while the old carrier is still alive) restores `Active` without stranding a live
+        // session in `Detached` with a TTL reap ticket (R4-04).
+        let prior_active_lifecycle = if entry.lifecycle.state() == SessionState::Active {
             if next_epoch <= entry.lifecycle.active_epoch() {
                 return Err(LifecycleError::StaleEpoch {
                     current: entry.lifecycle.active_epoch(),
                     provided: next_epoch,
                 });
             }
+            let snapshot = entry.lifecycle.clone();
             let ticket = entry.lifecycle.detach(now + self.limits.orphan_ttl)?;
             entry.reap_ticket = Some(ticket);
-        }
+            Some(snapshot)
+        } else {
+            None
+        };
 
         let reservation = entry.lifecycle.begin_resume(next_epoch)?;
-        Ok((reservation, entry.controller.clone()))
+        let prior_was_active = prior_active_lifecycle.is_some();
+        entry.committed_rollback = None;
+        entry.prior_active = prior_active_lifecycle.map(|lifecycle| PriorActiveSnapshot {
+            reservation,
+            lifecycle,
+            old_carrier_stopped: false,
+        });
+        Ok((reservation, entry.controller.clone(), prior_was_active))
+    }
+
+    /// Atomically begin resuming a session belonging to `short_id` at `next_epoch`, returning
+    /// an exclusive [`ResumeReservation`] and the session's [`ContinuityController`].
+    ///
+    /// Enforces all Qeli safety invariants:
+    /// - Rejects concurrent double-resume with [`LifecycleError::ResumeInProgress`].
+    /// - Rejects revoked sessions with [`LifecycleError::Revoked`].
+    /// - Rejects expired sessions with [`LifecycleError::SessionExpired`].
+    /// - Rejects cross-user hijack attempts (`short_id` mismatch) without mutating state.
+    /// - Rejects non-monotonic epochs with [`LifecycleError::StaleEpoch`].
+    /// - Supports proactive make-before-break migration from `Active` (preserving a snapshot of
+    ///   the `Active` lifecycle so an abort before the old carrier stops restores `Active` without
+    ///   leaving a TTL reap ticket behind) (R4-04).
+    pub fn begin_resume_session(
+        &self,
+        session_id: &SessionId,
+        short_id: &[u8; 8],
+        next_epoch: u64,
+    ) -> Result<(ResumeReservation, ContinuityController), LifecycleError> {
+        let (reservation, controller, _) =
+            self.begin_resume_session_inner(session_id, short_id, next_epoch)?;
+        Ok((reservation, controller))
     }
 
     /// Atomically begin a carrier migration for `session_id` owned by `short_id` at `next_epoch`,
-    /// returning an RAII [`MigrationGuard`] that automatically calls
-    /// [`Self::abort_resume_session`] on drop unless explicitly disarmed via
-    /// [`MigrationGuard::commit`] (M3).
+    /// returning an RAII [`MigrationGuard`] that automatically aborts on drop unless explicitly
+    /// disarmed via [`MigrationGuard::commit`] (M3 / R4-04).
     pub fn begin_migration(
         &self,
         session_id: &SessionId,
         short_id: &[u8; 8],
         next_epoch: u64,
     ) -> Result<MigrationGuard, LifecycleError> {
-        let (reservation, controller) =
-            self.begin_resume_session(session_id, short_id, next_epoch)?;
+        let (reservation, controller, prior_was_active) =
+            self.begin_resume_session_inner(session_id, short_id, next_epoch)?;
         Ok(MigrationGuard {
             registry: self.clone(),
             reservation: Some(reservation),
             controller,
+            prior_was_active,
+            old_carrier_stopped: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Mark an in-flight proactive resume reservation as having stopped its previous live carrier,
+    /// so any subsequent abort transitions to `Detached` instead of restoring `Active` (R4-04).
+    pub fn mark_resume_old_carrier_stopped(&self, reservation: ResumeReservation) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.sessions.get_mut(&reservation.session_id)
+            && let Some(snap) = entry.prior_active.as_mut()
+            && snap.reservation == reservation
+        {
+            snap.old_carrier_stopped = true;
+        }
     }
 
     /// Commit an in-flight [`ResumeReservation`] (`Resuming -> Active`), bumping generation so
@@ -1047,16 +1371,103 @@ impl SessionRegistry {
         let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
             return Err(state.missing_session_error(&reservation.session_id));
         };
+        // Prepare a Detached rollback snapshot BEFORE committing so a post-commit teardown or
+        // `ResumeAck` write failure can cleanly restore `Detached` at the previous epoch (R4-04).
+        let mut detached_lifecycle = entry.lifecycle.clone();
+        let saved_buffered_bytes = entry.lifecycle.buffered_bytes();
+        let can_rollback = detached_lifecycle.abort_resume(reservation).is_ok();
+
         entry.lifecycle.commit_resume(reservation)?;
         // Release the affine OrphanLease exactly once on transition back to Active.
         entry.orphan_lease.take();
         entry.reap_ticket = None;
+        entry.prior_active = None;
         entry.lifecycle.set_buffered_bytes(0);
+        entry.committed_rollback = can_rollback.then_some(CommittedResumeRollback {
+            reservation,
+            detached_lifecycle,
+            buffered_bytes: saved_buffered_bytes,
+        });
         Ok(())
     }
 
-    /// Abort a failed [`ResumeReservation`] (`Resuming -> Detached`), releasing the reservation
-    /// cleanly so a subsequent retry or reap can proceed.
+    /// Roll back a just-committed [`ResumeReservation`] to [`SessionState::Detached`] at the
+    /// previous epoch when post-commit carrier teardown or `ResumeAck` transmission fails before
+    /// the new carrier activates (R4-04). Sticky revocation is always preserved.
+    pub fn rollback_committed_resume_to_detached(
+        &self,
+        reservation: ResumeReservation,
+    ) -> Result<(), LifecycleError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
+            return Err(state.missing_session_error(&reservation.session_id));
+        };
+        if entry.lifecycle.is_revoked() {
+            return Err(LifecycleError::Revoked);
+        }
+        let Some(rollback) = entry.committed_rollback.take() else {
+            return Err(LifecycleError::StaleReservation);
+        };
+        if rollback.reservation != reservation {
+            return Err(LifecycleError::StaleReservation);
+        }
+        entry.lifecycle = rollback.detached_lifecycle;
+        entry.reap_ticket = entry.lifecycle.current_reap_ticket();
+        let buffered = if rollback.buffered_bytes > 0 {
+            rollback.buffered_bytes
+        } else {
+            entry.controller.buffered_bytes().min(entry.buffer_bytes)
+        };
+        if entry.orphan_lease.is_none()
+            && let Ok(lease) = self.orphan_limiter.try_admit(entry.short_id, buffered)
+        {
+            entry.lifecycle.set_buffered_bytes(buffered);
+            entry.orphan_lease = Some(lease);
+        }
+        Ok(())
+    }
+
+    fn abort_resume_session_with_carrier_state(
+        &self,
+        reservation: ResumeReservation,
+        old_carrier_stopped: bool,
+    ) -> Result<(), LifecycleError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
+            return Err(state.missing_session_error(&reservation.session_id));
+        };
+        if entry.lifecycle.is_revoked() {
+            return Err(LifecycleError::Revoked);
+        }
+        entry.lifecycle.abort_resume(reservation)?;
+        let prior = entry.prior_active.take();
+        if let Some(snap) = prior
+            && snap.reservation == reservation
+            && !old_carrier_stopped
+            && !snap.old_carrier_stopped
+            && matches!(entry.controller.state(), ContinuityState::Connected { .. })
+        {
+            // Proactive migration aborted before the previous live carrier stopped: restore the
+            // exact `Active` lifecycle with no TTL reap ticket so the live session is never
+            // evicted by orphan TTL expiry (R4-04).
+            entry.lifecycle = snap.lifecycle;
+            entry.reap_ticket = None;
+            return Ok(());
+        }
+        entry.reap_ticket = entry.lifecycle.current_reap_ticket();
+        if entry.orphan_lease.is_none() {
+            let buffered = entry.controller.buffered_bytes().min(entry.buffer_bytes);
+            if let Ok(lease) = self.orphan_limiter.try_admit(entry.short_id, buffered) {
+                entry.lifecycle.set_buffered_bytes(buffered);
+                entry.orphan_lease = Some(lease);
+            }
+        }
+        Ok(())
+    }
+
+    /// Abort a failed [`ResumeReservation`] (`Resuming -> Active` when a proactive migration
+    /// aborted before the live carrier stopped, otherwise `Resuming -> Detached`), releasing the
+    /// reservation cleanly so a subsequent retry or reap can proceed (R4-04).
     ///
     /// A duplicate or stale abort returns [`LifecycleError::StaleReservation`] without altering
     /// state or orphan counters. Returns [`LifecycleError::Revoked`] if the owning user was
@@ -1065,13 +1476,7 @@ impl SessionRegistry {
         &self,
         reservation: ResumeReservation,
     ) -> Result<(), LifecycleError> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = state.sessions.get_mut(&reservation.session_id) else {
-            return Err(state.missing_session_error(&reservation.session_id));
-        };
-        entry.lifecycle.abort_resume(reservation)?;
-        entry.reap_ticket = entry.lifecycle.current_reap_ticket();
-        Ok(())
+        self.abort_resume_session_with_carrier_state(reservation, false)
     }
 
     /// Attempt to reap a detached session using a generation-stamped [`ReapTicket`].
@@ -1251,7 +1656,7 @@ impl SessionRegistry {
         self.prune_orphans_at(Instant::now())
     }
 
-    fn prune_orphans_at(&self, now: Instant) -> usize {
+    pub(crate) fn prune_orphans_at(&self, now: Instant) -> usize {
         let evicted = {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_locked(&mut state, self.limits, &self.orphan_limiter, now)
@@ -2030,21 +2435,93 @@ mod tests {
         assert_eq!(reg.orphan_buffer_bytes(), 0);
         assert!(!reg.try_reap_session(ticket));
 
-        // 3. Proactive migration from Active dropped before commit also returns to Detached and
-        //    allows a clean repeated migration to epoch 2, then epoch 3.
+        // 3. Proactive migration from Active dropped BEFORE the live carrier stops restores Active
+        //    (with no TTL reap ticket) and allows clean repeated migrations to epoch 2 & 3 (R4-04).
         {
             let _cancelled_proactive = reg.begin_migration(&sid, &user, 2).unwrap();
+            assert!(_cancelled_proactive.prior_was_active());
             assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
         }
-        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 0);
 
         let retry_ep2 = reg.begin_migration(&sid, &user, 2).unwrap();
         retry_ep2.commit().unwrap();
         assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
 
+        // 4. Proactive migration where the old carrier DID stop before drop transitions to
+        //    Detached properly and still allows clean retry to epoch 3 (R4-04).
+        {
+            let stopped_proactive = reg.begin_migration(&sid, &user, 3).unwrap();
+            assert!(stopped_proactive.prior_was_active());
+            stopped_proactive.mark_old_carrier_stopped();
+        }
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+
         let ep3 = reg.begin_migration(&sid, &user, 3).unwrap();
         ep3.commit().unwrap();
         assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 0);
+
+        ctrl.close().await;
+    }
+
+    #[tokio::test]
+    async fn r5_r404_proactive_migration_cancel_stays_active_past_ttl_and_post_stop_abort_detaches()
+    {
+        let limits = RegistryLimits {
+            max_sessions: 16,
+            max_total_buffer_bytes: 16 * DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 8,
+            max_orphaned_sessions: 8,
+            orphan_ttl: Duration::from_millis(50),
+        };
+        let reg = SessionRegistry::with_limits(limits);
+        let user = [0xB4u8; 8];
+        let (sid, _t, ctrl, _tx) = make_session();
+
+        reg.try_register(sid, user, ctrl.clone()).unwrap();
+        let gen0 = reg.session_generation(&sid).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+
+        // 1. Proactive migration from Active dropped BEFORE old carrier stops -> restores Active
+        //    at exact original generation with NO TTL reap ticket.
+        {
+            let guard = reg.begin_migration(&sid, &user, 1).unwrap();
+            assert!(guard.prior_was_active());
+            assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+        }
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.session_generation(&sid), Some(gen0));
+        assert_eq!(reg.session_active_epoch(&sid), Some(0));
+        assert_eq!(reg.active_orphans(), 0);
+
+        // Advance well past orphan_ttl: live Active session MUST NOT be evicted!
+        let far_future = Instant::now() + Duration::from_secs(60);
+        assert_eq!(reg.prune_orphans_at(far_future), 0);
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert!(reg.get_for_user(&sid, &user).is_some());
+        assert_eq!(ctrl.state(), ContinuityState::Connected { epoch: 0 });
+
+        // 2. Post-commit rollback (simulating old carrier stopped + ResumeAck write failure)
+        //    restores Detached at epoch 0 so retry at epoch 1 succeeds cleanly.
+        let guard = reg.begin_migration(&sid, &user, 1).unwrap();
+        let res1 = guard.reservation().unwrap();
+        guard.commit().unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.session_active_epoch(&sid), Some(1));
+
+        reg.rollback_committed_resume_to_detached(res1).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.session_active_epoch(&sid), Some(0));
+        assert_eq!(reg.active_orphans(), 1);
+
+        // Retry at epoch 1 now succeeds cleanly and frees the orphan lease once!
+        let retry = reg.begin_migration(&sid, &user, 1).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.session_active_epoch(&sid), Some(1));
+        assert_eq!(reg.active_orphans(), 0);
 
         ctrl.close().await;
     }
