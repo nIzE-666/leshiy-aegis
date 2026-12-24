@@ -35,19 +35,22 @@ Planned first public beta of **Leshiy-AEGIS**, forked from upstream [`bigunmd/le
   - Added `leshiy-tspu-lab` deterministic DPI/censor simulation crate with `selftest` and a Phase 10 release regression matrix.
   - Upgraded `leshiy speedtest` to v2 with concurrent bidirectional throughput measurement, early-2xx POST handling, and cancel-safe teardown.
 - **QUIC Telemetry & Client Observability:**
-  - Added QUIC `ConnectionStats` telemetry and UDP socket-buffer / drop auditing.
+  - Added QUIC `ConnectionStats` telemetry, UDP socket-buffer / drop auditing, and Linux `/proc/net/snmp` `RcvbufErrors`/`SndbufErrors` exposition in the loopback-only Prometheus `/metrics` endpoint.
   - Surfaced active transport tier, candidate status, failover state, and directional throughput telemetry across Desktop GUI, native Android app, and CLI.
 
 ### Fixed
 
 - Updated `etherparse` to `0.19.2` in the workspace and Tauri lockfiles for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
 - Assigned a numeric WiX package version so Windows MSI bundles can retain the beta version in the application.
+- **Stable vs. Beta Update Channel Isolation:** Removed prerelease fallback from `parse_latest_server_tag` in `leshiy` CLI, `scripts/install.sh`, `scripts/install-client.sh`, and `scripts/leshiyctl` so beta/rc prereleases never leak into the default stable update channel when no stable `vX.Y.Z` release is published yet.
+- **GitHub Actions Node.js 24 & CI Warnings:** Quoted `components: "rustfmt, clippy"` in `ci.yml` and `desktop-ci.yml`, upgraded all workflows to Node.js 24-compatible Actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`, `setup-node@v7`, `setup-java@v6`, `pnpm/action-setup@v6`, `gradle/actions/setup-gradle@v6`, `action-gh-release@v3`, `docker/*@v4/@v7`, `tauri-action@v1`, `cosign-installer@v4.1.4`), removed the invalid `build-root-directory` input from `setup-gradle`, aligned Android NDK environment variables, and removed an unused `sha2` dependency warning in `leshiy-provision`.
+- **Desktop Frontend Dependency Audit (`0` Vulnerabilities):** Removed the unused `shadcn` CLI dependency from `apps/gui/package.json` and updated `i18next`, `vite`, and transitive frontend packages via `pnpm@9` lockfile refresh, reducing `pnpm audit` advisories from 90 (3 critical) to 0.
 - **P0 L2 `DATA`/`CLOSE` VIP Reordering Tail-Loss:** Prevented VIP control frames (`CLOSE`) from overtaking queued `DATA` frames on the same mux stream, eliminating `131,072` B tail-loss drops (`0` lost bytes verified in loopback regression tests).
 - **P0 Negotiated Half-Close (`CAP_HALF_CLOSE` / `FIN`) & EOF/Error/Revocation Propagation:** Implemented capability-negotiated independent write half-close (`FrameType::Fin`) while preserving full wire compatibility with legacy peers, and fixed relay EOF, graceful-close error, and user-revocation propagation.
 - **HTTP/3 Datagram Quarter-Stream-ID Encoding:** Upgraded to `h3 0.0.9`, `h3-quinn 0.0.12`, and `h3-datagram 0.0.3` to fix `h3-datagram 0.0.2` discarding the encoded quarter-stream-id buffer on UDP-over-QUIC datagrams.
 - **Windows Firewall & Failover Routing:** Fixed Windows Firewall rule restoration, `Strict` Kill Switch enforcement, and pre-dial failover endpoint route handling.
 - **Android Updater SemVer & `versionCode`:** Fixed prerelease SemVer ordering (so `2.0.0-beta.1` compares properly against stable `2.0.0` and subsequent betas) and ensured monotonic `versionCode` generation.
-- **CI Security & Release Artifact Hygiene:** Tightened workflow secret scoping and eliminated unnecessary Linux desktop bundle artifact bloat.
+- **CI Security & Release Artifact Hygiene:** Tightened workflow secret scoping, shortened Android debug CI artifact retention to 14 days, and eliminated unnecessary Linux desktop bundle artifact bloat.
 - **Privacy & Repository Hygiene:** Replaced real/public IP literals in test fixtures with RFC 5737 documentation addresses and removed personal maintainer email from [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ### Performance

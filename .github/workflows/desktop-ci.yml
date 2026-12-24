@@ -37,9 +37,9 @@ jobs:
       run:
         working-directory: apps/gui
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt, clippy }
+        with: { components: "rustfmt, clippy" }
       # src-tauri is its own workspace (own Cargo.lock), separate from the root one that
       # leshiy-helper builds from — both need caching or this job rebuilds everything each run.
       - uses: Swatinem/rust-cache@v2
@@ -47,9 +47,9 @@ jobs:
           workspaces: |
             . -> target
             apps/gui/src-tauri -> target
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with: { version: 9 }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -102,7 +102,7 @@ jobs:
         working-directory: apps/gui/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build desktop bundle
         env:
@@ -111,7 +111,7 @@ jobs:
         run: pnpm tauri build
 
       - name: Upload desktop artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: |

@@ -51,10 +51,10 @@ enable_ping_sockets() {
     > /etc/sysctl.d/99-leshiy-ping.conf 2>/dev/null || true
 }
 
-# Parse the newest server-train release tag from a GitHub /releases JSON array.
-# Always skips draft releases and non-server trains (desktop-v*, android-v*); prefers the
-# newest non-draft, non-prerelease stable vX.Y.Z release, falling back to the newest
-# non-draft server prerelease only if no stable vX.Y.Z release exists yet.
+# Parse the newest stable server-train release tag from a GitHub /releases JSON array.
+# Always skips draft releases, prereleases (including beta/rc tags), and non-server trains
+# (desktop-v*, android-v*), returning ONLY a non-draft, non-prerelease stable vX.Y.Z tag so
+# betas never leak into the default stable channel.
 parse_latest_server_tag() {
   awk '
     BEGIN {
@@ -67,7 +67,6 @@ parse_latest_server_tag() {
       tag = ""
       draft = ""
       pre = ""
-      fallback = ""
       found = 0
     }
     {
@@ -123,13 +122,10 @@ parse_latest_server_tag() {
         } else if (c == "}") {
           s = substr(s, 2)
           if (obj_depth == 1 && arr_depth == root_arr) {
-            if (draft != "true" && tag ~ /^v[0-9]/) {
-              if (pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
-                print tag
-                found = 1
-                exit 0
-              }
-              if (fallback == "") fallback = tag
+            if (draft != "true" && pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+              print tag
+              found = 1
+              exit 0
             }
             tag = ""
             draft = ""
@@ -174,16 +170,13 @@ parse_latest_server_tag() {
         }
       }
     }
-    END {
-      if (!found && fallback != "") print fallback
-    }
   '
 }
 
-resolve_latest_tag() {  # $1 = owner/repo on GitHub → its newest server-train tag (e.g. v1.2.3)
+resolve_latest_tag() {  # $1 = owner/repo on GitHub → its newest stable server-train tag (e.g. v2.0.0)
   # The repo also publishes desktop-v*/android-v* releases that share GitHub's single "latest"
-  # pointer but carry no server binary/image. Parse /releases to skip drafts and prefer the
-  # newest non-draft, non-prerelease stable vX.Y.Z server tag.
+  # pointer but carry no server binary/image. Parse /releases to skip drafts, prereleases, and
+  # non-server trains, accepting ONLY stable vX.Y.Z server tags.
   curl -fsSL -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/$1/releases?per_page=100" 2>/dev/null \
     | parse_latest_server_tag

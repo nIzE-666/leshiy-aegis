@@ -44,6 +44,20 @@ do
   else ok "rejects '$tag'"; fi
 done
 
+# Verify installer/ctl stable-channel JSON parsers never leak prereleases/betas when no stable exists.
+for script in install.sh install-client.sh leshiyctl; do
+  parser_fn="$(awk '/^parse_latest_server_tag\(\)/,/^\}/' "$here/$script")"
+  beta_only='[{"tag_name":"v2.0.0-beta.1","draft":false,"prerelease":true},{"tag_name":"v2.0.0-rc.1","draft":false,"prerelease":false},{"tag_name":"desktop-v2.0.0","draft":false,"prerelease":false}]'
+  got_beta="$(sh -c "$parser_fn; printf '%s' \"\$1\" | parse_latest_server_tag" _ "$beta_only")"
+  if [ -z "$got_beta" ]; then ok "$script rejects prerelease-only feed on stable channel"
+  else bad "$script leaked '$got_beta' into stable channel"; fi
+
+  mixed='[{"tag_name":"v2.1.0-beta.1","draft":false,"prerelease":true},{"tag_name":"android-v2.0.0","draft":false,"prerelease":false},{"tag_name":"v2.0.0","draft":false,"prerelease":false}]'
+  got_stable="$(sh -c "$parser_fn; printf '%s' \"\$1\" | parse_latest_server_tag" _ "$mixed")"
+  if [ "$got_stable" = "v2.0.0" ]; then ok "$script selects stable v2.0.0 over beta"
+  else bad "$script picked '$got_stable' instead of v2.0.0"; fi
+done
+
 if [ "$fails" -ne 0 ]; then
   echo "FAILED: $fails case(s)"; exit 1
 fi

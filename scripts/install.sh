@@ -121,10 +121,10 @@ detect_target() {
   esac
 }
 
-# Parse the newest server-train release tag from a GitHub /releases JSON array.
-# Always skips draft releases and non-server trains (desktop-v*, android-v*); prefers the
-# newest non-draft, non-prerelease stable vX.Y.Z release, falling back to the newest
-# non-draft server prerelease only if no stable vX.Y.Z release exists yet.
+# Parse the newest stable server-train release tag from a GitHub /releases JSON array.
+# Always skips draft releases, prereleases (including beta/rc tags), and non-server trains
+# (desktop-v*, android-v*), returning ONLY a non-draft, non-prerelease stable vX.Y.Z tag so
+# betas never leak into the default stable channel.
 parse_latest_server_tag() {
   awk '
     BEGIN {
@@ -137,7 +137,6 @@ parse_latest_server_tag() {
       tag = ""
       draft = ""
       pre = ""
-      fallback = ""
       found = 0
     }
     {
@@ -193,13 +192,10 @@ parse_latest_server_tag() {
         } else if (c == "}") {
           s = substr(s, 2)
           if (obj_depth == 1 && arr_depth == root_arr) {
-            if (draft != "true" && tag ~ /^v[0-9]/) {
-              if (pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
-                print tag
-                found = 1
-                exit 0
-              }
-              if (fallback == "") fallback = tag
+            if (draft != "true" && pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+              print tag
+              found = 1
+              exit 0
             }
             tag = ""
             draft = ""
@@ -244,9 +240,6 @@ parse_latest_server_tag() {
         }
       }
     }
-    END {
-      if (!found && fallback != "") print fallback
-    }
   '
 }
 
@@ -255,8 +248,8 @@ resolve_version() {
     # The repo ships three release trains that all share GitHub's single "latest" pointer:
     # the server/CLI train (vX.Y.Z, the only one carrying the Linux binary + these scripts),
     # plus desktop-v* and android-v*. /releases/latest can therefore resolve to a desktop or
-    # android tag that has none of our assets. List releases (newest first), skip drafts and
-    # non-server trains, and prefer the newest non-prerelease vX.Y.Z server tag.
+    # android tag that has none of our assets. List releases (newest first), skip drafts,
+    # prereleases, and non-server trains, and accept ONLY stable vX.Y.Z server tags.
     _rv_url="https://api.github.com/repos/$REPO/releases?per_page=100"
     _rv_tok="$(gh_token)"
     _rv_tmp="$(mktemp)"
@@ -275,7 +268,7 @@ resolve_version() {
     esac
     _rv_v="$(parse_latest_server_tag < "$_rv_tmp" || true)"
     rm -f "$_rv_tmp"
-    [ -n "$_rv_v" ] || die "could not resolve a server release (vX.Y.Z) for $REPO (try --version vX.Y.Z)"
+    [ -n "$_rv_v" ] || die "no stable server release (vX.Y.Z) found for $REPO; for a beta/prerelease pass --version <tag> (e.g. --version v2.0.0-beta.1)"
     echo "$_rv_v"
   else
     echo "$VERSION"

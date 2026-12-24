@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate AEGIS minisign public key (fail-closed on Stable)
         env:
@@ -55,7 +55,7 @@ jobs:
       - name: Install cargo-ndk
         run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -79,6 +79,7 @@ jobs:
             unset AEGIS_MINISIGN_PUBKEY
           fi
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
           ./scripts/build-android-jni.sh
 
       # Release signing is opt-in: set ANDROID_KEYSTORE_B64 (base64 of the .jks) + the password/alias
@@ -132,7 +133,7 @@ jobs:
           ( cd dist && sha256sum *.apk > SHA256SUMS )
           ls -la dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-dist
           path: dist/
@@ -151,8 +152,8 @@ jobs:
     permissions:
       contents: write   # create the GitHub Release
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: android-dist
           path: dist
@@ -218,7 +219,7 @@ jobs:
           fi
 
       - name: Publish draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           # Stay off GitHub's shared "latest" pointer — it must remain on the v* server/CLI train

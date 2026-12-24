@@ -166,5 +166,5 @@ sudo -E sh scripts/install.sh --version v2.0.0-rc.1
 - **Pin third-party GitHub Actions to commit SHAs before production Stable:** The `release`
   job accesses `MINISIGN_SECRET_KEY`, so every action it invokes is in the signing blast
   radius. Before promoting `v2.0.0` to broad production use, pin mutable `@vN` tags
-  (`actions/checkout@v4`, `actions/download-artifact@v4`, `softprops/action-gh-release@v2`,
-  `docker/*@v3`/`@v6`, `sigstore/cosign-installer@v3`) to immutable full commit SHAs.
+  (`actions/checkout@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`,
+  `docker/*@v4`/`@v7`, `sigstore/cosign-installer@v4.1.4`) to immutable full commit SHAs.

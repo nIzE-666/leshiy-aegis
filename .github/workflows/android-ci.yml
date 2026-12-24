@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,16 +44,14 @@ jobs:
       - name: Install cargo-ndk
         run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
       # Caches the Gradle distribution + dependency jars across runs (AGP/Compose pull ~hundreds of
       # MB otherwise, on every run).
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          build-root-directory: apps/android
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
@@ -63,6 +61,7 @@ jobs:
       - name: Build native bridge (.so + Kotlin bindings)
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
           ./scripts/build-android-jni.sh
 
       # Kotlin unit tests + debug APK. AGP downloads any missing SDK platform/build-tools.
@@ -71,9 +70,9 @@ jobs:
         run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leshiy-aegis-android-debug-apk
           path: apps/android/app/build/outputs/apk/debug/*.apk
-          retention-days: 30
+          retention-days: 14
           if-no-files-found: error

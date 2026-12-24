@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Live assertion scoped to this repository (${{ github.repository }}): skips cleanly before
       # the first non-draft release is published, then enforces that "latest" resolves to vX.Y.Z
       # and that the install assets return HTTP 200.

@@ -276,47 +276,52 @@ pub fn classify_github_http_status(
     }
 }
 
-/// Parse the newest server-train release tag (`v[0-9]*`, ignoring `desktop-v*` / `android-v*`
-/// and drafts) from a GitHub `/releases` JSON array or `/releases/latest` JSON object.
+/// Returns `true` iff `tag` is a strictly stable server-train release tag (`vMAJOR.MINOR.PATCH`
+/// with ASCII decimal digits only, no `-prerelease` suffix or `+build` metadata).
+fn is_stable_server_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    )
+}
+
+/// Parse the newest **stable** server-train release tag (`vX.Y.Z`, ignoring drafts, prereleases,
+/// and `desktop-v*` / `android-v*` trains) from a GitHub `/releases` JSON array or
+/// `/releases/latest` JSON object so betas never leak into the stable update channel.
 pub fn parse_latest_server_tag(json_body: &str) -> Option<String> {
-    let is_server_tag = |tag: &str| {
-        tag.starts_with('v') && tag.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+    let is_stable_entry = |entry: &serde_json::Value| -> Option<String> {
+        if entry
+            .get("draft")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let tag = entry.get("tag_name").and_then(|v| v.as_str())?;
+        if !is_stable_server_tag(tag) {
+            return None;
+        }
+        let is_pre = entry
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| is_prerelease_tag(tag));
+        (!is_pre).then(|| tag.to_string())
     };
     let val: serde_json::Value = serde_json::from_str(json_body).ok()?;
     if let Some(arr) = val.as_array() {
-        // Prefer the newest non-draft, non-prerelease server tag; fall back to newest non-draft server tag.
-        let mut fallback: Option<String> = None;
-        for entry in arr {
-            if entry
-                .get("draft")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(tag) = entry.get("tag_name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !is_server_tag(tag) {
-                continue;
-            }
-            let is_pre = entry
-                .get("prerelease")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| is_prerelease_tag(tag));
-            if !is_pre {
-                return Some(tag.to_string());
-            }
-            if fallback.is_none() {
-                fallback = Some(tag.to_string());
-            }
-        }
-        return fallback;
+        return arr.iter().find_map(is_stable_entry);
     }
-    val.get("tag_name")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.is_empty())
-        .map(ToOwned::to_owned)
+    is_stable_entry(&val)
 }
 
 /// Resolve the GitHub REST API asset URL (`https://api.github.com/repos/.../releases/assets/<id>`)
@@ -1180,12 +1185,18 @@ mod tests {
 
         let prerelease_only = r#"[
             {"tag_name": "v2.0.0-draft", "draft": true, "prerelease": true},
-            {"tag_name": "v2.0.0-rc.1", "draft": false, "prerelease": true}
+            {"tag_name": "v2.0.0-beta.1", "draft": false, "prerelease": true},
+            {"tag_name": "v2.0.0-rc.1", "draft": false, "prerelease": false}
         ]"#;
         assert_eq!(
-            parse_latest_server_tag(prerelease_only).as_deref(),
-            Some("v2.0.0-rc.1")
+            parse_latest_server_tag(prerelease_only),
+            None,
+            "beta/rc prereleases must never leak into the default stable update channel"
         );
+
+        let single_prerelease =
+            r#"{"tag_name": "v2.0.0-beta.1", "draft": false, "prerelease": true}"#;
+        assert_eq!(parse_latest_server_tag(single_prerelease), None);
 
         let release_detail = r#"{
             "tag_name": "v2.0.0",

@@ -314,8 +314,67 @@ impl ServerMetrics {
         let _ = writeln!(out, "# TYPE leshiy_readiness_state gauge");
         let _ = writeln!(out, "leshiy_readiness_state {}", s.readiness_state.as_u8());
 
+        let (udp_rcvbuf_errors, udp_sndbuf_errors) = read_linux_udp_snmp_errors();
+        if let Some(rcv) = udp_rcvbuf_errors {
+            let _ = writeln!(
+                out,
+                "# HELP leshiy_host_udp_rcvbuf_errors_total Host kernel /proc/net/snmp Udp RcvbufErrors counter (Linux only; aggregate across network namespace)."
+            );
+            let _ = writeln!(out, "# TYPE leshiy_host_udp_rcvbuf_errors_total counter");
+            let _ = writeln!(out, "leshiy_host_udp_rcvbuf_errors_total {rcv}");
+        }
+        if let Some(snd) = udp_sndbuf_errors {
+            let _ = writeln!(
+                out,
+                "# HELP leshiy_host_udp_sndbuf_errors_total Host kernel /proc/net/snmp Udp SndbufErrors counter (Linux only; aggregate across network namespace)."
+            );
+            let _ = writeln!(out, "# TYPE leshiy_host_udp_sndbuf_errors_total counter");
+            let _ = writeln!(out, "leshiy_host_udp_sndbuf_errors_total {snd}");
+        }
+
         out
     }
+}
+
+/// Parse Linux `/proc/net/snmp` `Udp:` header/value lines for `RcvbufErrors` and `SndbufErrors`.
+///
+/// Missing or unparseable fields strictly remain `None` (never silently coerced to `0`).
+pub fn parse_linux_udp_snmp_errors(content: &str) -> (Option<u64>, Option<u64>) {
+    let mut header: Option<Vec<&str>> = None;
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("Udp:") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(hdr) = header.take() {
+            let mut rcv = None;
+            let mut snd = None;
+            for (k, v) in hdr.iter().zip(tokens.iter()) {
+                match *k {
+                    "RcvbufErrors" => rcv = v.parse::<u64>().ok(),
+                    "SndbufErrors" => snd = v.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+            return (rcv, snd);
+        } else {
+            header = Some(tokens);
+        }
+    }
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_udp_snmp_errors() -> (Option<u64>, Option<u64>) {
+    let Ok(content) = std::fs::read_to_string("/proc/net/snmp") else {
+        return (None, None);
+    };
+    parse_linux_udp_snmp_errors(&content)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_linux_udp_snmp_errors() -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 impl leshiy_reality::MetricsSink for ServerMetrics {
@@ -647,5 +706,24 @@ mod tests {
         assert!(prom.contains("leshiy_reconnect_total 1\n"));
         assert!(prom.contains("leshiy_resume_success_total 1\n"));
         assert!(prom.contains("leshiy_resume_failed_total 1\n"));
+    }
+
+    #[test]
+    fn parse_linux_udp_snmp_errors_extracts_counts_and_never_coerces_missing_to_zero() {
+        let sample = "\
+Ip: Forwarding DefaultTTL
+Ip: 1 64
+Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors
+Udp: 2249618 652 1034 1456885 42 7 0
+";
+        assert_eq!(parse_linux_udp_snmp_errors(sample), (Some(42), Some(7)));
+
+        // Partial table missing RcvbufErrors / SndbufErrors must return None, never 0.
+        let partial = "\
+Udp: InDatagrams NoPorts InErrors OutDatagrams
+Udp: 100 0 0 100
+";
+        assert_eq!(parse_linux_udp_snmp_errors(partial), (None, None));
+        assert_eq!(parse_linux_udp_snmp_errors(""), (None, None));
     }
 }

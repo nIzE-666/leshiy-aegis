@@ -3152,3 +3152,152 @@ async fn connect_udp_dns_like_burst_after_tcp_connect_drains_tasks_without_endpo
     srv_task.abort();
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
+    let sid = [108; 8];
+    let tcp_echo = spawn_echo().await;
+    let (udp_dns_a, receipts_a) = spawn_prefixed_udp_responder(b"DNSA:").await;
+    let (udp_dns_b, receipts_b) = spawn_prefixed_udp_responder(b"DNSB:").await;
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let (server, pin, ep, srv_task) = start_server_with_options(
+        Arc::new(InMemoryUserStore::from_short_ids([sid])),
+        leshiy_quic::server::QuicServerOptions::new().with_telemetry(telemetry.clone()),
+    )
+    .await;
+
+    let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+
+    // Open an active TCP CONNECT stream alongside two concurrent CONNECT-UDP associations.
+    let (mut tcp_send, mut tcp_recv) = leshiy_quic::client::open_connect(&conn, &tcp_echo)
+        .await
+        .expect("open HTTP/3 TCP CONNECT stream before 1000-DNS burst");
+    let assoc_a = conn
+        .open_datagram(&udp_dns_a)
+        .await
+        .expect("open DNS association A");
+    let assoc_b = conn
+        .open_datagram(&udp_dns_b)
+        .await
+        .expect("open DNS association B");
+
+    // Drive 1000 DNS-wire queries (500 per association) in paced batches of 20 so bounded
+    // per-association queues stay below saturation while exercising high-rate DNS traffic.
+    const TOTAL_QUERIES: usize = 1000;
+    const PER_ASSOC: usize = TOTAL_QUERIES / 2;
+    const BATCH_SIZE: usize = 20;
+
+    let make_dns_query = |assoc_tag: u8, seq: u16| -> Vec<u8> {
+        let [hi, lo] = seq.to_be_bytes();
+        vec![
+            hi, lo, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 0x04, b't', b'e', b's', b't', assoc_tag, 0x00, 0x01,
+            0x00, 0x01,
+        ]
+    };
+
+    let mut ok_count = 0usize;
+    for batch_start in (0..PER_ASSOC).step_by(BATCH_SIZE) {
+        let batch_end = (batch_start + BATCH_SIZE).min(PER_ASSOC);
+        let count = batch_end - batch_start;
+
+        let mut expected_a = Vec::with_capacity(count);
+        let mut expected_b = Vec::with_capacity(count);
+        for seq in batch_start..batch_end {
+            let qa = make_dns_query(0x0A, seq as u16);
+            let qb = make_dns_query(0x0B, seq as u16);
+            let mut ra = b"DNSA:".to_vec();
+            ra.extend_from_slice(&qa);
+            expected_a.push(ra);
+            let mut rb = b"DNSB:".to_vec();
+            rb.extend_from_slice(&qb);
+            expected_b.push(rb);
+
+            assoc_a.send(Bytes::from(qa)).await.unwrap();
+            assoc_b.send(Bytes::from(qb)).await.unwrap();
+        }
+
+        let recv_a = async {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), assoc_a.recv())
+                    .await
+                    .expect("DNS query reply A timed out")
+                    .expect("association A unexpectedly closed");
+                out.push(pkt.to_vec());
+            }
+            out
+        };
+        let recv_b = async {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), assoc_b.recv())
+                    .await
+                    .expect("DNS query reply B timed out")
+                    .expect("association B unexpectedly closed");
+                out.push(pkt.to_vec());
+            }
+            out
+        };
+        let (mut got_a, mut got_b) = tokio::join!(recv_a, recv_b);
+        got_a.sort();
+        expected_a.sort();
+        got_b.sort();
+        expected_b.sort();
+        assert_eq!(got_a, expected_a, "DNS batch A mismatch at {batch_start}");
+        assert_eq!(got_b, expected_b, "DNS batch B mismatch at {batch_start}");
+        ok_count += got_a.len() + got_b.len();
+    }
+
+    assert_eq!(ok_count, TOTAL_QUERIES);
+    assert_eq!(receipts_a.lock().unwrap().len(), PER_ASSOC);
+    assert_eq!(receipts_b.lock().unwrap().len(), PER_ASSOC);
+
+    // Verify TCP stream over the same QUIC connection stays responsive after 1000 DNS queries.
+    tcp_send
+        .send_data(Bytes::from_static(b"tcp-after-1000-dns"))
+        .await
+        .unwrap();
+    let mut tcp_chunk = tokio::time::timeout(Duration::from_secs(2), tcp_recv.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tcp_chunk.copy_to_bytes(tcp_chunk.remaining()).as_ref(),
+        b"tcp-after-1000-dns"
+    );
+
+    drop(assoc_a);
+    drop(assoc_b);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = telemetry.datagram_snapshot();
+            if s.active_associations == 0 && s.active_udp_tasks == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("1000-DNS associations and tasks must drain to 0");
+
+    let snap = telemetry.datagram_snapshot();
+    assert_eq!(snap.decode_error, 0);
+    assert_eq!(snap.unknown_stream, 0);
+    assert_eq!(snap.queue_full, 0);
+    assert_eq!(snap.queue_closed, 0);
+    assert_eq!(snap.too_large, 0);
+    assert_eq!(snap.send_unsupported_by_peer, 0);
+    assert_eq!(snap.send_disabled, 0);
+    assert_eq!(snap.send_connection_lost, 0);
+
+    drop(tcp_send);
+    drop(tcp_recv);
+    drop(conn);
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}

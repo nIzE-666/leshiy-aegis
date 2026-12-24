@@ -34,9 +34,9 @@ jobs:
     # for GitHub's 6-hour default. Generous enough for a cold build + full test suite.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt, clippy }
+        with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -51,7 +51,7 @@ jobs:
       - name: Generate Cargo metadata SBOM JSON
         run: cargo metadata --format-version 1 --locked > sbom-cargo-metadata.json
       - name: Upload SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom-cargo-metadata
           path: sbom-cargo-metadata.json
@@ -63,7 +63,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
@@ -76,7 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run release-pointer shell unit tests
         run: sh scripts/test/check_latest_pointer_test.sh
       - name: Check syntax of every shell script individually
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Audit workspace dependencies
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -136,7 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check loopback lab environment availability
@@ -524,7 +524,7 @@ jobs:
           PY
       - name: Upload Phase 10 long-matrix artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phase10-release-long-matrix-${{ github.sha }}
           path: |
