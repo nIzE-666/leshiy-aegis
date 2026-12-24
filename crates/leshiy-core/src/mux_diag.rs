@@ -385,6 +385,8 @@ impl MuxDiagnostics {
         );
     }
 
+    /// Record a terminal-`CLOSE` watchdog/backpressure timeout (covers overflow `PendingCloses`
+    /// backpressure/oldest-age timeouts as well as stalled direct VIP/bulk terminal `CLOSE` writes).
     #[inline]
     pub fn note_pending_close_backpressure_timeout(&self, stream_id: u32, depth: usize) {
         self.pending_close_backpressure_timeouts

@@ -394,10 +394,37 @@ impl RttState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeWireState {
+    /// Queued (or awaiting enqueue) in `vip_tx`; writer has not started `write_frame` yet.
+    Queued,
+    /// Writer popped the `Ping` and is currently executing `writer.write_frame`.
+    Sending,
+    /// `writer.write_frame(&ping)` returned `Ok(())`; bytes have reached the transport.
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeWriteStatus {
+    Pending,
+    Sent,
+    Matched,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelProbeResult {
+    AlreadyMatched,
+    AlreadySent,
+    CancelledBeforeWrite,
+    CancelledDuringWrite,
+}
+
 struct PendingProbe {
     nonce: u64,
-    wire_sent: bool,
+    wire_state: ProbeWireState,
     matched: bool,
+    failed: bool,
     notify: Arc<Notify>,
 }
 
@@ -407,12 +434,15 @@ struct PongTrackerState {
     /// Consumed FIFO before any legacy empty-`Pong` fallback can match an active probe,
     /// ensuring a stale keepalive `Pong` never falsely satisfies `probe_liveness_detailed`.
     keepalive_pings_in_flight: usize,
-    /// Number of timed-out probes sent on the wire to a legacy peer that has not echoed nonces.
-    /// Consumed FIFO on empty `Pong` so a late reply to an expired probe cannot satisfy a new one.
+    /// Number of timed-out probes whose `Ping` started or finished wire transmission to a legacy
+    /// peer that has not echoed nonces. Consumed FIFO on empty `Pong` so a late reply to an
+    /// expired probe cannot satisfy a new one.
     expired_probe_pings_in_flight: usize,
     /// Latched `true` once the peer has echoed at least one 8-byte nonce `Pong` on this session.
     /// Once confirmed, empty `Pong` frames are NEVER accepted for nonced liveness probes.
     peer_echoes_nonce: bool,
+    /// Latched `true` when the writer task exits so active probes return `Dead` promptly.
+    closed: bool,
     probes: VecDeque<PendingProbe>,
 }
 
@@ -431,6 +461,7 @@ impl Default for PongTracker {
                 keepalive_pings_in_flight: 0,
                 expired_probe_pings_in_flight: 0,
                 peer_echoes_nonce: false,
+                closed: false,
                 probes: VecDeque::new(),
             }),
         }
@@ -479,41 +510,160 @@ impl PongTracker {
         }
     }
 
-    fn register_probe(&self) -> (u64, Arc<Notify>) {
+    fn register_probe(&self) -> Option<(u64, Arc<Notify>)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return None;
+        }
         let nonce = st.next_nonce;
         let next = st.next_nonce.wrapping_add(1);
         st.next_nonce = if next == 0 { 1 } else { next };
         let notify = Arc::new(Notify::new());
         st.probes.push_back(PendingProbe {
             nonce,
-            wire_sent: false,
+            wire_state: ProbeWireState::Queued,
             matched: false,
+            failed: false,
             notify: notify.clone(),
         });
-        (nonce, notify)
+        Some((nonce, notify))
     }
 
-    fn note_probe_ping_writing(&self, nonce: u64) {
+    /// Atomically claim a queued probe `Ping` right before `writer.write_frame(&ping)`.
+    ///
+    /// Returns `false` if the probe was already cancelled/expired or the session closed before
+    /// write I/O started, instructing the writer to drop the stale `Ping` without transmitting it.
+    fn begin_probe_ping_write(&self, nonce: u64) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = st.probes.iter_mut().find(|p| p.nonce == nonce) {
-            p.wire_sent = true;
+        if st.closed {
+            return false;
+        }
+        let Some(p) = st.probes.iter_mut().find(|p| p.nonce == nonce) else {
+            return false;
+        };
+        if p.wire_state != ProbeWireState::Queued || p.failed {
+            return false;
+        }
+        p.wire_state = ProbeWireState::Sending;
+        true
+    }
+
+    /// Mark a probe `Ping` as fully written onto the transport after `writer.write_frame` returns
+    /// `Ok(())` and wake the probe task so it enters its dedicated remote-`Pong` wait phase.
+    fn finish_probe_ping_write(&self, nonce: u64) {
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.probes
+                .iter_mut()
+                .find(|p| p.nonce == nonce && p.wire_state == ProbeWireState::Sending)
+                .map(|p| {
+                    p.wire_state = ProbeWireState::Sent;
+                    p.notify.clone()
+                })
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
         }
     }
 
-    fn is_probe_matched(&self, nonce: u64) -> bool {
+    /// Mark a single probe failed (e.g., dropped during owner-drop draining) and wake its waiter.
+    fn fail_probe(&self, nonce: u64) {
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.probes.iter_mut().find(|p| p.nonce == nonce).map(|p| {
+                p.failed = true;
+                p.notify.clone()
+            })
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Wake all pending probes as closed when the writer task terminates.
+    fn close_all(&self) {
+        let notifies: Vec<Arc<Notify>> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            st.probes.iter().map(|p| p.notify.clone()).collect()
+        };
+        for notify in notifies {
+            notify.notify_waiters();
+        }
+    }
+
+    fn probe_write_status(&self, nonce: u64) -> ProbeWriteStatus {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.probes
-            .iter()
-            .find(|p| p.nonce == nonce)
-            .is_some_and(|p| p.matched)
+        let Some(p) = st.probes.iter().find(|p| p.nonce == nonce) else {
+            return ProbeWriteStatus::Closed;
+        };
+        if p.matched {
+            ProbeWriteStatus::Matched
+        } else if p.failed || st.closed {
+            ProbeWriteStatus::Closed
+        } else if p.wire_state == ProbeWireState::Sent {
+            ProbeWriteStatus::Sent
+        } else {
+            ProbeWriteStatus::Pending
+        }
+    }
+
+    fn probe_pong_status(&self, nonce: u64) -> ProbeWriteStatus {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = st.probes.iter().find(|p| p.nonce == nonce) else {
+            return ProbeWriteStatus::Closed;
+        };
+        if p.matched {
+            ProbeWriteStatus::Matched
+        } else if p.failed || st.closed {
+            ProbeWriteStatus::Closed
+        } else {
+            ProbeWriteStatus::Pending
+        }
+    }
+
+    /// Atomically cancel a probe whose local enqueue/write deadline elapsed before `Sent`.
+    ///
+    /// - If `Queued`, removes the probe WITHOUT incrementing `expired_probe_pings_in_flight` so
+    ///   the writer will skip transmitting the stale `Ping` altogether.
+    /// - If `Sending` (mid-`write_frame`), removes the probe and accounts for it in
+    ///   `expired_probe_pings_in_flight` for legacy peers because bytes may already hit the wire.
+    /// - If `Sent` or already `matched`, preserves exact outcome so boundary completions are not
+    ///   misclassified.
+    fn cancel_if_not_sent(&self, nonce: u64) -> CancelProbeResult {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = st.probes.iter().position(|p| p.nonce == nonce) else {
+            return CancelProbeResult::CancelledBeforeWrite;
+        };
+        if st.probes[pos].matched {
+            st.probes.remove(pos);
+            return CancelProbeResult::AlreadyMatched;
+        }
+        match st.probes[pos].wire_state {
+            ProbeWireState::Sent => CancelProbeResult::AlreadySent,
+            ProbeWireState::Queued => {
+                st.probes.remove(pos);
+                CancelProbeResult::CancelledBeforeWrite
+            }
+            ProbeWireState::Sending => {
+                st.probes.remove(pos);
+                if !st.peer_echoes_nonce {
+                    st.expired_probe_pings_in_flight =
+                        st.expired_probe_pings_in_flight.saturating_add(1);
+                }
+                CancelProbeResult::CancelledDuringWrite
+            }
+        }
     }
 
     fn unregister_probe(&self, nonce: u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = st.probes.iter().position(|p| p.nonce == nonce)
             && let Some(removed) = st.probes.remove(pos)
-            && removed.wire_sent
+            && matches!(
+                removed.wire_state,
+                ProbeWireState::Sending | ProbeWireState::Sent
+            )
             && !removed.matched
             && !st.peer_echoes_nonce
         {
@@ -533,7 +683,14 @@ impl PongTracker {
                 st.expired_probe_pings_in_flight = 0;
                 st.probes
                     .iter_mut()
-                    .find(|p| p.nonce == nonce && !p.matched)
+                    .find(|p| {
+                        p.nonce == nonce
+                            && matches!(
+                                p.wire_state,
+                                ProbeWireState::Sending | ProbeWireState::Sent
+                            )
+                            && !p.matched
+                    })
                     .map(|p| {
                         p.matched = true;
                         p.notify.clone()
@@ -548,12 +705,17 @@ impl PongTracker {
                         None
                     } else {
                         // Legacy peer compatibility: peer strips Ping payload and echoes empty
-                        // Pong. Only match the oldest active probe whose Ping has already been
-                        // handed to the transport writer (rejecting any stale/unsolicited empty
-                        // Pong that arrived before our probe Ping hit the wire).
+                        // Pong. Only match the oldest active probe whose Ping write has already
+                        // started or completed (rejecting any stale/unsolicited empty Pong that
+                        // arrived before our probe Ping began wire transmission).
                         st.probes
                             .iter_mut()
-                            .find(|p| p.wire_sent && !p.matched)
+                            .find(|p| {
+                                matches!(
+                                    p.wire_state,
+                                    ProbeWireState::Sending | ProbeWireState::Sent
+                                ) && !p.matched
+                            })
                             .map(|p| {
                                 p.matched = true;
                                 p.notify.clone()
@@ -577,11 +739,12 @@ impl PongTracker {
 pub enum LivenessProbeOutcome {
     /// Peer answered the probe `Ping` with a matching `Pong` before timeout.
     Alive,
-    /// Probe `Ping` was accepted into the VIP queue (or connection already closed), and either
-    /// the mux closed or the timeout elapsed without a matching `Pong`.
+    /// Probe `Ping` completed local transport write (or the mux closed), and either the mux
+    /// closed or the remote-reply timeout elapsed without a matching `Pong`.
     Dead,
-    /// Local VIP queue stayed full until the probe deadline, so the `Ping` could not even be
-    /// enqueued — congestion on the local writer must not be misclassified as a network blackout.
+    /// Local VIP queue or transport writer backpressure prevented the probe `Ping` from
+    /// completing local write I/O before the local write budget elapsed — local writer congestion
+    /// must not be misclassified as a remote network blackout.
     EnqueueCongested,
 }
 
@@ -594,7 +757,6 @@ pub enum LivenessProbeOutcome {
 #[derive(Clone)]
 pub struct MuxLivenessHandle {
     vip_tx: mpsc::Sender<Command>,
-    rtt: Arc<RttState>,
     pong: Arc<PongTracker>,
     closed_rx: watch::Receiver<bool>,
 }
@@ -610,7 +772,13 @@ impl MuxLivenessHandle {
     }
 
     /// Detailed variant of [`Self::probe_liveness`] distinguishing `Alive`, `Dead`, and
-    /// `EnqueueCongested` (local VIP backpressure preventing probe enqueue).
+    /// `EnqueueCongested` (local VIP queue or writer backpressure preventing local `Ping` write
+    /// completion).
+    ///
+    /// Separates the local enqueue + wire-write phase from the remote `Pong` wait phase so a
+    /// writer temporarily stalled behind a prior frame returns `EnqueueCongested` and cancels the
+    /// unsent `Ping` instead of reporting `Dead` or leaking a stale `Ping` onto the wire; once
+    /// local write I/O finishes, the peer gets a full `timeout` budget to answer.
     ///
     /// Stamps a unique 8-byte monotonic nonce in the `Ping` payload so stale keepalive `Pong`s
     /// (empty or carrying an older probe's nonce) can never falsely satisfy a fresh probe.
@@ -618,45 +786,85 @@ impl MuxLivenessHandle {
         if *self.closed_rx.borrow() {
             return LivenessProbeOutcome::Dead;
         }
-        let (nonce, notify) = self.pong.register_probe();
+        let Some((nonce, notify)) = self.pong.register_probe() else {
+            return LivenessProbeOutcome::Dead;
+        };
         let _probe_guard = ProbeRegistrationGuard {
             tracker: self.pong.clone(),
             nonce,
         };
         let mut closed_rx = self.closed_rx.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
 
-        self.rtt.note_ping_sent();
-        let send_res = tokio::time::timeout_at(
-            deadline,
-            self.vip_tx.send(Command::write_control(Frame {
-                stream_id: 0,
-                ftype: FrameType::Ping as u8,
-                payload: Bytes::copy_from_slice(&nonce.to_be_bytes()),
-            })),
-        )
-        .await;
+        // Phase 1: Local enqueue (`vip_tx`) + local wire write completion (`write_frame` returns
+        // `Ok(())`), bounded by `local_deadline`.
+        let local_deadline = tokio::time::Instant::now() + timeout;
+        let send_res = tokio::select! {
+            biased;
+            () = wait_watch_true(&mut closed_rx) => return LivenessProbeOutcome::Dead,
+            res = tokio::time::timeout_at(
+                local_deadline,
+                self.vip_tx.send(Command::write_control(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Ping as u8,
+                    payload: Bytes::copy_from_slice(&nonce.to_be_bytes()),
+                })),
+            ) => res,
+        };
         match send_res {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return LivenessProbeOutcome::Dead,
             Err(_) => return LivenessProbeOutcome::EnqueueCongested,
         }
 
+        let wait_local_write = async {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self.pong.probe_write_status(nonce) {
+                    ProbeWriteStatus::Pending => notified.await,
+                    status => return status,
+                }
+            }
+        };
+        let local_write_res = tokio::select! {
+            biased;
+            () = wait_watch_true(&mut closed_rx) => return LivenessProbeOutcome::Dead,
+            res = tokio::time::timeout_at(local_deadline, wait_local_write) => res,
+        };
+        match local_write_res {
+            Ok(ProbeWriteStatus::Matched) => return LivenessProbeOutcome::Alive,
+            Ok(ProbeWriteStatus::Closed) => return LivenessProbeOutcome::Dead,
+            Ok(ProbeWriteStatus::Sent) => {}
+            Ok(ProbeWriteStatus::Pending) => return LivenessProbeOutcome::EnqueueCongested,
+            Err(_) => match self.pong.cancel_if_not_sent(nonce) {
+                CancelProbeResult::AlreadyMatched => return LivenessProbeOutcome::Alive,
+                CancelProbeResult::AlreadySent => {}
+                CancelProbeResult::CancelledBeforeWrite
+                | CancelProbeResult::CancelledDuringWrite => {
+                    return LivenessProbeOutcome::EnqueueCongested;
+                }
+            },
+        }
+
+        // Phase 2: Local `Ping` write completed; give the remote peer a full `timeout` RTT wait.
+        let remote_deadline = tokio::time::Instant::now() + timeout;
         let wait_pong = async {
             loop {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.pong.is_probe_matched(nonce) {
-                    return true;
+                match self.pong.probe_pong_status(nonce) {
+                    ProbeWriteStatus::Matched => return true,
+                    ProbeWriteStatus::Closed => return false,
+                    ProbeWriteStatus::Pending | ProbeWriteStatus::Sent => notified.await,
                 }
-                notified.await;
             }
         };
         tokio::select! {
             biased;
             () = wait_watch_true(&mut closed_rx) => LivenessProbeOutcome::Dead,
-            alive = tokio::time::timeout_at(deadline, wait_pong) => {
+            alive = tokio::time::timeout_at(remote_deadline, wait_pong) => {
                 if alive.unwrap_or(false) {
                     LivenessProbeOutcome::Alive
                 } else {
@@ -932,6 +1140,7 @@ struct RxQueue {
     items: VecDeque<AccountedChunk>,
     max_slots: usize,
     remote_fin: bool,
+    remote_fin_at: Option<tokio::time::Instant>,
     closed: bool,
     clean_eof: bool,
 }
@@ -950,6 +1159,7 @@ impl RxBuffer {
                 items: VecDeque::new(),
                 max_slots,
                 remote_fin: false,
+                remote_fin_at: None,
                 closed: false,
                 clean_eof: false,
             }),
@@ -979,10 +1189,22 @@ impl RxBuffer {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
             q.remote_fin = true;
+            q.remote_fin_at
+                .get_or_insert_with(tokio::time::Instant::now);
             q.clean_eof = true;
         }
         drop(q);
         self.notify.notify_waiters();
+    }
+
+    fn remote_fin_at(&self) -> Option<tokio::time::Instant> {
+        let q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.remote_fin_at
+    }
+
+    fn remote_fin_or_closed(&self) -> (Option<tokio::time::Instant>, bool) {
+        let q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (q.remote_fin_at, q.closed)
     }
 
     fn close_clean(&self) {
@@ -1412,16 +1634,18 @@ impl Drop for StreamDropGuard {
                     // `pending_closes`: the writer emits terminal `CLOSE` (setting `wire_closed`)
                     // and drops any remaining queued `DATA`/`FIN` so `DATA` can NEVER follow
                     // terminal `CLOSE` on the wire.
-                    let close_cmd = Command::write_stream(
-                        Frame {
-                            stream_id: self.id,
-                            ftype: FrameType::Close as u8,
-                            payload: Bytes::new(),
-                        },
-                        self.lifecycle.clone(),
-                    );
-                    match self.tx.bulk.try_send(close_cmd) {
-                        Ok(()) => {
+                    match self.tx.bulk.try_reserve() {
+                        Ok(permit) => {
+                            let guard = self.pending_closes.register_direct_close(self.id, true);
+                            permit.send(Command::Write {
+                                frame: Frame {
+                                    stream_id: self.id,
+                                    ftype: FrameType::Close as u8,
+                                    payload: Bytes::new(),
+                                },
+                                lifecycle: Some(self.lifecycle.clone()),
+                                pending_close: guard,
+                            });
                             let queued_approx = self
                                 .tx
                                 .bulk
@@ -1429,7 +1653,7 @@ impl Drop for StreamDropGuard {
                                 .saturating_sub(self.tx.bulk.capacity());
                             self.diag.note_close_queued(self.id, queued_approx);
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
+                        Err(mpsc::error::TrySendError::Full(())) => {
                             self.lifecycle.aborted.store(true, Ordering::Release);
                             let _ = enqueue_reliable_close_sync(
                                 &self.tx.vip,
@@ -1439,7 +1663,7 @@ impl Drop for StreamDropGuard {
                                 &self.diag,
                             );
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(())) => {}
                     }
                 } else {
                     let _ = enqueue_reliable_close_sync(
@@ -1499,6 +1723,31 @@ impl Stream {
             notified.as_mut().enable();
             if self.is_remote_reset() {
                 return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Exact [`tokio::time::Instant`] when the MUX reader first observed wire `FrameType::Fin`
+    /// from the peer on this stream, independent of whether buffered inbound `DATA` chunks have
+    /// been drained via [`Self::recv`] / [`Self::recv_chunk`].
+    pub fn remote_fin_at(&self) -> Option<tokio::time::Instant> {
+        self.rx.remote_fin_at()
+    }
+
+    /// Wait without consuming buffered inbound payload until wire `FrameType::Fin` arrives from
+    /// the peer (returning `Some(instant)`) or the stream closes/resets without `FIN` (`None`).
+    pub async fn wait_remote_fin(&self) -> Option<tokio::time::Instant> {
+        loop {
+            let notified = self.rx.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (fin_at, closed) = self.rx.remote_fin_or_closed();
+            if fin_at.is_some() {
+                return fin_at;
+            }
+            if closed || self.is_remote_reset() {
+                return None;
             }
             notified.await;
         }
@@ -1835,14 +2084,19 @@ impl Stream {
             .graceful_close_committed
             .store(true, Ordering::Release);
         self.diag.note_close_queued(self.id, queued_approx);
-        slot.send(Command::write_stream(
-            Frame {
+        let close_guard = self
+            ._drop_guard
+            .pending_closes
+            .register_direct_close(self.id, !self.is_vip);
+        slot.send(Command::Write {
+            frame: Frame {
                 stream_id: self.id,
                 ftype: FrameType::Close as u8,
                 payload: Bytes::new(),
             },
-            self.lifecycle.clone(),
-        ));
+            lifecycle: Some(self.lifecycle.clone()),
+            pending_close: close_guard,
+        });
         state.close_sent = true;
         Ok(())
     }
@@ -1911,14 +2165,19 @@ impl Stream {
             .max_capacity()
             .saturating_sub(self.tx.bulk.capacity());
         self.diag.note_close_queued(self.id, queued_approx);
-        permit.send(Command::write_stream(
-            Frame {
+        let close_guard = self
+            ._drop_guard
+            .pending_closes
+            .register_direct_close(self.id, false);
+        permit.send(Command::Write {
+            frame: Frame {
                 stream_id: self.id,
                 ftype: FrameType::Close as u8,
                 payload: Bytes::new(),
             },
-            self.lifecycle.clone(),
-        ));
+            lifecycle: Some(self.lifecycle.clone()),
+            pending_close: close_guard,
+        });
         Ok(())
     }
 }
@@ -1939,17 +2198,33 @@ struct InFlightPendingClose {
     enqueued_offset_us: u64,
 }
 
-/// RAII guard for a `PendingCloseEntry` popped by the writer task and currently undergoing
-/// transport write I/O. Keeps oldest-age telemetry and the session watchdog active until the
+struct DirectCloseEntry {
+    seq: u64,
+    stream_id: u32,
+    enqueued_at_tokio: tokio::time::Instant,
+    /// True for graceful FIFO bulk closes that legitimately wait behind actively draining bulk
+    /// `DATA` frames (their stall clock advances whenever any transport write completes); false
+    /// for urgent/VIP closes enforced strictly from enqueue through `write_frame` completion.
+    is_bulk: bool,
+}
+
+/// RAII guard for a terminal `CLOSE` currently tracked through transport write I/O — either popped
+/// from [`PendingCloses`] (`direct == false`) or enqueued directly onto `vip`/`bulk`
+/// (`direct == true`). Keeps oldest-age telemetry and the session watchdog active until the
 /// `CLOSE` frame write actually finishes (or is dropped on skip/cancellation).
 struct InFlightPendingCloseGuard {
     pending_closes: PendingCloses,
     seq: u64,
+    direct: bool,
 }
 
 impl Drop for InFlightPendingCloseGuard {
     fn drop(&mut self) {
-        self.pending_closes.complete_in_flight(self.seq);
+        if self.direct {
+            self.pending_closes.complete_direct_close(self.seq);
+        } else {
+            self.pending_closes.complete_in_flight(self.seq);
+        }
     }
 }
 
@@ -1963,6 +2238,9 @@ struct PendingCloseState {
     queue: VecDeque<PendingCloseEntry>,
     queued_ids: HashSet<u32>,
     in_flight: VecDeque<InFlightPendingClose>,
+    direct_closes: VecDeque<DirectCloseEntry>,
+    bulk_direct_count: usize,
+    last_write_progress_tokio: Option<tokio::time::Instant>,
     next_seq: u64,
     closed: bool,
 }
@@ -1998,6 +2276,33 @@ impl PendingCloseState {
             (None, None) => None,
         }
     }
+
+    fn oldest_watchdog_deadline(&self) -> Option<(u32, tokio::time::Instant, usize)> {
+        let total = self.queue.len() + self.in_flight.len() + self.direct_closes.len();
+        if total == 0 {
+            return None;
+        }
+        let mut best: Option<(u32, tokio::time::Instant)> =
+            self.oldest_active().map(|o| (o.0, o.2));
+        for entry in &self.direct_closes {
+            let effective_start = if entry.is_bulk {
+                self.last_write_progress_tokio
+                    .map_or(entry.enqueued_at_tokio, |p| entry.enqueued_at_tokio.max(p))
+            } else {
+                entry.enqueued_at_tokio
+            };
+            match best {
+                Some((_, best_start)) if best_start <= effective_start => {}
+                _ => best = Some((entry.stream_id, effective_start)),
+            }
+        }
+        best.map(|(stream_id, start)| (stream_id, start, total))
+    }
+
+    #[inline]
+    fn is_watchdog_empty(&self) -> bool {
+        self.queue.is_empty() && self.in_flight.is_empty() && self.direct_closes.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2012,10 +2317,12 @@ enum PushCloseOutcome {
 /// and the writer task so urgent `CLOSE` frames are never silently dropped when the VIP channel
 /// is transiently saturated, while remaining strictly bounded in memory under sustained flood.
 ///
-/// Tracks per-entry enqueue timestamps through actual I/O completion (`in_flight`) to expose
-/// oldest pending close age and drive the writer's session-wide oldest-age / post-pop I/O
-/// watchdog, dynamically sizes synchronous urgent headroom from the session's stream limits, and
-/// fails closed (`closed_tx.send(true)`) if synchronous urgent headroom is ever exhausted.
+/// Tracks per-entry enqueue timestamps through actual I/O completion for BOTH overflowed
+/// `PendingCloses` entries (`in_flight`) AND direct `vip`/`bulk` terminal `CLOSE` commands
+/// (`direct_closes`) to expose oldest pending close age and drive the writer's session-wide
+/// terminal-`CLOSE` watchdog, dynamically sizes synchronous urgent headroom from the session's
+/// stream limits, and fails closed (`closed_tx.send(true)`) if synchronous urgent headroom is
+/// ever exhausted.
 #[derive(Clone)]
 struct PendingCloses {
     state: Arc<Mutex<PendingCloseState>>,
@@ -2024,6 +2331,7 @@ struct PendingCloses {
     watchdog_notify: Arc<Notify>,
     watchdog_timed_out: Arc<AtomicBool>,
     urgent_hard_cap: Arc<AtomicUsize>,
+    bulk_direct_count: Arc<AtomicUsize>,
     closed_tx: Option<watch::Sender<bool>>,
     diag: Option<Arc<MuxDiagnostics>>,
 }
@@ -2060,6 +2368,9 @@ impl PendingCloses {
                 queue: VecDeque::new(),
                 queued_ids: HashSet::new(),
                 in_flight: VecDeque::new(),
+                direct_closes: VecDeque::new(),
+                bulk_direct_count: 0,
+                last_write_progress_tokio: None,
                 next_seq: 0,
                 closed: false,
             })),
@@ -2070,6 +2381,7 @@ impl PendingCloses {
             urgent_hard_cap: Arc::new(AtomicUsize::new(
                 urgent_hard_cap.max(PENDING_CLOSE_QUEUE_CAP),
             )),
+            bulk_direct_count: Arc::new(AtomicUsize::new(0)),
             closed_tx,
             diag,
         }
@@ -2084,6 +2396,78 @@ impl PendingCloses {
     fn set_urgent_hard_cap_for_test(&self, cap: usize) {
         self.urgent_hard_cap
             .store(cap.max(PENDING_CLOSE_QUEUE_CAP), Ordering::Relaxed);
+    }
+
+    /// Track a terminal `CLOSE` enqueued directly on `vip` (`is_bulk == false`) or `bulk`
+    /// (`is_bulk == true`) until its `writer.write_frame` completes (or the command is skipped or
+    /// cancelled), ensuring the session-wide watchdog bounds direct closes even when the overflow
+    /// `PendingCloses` queue is empty.
+    fn register_direct_close(
+        &self,
+        stream_id: u32,
+        is_bulk: bool,
+    ) -> Option<InFlightPendingCloseGuard> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return None;
+        }
+        let was_empty = st.is_watchdog_empty();
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.wrapping_add(1);
+        st.direct_closes.push_back(DirectCloseEntry {
+            seq,
+            stream_id,
+            enqueued_at_tokio: tokio::time::Instant::now(),
+            is_bulk,
+        });
+        if is_bulk {
+            st.bulk_direct_count += 1;
+            self.bulk_direct_count
+                .store(st.bulk_direct_count, Ordering::Release);
+        }
+        drop(st);
+        if was_empty {
+            self.watchdog_notify.notify_one();
+        }
+        Some(InFlightPendingCloseGuard {
+            pending_closes: self.clone(),
+            seq,
+            direct: true,
+        })
+    }
+
+    fn complete_direct_close(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = st.direct_closes.iter().position(|e| e.seq == seq) else {
+            return;
+        };
+        let Some(entry) = st.direct_closes.remove(pos) else {
+            return;
+        };
+        if entry.is_bulk {
+            st.bulk_direct_count = st.bulk_direct_count.saturating_sub(1);
+            self.bulk_direct_count
+                .store(st.bulk_direct_count, Ordering::Release);
+        }
+        let now_empty = st.is_watchdog_empty();
+        drop(st);
+        if now_empty {
+            self.watchdog_notify.notify_one();
+        }
+    }
+
+    /// Record forward transport write completion so graceful bulk `CLOSE` frames waiting behind
+    /// actively draining bulk `DATA` frames do not false-positive the stall watchdog. Lock-free
+    /// no-op on the hot path whenever no direct bulk `CLOSE` is active.
+    #[inline]
+    fn note_write_progress(&self) {
+        if self.bulk_direct_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.bulk_direct_count > 0 {
+            st.last_write_progress_tokio = Some(tokio::time::Instant::now());
+        }
     }
 
     fn push_with_cap(
@@ -2102,7 +2486,7 @@ impl PendingCloses {
         if st.queue.len() >= cap {
             return PushCloseOutcome::Full;
         }
-        let was_empty = st.queue.is_empty() && st.in_flight.is_empty();
+        let was_empty = st.is_watchdog_empty();
         let enqueued_at = Instant::now();
         let enqueued_at_tokio = tokio::time::Instant::now();
         let enqueued_offset_us = self.diag.as_ref().map_or(0, |d| d.elapsed_us());
@@ -2163,6 +2547,7 @@ impl PendingCloses {
             guard: InFlightPendingCloseGuard {
                 pending_closes: self.clone(),
                 seq,
+                direct: false,
             },
         })
     }
@@ -2185,7 +2570,7 @@ impl PendingCloses {
             let next_oldest = st.oldest_active().map(|o| o.3);
             diag.note_pending_close_popped(remaining_active, next_oldest, completed_age_us);
         }
-        let now_empty = remaining_active == 0;
+        let now_empty = st.is_watchdog_empty();
         drop(st);
         if now_empty {
             self.watchdog_notify.notify_one();
@@ -2199,14 +2584,21 @@ impl PendingCloses {
 
     fn oldest_active_deadline_info(&self) -> Option<(u32, tokio::time::Instant, usize)> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let total = st.queue.len() + st.in_flight.len();
-        let oldest = st.oldest_active()?;
-        Some((oldest.0, oldest.2, total))
+        st.oldest_watchdog_deadline()
     }
 
     fn len(&self) -> usize {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.queue.len() + st.in_flight.len()
+    }
+
+    #[cfg(test)]
+    fn direct_close_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .direct_closes
+            .len()
     }
 
     fn is_closed(&self) -> bool {
@@ -2239,6 +2631,10 @@ impl PendingCloses {
         st.queue.clear();
         st.queued_ids.clear();
         st.in_flight.clear();
+        st.direct_closes.clear();
+        st.bulk_direct_count = 0;
+        st.last_write_progress_tokio = None;
+        self.bulk_direct_count.store(0, Ordering::Release);
         if let Some(diag) = &self.diag {
             diag.note_pending_close_cleared();
         }
@@ -2262,22 +2658,23 @@ fn enqueue_reliable_close_sync(
     lifecycle: Option<Arc<StreamLifecycle>>,
     diag: &MuxDiagnostics,
 ) -> bool {
-    let cmd = Command::Write {
-        frame: Frame {
-            stream_id,
-            ftype: FrameType::Close as u8,
-            payload: Bytes::new(),
-        },
-        lifecycle: lifecycle.clone(),
-        pending_close: None,
-    };
-    match vip.try_send(cmd) {
-        Ok(()) => {
+    match vip.try_reserve() {
+        Ok(permit) => {
+            let guard = pending_closes.register_direct_close(stream_id, false);
+            permit.send(Command::Write {
+                frame: Frame {
+                    stream_id,
+                    ftype: FrameType::Close as u8,
+                    payload: Bytes::new(),
+                },
+                lifecycle,
+                pending_close: guard,
+            });
             diag.note_close_queued(stream_id, 0);
             true
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-        Err(mpsc::error::TrySendError::Full(_)) => {
+        Err(mpsc::error::TrySendError::Closed(())) => false,
+        Err(mpsc::error::TrySendError::Full(())) => {
             match pending_closes.push_urgent(stream_id, lifecycle) {
                 PushCloseOutcome::Queued => {
                     diag.note_close_queued(stream_id, 0);
@@ -2318,22 +2715,23 @@ async fn enqueue_reliable_close_async(
     diag: &MuxDiagnostics,
     backpressure_timeout: Duration,
 ) -> bool {
-    let cmd = Command::Write {
-        frame: Frame {
-            stream_id,
-            ftype: FrameType::Close as u8,
-            payload: Bytes::new(),
-        },
-        lifecycle: lifecycle.clone(),
-        pending_close: None,
-    };
-    match vip.try_send(cmd) {
-        Ok(()) => {
+    match vip.try_reserve() {
+        Ok(permit) => {
+            let guard = pending_closes.register_direct_close(stream_id, false);
+            permit.send(Command::Write {
+                frame: Frame {
+                    stream_id,
+                    ftype: FrameType::Close as u8,
+                    payload: Bytes::new(),
+                },
+                lifecycle,
+                pending_close: guard,
+            });
             diag.note_close_queued(stream_id, 0);
             return true;
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => return false,
-        Err(mpsc::error::TrySendError::Full(_)) => {}
+        Err(mpsc::error::TrySendError::Closed(())) => return false,
+        Err(mpsc::error::TrySendError::Full(())) => {}
     }
 
     let deadline = tokio::time::Instant::now() + backpressure_timeout;
@@ -2989,7 +3387,6 @@ impl Mux {
         let pong_tracker = Arc::new(PongTracker::default());
         let liveness = MuxLivenessHandle {
             vip_tx: cmd_tx.vip.clone(),
-            rtt: rtt.clone(),
             pong: pong_tracker.clone(),
             closed_rx: closed_rx.clone(),
         };
@@ -3005,6 +3402,7 @@ impl Mux {
             let w_pending_opens = pending_opens.clone();
             let w_pending_closes = pending_closes.clone();
             let wd_pending_closes = pending_closes.clone();
+            let w_rtt = rtt.clone();
             let w_pong = pong_tracker.clone();
             let w_closed = closed_tx.clone();
             let w_last_real_tx = last_real_tx.clone();
@@ -3081,7 +3479,10 @@ impl Mux {
                                 )
                                 .await
                                 {
-                                    OpenFlushResult::Written => true,
+                                    OpenFlushResult::Written => {
+                                        w_pending_closes.note_write_progress();
+                                        true
+                                    }
                                     OpenFlushResult::AlreadyHandled
                                     | OpenFlushResult::Suppressed => {
                                         // Duplicate VIP OPEN stub (already promoted ahead of an
@@ -3107,6 +3508,19 @@ impl Mux {
                                         || bt == FrameType::Padding as u8
                                         || bt == FrameType::WindowUpdate as u8)
                                 {
+                                    if bt == FrameType::Ping as u8 && f.payload.len() == 8 {
+                                        let nonce = u64::from_be_bytes([
+                                            f.payload[0],
+                                            f.payload[1],
+                                            f.payload[2],
+                                            f.payload[3],
+                                            f.payload[4],
+                                            f.payload[5],
+                                            f.payload[6],
+                                            f.payload[7],
+                                        ]);
+                                        w_pong.fail_probe(nonce);
+                                    }
                                     continue;
                                 }
                                 if let Some(lc) = &lifecycle {
@@ -3126,7 +3540,9 @@ impl Mux {
                                             )
                                             .await
                                             {
-                                                OpenFlushResult::Written => {}
+                                                OpenFlushResult::Written => {
+                                                    w_pending_closes.note_write_progress();
+                                                }
                                                 OpenFlushResult::Suppressed => continue,
                                                 OpenFlushResult::AlreadyHandled => {
                                                     // Only permit frame emission if OPEN was
@@ -3164,27 +3580,40 @@ impl Mux {
                                     sink.close();
                                     w_diag.note_stream_removed(f.stream_id);
                                 }
-                                if bt == FrameType::Ping as u8 && f.payload.len() == 8 {
-                                    let nonce = u64::from_be_bytes([
-                                        f.payload[0],
-                                        f.payload[1],
-                                        f.payload[2],
-                                        f.payload[3],
-                                        f.payload[4],
-                                        f.payload[5],
-                                        f.payload[6],
-                                        f.payload[7],
-                                    ]);
-                                    w_pong.note_probe_ping_writing(nonce);
-                                }
+                                let probe_nonce =
+                                    if bt == FrameType::Ping as u8 && f.payload.len() == 8 {
+                                        let nonce = u64::from_be_bytes([
+                                            f.payload[0],
+                                            f.payload[1],
+                                            f.payload[2],
+                                            f.payload[3],
+                                            f.payload[4],
+                                            f.payload[5],
+                                            f.payload[6],
+                                            f.payload[7],
+                                        ]);
+                                        if !w_pong.begin_probe_ping_write(nonce) {
+                                            // Probe expired/cancelled before write started: drop
+                                            // without emitting a stale Ping on the wire.
+                                            continue;
+                                        }
+                                        w_rtt.note_ping_sent();
+                                        Some(nonce)
+                                    } else {
+                                        None
+                                    };
                                 let write_t0 = Instant::now();
                                 if writer.write_frame(&f).await.is_err() {
                                     return draining || *writer_owner_dropped.borrow();
                                 }
-                                // Release any popped pending-CLOSE in-flight guard immediately once
+                                if let Some(nonce) = probe_nonce {
+                                    w_pong.finish_probe_ping_write(nonce);
+                                }
+                                // Release any tracked terminal-CLOSE guard immediately once
                                 // transport write I/O finishes so end-to-end age and watchdog
                                 // deadlines accurately cover enqueue -> write completion.
                                 drop(pending_close);
+                                w_pending_closes.note_write_progress();
                                 let write_us =
                                     write_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
                                 if bt == FrameType::Data as u8 || bt == FrameType::Datagram as u8 {
@@ -3234,9 +3663,11 @@ impl Mux {
                             && wrote_real_frame
                             && let Some(ps) = padding_state.as_mut()
                             && let Some(pad_frame) = ps.next_padding_frame()
-                            && writer.write_frame(&pad_frame).await.is_err()
                         {
-                            return *writer_owner_dropped.borrow();
+                            if writer.write_frame(&pad_frame).await.is_err() {
+                                return *writer_owner_dropped.borrow();
+                            }
+                            w_pending_closes.note_write_progress();
                         }
                     }
                 };
@@ -3297,7 +3728,8 @@ impl Mux {
                     () = pending_close_watchdog => *wd_owner_dropped.borrow(),
                 };
                 // Queued opens have not entered the registry yet, but already expose a
-                // send window to their caller. Close every pending open and channel receiver.
+                // send window to their caller. Close every pending open, probe, and channel receiver.
+                w_pong.close_all();
                 w_pending_closes.close_and_clear();
                 w_pending_opens.close_all();
                 if let Some(mut vrx) = vip_rx.take() {
@@ -3925,6 +4357,11 @@ impl Mux {
     #[cfg(test)]
     fn pending_close_len(&self) -> usize {
         self.pending_closes.len()
+    }
+
+    #[cfg(test)]
+    fn active_direct_close_len(&self) -> usize {
+        self.pending_closes.direct_close_len()
     }
 
     #[cfg(test)]
@@ -10265,7 +10702,7 @@ mod tests {
                 .send(Frame {
                     stream_id: 1,
                     ftype: FrameType::Open as u8,
-                    payload: Bytes::from_static(b"udp:198.51.103.1:53"),
+                    payload: Bytes::from_static(b"udp:198.51.100.103:53"),
                 })
                 .await
                 .unwrap();
@@ -10513,7 +10950,7 @@ mod tests {
             // Establish two already-emitted streams (one TCP bulk, one UDP VIP) so we can send
             // post-race sentinels across both queues after reader drains `PendingOpens`.
             let s_live_tcp = mux.open("n3-live-tcp.test:443").await.unwrap();
-            let s_live_vip = mux.open_datagram("198.51.104.1:53").await.unwrap();
+            let s_live_vip = mux.open_datagram("198.51.100.104:53").await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), async {
                 while !mux.contains_stream(s_live_tcp.id()) || !mux.contains_stream(s_live_vip.id())
                 {
@@ -10819,7 +11256,7 @@ mod tests {
             );
 
             // Part 3: Full VIP queue returns LivenessProbeOutcome::EnqueueCongested!
-            let s_vip = mux.open_datagram("198.51.105.1:53").await.unwrap();
+            let s_vip = mux.open_datagram("198.51.100.105:53").await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), async {
                 while !mux.contains_stream(s_vip.id()) {
                     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -10952,6 +11389,782 @@ mod tests {
                 LivenessProbeOutcome::Alive,
                 "legacy peer stripping Ping nonce and echoing empty Pong must still succeed when no keepalive Ping is outstanding"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r5_remote_fin_at_and_wait_remote_fin_fire_before_draining_buffered_data() {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        let caps = CAP_HALF_CLOSE | CAP_FLOWCONTROL | CAP_QOS_VIP;
+        let h = Hello::new(1, 1, caps);
+        let (in_tx, in_rx) = mpsc::channel::<Frame>(32);
+        in_tx.send(hello_frame(h)).await.unwrap();
+
+        let mut mux = Mux::start_with_options(
+            ChannelReader { rx: in_rx },
+            RecordingWriter {
+                sent: Arc::new(Mutex::new(Vec::new())),
+            },
+            h,
+            Role::Server,
+            MuxOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Part A: Wire FIN arrives while buffered DATA chunks remain unread in RxBuffer.
+        in_tx
+            .send(Frame {
+                stream_id: 1,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"fin-at-wire.test:443"),
+            })
+            .await
+            .unwrap();
+        let stream = Arc::new(mux.accept().await.unwrap());
+        assert!(stream.remote_fin_at().is_none());
+
+        for payload in [&b"chunk-1"[..], &b"chunk-2"[..], &b"chunk-3"[..]] {
+            in_tx
+                .send(Frame {
+                    stream_id: 1,
+                    ftype: FrameType::Data as u8,
+                    payload: Bytes::copy_from_slice(payload),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stream.buffered_bytes() < 21 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 3 DATA chunks must buffer unread in RxBuffer");
+        assert!(stream.remote_fin_at().is_none());
+
+        // Start waiting for wire FIN before it arrives, advance paused clock, then inject wire FIN.
+        let waiter_stream = Arc::clone(&stream);
+        let fin_waiter = tokio::spawn(async move { waiter_stream.wait_remote_fin().await });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!fin_waiter.is_finished());
+
+        let t_wire_fin = tokio::time::Instant::now();
+        in_tx
+            .send(Frame {
+                stream_id: 1,
+                ftype: FrameType::Fin as u8,
+                payload: Bytes::new(),
+            })
+            .await
+            .unwrap();
+
+        let observed_fin_at = tokio::time::timeout(Duration::from_secs(1), fin_waiter)
+            .await
+            .expect("wait_remote_fin must resolve immediately on wire FIN even with unread DATA")
+            .unwrap()
+            .expect("wire FIN must resolve to Some(instant)");
+        assert_eq!(observed_fin_at, t_wire_fin);
+        assert_eq!(stream.remote_fin_at(), Some(t_wire_fin));
+        assert_eq!(
+            stream.buffered_bytes(),
+            21,
+            "wait_remote_fin must NOT consume buffered DATA chunks"
+        );
+
+        // Advance paused clock by 10s before draining: remote_fin_at must stay anchored at wire FIN.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(stream.remote_fin_at(), Some(t_wire_fin));
+
+        assert_eq!(
+            stream.recv_chunk().await.unwrap().as_deref(),
+            Some(&b"chunk-1"[..])
+        );
+        assert_eq!(
+            stream.recv_chunk().await.unwrap().as_deref(),
+            Some(&b"chunk-2"[..])
+        );
+        assert_eq!(
+            stream.recv_chunk().await.unwrap().as_deref(),
+            Some(&b"chunk-3"[..])
+        );
+        assert_eq!(stream.recv_chunk().await.unwrap(), None);
+        assert_eq!(stream.buffered_bytes(), 0);
+        assert_eq!(stream.remote_fin_at(), Some(t_wire_fin));
+
+        // Part B: Peer reset (CLOSE without FIN) must wake wait_remote_fin with None without
+        // consuming buffered DATA chunks or stamping remote_fin_at.
+        in_tx
+            .send(Frame {
+                stream_id: 3,
+                ftype: FrameType::Open as u8,
+                payload: Bytes::from_static(b"reset-no-fin.test:443"),
+            })
+            .await
+            .unwrap();
+        let reset_stream = Arc::new(mux.accept().await.unwrap());
+        in_tx
+            .send(Frame {
+                stream_id: 3,
+                ftype: FrameType::Data as u8,
+                payload: Bytes::from_static(b"before-reset"),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while reset_stream.buffered_bytes() < 12 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let reset_waiter_stream = Arc::clone(&reset_stream);
+        let reset_waiter = tokio::spawn(async move { reset_waiter_stream.wait_remote_fin().await });
+        tokio::task::yield_now().await;
+        in_tx
+            .send(Frame {
+                stream_id: 3,
+                ftype: FrameType::Close as u8,
+                payload: Bytes::new(),
+            })
+            .await
+            .unwrap();
+
+        let reset_fin = tokio::time::timeout(Duration::from_secs(1), reset_waiter)
+            .await
+            .expect("wait_remote_fin must resolve on peer CLOSE")
+            .unwrap();
+        assert_eq!(reset_fin, None);
+        assert_eq!(reset_stream.remote_fin_at(), None);
+        assert_eq!(reset_stream.buffered_bytes(), 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r5_r402_direct_vip_and_bulk_close_stalled_writer_trips_watchdog_without_pending_closes()
+     {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+        struct WedgeOnCloseWriter {
+            target_stream_id: u32,
+            data_delay: Duration,
+            wedged: Arc<Notify>,
+        }
+        impl FrameWrite for WedgeOnCloseWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                let bt = base_type(frame.ftype);
+                if bt == FrameType::Data as u8 && !self.data_delay.is_zero() {
+                    tokio::time::sleep(self.data_delay).await;
+                }
+                if bt == FrameType::Close as u8 && frame.stream_id == self.target_stream_id {
+                    self.wedged.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum DirectCloseCase {
+            VipReset,
+            VipDrop,
+            BulkGracefulClose,
+            VipReaderRejection,
+        }
+
+        // Subcases 1-4: Keepalive OFF, Mux owner kept alive, PendingCloses EMPTY, VIP OPEN —
+        // stalling `write_frame` on a single direct terminal CLOSE MUST trip the 5s watchdog!
+        for case in [
+            DirectCloseCase::VipReset,
+            DirectCloseCase::VipDrop,
+            DirectCloseCase::BulkGracefulClose,
+            DirectCloseCase::VipReaderRejection,
+        ] {
+            let caps = CAP_QOS_VIP | CAP_FLOWCONTROL | crate::version::CAP_DATAGRAM;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let target_stream_id = match case {
+                DirectCloseCase::VipReaderRejection => 3,
+                _ => 1,
+            };
+            let wedged = Arc::new(Notify::new());
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                WedgeOnCloseWriter {
+                    target_stream_id,
+                    data_delay: Duration::ZERO,
+                    wedged: wedged.clone(),
+                },
+                h,
+                match case {
+                    DirectCloseCase::VipReaderRejection => Role::Server,
+                    _ => Role::Client,
+                },
+                MuxOptions {
+                    qos_vip: true,
+                    max_concurrent_peer_streams: 1,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut closed = mux.closed_receiver();
+
+            let _held_stream = match case {
+                DirectCloseCase::VipReset => {
+                    let s = mux.open("r402-vip-reset.test:443").await.unwrap();
+                    assert_eq!(s.id(), target_stream_id);
+                    s.reset().await.unwrap();
+                    Some(s)
+                }
+                DirectCloseCase::VipDrop => {
+                    let s = mux.open_datagram("198.51.100.201:53").await.unwrap();
+                    assert_eq!(s.id(), target_stream_id);
+                    // Wait until OPEN is registered in `streams` so Drop emits a wire CLOSE
+                    // (rather than suppressing an unsent PendingOpen).
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while !mux.contains_stream(target_stream_id) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    drop(s);
+                    None
+                }
+                DirectCloseCase::BulkGracefulClose => {
+                    let s = mux.open("r402-bulk-close.test:443").await.unwrap();
+                    assert_eq!(s.id(), target_stream_id);
+                    s.close().await.unwrap();
+                    Some(s)
+                }
+                DirectCloseCase::VipReaderRejection => {
+                    // Fill single peer-stream slot with stream 1, then send stream 3 -> reader
+                    // rejects stream 3 via direct VIP path (`enqueue_reliable_close_async`).
+                    in_tx
+                        .send(Frame {
+                            stream_id: 1,
+                            ftype: FrameType::Open as u8,
+                            payload: Bytes::from_static(b"r402-slot-holder.test:443"),
+                        })
+                        .await
+                        .unwrap();
+                    let holder = mux.accept().await.unwrap();
+                    in_tx
+                        .send(Frame {
+                            stream_id: target_stream_id,
+                            ftype: FrameType::Open as u8,
+                            payload: Bytes::from_static(b"r402-rejected.test:443"),
+                        })
+                        .await
+                        .unwrap();
+                    Some(holder)
+                }
+            };
+
+            tokio::time::timeout(Duration::from_secs(1), wedged.notified())
+                .await
+                .unwrap_or_else(|_| panic!("writer must wedge inside write_frame ({case:?})"));
+
+            assert_eq!(
+                mux.pending_close_len(),
+                0,
+                "PendingCloses overflow queue must be empty ({case:?})"
+            );
+            assert_eq!(
+                mux.active_direct_close_len(),
+                1,
+                "stalled direct CLOSE must be tracked by watchdog ({case:?})"
+            );
+
+            // Must NOT fire early before DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT.
+            tokio::time::sleep(DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT - Duration::from_secs(1))
+                .await;
+            assert!(
+                !*closed.borrow(),
+                "watchdog must not fire prematurely ({case:?})"
+            );
+
+            // Keep `mux` owner alive; watchdog MUST tear down session right at deadline.
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+                .await
+                .unwrap_or_else(|_| panic!("direct CLOSE stall must trip watchdog ({case:?})"))
+                .unwrap();
+
+            let snap = mux.diagnostics().snapshot();
+            assert_eq!(
+                snap.pending_close_backpressure_timeouts, 1,
+                "watchdog timeout counter must increment ({case:?})"
+            );
+            assert_eq!(snap.pending_close_backpressure_waits, 0);
+            drop(_held_stream);
+            drop(mux);
+        }
+
+        // Subcase 5: Healthy forward write progress ahead of a direct bulk `Stream::close()` MUST
+        // NOT falsely trip the watchdog (6 DATA frames * 1s = 6s > 5s deadline), and once the
+        // writer stalls on the bulk `CLOSE` itself, the watchdog trips after 5s!
+        {
+            let caps = CAP_QOS_VIP | CAP_FLOWCONTROL;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(8);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let wedged = Arc::new(Notify::new());
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                WedgeOnCloseWriter {
+                    target_stream_id: 1,
+                    data_delay: Duration::from_secs(1),
+                    wedged: wedged.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut closed = mux.closed_receiver();
+
+            let s = mux.open("r402-healthy-bulk.test:443").await.unwrap();
+            for _ in 0..6 {
+                s.send(Bytes::from_static(b"bulk-payload")).await.unwrap();
+            }
+            s.close().await.unwrap();
+            assert_eq!(mux.pending_close_len(), 0);
+            assert_eq!(mux.active_direct_close_len(), 1);
+
+            // All 6 DATA frames take 6s (> 5s watchdog), yet healthy write progress must keep the
+            // session alive until the writer reaches and stalls on the CLOSE frame at t = 6s!
+            tokio::time::timeout(Duration::from_secs(8), wedged.notified())
+                .await
+                .expect(
+                    "healthy bulk DATA frames must drain and reach CLOSE without false timeout",
+                );
+            assert!(
+                !*closed.borrow(),
+                "healthy forward write progress ahead of bulk CLOSE must not trip watchdog"
+            );
+
+            // Now writer is stalled inside write_frame(&close): must survive +4s and trip by +5s!
+            tokio::time::sleep(DEFAULT_PENDING_CLOSE_BACKPRESSURE_TIMEOUT - Duration::from_secs(1))
+                .await;
+            assert!(!*closed.borrow());
+
+            tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|v| *v))
+                .await
+                .expect("stalled bulk CLOSE after healthy DATA must trip watchdog")
+                .unwrap();
+            assert_eq!(
+                mux.diagnostics()
+                    .snapshot()
+                    .pending_close_backpressure_timeouts,
+                1
+            );
+            drop(s);
+            drop(mux);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r5_r409_open_vip_stalled_writer_returns_enqueue_congested_cancels_unsent_ping_and_guards_legacy_peer()
+     {
+        struct ChannelReader {
+            rx: mpsc::Receiver<Frame>,
+        }
+        impl FrameRead for ChannelReader {
+            async fn read_frame(&mut self) -> crate::Result<Frame> {
+                self.rx.recv().await.ok_or(Error::Closed)
+            }
+        }
+
+        // Part 1 & 2: Open VIP queue + writer blocked on a previous frame -> probe times out during
+        // local write phase, returns `EnqueueCongested` (NOT `Dead`), cancels the unsent Ping so
+        // ZERO stale Ping hits the wire upon writer unblock, and against a legacy peer (empty
+        // Pong) a subsequent probe against a dead/silent link cannot be falsely satisfied!
+        {
+            struct ControlledLegacyWriter {
+                peer_in_tx: mpsc::Sender<Frame>,
+                sent: Arc<Mutex<Vec<Frame>>>,
+                arm_pause_any: Arc<AtomicBool>,
+                paused: Arc<Notify>,
+                release: Arc<Notify>,
+                echo_empty_pong_for_first_ping: Arc<AtomicBool>,
+            }
+            impl FrameWrite for ControlledLegacyWriter {
+                async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                    if self
+                        .arm_pause_any
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.paused.notify_one();
+                        self.release.notified().await;
+                    }
+                    self.sent.lock().unwrap().push(frame.clone());
+                    if base_type(frame.ftype) == FrameType::Ping as u8
+                        && self
+                            .echo_empty_pong_for_first_ping
+                            .swap(false, Ordering::AcqRel)
+                    {
+                        // Simulates a legacy peer stripping Ping nonce and echoing empty Pong
+                        // for the first wire Ping (if a cancelled Ping leaked, it would trigger
+                        // this stale empty Pong and falsely satisfy probe #2!).
+                        let _ = self.peer_in_tx.try_send(Frame {
+                            stream_id: 0,
+                            ftype: FrameType::Pong as u8,
+                            payload: Bytes::new(),
+                        });
+                    }
+                    Ok(())
+                }
+            }
+
+            let caps = CAP_QOS_VIP | crate::version::CAP_DATAGRAM;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(32);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let sent = Arc::new(Mutex::new(Vec::<Frame>::new()));
+            let arm_pause_any = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let echo_first_ping = Arc::new(AtomicBool::new(true));
+
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                ControlledLegacyWriter {
+                    peer_in_tx: in_tx.clone(),
+                    sent: sent.clone(),
+                    arm_pause_any: arm_pause_any.clone(),
+                    paused: paused.clone(),
+                    release: release.clone(),
+                    echo_empty_pong_for_first_ping: echo_first_ping.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let liveness = mux.liveness_handle();
+
+            let s_vip = mux.open_datagram("198.51.100.202:53").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(s_vip.id()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Block writer on a single previous Datagram frame while VIP queue remains 99% OPEN!
+            arm_pause_any.store(true, Ordering::Release);
+            s_vip.send(Bytes::from_static(b"prev-frame")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), paused.notified())
+                .await
+                .expect("writer must pause on previous Datagram frame");
+
+            // Probe #1: VIP enqueue succeeds immediately, but local write never starts -> MUST
+            // return EnqueueCongested (NOT Dead) and cancel the unsent Ping!
+            assert_eq!(
+                liveness
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                LivenessProbeOutcome::EnqueueCongested,
+                "open VIP with writer stalled on prior frame must return EnqueueCongested"
+            );
+
+            // Unblock writer and send a sentinel Datagram to prove writer drained past probe #1.
+            release.notify_one();
+            s_vip
+                .send(Bytes::from_static(b"drain-sentinel"))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if sent
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f.payload.as_ref() == b"drain-sentinel")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("writer must drain past cancelled probe #1 to sentinel");
+
+            let pings_after_unblock: usize = sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| base_type(f.ftype) == FrameType::Ping as u8)
+                .count();
+            assert_eq!(
+                pings_after_unblock, 0,
+                "cancelled unsent probe #1 Ping must NEVER hit the wire after writer unblocks"
+            );
+
+            // Disable legacy echo so probe #2 sees a genuinely silent/dead legacy peer; confirm
+            // no stale empty Pong leaked from probe #1 and probe #2 returns Dead!
+            echo_first_ping.store(false, Ordering::Release);
+            assert_eq!(
+                liveness
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                LivenessProbeOutcome::Dead,
+                "probe #2 against silent legacy peer must return Dead with zero stale Pong leak"
+            );
+            let pings_after_probe2: usize = sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| base_type(f.ftype) == FrameType::Ping as u8)
+                .count();
+            assert_eq!(pings_after_probe2, 1);
+            drop(s_vip);
+        }
+
+        // Part 3: Legacy peer + writer blocked MID-`write_frame(&ping1)` -> probe #1 times out
+        // with `EnqueueCongested` AND accounts for the mid-write Ping in
+        // `expired_probe_pings_in_flight`, so its late empty Pong cannot falsely satisfy probe #2!
+        {
+            struct MidWritePingStallWriter {
+                peer_in_tx: mpsc::Sender<Frame>,
+                ping_count: Arc<AtomicUsize>,
+                ping1_entered: Arc<Notify>,
+                ping1_release: Arc<Notify>,
+                ping1_finished: Arc<Notify>,
+            }
+            impl FrameWrite for MidWritePingStallWriter {
+                async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                    if base_type(frame.ftype) == FrameType::Ping as u8 {
+                        let idx = self.ping_count.fetch_add(1, Ordering::AcqRel);
+                        if idx == 0 {
+                            self.ping1_entered.notify_one();
+                            self.ping1_release.notified().await;
+                            // Legacy peer sends late empty Pong after mid-write Ping finishes.
+                            let _ = self.peer_in_tx.try_send(Frame {
+                                stream_id: 0,
+                                ftype: FrameType::Pong as u8,
+                                payload: Bytes::new(),
+                            });
+                            self.ping1_finished.notify_one();
+                        }
+                        // idx == 1 (probe #2): peer is silent, sends NO Pong!
+                    }
+                    Ok(())
+                }
+            }
+
+            let h = Hello::new(1, 1, CAP_QOS_VIP);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let ping_count = Arc::new(AtomicUsize::new(0));
+            let ping1_entered = Arc::new(Notify::new());
+            let ping1_release = Arc::new(Notify::new());
+            let ping1_finished = Arc::new(Notify::new());
+
+            let mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                MidWritePingStallWriter {
+                    peer_in_tx: in_tx.clone(),
+                    ping_count: ping_count.clone(),
+                    ping1_entered: ping1_entered.clone(),
+                    ping1_release: ping1_release.clone(),
+                    ping1_finished: ping1_finished.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let liveness = mux.liveness_handle();
+
+            let l1 = liveness.clone();
+            let probe1 =
+                tokio::spawn(
+                    async move { l1.probe_liveness_detailed(Duration::from_millis(50)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(1), ping1_entered.notified())
+                .await
+                .expect("writer must enter write_frame for probe #1 Ping");
+
+            // Advance clock past probe #1's local write budget while stuck mid-`write_frame`.
+            assert_eq!(
+                probe1.await.unwrap(),
+                LivenessProbeOutcome::EnqueueCongested,
+                "mid-write Ping stall must return EnqueueCongested"
+            );
+
+            // Let ping #1 finish and inject its late empty Pong, then run probe #2 (silent peer).
+            ping1_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(1), ping1_finished.notified())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                liveness
+                    .probe_liveness_detailed(Duration::from_millis(50))
+                    .await,
+                LivenessProbeOutcome::Dead,
+                "late empty Pong from mid-write expired probe #1 must be absorbed, NOT satisfy probe #2"
+            );
+            assert_eq!(ping_count.load(Ordering::Acquire), 2);
+        }
+
+        // Part 4: Split local-write vs remote-Pong wait budget — a 80ms local writer delay on a
+        // prior frame (within 100ms local budget) still grants a full 100ms remote Pong budget
+        // after `write_frame(&ping)` completes (so a Pong arriving 70ms after wire send = 150ms
+        // total succeeds as Alive!), whereas missing Pong after wire send returns Dead at 100ms!
+        {
+            struct DelayedOnceWriter {
+                arm_delay: Arc<AtomicBool>,
+                delay: Duration,
+                last_ping_nonce: Arc<Mutex<Option<Bytes>>>,
+                ping_sent: Arc<Notify>,
+            }
+            impl FrameWrite for DelayedOnceWriter {
+                async fn write_frame(&mut self, frame: &Frame) -> crate::Result<()> {
+                    if self
+                        .arm_delay
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        tokio::time::sleep(self.delay).await;
+                    }
+                    if base_type(frame.ftype) == FrameType::Ping as u8 && frame.payload.len() == 8 {
+                        *self.last_ping_nonce.lock().unwrap() = Some(frame.payload.clone());
+                        self.ping_sent.notify_one();
+                    }
+                    Ok(())
+                }
+            }
+
+            let caps = CAP_QOS_VIP | crate::version::CAP_DATAGRAM;
+            let h = Hello::new(1, 1, caps);
+            let (in_tx, in_rx) = mpsc::channel::<Frame>(16);
+            in_tx.send(hello_frame(h)).await.unwrap();
+
+            let arm_delay = Arc::new(AtomicBool::new(false));
+            let last_ping_nonce = Arc::new(Mutex::new(None::<Bytes>));
+            let ping_sent = Arc::new(Notify::new());
+
+            let mut mux = Mux::start_with_options(
+                ChannelReader { rx: in_rx },
+                DelayedOnceWriter {
+                    arm_delay: arm_delay.clone(),
+                    delay: Duration::from_millis(80),
+                    last_ping_nonce: last_ping_nonce.clone(),
+                    ping_sent: ping_sent.clone(),
+                },
+                h,
+                Role::Client,
+                MuxOptions {
+                    qos_vip: true,
+                    ..MuxOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let liveness = mux.liveness_handle();
+            let s_vip = mux.open_datagram("198.51.100.203:53").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !mux.contains_stream(s_vip.id()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Queue a prior frame delayed by 80ms, then immediately start probe(100ms).
+            arm_delay.store(true, Ordering::Release);
+            s_vip
+                .send(Bytes::from_static(b"slow-prior-frame"))
+                .await
+                .unwrap();
+
+            let l1 = liveness.clone();
+            let probe1 = tokio::spawn(async move {
+                l1.probe_liveness_detailed(Duration::from_millis(100)).await
+            });
+
+            // Wait for Ping to finish local write (at t = 80ms).
+            tokio::time::timeout(Duration::from_secs(1), ping_sent.notified())
+                .await
+                .expect("probe Ping must finish writing after 80ms prior-frame delay");
+            let nonce1 = last_ping_nonce.lock().unwrap().clone().unwrap();
+
+            // Wait 70ms AFTER Ping finished writing (total elapsed 150ms > 100ms, but remote RTT
+            // wait 70ms < 100ms!), then echo matching Pong -> MUST still be alive!
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert!(
+                !probe1.is_finished(),
+                "probe must still wait for full 100ms remote Pong budget after local write completes"
+            );
+            in_tx
+                .send(Frame {
+                    stream_id: 0,
+                    ftype: FrameType::Pong as u8,
+                    payload: nonce1,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), probe1)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                LivenessProbeOutcome::Alive
+            );
+
+            // Finally confirm that once Ping finishes writing with NO Pong reply, probe returns
+            // Dead after the full 100ms remote wait budget.
+            let l2 = liveness.clone();
+            let probe2 = tokio::spawn(async move {
+                l2.probe_liveness_detailed(Duration::from_millis(100)).await
+            });
+            tokio::time::timeout(Duration::from_secs(1), ping_sent.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!probe2.is_finished());
+            assert_eq!(
+                probe2.await.unwrap(),
+                LivenessProbeOutcome::Dead,
+                "missing Pong after Ping wire completion must return Dead"
+            );
+            drop(s_vip);
         }
     }
 }
