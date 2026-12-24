@@ -1,11 +1,11 @@
 name: ❓ Question / support
-description: Ask a question about using or self-hosting Leshiy
+description: Ask a question about using or self-hosting Leshiy-AEGIS
 labels: ["question"]
 body:
   - type: markdown
     attributes:
       value: |
-        Need help using or self-hosting Leshiy? Ask away.
+        Need help using or self-hosting Leshiy-AEGIS? Ask away.
 
         Please check the [README](https://github.com/nIzE-666/leshiy-aegis#readme) first — the
         quick-start and self-hosting sections cover most setup questions.
@@ -27,6 +27,6 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Version and platform, if relevant (e.g. `leshiy 1.5.0`, Ubuntu 24.04).
+      description: Version and platform, if relevant (e.g. `leshiy 2.0.0-beta.1`, Ubuntu 24.04).
     validations:
       required: false

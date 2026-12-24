@@ -1,11 +1,11 @@
 # Leshiy-AEGIS: архитектура, защита от ТСПУ 2026 и практическое руководство
 
-> **Лицензия и благодарность (AGPL-3.0-only)**
+> **Лицензия, атрибуция и уведомление о модификации (`AGPL-3.0-only`, §5(a))**
 >
-> **Leshiy-AEGIS** (`nIzE-666/leshiy-aegis`) — специализированный форк и развитие оригинального проекта **[Leshiy (`bigunmd/leshiy`)](https://github.com/bigunmd/leshiy)**, созданного **Михаилом Бигуном (Mikhail Bigun)**.
+> **Leshiy-AEGIS** (`nIzE-666/leshiy-aegis`) — специализированный форк и развитие оригинального проекта **[Leshiy (`bigunmd/leshiy`)](https://github.com/bigunmd/leshiy)** версии **`v1.17.2`** (© **Михаил Бигун / Mikhail Bigun**, `AGPL-3.0-only`), модифицированный участниками **Leshiy-AEGIS (2026-12)**.
 > Огромная благодарность автору `bigunmd/leshiy` за чистую Pure-Rust архитектуру без C-стека TLS, `#![forbid(unsafe_code)]`, REALITY + HTTP/3-QUIC, встроенную цепочку `Entry → Exit`, кроссплатформенный TUN-движок и нативный клиент Android.
 >
-> Как и оригинальный проект, **Leshiy-AEGIS** распространяется под лицензией **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (см. корневой [`LICENSE`](../LICENSE)). Все изменения протокола остаются обратно совместимыми через согласование capability-битов внутри зашифрованного хендшейка (`leshiy-core/src/version.rs`) и не добавляют ни одной новой внешней зависимости сверх проверенного `deny.toml`.
+> Как и оригинальный проект, **Leshiy-AEGIS** распространяется под лицензией **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (см. корневой [`LICENSE`](../LICENSE) и [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)). Все изменения протокола остаются обратно совместимыми через согласование capability-битов внутри зашифрованного хендшейка (`leshiy-core/src/version.rs`), а все зависимости контролируются через `cargo-deny` (`deny.toml`).
 
 ---
 
@@ -52,7 +52,7 @@
 | **Серверный харденинг (`scripts/server-hardening/`)** | Базовый `install.sh` | Готовый боевой набор: **`aegis-server-harden.sh`** (файрвол `Ingress ≠ Egress` + `nftables` Port Hopping), **`setup-self-steal.sh`** (Nginx на 4+ своих поддоменов), **eBPF `aegis_wsize_desync.bpf.c`** |
 | **Android-клиент (`apps/android/`)** | MTU 1400, ручной выбор приложений, частый keepalive | **MTU 1340** по умолчанию, резервные DNS (`9.9.9.9` + `1.1.1.1`), **Doze-aware Keepalive** (не будит модем ночью), кнопка **«Исключить банки и сервисы РФ (Анти-бан)»** (43 пакета в 1 тап) |
 | **Стенд проверки ТСПУ (`leshiy-tspu-lab`)** | Отсутствует | Новый крейт **`leshiy-tspu-lab`**: детерминированный локальный симулятор **всех 7 режимов ТСПУ 2026 + 8-й тест `Aparecium` active probe** |
-| **CI / Релизы (`.github/workflows/`)** | Завязано на ключи подписи `bigunmd/leshiy` | Адаптировано под форк: готовый **Android Debug APK** и **Windows/Linux Desktop** артефакты на каждый пуш в `main`/`master`; опциональная подпись релизов без обязательных секретов |
+| **CI / Релизы (`.github/workflows/`)** | Завязано на ключи подписи `bigunmd/leshiy` | Адаптировано под форк: готовый **Android Debug APK** и **Windows/Linux Desktop** артефакты на каждый пуш в `main`/`master`; **fail-closed подпись `MINISIGN_SECRET_KEY` + `MINISIGN_PUBKEY` обязательна для Stable-релизов (`v2.0.0+`)** и опциональна с предупреждением только для пререлизов (`v2.0.0-beta.1`, `*-rc*`) |
 
 ---
 
@@ -198,12 +198,20 @@
 #### 1.1. Настройка и харденинг Exit VPS
 
 ```bash
-# 1. Установите leshiy (или соберите из исходников этого форка: cargo build --release -p leshiy)
-curl -fsSL https://github.com/nIzE-666/leshiy-aegis/releases/latest/download/install.sh | sh
-# (если релиз ещё не опубликован, скопируйте собранный target/release/leshiy в /usr/local/bin/leshiy)
+# 1. Установите leshiy (или соберите из исходников этого форка: cargo build --release --locked -p leshiy)
+# Примечание: /releases/latest зарезервирован для подписанных Stable-релизов (v2.0.0+);
+# для публичной беты указывайте явный тег v2.0.0-beta.1 (и --allow-unsigned-prerelease, если пререлиз не подписан):
+curl -fsSL https://github.com/nIzE-666/leshiy-aegis/releases/download/v2.0.0-beta.1/install.sh -o install.sh
+sudo -E sh install.sh --version v2.0.0-beta.1 --allow-unsigned-prerelease
+# Для подписанных Stable-релизов v2.0.0+:
+# curl -fsSL https://github.com/nIzE-666/leshiy-aegis/releases/latest/download/install.sh -o install.sh && sudo -E sh install.sh
 
-# 2. Инициализируйте роль Exit и сохраните выданный connector URI (leshiy://...)
-sudo leshiy quickstart --role exit --quic-listen 0.0.0.0:443
+# 2. Инициализируйте роль Exit (обязательны --host, --dest и --quic-listen; сохраните connector URI leshiy://...)
+sudo leshiy quickstart \
+  --role exit \
+  --host 203.0.113.10 \
+  --dest www.microsoft.com:443 \
+  --quic-listen 0.0.0.0:443
 
 # 3. Примените серверный харденинг (сначала проверьте в --dry-run!)
 cd /path/to/leshiy-aegis/scripts/server-hardening
@@ -358,10 +366,11 @@ sudo ./target/release/leshiy tun "leshiy://<ВАША_ССЫЛКА>"
 ```
 
 #### Выпуск собственных релизов в форке `nIzE-666/leshiy-aegis`
-Все 3 релизных workflow адаптированы под форк — **секреты подписи (`MINISIGN_SECRET_KEY`, `ANDROID_KEYSTORE_B64`, `WINDOWS_CERTIFICATE`) полностью опциональны**:
-- `git tag v1.17.2 && git push origin v1.17.2` → собирает статические сервер/CLI-бинарники (Linux musl x86_64/arm64 + macOS), публикует GitHub Release (владелец указателя `latest`) и пушит multi-arch Docker-образ в `ghcr.io/nize-666/leshiy-aegis` (автоматически приводится к нижнему регистру для GHCR).
-- `git tag android-v1.17.2 && git push origin android-v1.17.2` → собирает релизные APK (подписанные, если задан `ANDROID_KEYSTORE_B64`, иначе unsigned) в draft-релиз с `make_latest: false`.
-- `git tag desktop-v1.17.2 && git push origin desktop-v1.17.2` → собирает установщики Windows/Linux/macOS в draft-релиз с `make_latest: false`.
+Все 3 релизных workflow адаптированы под форк (`scripts/RELEASE.md`):
+- **Политика подписи `minisign` (fail-closed на Stable):** для стабильных тегов без дефиса (`v2.0.0`, `android-v2.0.0`) секреты **`MINISIGN_SECRET_KEY` и `MINISIGN_PUBKEY` строго обязательны** (workflow завершается ошибкой, если секреты отсутствуют или совпадают с ключом upstream `bigunmd/leshiy`). Для **пререлизов** (`v2.0.0-beta.1`, `v2.0.0-rc.1`, `android-v2.0.0-beta.1`) `MINISIGN_SECRET_KEY` опционален с предупреждением в логе CI (публикуется неподписанный GitHub Prerelease с `make_latest: false`, без перезаписи `:latest` в GHCR). Секреты `ANDROID_KEYSTORE_B64` и `WINDOWS_CERTIFICATE` остаются опциональными.
+- `git tag v2.0.0-beta.1 && git push origin v2.0.0-beta.1` (пререлиз) или `git tag v2.0.0 && git push origin v2.0.0` (подписанный Stable) → собирает статические сервер/CLI-бинарники (Linux musl x86_64/arm64 + macOS), публикует GitHub Release (указатель `latest` обновляется только на Stable `v2.0.0+`) и пушит multi-arch Docker-образ в `ghcr.io/nize-666/leshiy-aegis` (автоматически приводится к нижнему регистру для GHCR).
+- `git tag android-v2.0.0-beta.1 && git push origin android-v2.0.0-beta.1` (или `android-v2.0.0` со всеми секретами подписи) → собирает релизные APK (подписанные, если задан `ANDROID_KEYSTORE_B64`, иначе unsigned) в draft-релиз с `make_latest: false`.
+- `git tag desktop-v2.0.0-beta.1 && git push origin desktop-v2.0.0-beta.1` (или `desktop-v2.0.0`) → собирает установщики Windows/Linux/macOS в draft-релиз с `make_latest: false`.
 
 ---
 
@@ -436,6 +445,6 @@ cargo run --release -p leshiy-tspu-lab -- run \
 - [ ] **Entry VPS (`Ingress ≠ Egress`):** `curl -m 3 https://1.1.1.1` на Entry-сервере падает по таймауту, а `journalctl -k | grep AEGIS-EGRESS-BLOCK` фиксирует блокировку.
 - [ ] **Self-Steal + `Aparecium`:** `leshiy-tspu-lab probe --target <ENTRY_IP>:443 --sni cdn.example.com` возвращает `passed = true` для всех 4 поддоменов.
 - [ ] **eBPF wsize desync:** `sudo make status` на Entry VPS показывает загруженную программу `aegis_wsize_desync` в `/sys/fs/cgroup` и растущие счётчики `clamped` / `restored`.
-- [ ] **Port Hopping:** `sudo nft list table inet aegis_hardening` показывает `redirect to :443` для `udp dport 20000-40000` на IPv4 и IPv6.
+- [ ] **Port Hopping:** `sudo nft list table inet leshiy_aegis` показывает `redirect to :443` для `udp dport 20000-40000` на IPv4 и IPv6.
 - [ ] **Android:** MTU `1340`, включён анти-бан пресет **«Исключить банки и сервисы РФ»**, российские банки и Госуслуги работают при активном VPN.
 - [ ] **Тесты всего воркспейса:** `cargo test --all` и `cargo run -p leshiy-tspu-lab -- selftest` проходят без единой ошибки.

@@ -31,7 +31,7 @@ body:
     id: component
     attributes:
       label: Component
-      description: Which part of Leshiy is affected?
+      description: Which part of Leshiy-AEGIS is affected?
       options:
         - CLI server
         - CLI client
@@ -59,7 +59,7 @@ body:
     attributes:
       label: Version
       description: Output of `leshiy --version` (or the app version).
-      placeholder: "leshiy 1.5.0"
+      placeholder: "leshiy 2.0.0-beta.1"
     validations:
       required: true
   - type: input

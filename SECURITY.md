@@ -1,71 +1,94 @@
 # Security Policy
 
-Leshiy is a censorship-circumvention tunnel whose users may rely on it in
-adversarial network environments. We take security and privacy bugs seriously.
+**Leshiy-AEGIS** (`nIzE-666/leshiy-aegis`, forked from [`bigunmd/leshiy`](https://github.com/bigunmd/leshiy) `v1.17.2`) is a censorship-circumvention tunnel designed for adversarial network environments. Security, cryptographic integrity, and user privacy are foundational priorities.
 
-> **Maturity:** Leshiy is **beta**. The core protocol/crypto/transport crates have
-> been through a full internal adversarial review (see below), but Leshiy has **not**
-> had an **independent** security audit. For genuinely high-stakes situations, prefer
-> tools that have been audited and battle-proven.
+> **Beta & Audit Status:** Leshiy-AEGIS is currently in **public beta (`2.0.0-beta.x`)**.
+> Upstream `bigunmd/leshiy` conducted an internal adversarial review (July 2026) of the
+> five inherited core crates (`leshiy-core`, `leshiy-reality`, `leshiy-tls`, `leshiy-quic`,
+> `leshiy-tun`) in the `v1.17.2` base. **Leshiy-AEGIS extensions and modifications have
+> not yet undergone an independent third-party security audit.** If your threat model
+> involves life-safety or extreme legal risk, evaluate this beta status accordingly and
+> consider pairing or replacing it with independently audited, battle-tested tools.
 
-## Security posture
+---
 
-What has been done, so you can calibrate how much to trust this:
+## Supported Versions
 
-- **Internal adversarial review (July 2026)** of the five core crates —
-  `leshiy-core`, `leshiy-reality`, `leshiy-tls`, `leshiy-quic`, `leshiy-tun` (~16k LOC),
-  read line by line. Every **Critical (1)**, **High (7)** and **Medium (13)** finding is
-  fixed in the current release, most with regression tests. Findings clustered on
-  pre-auth resource exhaustion (missing timeouts and admission control), one
-  process-killing accept-loop bug, and one split-tunnel traffic leak on disconnect.
-- **Not yet reviewed at that depth:** the application-level crates — `leshiy` (bin),
-  `leshiy-client`, `leshiy-helper`, `leshiy-provision`, `leshiy-mobile` — and the
-  desktop and Android app code. These are a known follow-up.
-- **No independent third-party audit** has been performed.
-- **No systematic field testing against a live censor.** The design follows published
-  anti-censorship research, but "works against a real DPI deployment, over time, at
-  scale" is not something we have established.
-- **Continuous gates:** ~590 tests, `clippy -D warnings`, `cargo fmt`, and a RustSec
-  advisory/supply-chain check (`cargo-deny`) on every push.
-- `#![forbid(unsafe_code)]` in `leshiy-core`; any `unsafe` elsewhere requires an ADR.
+Security fixes are delivered on the active release line. Older releases are not backported.
 
-## Supported versions
+| Version | Supported | Notes |
+| --- | --- | --- |
+| `2.0.0-beta.x` | :white_check_mark: Yes | Current Leshiy-AEGIS public beta |
+| `2.0.x` | :white_check_mark: Upcoming | Upcoming stable release line |
+| `< 2.0` / upstream `1.x` | :x: No | Not maintained here; report upstream-specific vulnerabilities to [`bigunmd/leshiy`](https://github.com/bigunmd/leshiy/security) |
 
-Security fixes land on the latest release line. Older versions are not
-maintained — please upgrade before reporting.
+---
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.11.x  | :white_check_mark: |
-| < 1.11  | :x:                |
+## Reporting a Vulnerability
 
-## Reporting a vulnerability
+**Please do not open a public GitHub issue, pull request, or discussion for security vulnerabilities.** Publicly disclosing an unpatched flaw can expose active users and servers.
 
-**Please do not open a public issue, pull request, or discussion for security
-vulnerabilities.** Disclosing an exploit publicly before a fix is available can
-put real users at risk.
+Report vulnerabilities privately through GitHub Private Vulnerability Reporting:
 
-Instead, report privately through GitHub:
+1. Open a private advisory directly at:
+   **<https://github.com/nIzE-666/leshiy-aegis/security/advisories/new>**
+2. Include as much actionable detail as possible:
+   - Affected component (server, CLI client, `leshiy-helper`, desktop GUI, Android app, L1 QUICv2, L2 REALITY, L3 micro-sessions, L4 DNS, Kill Switch, key/profile storage, or release verification).
+   - Exact version (`leshiy --version` or app version), commit SHA if built from source, and operating system/architecture.
+   - Impact assessment, threat scenario, and minimal reproduction steps or proof of concept.
 
-1. Go to the repository's **[Security tab](https://github.com/bigunmd/leshiy/security)**.
-2. Click **"Report a vulnerability"** to open a private advisory.
-3. Include as much detail as you can:
-   - affected component (CLI server, CLI client, desktop app, Android app,
-     REALITY transport, QUIC transport, key handling, etc.),
-   - version (`leshiy --version`) and platform,
-   - a description of the impact and, ideally, a proof of concept or repro steps.
+If you are unable to use GitHub Private Vulnerability Reporting, open a public issue containing **only** the text *"Requesting a private channel to report a security issue"* — with **no technical details** — so maintainers can establish a confidential channel.
 
-If you cannot use GitHub's private reporting, you may open a regular issue that
-says only *"I'd like to report a security issue privately"* (with **no
-details**) so a maintainer can establish a private channel with you.
+### Response Expectations
 
-## What to expect
+- **Acknowledgement:** We aim to acknowledge new reports within **7 days**.
+- **Triage & Coordination:** We will work with you to validate the issue, assess severity, develop a fix with regression tests, and agree on a coordinated disclosure timeline.
+- **Credit:** With your consent, we will credit you in the security advisory and release notes once a fix is published.
 
-- **Acknowledgement:** we aim to acknowledge a report within **7 days**.
-- **Coordination:** we'll work with you to understand and validate the issue,
-  prepare a fix, and agree on a coordinated disclosure timeline.
-- **Credit:** with your permission, we're happy to credit you in the advisory
-  and release notes once the fix ships.
+---
 
-Please give us reasonable time to release a fix before any public disclosure.
-Thank you for helping keep Leshiy and its users safe.
+## Threat Model & Cryptographic Architecture
+
+Leshiy-AEGIS is designed to resist passive DPI inspection, active server probing, transport throttling/blocking, and opportunistic traffic leaks on untrusted access networks:
+
+- **L2 REALITY TLS 1.3 + Noise + Post-Quantum Hybrid ML-KEM:** Unauthenticated clients and active probes are transparently spliced to a real camouflage TLS 1.3 destination. Authenticated peers establish an end-to-end encrypted tunnel combining Noise protocol framing with hybrid classical (`x25519-dalek`) and post-quantum (`ml-kem`) key agreement.
+- **L1 QUICv2 / HTTP/3 with Strict SHA-256 Certificate Pinning:** QUIC clients authenticate servers strictly against the SHA-256 fingerprint of the pinned server certificate distributed out-of-band in the connection profile. Tunnel authentication **never** falls back to system or public WebPKI certificate authorities.
+- **Fail-Closed Release Verification (`minisign`):** Stable release binaries and update manifests enforce fail-closed Ed25519 `minisign` signature verification. Prerelease and CI builds without maintainer signing keys are explicitly marked unsigned.
+- **Encrypted Split Profile Storage:** Sensitive private keys, tokens, and session credentials are stored encrypted at rest, separated from non-sensitive display metadata.
+- **Fail-Closed Kill Switch (`Strict` / `AlwaysOn`):** Desktop/CLI (`leshiy-helper`) supports `Off`, `Session`, `AlwaysOn`, and `Strict` Kill Switch modes using OS firewall/routing controls to prevent cleartext IP/DNS leaks during drops or failover, alongside Android `VpnService` lockdown support.
+
+---
+
+## Engineering Security Controls
+
+- **Memory-Safety Boundary (`#![forbid(unsafe_code)]`):** **`10/12`** workspace crates enforce `#![forbid(unsafe_code)]` unconditionally (`leshiy-core`, `leshiy-tls`, `leshiy-reality`, `leshiy-quic`, `leshiy-dns`, `leshiy-client`, `leshiy-tun`, `leshiy-provision`, `leshiy-mobile`, `leshiy-tspu-lab`).
+  - `leshiy-helper` enforces `#![cfg_attr(not(windows), forbid(unsafe_code))]`; its only production `unsafe` code is the audited Windows named-pipe security-descriptor FFI (`crates/leshiy-helper/src/transport/windows.rs`, ADR-0029).
+  - In `leshiy` (CLI binary), the only `unsafe` blocks are test-only `std::env::set_var` / `remove_var` calls in `crates/leshiy/src/sdnotify.rs` (required under Rust 2024 edition).
+- **Supply-Chain & License Gate (`cargo-deny`):** Every CI run and weekly scheduled audit checks both the root workspace (`Cargo.toml`) and the excluded Tauri desktop app (`apps/gui/src-tauri/Cargo.toml`) lockfiles against RustSec advisories, yanked/banned crates, license compliance, and crates.io-only source rules (`deny.toml`).
+- **Deterministic Regression Suite & SBOM:** CI enforces `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, full workspace tests (`--locked`), shell linting, and publishes a Cargo metadata SBOM (`sbom-cargo-metadata.json`).
+- **Audit Scope Honesty:** Upstream `bigunmd/leshiy`'s July 2026 internal review covered only the inherited `v1.17.2` core crates (`leshiy-core`, `leshiy-reality`, `leshiy-tls`, `leshiy-quic`, `leshiy-tun`). Application crates, GUI/Android clients, and all Leshiy-AEGIS `2.0.0-beta.x` additions have not been independently audited.
+
+---
+
+## Scope
+
+### In Scope
+
+- Cryptographic design or implementation flaws (REALITY auth, Noise, ML-KEM hybrid handshake, key zeroization, nonce reuse, weak randomness).
+- Authentication, authorization, user-revocation, or certificate-pinning bypasses.
+- Release signature (`minisign`) or updater verification bypasses.
+- Active-probing or TLS/QUIC fingerprinting side-channels that reliably distinguish a Leshiy-AEGIS server from its camouflage target.
+- Kill Switch (`Session` / `AlwaysOn` / `Strict`), route-table, or DNS leak bugs that transmit plaintext traffic outside the tunnel.
+- Local privilege escalation or IPC authentication bypasses in `leshiy-helper` (Unix `SO_PEERCRED` sockets, Windows named-pipe ACLs).
+- Pre-authentication denial-of-service, memory exhaustion, parser panics, or unbounded resource leaks in server or client crates.
+- Cleartext leakage of private keys, profile secrets, or session tokens to disk, logs, or crash output.
+
+### Out of Scope
+
+- Threats assuming an already compromised client or server OS (e.g., malicious software running with root/Administrator privileges on the same host).
+- Volumetric network-layer denial-of-service (e.g., saturating link bandwidth) without a protocol-level amplification or pre-auth resource-exhaustion bug.
+- Social engineering, phishing, or credential theft outside the software itself.
+- Upstream vulnerabilities in third-party dependencies or OS kernels with no demonstrated exploitable path in Leshiy-AEGIS.
+- General heuristic DPI-evasion improvements or ISP-specific blocking reports that do not involve a cryptographic, protocol-oracle, or leak bug (please report those via standard GitHub Issues).
+
+Thank you for helping keep Leshiy-AEGIS and its users safe.
