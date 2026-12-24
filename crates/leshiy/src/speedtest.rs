@@ -41,6 +41,7 @@ const CHUNK_SIZE: usize = 16 * 1024;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CLEAN_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const CLEANUP_BUDGET: Duration = Duration::from_millis(500);
+const ECHO_NO_HALF_CLOSE_TAIL_PROBE: Duration = Duration::from_millis(50);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_INTERIM_RESPONSES: usize = 8;
@@ -48,6 +49,8 @@ const MAX_HTTP_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 const NOTE_2XX_WITHOUT_ATTESTED_BYTES: &str = "2xx without server-attested byte count";
 const NOTE_EARLY_2XX_BEFORE_BODY_COMPLETE: &str = "early 2xx response before upload body completed";
+const NOTE_ECHO_UNVERIFIED_EOF: &str =
+    "echo completed without verified remote EOF (transport lacks half-close)";
 
 /// Dual timeout budget: per-phase idle timeout prevents stalls while overall transfer deadline
 /// prevents infinite slow-drip transfers without prematurely killing large healthy transfers.
@@ -178,13 +181,18 @@ pub enum UploadMbpsSource {
     /// Server returned HTTP 2xx without an `X-Confirmed-Bytes` attestation header; throughput is
     /// measured until the final HTTP response arrived, while `confirmed_upload_bytes` stays `None`.
     HttpResponse,
-    /// Raw TCP echo server echoed back every uploaded byte.
+    /// Raw TCP echo server echoed back every uploaded byte AND remote EOF was verified.
     EchoConfirmed,
+    /// Raw TCP echo server echoed back every expected byte over a transport without half-close
+    /// support where remote EOF could not be confirmed before teardown; excluded from confirmed
+    /// medians while `confirmed_upload_bytes` stays `None`.
+    EchoUnverifiedEof,
 }
 
 impl UploadMbpsSource {
     /// Explicit allowlist of confirmed upload throughput sources. Excludes unverified
-    /// `HttpResponse` estimates and unknown (`None`) provenance from legacy JSON reports.
+    /// `HttpResponse`, `EchoUnverifiedEof`, and unknown (`None`) provenance from legacy JSON
+    /// reports.
     pub fn is_confirmed_source(source: Option<Self>) -> bool {
         matches!(source, Some(Self::ServerConfirmed | Self::EchoConfirmed))
     }
@@ -222,7 +230,8 @@ pub struct SpeedtestReport {
     /// server-attested `confirmed_upload_bytes`).
     #[serde(default)]
     pub upload_written_bytes: u64,
-    /// Source of `upload_mbps`: `"server_confirmed"`, `"http_response"`, or `"echo_confirmed"`.
+    /// Source of `upload_mbps`: `"server_confirmed"`, `"http_response"`, `"echo_confirmed"`, or
+    /// `"echo_unverified_eof"`.
     #[serde(default)]
     pub upload_mbps_source: Option<UploadMbpsSource>,
     /// Explicit attestation note (e.g. `"2xx without server-attested byte count"`).
@@ -246,22 +255,30 @@ pub struct SpeedtestReport {
 }
 
 impl SpeedtestReport {
-    /// True ONLY when upload succeeded AND the server explicitly attested (or echoed) every byte.
+    /// True ONLY when the run completed cleanly with zero cleanup errors, upload succeeded, AND
+    /// the server explicitly attested (or EOF-verified echo confirmed) every byte.
     #[allow(dead_code)]
     pub fn is_upload_server_confirmed(&self) -> bool {
-        self.upload_outcome.is_ok()
+        self.status == RunStatus::Complete
+            && self.cleanup_errors.is_empty()
+            && self.upload_outcome.is_ok()
             && self.confirmed_upload_bytes == Some(self.payload_bytes as u64)
             && UploadMbpsSource::is_confirmed_source(self.upload_mbps_source)
     }
 }
 
-/// Compute the median server-confirmed upload goodput (Mbps), strictly excluding failed and
-/// unverified (`http_response` without `X-Confirmed-Bytes`) transfers.
+/// Compute the median server-confirmed upload goodput (Mbps), strictly excluding failed,
+/// cancelled/incomplete (`status != RunStatus::Complete`), uncleaned (`!cleanup_errors.is_empty()`),
+/// and unverified (`http_response`, `echo_unverified_eof`, unknown) transfers.
 #[allow(dead_code)]
 pub fn confirmed_upload_median_mbps(reports: &[SpeedtestReport]) -> Option<f64> {
     let mut vals: Vec<f64> = reports
         .iter()
-        .filter(|r| r.is_upload_server_confirmed())
+        .filter(|r| {
+            r.status == RunStatus::Complete
+                && r.cleanup_errors.is_empty()
+                && r.is_upload_server_confirmed()
+        })
         .filter_map(|r| r.upload_mbps.filter(|v| v.is_finite() && *v >= 0.0))
         .collect();
     median_f64(&mut vals)
@@ -2474,10 +2491,35 @@ impl PumpFinishOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CleanupResult {
-    error: Option<String>,
+    errors: Vec<String>,
     cancelled: bool,
+}
+
+fn push_unique_cleanup_error(errors: &mut Vec<String>, msg: String) {
+    if !msg.is_empty() && !errors.contains(&msg) {
+        errors.push(msg);
+    }
+}
+
+fn extend_unique_cleanup_errors(
+    target: &mut Vec<String>,
+    prefix: Option<&str>,
+    source: impl IntoIterator<Item = String>,
+) {
+    for err in source {
+        if err.is_empty() {
+            continue;
+        }
+        let formatted = match prefix {
+            Some(p) => format!("{p}: {err}"),
+            None => err,
+        };
+        if !target.contains(&formatted) {
+            target.push(formatted);
+        }
+    }
 }
 
 fn format_join_error(task_name: &str, err: &tokio::task::JoinError) -> String {
@@ -2702,19 +2744,22 @@ async fn bounded_stream_cleanup_with_cancel(
         let msg = format!("stream {op_name} skipped: cleanup budget exhausted");
         tracing::debug!("speedtest cleanup warning: {msg}");
         return CleanupResult {
-            error: Some(msg),
+            errors: vec![msg],
             cancelled: false,
         };
     }
 
     if clean && let Some(cancel_rx) = cancel {
         if *cancel_rx.borrow() {
-            let reset_err = bounded_stream_cleanup(stream, false, deadline).await;
-            let msg =
-                reset_err.unwrap_or_else(|| "stream close cancelled during cleanup".to_string());
-            tracing::debug!("speedtest cleanup warning: {msg}");
+            let mut errors = vec!["stream close cancelled during cleanup".to_string()];
+            if let Some(reset_err) = bounded_stream_cleanup(stream, false, deadline).await {
+                push_unique_cleanup_error(&mut errors, reset_err);
+            }
+            for msg in &errors {
+                tracing::debug!("speedtest cleanup warning: {msg}");
+            }
             return CleanupResult {
-                error: Some(msg),
+                errors,
                 cancelled: true,
             };
         }
@@ -2725,7 +2770,7 @@ async fn bounded_stream_cleanup_with_cancel(
         };
         return match step {
             Some(Ok(Ok(()))) => CleanupResult {
-                error: None,
+                errors: Vec::new(),
                 cancelled: false,
             },
             Some(Ok(Err(e))) => {
@@ -2735,7 +2780,7 @@ async fn bounded_stream_cleanup_with_cancel(
                 );
                 tracing::debug!("speedtest cleanup warning: {msg}");
                 CleanupResult {
-                    error: Some(msg),
+                    errors: vec![msg],
                     cancelled: false,
                 }
             }
@@ -2743,28 +2788,34 @@ async fn bounded_stream_cleanup_with_cancel(
                 let msg = "stream close timed out within cleanup budget".to_string();
                 tracing::debug!("speedtest cleanup warning: {msg}");
                 CleanupResult {
-                    error: Some(msg),
+                    errors: vec![msg],
                     cancelled: false,
                 }
             }
             None => {
                 // Cancelled during clean close -> immediately escalate to bounded reset sharing
                 // the SAME monotonic `deadline` (never extending CLEANUP_BUDGET).
-                let reset_err = bounded_stream_cleanup(stream, false, deadline).await;
-                let msg = reset_err
-                    .unwrap_or_else(|| "stream close cancelled during cleanup".to_string());
-                tracing::debug!("speedtest cleanup warning: {msg}");
+                let mut errors = vec!["stream close cancelled during cleanup".to_string()];
+                if let Some(reset_err) = bounded_stream_cleanup(stream, false, deadline).await {
+                    push_unique_cleanup_error(&mut errors, reset_err);
+                }
+                for msg in &errors {
+                    tracing::debug!("speedtest cleanup warning: {msg}");
+                }
                 CleanupResult {
-                    error: Some(msg),
+                    errors,
                     cancelled: true,
                 }
             }
         };
     }
 
-    let error = bounded_stream_cleanup(stream, clean, deadline).await;
+    let errors = bounded_stream_cleanup(stream, clean, deadline)
+        .await
+        .into_iter()
+        .collect();
     CleanupResult {
-        error,
+        errors,
         cancelled: false,
     }
 }
@@ -2777,15 +2828,15 @@ struct BridgeTeardown {
 }
 
 impl BridgeTeardown {
-    async fn finish(self, clean: bool) -> Option<String> {
+    async fn finish(self, clean: bool) -> Vec<String> {
         self.finish_until(clean, tokio::time::Instant::now() + CLEANUP_BUDGET)
             .await
     }
 
-    async fn finish_until(self, clean: bool, deadline: tokio::time::Instant) -> Option<String> {
+    async fn finish_until(self, clean: bool, deadline: tokio::time::Instant) -> Vec<String> {
         self.finish_until_with_cancel(clean, deadline, None)
             .await
-            .error
+            .errors
     }
 
     async fn finish_until_with_cancel(
@@ -2794,7 +2845,7 @@ impl BridgeTeardown {
         deadline: tokio::time::Instant,
         mut cancel: Option<&mut watch::Receiver<bool>>,
     ) -> CleanupResult {
-        let mut secondary_err: Option<String> = None;
+        let mut errors: Vec<String> = Vec::new();
         let mut cancelled = false;
         let pump_outcome = if clean {
             self.pump_guard
@@ -2810,31 +2861,27 @@ impl BridgeTeardown {
         }
         let mut stream_clean = clean && pump_outcome.is_clean();
         if let Some(msg) = pump_outcome.err_message() {
-            secondary_err = Some(msg);
+            push_unique_cleanup_error(&mut errors, msg);
         }
 
         // Re-read pump state AFTER join so late `shutdown_write` (FIN) or late pump I/O errors
-        // saved just before task exit are never silently lost.
+        // saved just before task exit are never silently lost. Collect ALL distinct errors.
         if let Some(fin_err) = self.state.get_shutdown_write_err() {
             let msg = format!("stream shutdown_write failed during cleanup: {fin_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
-            if secondary_err.is_none() {
-                secondary_err = Some(msg);
-            }
+            push_unique_cleanup_error(&mut errors, msg);
             stream_clean = false;
-        } else if clean && let Some(send_err) = self.state.get_send_err() {
+        }
+        if clean && let Some(send_err) = self.state.get_send_err() {
             let msg = format!("bridge send failed during cleanup: {send_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
-            if secondary_err.is_none() {
-                secondary_err = Some(msg);
-            }
+            push_unique_cleanup_error(&mut errors, msg);
             stream_clean = false;
-        } else if clean && let Some(recv_err) = self.state.get_recv_err() {
+        }
+        if clean && let Some(recv_err) = self.state.get_recv_err() {
             let msg = format!("bridge recv failed during cleanup: {recv_err}");
             tracing::debug!("speedtest cleanup warning: {msg}");
-            if secondary_err.is_none() {
-                secondary_err = Some(msg);
-            }
+            push_unique_cleanup_error(&mut errors, msg);
             stream_clean = false;
         }
 
@@ -2846,10 +2893,8 @@ impl BridgeTeardown {
         )
         .await;
         cancelled |= stream_res.cancelled;
-        CleanupResult {
-            error: secondary_err.or(stream_res.error),
-            cancelled,
-        }
+        extend_unique_cleanup_errors(&mut errors, None, stream_res.errors);
+        CleanupResult { errors, cancelled }
     }
 }
 
@@ -2971,15 +3016,21 @@ impl TunneledIo {
         let shutdown_budget = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(BRIDGE_CLEAN_CLOSE_GRACE);
-        let mut shutdown_err: Option<String> = None;
+        let mut errors: Vec<String> = Vec::new();
         let mut clean = true;
         let mut cancelled = cancel.as_deref().is_some_and(|rx| *rx.borrow());
         if cancelled {
             clean = false;
-            shutdown_err = Some("duplex shutdown cancelled during cleanup".into());
+            push_unique_cleanup_error(
+                &mut errors,
+                "duplex shutdown cancelled during cleanup".into(),
+            );
         } else if shutdown_budget.is_zero() {
             clean = false;
-            shutdown_err = Some("duplex shutdown skipped: cleanup budget exhausted".into());
+            push_unique_cleanup_error(
+                &mut errors,
+                "duplex shutdown skipped: cleanup budget exhausted".into(),
+            );
         } else {
             let step = if let Some(rx) = cancel.as_deref_mut() {
                 tokio::select! {
@@ -2994,23 +3045,32 @@ impl TunneledIo {
                 Some(Ok(Ok(()))) => {}
                 Some(Ok(Err(e))) => {
                     clean = false;
-                    shutdown_err = Some(format!(
-                        "duplex shutdown failed: {}",
-                        sanitize_error_text(&e.to_string())
-                    ));
+                    push_unique_cleanup_error(
+                        &mut errors,
+                        format!(
+                            "duplex shutdown failed: {}",
+                            sanitize_error_text(&e.to_string())
+                        ),
+                    );
                 }
                 Some(Err(_)) => {
                     clean = false;
-                    shutdown_err = Some("duplex shutdown timed out within cleanup budget".into());
+                    push_unique_cleanup_error(
+                        &mut errors,
+                        "duplex shutdown timed out within cleanup budget".into(),
+                    );
                 }
                 None => {
                     clean = false;
                     cancelled = true;
-                    shutdown_err = Some("duplex shutdown cancelled during cleanup".into());
+                    push_unique_cleanup_error(
+                        &mut errors,
+                        "duplex shutdown cancelled during cleanup".into(),
+                    );
                 }
             }
         }
-        if let Some(ref msg) = shutdown_err {
+        for msg in &errors {
             tracing::debug!("speedtest cleanup warning: {msg}");
         }
         drop(self.io);
@@ -3018,8 +3078,9 @@ impl TunneledIo {
             .teardown
             .finish_until_with_cancel(clean, deadline, if clean { cancel } else { None })
             .await;
+        extend_unique_cleanup_errors(&mut errors, None, teardown_res.errors);
         CleanupResult {
-            error: shutdown_err.or(teardown_res.error),
+            errors,
             cancelled: cancelled || teardown_res.cancelled,
         }
     }
@@ -3102,6 +3163,12 @@ impl AsyncWrite for SplitSpeedtestWriter {
     }
 }
 
+#[derive(Debug)]
+struct OpenStreamError {
+    outcome: DirectionOutcome,
+    cleanup_errors: Vec<String>,
+}
+
 enum SpeedtestStream {
     Plain(TunneledIo),
     Tls {
@@ -3118,14 +3185,17 @@ impl SpeedtestStream {
         use_tls: bool,
         tls_cfg: Option<Arc<rustls::ClientConfig>>,
         io_timeout: Duration,
-    ) -> std::result::Result<Self, DirectionOutcome> {
+    ) -> std::result::Result<Self, OpenStreamError> {
         // Validate TLS ServerName BEFORE opening a tunnel stream or spawning a bridge task!
         let server_name = if use_tls {
-            Some(ServerName::try_from(host.to_string()).map_err(|_| {
-                DirectionOutcome::TlsError {
-                    reason: "invalid TLS server name".into(),
-                }
-            })?)
+            Some(
+                ServerName::try_from(host.to_string()).map_err(|_| OpenStreamError {
+                    outcome: DirectionOutcome::TlsError {
+                        reason: "invalid TLS server name".into(),
+                    },
+                    cleanup_errors: Vec::new(),
+                })?,
+            )
         } else {
             None
         };
@@ -3136,11 +3206,17 @@ impl SpeedtestStream {
         };
         let raw_stream = tokio::time::timeout(io_timeout, tunnel.open(&target_addr))
             .await
-            .map_err(|_| DirectionOutcome::Timeout {
-                phase: "tunnel_open".into(),
+            .map_err(|_| OpenStreamError {
+                outcome: DirectionOutcome::Timeout {
+                    phase: "tunnel_open".into(),
+                },
+                cleanup_errors: Vec::new(),
             })?
-            .map_err(|e| DirectionOutcome::IoError {
-                reason: sanitize_error_text(&e.to_string()),
+            .map_err(|e| OpenStreamError {
+                outcome: DirectionOutcome::IoError {
+                    reason: sanitize_error_text(&e.to_string()),
+                },
+                cleanup_errors: Vec::new(),
             })?;
         let tun_io = TunneledIo::new(raw_stream);
         let Some(server_name) = server_name else {
@@ -3155,15 +3231,21 @@ impl SpeedtestStream {
                 teardown,
             }),
             Ok(Err(e)) => {
-                teardown.finish(false).await;
-                Err(DirectionOutcome::TlsError {
-                    reason: sanitize_error_text(&e.to_string()),
+                let cleanup_errors = teardown.finish(false).await;
+                Err(OpenStreamError {
+                    outcome: DirectionOutcome::TlsError {
+                        reason: sanitize_error_text(&e.to_string()),
+                    },
+                    cleanup_errors,
                 })
             }
             Err(_) => {
-                teardown.finish(false).await;
-                Err(DirectionOutcome::Timeout {
-                    phase: "tls_handshake".into(),
+                let cleanup_errors = teardown.finish(false).await;
+                Err(OpenStreamError {
+                    outcome: DirectionOutcome::Timeout {
+                        phase: "tls_handshake".into(),
+                    },
+                    cleanup_errors,
                 })
             }
         }
@@ -3266,8 +3348,8 @@ impl SpeedtestStream {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    async fn finish(self, clean: bool) -> Option<String> {
-        self.finish_with_cancel(clean, None).await.error
+    async fn finish(self, clean: bool) -> Vec<String> {
+        self.finish_with_cancel(clean, None).await.errors
     }
 
     async fn finish_with_cancel(
@@ -3285,22 +3367,27 @@ impl SpeedtestStream {
                 }
             }
             Self::Tls { mut tls, teardown } => {
-                let mut shutdown_err: Option<String> = None;
+                let mut errors: Vec<String> = Vec::new();
                 let mut teardown_clean = clean;
                 let mut cancelled = false;
                 if clean {
                     if cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
                         teardown_clean = false;
                         cancelled = true;
-                        shutdown_err = Some("TLS shutdown cancelled during cleanup".into());
+                        push_unique_cleanup_error(
+                            &mut errors,
+                            "TLS shutdown cancelled during cleanup".into(),
+                        );
                     } else {
                         let shutdown_budget = deadline
                             .saturating_duration_since(tokio::time::Instant::now())
                             .min(BRIDGE_CLEAN_CLOSE_GRACE);
                         if shutdown_budget.is_zero() {
                             teardown_clean = false;
-                            shutdown_err =
-                                Some("TLS shutdown skipped: cleanup budget exhausted".into());
+                            push_unique_cleanup_error(
+                                &mut errors,
+                                "TLS shutdown skipped: cleanup budget exhausted".into(),
+                            );
                         } else {
                             let step = if let Some(rx) = cancel.as_deref_mut() {
                                 tokio::select! {
@@ -3315,26 +3402,33 @@ impl SpeedtestStream {
                                 Some(Ok(Ok(()))) => {}
                                 Some(Ok(Err(e))) => {
                                     teardown_clean = false;
-                                    shutdown_err = Some(format!(
-                                        "TLS shutdown failed during cleanup: {}",
-                                        sanitize_error_text(&e.to_string())
-                                    ));
+                                    push_unique_cleanup_error(
+                                        &mut errors,
+                                        format!(
+                                            "TLS shutdown failed during cleanup: {}",
+                                            sanitize_error_text(&e.to_string())
+                                        ),
+                                    );
                                 }
                                 Some(Err(_)) => {
                                     teardown_clean = false;
-                                    shutdown_err =
-                                        Some("TLS shutdown timed out within cleanup budget".into());
+                                    push_unique_cleanup_error(
+                                        &mut errors,
+                                        "TLS shutdown timed out within cleanup budget".into(),
+                                    );
                                 }
                                 None => {
                                     teardown_clean = false;
                                     cancelled = true;
-                                    shutdown_err =
-                                        Some("TLS shutdown cancelled during cleanup".into());
+                                    push_unique_cleanup_error(
+                                        &mut errors,
+                                        "TLS shutdown cancelled during cleanup".into(),
+                                    );
                                 }
                             }
                         }
                     }
-                    if let Some(ref msg) = shutdown_err {
+                    for msg in &errors {
                         tracing::debug!("speedtest cleanup warning: {msg}");
                     }
                 }
@@ -3346,8 +3440,9 @@ impl SpeedtestStream {
                         if teardown_clean { cancel } else { None },
                     )
                     .await;
+                extend_unique_cleanup_errors(&mut errors, None, teardown_res.errors);
                 CleanupResult {
-                    error: shutdown_err.or(teardown_res.error),
+                    errors,
                     cancelled: cancelled || teardown_res.cancelled,
                 }
             }
@@ -3402,64 +3497,166 @@ pub(crate) async fn benchmark_over_echo_with_options(
 
     // 1. RTT & jitter via 32-byte echo pings over one tunneled stream.
     let mut rtt_samples = Vec::with_capacity(probes);
+    let mut rtt_fatal_outcome: Option<DirectionOutcome> = None;
     {
-        let stream = tokio::time::timeout(io_timeout, tunnel.open(echo_target))
-            .await
-            .context("open RTT stream timed out")?
-            .map_err(|e| anyhow!("open RTT stream: {}", sanitize_error_text(&e.to_string())))?;
-        let probe_res: Result<()> = async {
-            for i in 0..probes {
-                if *cancel.borrow() {
-                    anyhow::bail!("cancelled");
-                }
-                let mut pkt = [0u8; 32];
-                pkt[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                let t0 = Instant::now();
-                tokio::time::timeout(io_timeout, stream.send(pkt.to_vec().into()))
-                    .await
-                    .context("RTT ping send timed out")?
-                    .map_err(|e| {
-                        anyhow!("RTT ping send: {}", sanitize_error_text(&e.to_string()))
-                    })?;
-                let mut echoed = Vec::with_capacity(32);
-                while echoed.len() < pkt.len() {
-                    let chunk = tokio::time::timeout(io_timeout, stream.recv())
-                        .await
-                        .context("RTT ping recv timed out")?
-                        .map_err(|e| {
-                            anyhow!("RTT ping recv: {}", sanitize_error_text(&e.to_string()))
-                        })?;
-                    if chunk.is_empty() {
-                        anyhow::bail!("unexpected EOF during RTT probe");
-                    }
-                    echoed.extend_from_slice(&chunk);
-                }
-                anyhow::ensure!(
-                    echoed.len() == pkt.len() && echoed == pkt,
-                    "RTT echo payload mismatch (len={})",
-                    echoed.len()
-                );
-                rtt_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let open_res = tokio::time::timeout(io_timeout, tunnel.open(echo_target)).await;
+        match open_res {
+            Err(_) => {
+                rtt_fatal_outcome = Some(DirectionOutcome::Timeout {
+                    phase: "tunnel_open".into(),
+                });
             }
-            Ok(())
+            Ok(Err(e)) => {
+                rtt_fatal_outcome = Some(DirectionOutcome::IoError {
+                    reason: format!("open RTT stream: {}", sanitize_error_text(&e.to_string())),
+                });
+            }
+            Ok(Ok(stream)) => {
+                let probe_res: std::result::Result<(), DirectionOutcome> = async {
+                    for i in 0..probes {
+                        if *cancel.borrow() {
+                            return Err(DirectionOutcome::Cancelled);
+                        }
+                        let mut pkt = [0u8; 32];
+                        pkt[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                        let t0 = Instant::now();
+                        let send_step = tokio::select! {
+                            biased;
+                            _ = cancel.wait_for(|v| *v) => return Err(DirectionOutcome::Cancelled),
+                            r = tokio::time::timeout(io_timeout, stream.send(pkt.to_vec().into())) => r,
+                        };
+                        match send_step {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                return Err(DirectionOutcome::IoError {
+                                    reason: format!(
+                                        "RTT ping send: {}",
+                                        sanitize_error_text(&e.to_string())
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(DirectionOutcome::Timeout {
+                                    phase: "rtt_probe_send".into(),
+                                });
+                            }
+                        }
+                        let mut echoed = Vec::with_capacity(32);
+                        while echoed.len() < pkt.len() {
+                            let recv_step = tokio::select! {
+                                biased;
+                                _ = cancel.wait_for(|v| *v) => {
+                                    return Err(DirectionOutcome::Cancelled);
+                                }
+                                r = tokio::time::timeout(io_timeout, stream.recv()) => r,
+                            };
+                            let chunk = match recv_step {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(e)) => {
+                                    return Err(DirectionOutcome::IoError {
+                                        reason: format!(
+                                            "RTT ping recv: {}",
+                                            sanitize_error_text(&e.to_string())
+                                        ),
+                                    });
+                                }
+                                Err(_) => {
+                                    return Err(DirectionOutcome::Timeout {
+                                        phase: "rtt_probe_recv".into(),
+                                    });
+                                }
+                            };
+                            if chunk.is_empty() {
+                                return Err(DirectionOutcome::TruncatedBody {
+                                    received: echoed.len() as u64,
+                                    expected: pkt.len() as u64,
+                                });
+                            }
+                            echoed.extend_from_slice(&chunk);
+                        }
+                        if echoed.len() > pkt.len() {
+                            return Err(DirectionOutcome::ExcessBody {
+                                received: echoed.len() as u64,
+                                expected: pkt.len() as u64,
+                            });
+                        }
+                        if echoed != pkt {
+                            return Err(DirectionOutcome::IoError {
+                                reason: format!("RTT echo payload mismatch (len={})", echoed.len()),
+                            });
+                        }
+                        rtt_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Ok(())
+                }
+                .await;
+                let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
+                if let Err(fatal) = probe_res {
+                    if let Some(err) =
+                        bounded_stream_cleanup(stream.as_ref(), false, cleanup_deadline).await
+                    {
+                        push_unique_cleanup_error(&mut cleanup_errors, format!("rtt_probe: {err}"));
+                    }
+                    rtt_fatal_outcome = Some(fatal);
+                } else {
+                    let rtt_cleanup = bounded_stream_cleanup_with_cancel(
+                        stream.as_ref(),
+                        true,
+                        cleanup_deadline,
+                        Some(cancel),
+                    )
+                    .await;
+                    cancelled_during_cleanup |= rtt_cleanup.cancelled;
+                    extend_unique_cleanup_errors(
+                        &mut cleanup_errors,
+                        Some("rtt_probe"),
+                        rtt_cleanup.errors,
+                    );
+                }
+            }
         }
-        .await;
-        let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
-        if probe_res.is_err() {
-            let _ = bounded_stream_cleanup(stream.as_ref(), false, cleanup_deadline).await;
-            probe_res?;
-        }
-        let rtt_cleanup = bounded_stream_cleanup_with_cancel(
-            stream.as_ref(),
-            true,
-            cleanup_deadline,
-            Some(cancel),
-        )
-        .await;
-        cancelled_during_cleanup |= rtt_cleanup.cancelled;
-        if let Some(err) = rtt_cleanup.error {
-            cleanup_errors.push(format!("rtt_probe: {err}"));
-        }
+    }
+
+    if let Some(fatal) = rtt_fatal_outcome {
+        let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
+        let (estimated_wire_bytes, overhead_percent) =
+            estimate_protocol_overhead(bytes, overhead_transport);
+        let status = if matches!(fatal, DirectionOutcome::Cancelled) {
+            RunStatus::Cancelled
+        } else {
+            RunStatus::CompletedWithErrors
+        };
+        return Ok(SpeedtestReport {
+            schema_version: 2,
+            report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
+            status,
+            target_uri_redacted: uri_redacted.to_string(),
+            requested_transport: requested_transport.as_flag().to_string(),
+            transport: actual_transport,
+            transport_source,
+            payload_bytes: bytes,
+            handshake_ms,
+            rtt_min_ms,
+            rtt_avg_ms,
+            rtt_max_ms,
+            jitter_ms,
+            upload_mbps: None,
+            upload_transport_mbps: None,
+            download_mbps: None,
+            upload_duration_ms: None,
+            download_duration_ms: None,
+            upload_written_bytes: 0,
+            upload_mbps_source: None,
+            upload_attestation_note: None,
+            upload_stage: Some("rtt_probe".into()),
+            confirmed_upload_bytes: None,
+            confirmed_download_bytes: 0,
+            upload_outcome: fatal.clone(),
+            download_outcome: fatal,
+            estimated_wire_bytes,
+            overhead_percent,
+            cleanup_errors,
+        });
     }
 
     if cancelled_during_cleanup || *cancel.borrow() {
@@ -3505,17 +3702,91 @@ pub(crate) async fn benchmark_over_echo_with_options(
     //    Enforce BOTH a per-op idle timeout (detects stalls) and an overall transfer deadline
     //    (prevents slow-drip hangs without killing large healthy transfers such as 64 MiB echo).
     let timeouts = TransferTimeouts::for_transfer(bytes, io_timeout);
-    let stream = Arc::new(
-        tokio::time::timeout(timeouts.idle_timeout, tunnel.open(echo_target))
-            .await
-            .context("open throughput stream timed out")?
-            .map_err(|e| {
-                anyhow!(
+    let stream = match tokio::time::timeout(timeouts.idle_timeout, tunnel.open(echo_target)).await {
+        Ok(Ok(s)) => Arc::new(s),
+        Ok(Err(e)) => {
+            let fatal = DirectionOutcome::IoError {
+                reason: format!(
                     "open throughput stream: {}",
                     sanitize_error_text(&e.to_string())
-                )
-            })?,
-    );
+                ),
+            };
+            let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
+            let (estimated_wire_bytes, overhead_percent) =
+                estimate_protocol_overhead(bytes, overhead_transport);
+            return Ok(SpeedtestReport {
+                schema_version: 2,
+                report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
+                status: RunStatus::CompletedWithErrors,
+                target_uri_redacted: uri_redacted.to_string(),
+                requested_transport: requested_transport.as_flag().to_string(),
+                transport: actual_transport,
+                transport_source,
+                payload_bytes: bytes,
+                handshake_ms,
+                rtt_min_ms,
+                rtt_avg_ms,
+                rtt_max_ms,
+                jitter_ms,
+                upload_mbps: None,
+                upload_transport_mbps: None,
+                download_mbps: None,
+                upload_duration_ms: None,
+                download_duration_ms: None,
+                upload_written_bytes: 0,
+                upload_mbps_source: None,
+                upload_attestation_note: None,
+                upload_stage: Some("open".into()),
+                confirmed_upload_bytes: None,
+                confirmed_download_bytes: 0,
+                upload_outcome: fatal.clone(),
+                download_outcome: fatal,
+                estimated_wire_bytes,
+                overhead_percent,
+                cleanup_errors,
+            });
+        }
+        Err(_) => {
+            let fatal = DirectionOutcome::Timeout {
+                phase: "tunnel_open".into(),
+            };
+            let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
+            let (estimated_wire_bytes, overhead_percent) =
+                estimate_protocol_overhead(bytes, overhead_transport);
+            return Ok(SpeedtestReport {
+                schema_version: 2,
+                report_kind: REPORT_KIND_CLI_SPEEDTEST.to_string(),
+                status: RunStatus::CompletedWithErrors,
+                target_uri_redacted: uri_redacted.to_string(),
+                requested_transport: requested_transport.as_flag().to_string(),
+                transport: actual_transport,
+                transport_source,
+                payload_bytes: bytes,
+                handshake_ms,
+                rtt_min_ms,
+                rtt_avg_ms,
+                rtt_max_ms,
+                jitter_ms,
+                upload_mbps: None,
+                upload_transport_mbps: None,
+                download_mbps: None,
+                upload_duration_ms: None,
+                download_duration_ms: None,
+                upload_written_bytes: 0,
+                upload_mbps_source: None,
+                upload_attestation_note: None,
+                upload_stage: Some("open".into()),
+                confirmed_upload_bytes: None,
+                confirmed_download_bytes: 0,
+                upload_outcome: fatal.clone(),
+                download_outcome: fatal,
+                estimated_wire_bytes,
+                overhead_percent,
+                cleanup_errors,
+            });
+        }
+    };
+    let supports_half_close = stream.supports_half_close();
     let send_stream = Arc::clone(&stream);
     let recv_stream = Arc::clone(&stream);
     let idle_timeout = timeouts.idle_timeout;
@@ -3609,7 +3880,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
             offset += n;
         }
         let send_elapsed = t0.elapsed();
-        if send_stream.supports_half_close() {
+        if supports_half_close {
             tokio::time::timeout(idle_timeout, send_stream.shutdown_write())
                 .await
                 .map_err(|_| EchoTaskErr::Timeout("echo_shutdown_write"))?
@@ -3655,7 +3926,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
             received += chunk.len();
         }
         let transfer_elapsed = t0.elapsed();
-        if recv_stream.supports_half_close() {
+        let eof_verified = if supports_half_close {
             let tail = tokio::time::timeout(idle_timeout, recv_stream.recv())
                 .await
                 .map_err(|_| EchoTaskErr::Timeout("echo_recv_eof"))?
@@ -3666,12 +3937,31 @@ pub(crate) async fn benchmark_over_echo_with_options(
                     expected: bytes as u64,
                 });
             }
-        }
-        Ok::<(usize, Duration), EchoTaskErr>((received, transfer_elapsed))
+            true
+        } else {
+            // Non-half-close transport cannot signal write-side FIN without closing the stream.
+            // Still probe briefly for an immediate separate trailing excess chunk (or early remote
+            // EOF / I/O error), and ONLY mark EOF verified if the peer explicitly sent EOF.
+            let probe_budget = ECHO_NO_HALF_CLOSE_TAIL_PROBE.min(idle_timeout);
+            match tokio::time::timeout(probe_budget, recv_stream.recv()).await {
+                Ok(Ok(tail)) if tail.is_empty() => true,
+                Ok(Ok(tail)) => {
+                    return Err(EchoTaskErr::ExcessBody {
+                        received: (bytes as u64).saturating_add(tail.len() as u64),
+                        expected: bytes as u64,
+                    });
+                }
+                Ok(Err(e)) => {
+                    return Err(EchoTaskErr::Io(sanitize_error_text(&e.to_string())));
+                }
+                Err(_) => false,
+            }
+        };
+        Ok::<(usize, Duration, bool), EchoTaskErr>((received, transfer_elapsed, eof_verified))
     })));
 
     let mut up_result: Option<std::result::Result<Duration, EchoTaskErr>> = None;
-    let mut down_result: Option<std::result::Result<(usize, Duration), EchoTaskErr>> = None;
+    let mut down_result: Option<std::result::Result<(usize, Duration, bool), EchoTaskErr>> = None;
     let mut abort_outcome: Option<DirectionOutcome> = None;
 
     let deadline = tokio::time::sleep(timeouts.overall_deadline);
@@ -3725,7 +4015,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 .await
                 .err_message()
         {
-            cleanup_errors.push(format!("echo: {err}"));
+            push_unique_cleanup_error(&mut cleanup_errors, format!("echo: {err}"));
         }
         if down_result.is_none()
             && let Some(err) = receiver
@@ -3733,12 +4023,12 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 .await
                 .err_message()
         {
-            cleanup_errors.push(format!("echo: {err}"));
+            push_unique_cleanup_error(&mut cleanup_errors, format!("echo: {err}"));
         }
         if let Some(err) =
             bounded_stream_cleanup(stream.as_ref().as_ref(), false, cleanup_deadline).await
         {
-            cleanup_errors.push(format!("echo: {err}"));
+            push_unique_cleanup_error(&mut cleanup_errors, format!("echo: {err}"));
         }
     } else {
         let stream_res = bounded_stream_cleanup_with_cancel(
@@ -3749,76 +4039,84 @@ pub(crate) async fn benchmark_over_echo_with_options(
         )
         .await;
         cancelled_during_cleanup |= stream_res.cancelled;
-        if let Some(err) = stream_res.error {
-            cleanup_errors.push(format!("echo: {err}"));
-        }
+        extend_unique_cleanup_errors(&mut cleanup_errors, Some("echo"), stream_res.errors);
     }
 
     let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
     let (estimated_wire_bytes, overhead_percent) =
         estimate_protocol_overhead(bytes, overhead_transport);
 
-    let (upload_outcome, upload_transport_mbps, upload_mbps, upload_duration_ms, confirmed_up) =
-        match (&abort_outcome, &up_result, &down_result) {
-            (Some(ab), _, _) => (ab.clone(), None, None, None, None),
-            (None, Some(Ok(send_elapsed)), Some(Ok((recv_n, total_elapsed))))
-                if *recv_n == bytes =>
-            {
-                // Transport estimate = local send time; confirmed upload = full echo round-trip
-                // ONLY when exact byte count AND exact byte-by-offset payload matched with zero
-                // excess tail bytes.
-                (
-                    DirectionOutcome::Ok,
-                    Some(compute_mbps(bytes as u64, *send_elapsed)),
-                    Some(compute_mbps(bytes as u64, *total_elapsed)),
-                    Some(total_elapsed.as_secs_f64() * 1000.0),
-                    Some(bytes as u64),
-                )
-            }
-            (None, Some(Err(e)), _) => (e.clone().into_outcome(), None, None, None, None),
-            (None, _, Some(Err(e))) => (e.clone().into_outcome(), None, None, None, None),
-            (None, _, Some(Ok((recv_n, _)))) if *recv_n > bytes => (
-                DirectionOutcome::ExcessBody {
-                    received: *recv_n as u64,
-                    expected: bytes as u64,
-                },
-                None,
-                None,
-                None,
-                None,
-            ),
-            (None, _, Some(Ok((recv_n, _)))) => (
-                DirectionOutcome::TruncatedBody {
-                    received: *recv_n as u64,
-                    expected: bytes as u64,
-                },
-                None,
-                None,
-                None,
-                None,
-            ),
-            _ => (
-                DirectionOutcome::TruncatedBody {
-                    received: 0,
-                    expected: bytes as u64,
-                },
-                None,
-                None,
-                None,
-                None,
-            ),
-        };
+    let (
+        upload_outcome,
+        upload_transport_mbps,
+        upload_mbps,
+        upload_duration_ms,
+        confirmed_up,
+        echo_eof_verified,
+    ) = match (&abort_outcome, &up_result, &down_result) {
+        (Some(ab), _, _) => (ab.clone(), None, None, None, None, false),
+        (None, Some(Ok(send_elapsed)), Some(Ok((recv_n, total_elapsed, eof_verified))))
+            if *recv_n == bytes =>
+        {
+            // Transport estimate = local send time; confirmed upload = full echo round-trip
+            // ONLY when exact byte count AND exact byte-by-offset payload matched AND remote EOF
+            // was verified with zero excess tail bytes.
+            (
+                DirectionOutcome::Ok,
+                Some(compute_mbps(bytes as u64, *send_elapsed)),
+                Some(compute_mbps(bytes as u64, *total_elapsed)),
+                Some(total_elapsed.as_secs_f64() * 1000.0),
+                eof_verified.then_some(bytes as u64),
+                *eof_verified,
+            )
+        }
+        (None, Some(Err(e)), _) => (e.clone().into_outcome(), None, None, None, None, false),
+        (None, _, Some(Err(e))) => (e.clone().into_outcome(), None, None, None, None, false),
+        (None, _, Some(Ok((recv_n, _, _)))) if *recv_n > bytes => (
+            DirectionOutcome::ExcessBody {
+                received: *recv_n as u64,
+                expected: bytes as u64,
+            },
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        (None, _, Some(Ok((recv_n, _, _)))) => (
+            DirectionOutcome::TruncatedBody {
+                received: *recv_n as u64,
+                expected: bytes as u64,
+            },
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        _ => (
+            DirectionOutcome::TruncatedBody {
+                received: 0,
+                expected: bytes as u64,
+            },
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+    };
 
     let (download_outcome, download_mbps, download_duration_ms, confirmed_down) =
         match (&abort_outcome, &down_result) {
             (Some(ab), _) => (ab.clone(), None, None, 0u64),
-            (None, Some(Ok((recv_n, total_elapsed)))) if *recv_n == bytes => (
+            (None, Some(Ok((recv_n, total_elapsed, _)))) if *recv_n == bytes => (
                 DirectionOutcome::Ok,
                 Some(compute_mbps(*recv_n as u64, *total_elapsed)),
                 Some(total_elapsed.as_secs_f64() * 1000.0),
                 *recv_n as u64,
             ),
-            (None, Some(Ok((recv_n, _)))) if *recv_n > bytes => (
+            (None, Some(Ok((recv_n, _, _)))) if *recv_n > bytes => (
                 DirectionOutcome::ExcessBody {
                     received: *recv_n as u64,
                     expected: bytes as u64,
@@ -3827,7 +4125,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
                 None,
                 0u64,
             ),
-            (None, Some(Ok((recv_n, _)))) => (
+            (None, Some(Ok((recv_n, _, _)))) => (
                 DirectionOutcome::TruncatedBody {
                     received: *recv_n as u64,
                     expected: bytes as u64,
@@ -3850,11 +4148,18 @@ pub(crate) async fn benchmark_over_echo_with_options(
         };
 
     let upload_written_bytes = written_up.load(Ordering::SeqCst);
-    let upload_mbps_source =
+    let (upload_mbps_source, upload_attestation_note) =
         if upload_outcome.is_ok() && download_outcome.is_ok() && upload_mbps.is_some() {
-            Some(UploadMbpsSource::EchoConfirmed)
+            if echo_eof_verified {
+                (Some(UploadMbpsSource::EchoConfirmed), None)
+            } else {
+                (
+                    Some(UploadMbpsSource::EchoUnverifiedEof),
+                    Some(NOTE_ECHO_UNVERIFIED_EOF.to_string()),
+                )
+            }
         } else {
-            None
+            (None, None)
         };
     let upload_stage = if upload_outcome.is_ok() {
         Some("complete".to_string())
@@ -3887,7 +4192,7 @@ pub(crate) async fn benchmark_over_echo_with_options(
         download_duration_ms,
         upload_written_bytes,
         upload_mbps_source,
-        upload_attestation_note: None,
+        upload_attestation_note,
         upload_stage,
         confirmed_upload_bytes: confirmed_up,
         confirmed_download_bytes: confirmed_down,
@@ -3913,7 +4218,7 @@ struct HttpPostResult {
     attestation_note: Option<String>,
     stage: Option<String>,
     confirmed_bytes: Option<u64>,
-    cleanup_error: Option<String>,
+    cleanup_errors: Vec<String>,
     cancelled_during_cleanup: bool,
 }
 
@@ -4199,7 +4504,7 @@ async fn execute_http_post_upload_with_timeouts(
                 attestation_note: None,
                 stage: Some(stage_at_stop.to_string()),
                 confirmed_bytes: None,
-                cleanup_error: None,
+                cleanup_errors: Vec::new(),
                 cancelled_during_cleanup: false,
             }
         }
@@ -4223,7 +4528,7 @@ async fn execute_http_post_upload_with_timeouts(
                         attestation_note: Some(NOTE_EARLY_2XX_BEFORE_BODY_COMPLETE.into()),
                         stage: Some("complete".into()),
                         confirmed_bytes: None,
-                        cleanup_error: None,
+                        cleanup_errors: Vec::new(),
                         cancelled_during_cleanup: false,
                     }
                 }
@@ -4237,7 +4542,7 @@ async fn execute_http_post_upload_with_timeouts(
                     attestation_note: None,
                     stage: Some("complete".into()),
                     confirmed_bytes: Some(confirmed),
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
                 ConfirmedBytesHeader::Missing => HttpPostResult {
@@ -4250,7 +4555,7 @@ async fn execute_http_post_upload_with_timeouts(
                     attestation_note: Some(NOTE_2XX_WITHOUT_ATTESTED_BYTES.into()),
                     stage: Some("complete".into()),
                     confirmed_bytes: None,
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
                 ConfirmedBytesHeader::Undercount {
@@ -4271,7 +4576,7 @@ async fn execute_http_post_upload_with_timeouts(
                     )),
                     stage: Some("verify_confirmed_bytes".into()),
                     confirmed_bytes: Some(confirmed),
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
                 ConfirmedBytesHeader::Overcount {
@@ -4292,7 +4597,7 @@ async fn execute_http_post_upload_with_timeouts(
                     )),
                     stage: Some("verify_confirmed_bytes".into()),
                     confirmed_bytes: None,
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
                 ConfirmedBytesHeader::InvalidSyntax { .. } => HttpPostResult {
@@ -4307,7 +4612,7 @@ async fn execute_http_post_upload_with_timeouts(
                     attestation_note: None,
                     stage: Some("verify_confirmed_bytes".into()),
                     confirmed_bytes: None,
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
                 ConfirmedBytesHeader::ConflictingDuplicate { .. } => HttpPostResult {
@@ -4322,7 +4627,7 @@ async fn execute_http_post_upload_with_timeouts(
                     attestation_note: None,
                     stage: Some("verify_confirmed_bytes".into()),
                     confirmed_bytes: None,
-                    cleanup_error: None,
+                    cleanup_errors: Vec::new(),
                     cancelled_during_cleanup: false,
                 },
             }
@@ -4372,7 +4677,7 @@ async fn execute_http_post_upload_with_timeouts(
                 attestation_note: None,
                 stage: Some(stage_at_stop.to_string()),
                 confirmed_bytes: None,
-                cleanup_error: None,
+                cleanup_errors: Vec::new(),
                 cancelled_during_cleanup: false,
             }
         }
@@ -4386,7 +4691,7 @@ async fn execute_http_post_upload_with_timeouts(
             attestation_note: None,
             stage: Some(stage_at_stop.to_string()),
             confirmed_bytes: None,
-            cleanup_error: None,
+            cleanup_errors: Vec::new(),
             cancelled_during_cleanup: false,
         },
         // Reader terminated with error/cancel/timeout (either after write succeeded or while
@@ -4401,7 +4706,7 @@ async fn execute_http_post_upload_with_timeouts(
             attestation_note: None,
             stage: Some(stage_at_stop.to_string()),
             confirmed_bytes: None,
-            cleanup_error: None,
+            cleanup_errors: Vec::new(),
             cancelled_during_cleanup: false,
         },
         (Some(Ok(_)), None) | (None, None) => HttpPostResult {
@@ -4416,7 +4721,7 @@ async fn execute_http_post_upload_with_timeouts(
             attestation_note: None,
             stage: Some(stage_at_stop.to_string()),
             confirmed_bytes: None,
-            cleanup_error: None,
+            cleanup_errors: Vec::new(),
             cancelled_during_cleanup: false,
         },
     };
@@ -4424,20 +4729,26 @@ async fn execute_http_post_upload_with_timeouts(
     let clean = result.outcome.is_ok();
     let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
     let mut teardown_clean = clean;
-    let mut shutdown_err: Option<String> = None;
+    let mut post_cleanup_errors: Vec<String> = Vec::new();
     let mut cancelled_during_cleanup = false;
     if clean {
         if *cancel.borrow() {
             teardown_clean = false;
             cancelled_during_cleanup = true;
-            shutdown_err = Some("POST writer shutdown cancelled during cleanup".into());
+            push_unique_cleanup_error(
+                &mut post_cleanup_errors,
+                "POST writer shutdown cancelled during cleanup".into(),
+            );
         } else {
             let shutdown_budget = cleanup_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(BRIDGE_CLEAN_CLOSE_GRACE);
             if shutdown_budget.is_zero() {
                 teardown_clean = false;
-                shutdown_err = Some("writer shutdown skipped: cleanup budget exhausted".into());
+                push_unique_cleanup_error(
+                    &mut post_cleanup_errors,
+                    "writer shutdown skipped: cleanup budget exhausted".into(),
+                );
             } else {
                 let step = tokio::select! {
                     biased;
@@ -4448,25 +4759,33 @@ async fn execute_http_post_upload_with_timeouts(
                     Some(Ok(Ok(()))) => {}
                     Some(Ok(Err(e))) => {
                         teardown_clean = false;
-                        shutdown_err = Some(format!(
-                            "writer shutdown failed during cleanup: {}",
-                            sanitize_error_text(&e.to_string())
-                        ));
+                        push_unique_cleanup_error(
+                            &mut post_cleanup_errors,
+                            format!(
+                                "writer shutdown failed during cleanup: {}",
+                                sanitize_error_text(&e.to_string())
+                            ),
+                        );
                     }
                     Some(Err(_)) => {
                         teardown_clean = false;
-                        shutdown_err =
-                            Some("writer shutdown timed out within cleanup budget".into());
+                        push_unique_cleanup_error(
+                            &mut post_cleanup_errors,
+                            "writer shutdown timed out within cleanup budget".into(),
+                        );
                     }
                     None => {
                         teardown_clean = false;
                         cancelled_during_cleanup = true;
-                        shutdown_err = Some("writer shutdown cancelled during cleanup".into());
+                        push_unique_cleanup_error(
+                            &mut post_cleanup_errors,
+                            "writer shutdown cancelled during cleanup".into(),
+                        );
                     }
                 }
             }
         }
-        if let Some(ref msg) = shutdown_err {
+        for msg in &post_cleanup_errors {
             tracing::debug!("speedtest POST cleanup warning: {msg}");
         }
     }
@@ -4480,7 +4799,8 @@ async fn execute_http_post_upload_with_timeouts(
         )
         .await;
     cancelled_during_cleanup |= teardown_res.cancelled;
-    result.cleanup_error = shutdown_err.or(teardown_res.error);
+    extend_unique_cleanup_errors(&mut post_cleanup_errors, None, teardown_res.errors);
+    result.cleanup_errors = post_cleanup_errors;
     result.cancelled_during_cleanup = cancelled_during_cleanup;
     result
 }
@@ -4521,8 +4841,13 @@ pub(crate) async fn benchmark_over_http_endpoint(
                 .await
             {
                 Ok(c) => c,
-                Err(outcome) => {
-                    rtt_fatal_outcome = Some(outcome);
+                Err(open_err) => {
+                    extend_unique_cleanup_errors(
+                        &mut cleanup_errors,
+                        Some("rtt_probe"),
+                        open_err.cleanup_errors,
+                    );
+                    rtt_fatal_outcome = Some(open_err.outcome);
                     break;
                 }
             };
@@ -4532,16 +4857,20 @@ pub(crate) async fn benchmark_over_http_endpoint(
             .write_all_bounded(req.as_bytes(), io_timeout, cancel)
             .await
         {
-            if let Some(err) = conn.finish(false).await {
-                cleanup_errors.push(format!("rtt_probe: {err}"));
-            }
+            extend_unique_cleanup_errors(
+                &mut cleanup_errors,
+                Some("rtt_probe"),
+                conn.finish(false).await,
+            );
             rtt_fatal_outcome = Some(outcome);
             break;
         }
         if let Err(outcome) = conn.flush_bounded(io_timeout, cancel).await {
-            if let Some(err) = conn.finish(false).await {
-                cleanup_errors.push(format!("rtt_probe: {err}"));
-            }
+            extend_unique_cleanup_errors(
+                &mut cleanup_errors,
+                Some("rtt_probe"),
+                conn.finish(false).await,
+            );
             rtt_fatal_outcome = Some(outcome);
             break;
         }
@@ -4552,9 +4881,7 @@ pub(crate) async fn benchmark_over_http_endpoint(
         let fin = conn
             .finish_with_cancel(ok, if ok { Some(cancel) } else { None })
             .await;
-        if let Some(err) = fin.error {
-            cleanup_errors.push(format!("rtt_probe: {err}"));
-        }
+        extend_unique_cleanup_errors(&mut cleanup_errors, Some("rtt_probe"), fin.errors);
         if !ok {
             rtt_fatal_outcome = Some(resp.outcome);
             break;
@@ -4613,7 +4940,14 @@ pub(crate) async fn benchmark_over_http_endpoint(
     let (download_outcome, download_mbps, download_duration_ms, confirmed_download_bytes) = {
         match SpeedtestStream::open(tunnel, host, port, use_tls, tls_cfg.clone(), io_timeout).await
         {
-            Err(outcome) => (outcome, None, None, 0u64),
+            Err(open_err) => {
+                extend_unique_cleanup_errors(
+                    &mut cleanup_errors,
+                    Some("download"),
+                    open_err.cleanup_errors,
+                );
+                (open_err.outcome, None, None, 0u64)
+            }
             Ok(mut conn) => {
                 let req = format!(
                     "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
@@ -4623,14 +4957,18 @@ pub(crate) async fn benchmark_over_http_endpoint(
                     .write_all_bounded(req.as_bytes(), io_timeout, cancel)
                     .await;
                 if let Err(outcome) = write_res {
-                    if let Some(err) = conn.finish(false).await {
-                        cleanup_errors.push(format!("download: {err}"));
-                    }
+                    extend_unique_cleanup_errors(
+                        &mut cleanup_errors,
+                        Some("download"),
+                        conn.finish(false).await,
+                    );
                     (outcome, None, None, 0u64)
                 } else if let Err(outcome) = conn.flush_bounded(io_timeout, cancel).await {
-                    if let Some(err) = conn.finish(false).await {
-                        cleanup_errors.push(format!("download: {err}"));
-                    }
+                    extend_unique_cleanup_errors(
+                        &mut cleanup_errors,
+                        Some("download"),
+                        conn.finish(false).await,
+                    );
                     (outcome, None, None, 0u64)
                 } else {
                     let resp = conn
@@ -4642,9 +4980,7 @@ pub(crate) async fn benchmark_over_http_endpoint(
                         .finish_with_cancel(ok, if ok { Some(cancel) } else { None })
                         .await;
                     cancelled_during_cleanup |= fin.cancelled;
-                    if let Some(err) = fin.error {
-                        cleanup_errors.push(format!("download: {err}"));
-                    }
+                    extend_unique_cleanup_errors(&mut cleanup_errors, Some("download"), fin.errors);
                     if ok {
                         (
                             DirectionOutcome::Ok,
@@ -4678,7 +5014,7 @@ pub(crate) async fn benchmark_over_http_endpoint(
             attestation_note: None,
             stage: Some("skipped_rate_limited".into()),
             confirmed_bytes: None,
-            cleanup_error: None,
+            cleanup_errors: Vec::new(),
             cancelled_during_cleanup: false,
         }
     } else if cancelled_during_cleanup || *cancel.borrow() {
@@ -4692,13 +5028,13 @@ pub(crate) async fn benchmark_over_http_endpoint(
             attestation_note: None,
             stage: Some("cancelled".into()),
             confirmed_bytes: None,
-            cleanup_error: None,
+            cleanup_errors: Vec::new(),
             cancelled_during_cleanup: false,
         }
     } else {
         match SpeedtestStream::open(tunnel, host, port, use_tls, tls_cfg, io_timeout).await {
-            Err(outcome) => HttpPostResult {
-                outcome,
+            Err(open_err) => HttpPostResult {
+                outcome: open_err.outcome,
                 mbps: None,
                 transport_mbps: None,
                 duration_ms: None,
@@ -4707,16 +5043,14 @@ pub(crate) async fn benchmark_over_http_endpoint(
                 attestation_note: None,
                 stage: Some("open".into()),
                 confirmed_bytes: None,
-                cleanup_error: None,
+                cleanup_errors: open_err.cleanup_errors,
                 cancelled_during_cleanup: false,
             },
             Ok(conn) => execute_http_post_upload(conn, host, bytes, io_timeout, cancel).await,
         }
     };
     cancelled_during_cleanup |= post.cancelled_during_cleanup;
-    if let Some(err) = post.cleanup_error {
-        cleanup_errors.push(format!("upload: {err}"));
-    }
+    extend_unique_cleanup_errors(&mut cleanup_errors, Some("upload"), post.cleanup_errors);
 
     let (rtt_min_ms, rtt_avg_ms, rtt_max_ms, jitter_ms) = summarize_rtt(&rtt_samples);
     let (estimated_wire_bytes, overhead_percent) =
@@ -4879,6 +5213,10 @@ pub fn render_table(report: &SpeedtestReport) -> String {
                     .upload_attestation_note
                     .as_deref()
                     .unwrap_or(NOTE_2XX_WITHOUT_ATTESTED_BYTES),
+                Some(UploadMbpsSource::EchoUnverifiedEof) => report
+                    .upload_attestation_note
+                    .as_deref()
+                    .unwrap_or(NOTE_ECHO_UNVERIFIED_EOF),
                 Some(UploadMbpsSource::EchoConfirmed) => "echo_confirmed",
                 Some(UploadMbpsSource::ServerConfirmed) => "server_confirmed",
                 None if report.confirmed_upload_bytes.is_some() => "unknown_source",
@@ -7159,7 +7497,13 @@ mod tests {
             Duration::from_secs(1),
         )
         .await;
-        assert!(matches!(bad_sni, Err(DirectionOutcome::TlsError { .. })));
+        assert!(matches!(
+            bad_sni,
+            Err(OpenStreamError {
+                outcome: DirectionOutcome::TlsError { .. },
+                ref cleanup_errors,
+            }) if cleanup_errors.is_empty()
+        ));
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
@@ -9030,7 +9374,7 @@ mod tests {
         .await
         .unwrap();
         let t_clean = Instant::now();
-        let clean_err = tokio::time::timeout(Duration::from_millis(1200), conn_clean.finish(true))
+        let clean_errs = tokio::time::timeout(Duration::from_millis(1200), conn_clean.finish(true))
             .await
             .expect(
                 "SpeedtestStream::finish(true) with stuck close() MUST terminate within CLEANUP_BUDGET",
@@ -9041,10 +9385,10 @@ mod tests {
             t_clean.elapsed()
         );
         assert!(
-            clean_err
-                .as_deref()
-                .is_some_and(|m| m.contains("timed out") || m.contains("close")),
-            "secondary cleanup timeout should be recorded, got {clean_err:?}"
+            clean_errs
+                .iter()
+                .any(|m| m.contains("timed out") || m.contains("close")),
+            "secondary cleanup timeout should be recorded, got {clean_errs:?}"
         );
 
         // 2b. TLS SpeedtestStream::finish(true) with stuck send/close/reset MUST also terminate
@@ -9196,7 +9540,7 @@ mod tests {
         .unwrap();
         freeze.store(true, Ordering::SeqCst);
         let t_tls_clean = Instant::now();
-        let tls_clean_err = tokio::time::timeout(
+        let tls_clean_errs = tokio::time::timeout(
             Duration::from_millis(1200),
             tls_conn.finish(true),
         )
@@ -9209,7 +9553,7 @@ mod tests {
             t_tls_clean.elapsed()
         );
         assert!(
-            tls_clean_err.is_some(),
+            !tls_clean_errs.is_empty(),
             "stuck TLS shutdown/reset should record secondary cleanup failure"
         );
 
@@ -9611,7 +9955,7 @@ mod tests {
                     "duration must preserve max(read_duration, write_duration) (>=180ms, tls={use_tls}), got {:?}",
                     res.duration_ms
                 );
-                assert_eq!(res.cleanup_error, None);
+                assert!(res.cleanup_errors.is_empty());
             }
 
             // (b) Payload SMALLER than 64 KiB duplex buffer (8 KiB) + slow bridge flush + early
@@ -9761,7 +10105,7 @@ mod tests {
                     "honest slow-flush POST duration should reflect flush delay (tls={use_tls}), got {:?}",
                     res.duration_ms
                 );
-                assert_eq!(res.cleanup_error, None);
+                assert!(res.cleanup_errors.is_empty());
             }
 
             // (d) Early non-2xx error (413) over BOTH HTTP and TLS -> stops immediately, no Mbps!
@@ -10700,10 +11044,20 @@ mod tests {
                 report
                     .cleanup_errors
                     .iter()
-                    .any(|e| e.starts_with("download:")),
-                "download cleanup error must be recorded, got {:?}",
+                    .any(|e| e.starts_with("download:") && e.contains("clean close grace")),
+                "download pump grace timeout must be preserved, got {:?}",
                 report.cleanup_errors
             );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("download:") && e.contains("stream reset timed out")),
+                "download hung reset timeout must ALSO be preserved (not dropped by Option::or), got {:?}",
+                report.cleanup_errors
+            );
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
         }
 
         // 6. Echo RTT and Echo throughput hung `close()` MUST NOT remain RunStatus::Complete!
@@ -10876,7 +11230,7 @@ mod tests {
                 t0.elapsed()
             );
             assert!(fin.cancelled);
-            assert!(fin.error.is_some());
+            assert!(!fin.errors.is_empty());
             assert!(reset_called.load(Ordering::SeqCst));
         }
 
@@ -10976,5 +11330,1062 @@ mod tests {
                 "dropping SpeedtestStream::finish mid-await MUST immediately abort the pump task"
             );
         }
+    }
+
+    /// M6 (Round 4): Separate trailing excess chunks MUST be rejected on BOTH
+    /// `supports_half_close == true` AND `supports_half_close == false` (failing BOTH upload
+    /// and download with `ExcessBody`), AND a healthy non-half-close echo run where remote EOF
+    /// cannot be verified MUST be marked `EchoUnverifiedEof` and excluded from confirmed medians.
+    #[tokio::test]
+    async fn m6_echo_non_half_close_catches_separate_trailing_chunk_and_marks_unverified_eof() {
+        struct ConfigurableHalfCloseTcpStream {
+            reader: tokio::sync::Mutex<tokio::net::tcp::OwnedReadHalf>,
+            writer: tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>,
+            half_close: bool,
+        }
+        impl ProxyStream for ConfigurableHalfCloseTcpStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.writer
+                        .lock()
+                        .await
+                        .write_all(&data)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)
+                })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = self
+                        .reader
+                        .lock()
+                        .await
+                        .read(&mut buf)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)?;
+                    buf.truncate(n);
+                    Ok(Bytes::from(buf))
+                })
+            }
+            fn shutdown_write<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.half_close {
+                        self.writer
+                            .lock()
+                            .await
+                            .shutdown()
+                            .await
+                            .map_err(|_| ClientError::ConnectFailed)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let _ = self.writer.lock().await.shutdown().await;
+                    Ok(())
+                })
+            }
+            fn supports_half_close(&self) -> bool {
+                self.half_close
+            }
+        }
+        struct ConfigurableHalfCloseTunnel {
+            half_close: bool,
+        }
+        impl Tunnel for ConfigurableHalfCloseTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let half_close = self.half_close;
+                Box::pin(async move {
+                    let sock = tokio::net::TcpStream::connect(target)
+                        .await
+                        .map_err(|_| ClientError::ConnectFailed)?;
+                    let _ = sock.set_nodelay(true);
+                    let (r, w) = sock.into_split();
+                    Ok(Box::new(ConfigurableHalfCloseTcpStream {
+                        reader: tokio::sync::Mutex::new(r),
+                        writer: tokio::sync::Mutex::new(w),
+                        half_close,
+                    }) as Box<dyn ProxyStream>)
+                })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        const PAYLOAD_BYTES: usize = 4096;
+        const EXTRA: usize = 13;
+        let (_tx, mut cancel) = watch::channel(false);
+
+        // 1. Separate trailing excess chunk MUST fail BOTH upload and download for BOTH
+        //    `supports_half_close == true` AND `supports_half_close == false`!
+        for half_close in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let conn_idx = Arc::new(AtomicUsize::new(0));
+            let srv = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.set_nodelay(true);
+                    let idx = conn_idx.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        if idx == 0 {
+                            let mut buf = [0u8; 64];
+                            loop {
+                                let n = s.read(&mut buf).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = s.shutdown().await;
+                            return;
+                        }
+                        let mut data = Vec::with_capacity(PAYLOAD_BYTES);
+                        let mut tmp = vec![0u8; 32 * 1024];
+                        while data.len() < PAYLOAD_BYTES {
+                            let n = s.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            data.extend_from_slice(&tmp[..n]);
+                        }
+                        // Send exact valid payload first, flush, pause briefly, then send a
+                        // SEPARATE trailing excess chunk without closing first!
+                        let _ = s.write_all(&data).await;
+                        let _ = s.flush().await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let _ = s.write_all(&[0xCCu8; EXTRA]).await;
+                        let _ = s.flush().await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+
+            let tunnel = ConfigurableHalfCloseTunnel { half_close };
+            let report = benchmark_over_echo_with_options(
+                &tunnel,
+                &addr,
+                PAYLOAD_BYTES,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            srv.abort();
+
+            assert_eq!(
+                report.status,
+                RunStatus::CompletedWithErrors,
+                "separate trailing chunk (half_close={half_close}) MUST fail run"
+            );
+            assert_eq!(
+                report.upload_outcome,
+                DirectionOutcome::ExcessBody {
+                    received: (PAYLOAD_BYTES + EXTRA) as u64,
+                    expected: PAYLOAD_BYTES as u64,
+                },
+                "separate trailing chunk (half_close={half_close}) MUST fail upload with ExcessBody"
+            );
+            assert_eq!(
+                report.download_outcome,
+                DirectionOutcome::ExcessBody {
+                    received: (PAYLOAD_BYTES + EXTRA) as u64,
+                    expected: PAYLOAD_BYTES as u64,
+                },
+                "separate trailing chunk (half_close={half_close}) MUST fail download with ExcessBody"
+            );
+            assert!(report.upload_mbps.is_none());
+            assert!(report.download_mbps.is_none());
+            assert_eq!(report.upload_mbps_source, None);
+            assert_eq!(report.confirmed_upload_bytes, None);
+            assert_eq!(report.confirmed_download_bytes, 0);
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
+        }
+
+        // 2. Healthy standard echo server (stays open waiting for client FIN):
+        //    - half_close == true  -> EchoConfirmed, confirmed_upload_bytes = Some(N), enters median
+        //    - half_close == false -> EchoUnverifiedEof, confirmed_upload_bytes = None,
+        //                             explicit attestation note, EXCLUDED from confirmed medians!
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap().to_string();
+        let echo_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                let _ = s.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let hc_report = benchmark_over_echo_with_options(
+            &ConfigurableHalfCloseTunnel { half_close: true },
+            &echo_addr,
+            PAYLOAD_BYTES,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://test#<redacted>",
+            Duration::from_secs(2),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hc_report.status, RunStatus::Complete);
+        assert_eq!(hc_report.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(hc_report.download_outcome, DirectionOutcome::Ok);
+        assert_eq!(
+            hc_report.upload_mbps_source,
+            Some(UploadMbpsSource::EchoConfirmed)
+        );
+        assert_eq!(hc_report.confirmed_upload_bytes, Some(PAYLOAD_BYTES as u64));
+        assert_eq!(hc_report.upload_attestation_note, None);
+        assert!(hc_report.is_upload_server_confirmed());
+        assert_eq!(
+            confirmed_upload_median_mbps(std::slice::from_ref(&hc_report)),
+            hc_report.upload_mbps
+        );
+
+        let no_hc_report = benchmark_over_echo_with_options(
+            &ConfigurableHalfCloseTunnel { half_close: false },
+            &echo_addr,
+            PAYLOAD_BYTES,
+            1,
+            1.0,
+            SpeedtestTransport::Tcp,
+            "leshiy://test#<redacted>",
+            Duration::from_secs(2),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        echo_srv.abort();
+
+        assert_eq!(no_hc_report.status, RunStatus::Complete);
+        assert_eq!(no_hc_report.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(no_hc_report.download_outcome, DirectionOutcome::Ok);
+        assert!(no_hc_report.upload_mbps.is_some());
+        assert!(no_hc_report.download_mbps.is_some());
+        assert_eq!(
+            no_hc_report.upload_mbps_source,
+            Some(UploadMbpsSource::EchoUnverifiedEof)
+        );
+        assert_eq!(no_hc_report.confirmed_upload_bytes, None);
+        assert_eq!(
+            no_hc_report.upload_attestation_note.as_deref(),
+            Some(NOTE_ECHO_UNVERIFIED_EOF)
+        );
+        assert!(!no_hc_report.is_upload_server_confirmed());
+        assert_eq!(
+            confirmed_upload_median_mbps(std::slice::from_ref(&no_hc_report)),
+            None
+        );
+        // Combined slice: ONLY the EOF-verified half-close report contributes to the median.
+        assert_eq!(
+            confirmed_upload_median_mbps(&[hc_report.clone(), no_hc_report.clone()]),
+            hc_report.upload_mbps
+        );
+        let tbl = render_table(&no_hc_report);
+        assert!(
+            tbl.contains(NOTE_ECHO_UNVERIFIED_EOF) && !tbl.contains("echo_confirmed"),
+            "non-half-close echo table must display unverified-EOF note, got:\n{tbl}"
+        );
+        let json = serde_json::to_string(&no_hc_report).unwrap();
+        assert!(json.contains("\"echo_unverified_eof\""));
+        let parsed: SpeedtestReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.status, no_hc_report.status);
+        assert_eq!(
+            parsed.upload_mbps_source,
+            Some(UploadMbpsSource::EchoUnverifiedEof)
+        );
+        assert_eq!(parsed.confirmed_upload_bytes, None);
+        assert_eq!(
+            parsed.upload_attestation_note.as_deref(),
+            Some(NOTE_ECHO_UNVERIFIED_EOF)
+        );
+        assert_eq!(parsed.upload_outcome, DirectionOutcome::Ok);
+        assert_eq!(parsed.download_outcome, DirectionOutcome::Ok);
+        assert!(parsed.cleanup_errors.is_empty());
+        assert!((parsed.upload_mbps.unwrap() - no_hc_report.upload_mbps.unwrap()).abs() < 1e-9);
+        assert!(!parsed.is_upload_server_confirmed());
+
+        // Connection-level confirmed median helper must also exclude EchoUnverifiedEof.
+        let conns = vec![
+            ConnectionMeasurement {
+                conn_index: 0,
+                confirmed_bytes: PAYLOAD_BYTES as u64,
+                duration_ms: 10.0,
+                mbps: Some(50.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(PAYLOAD_BYTES as u64),
+                mbps_source: Some(UploadMbpsSource::EchoConfirmed),
+            },
+            ConnectionMeasurement {
+                conn_index: 1,
+                confirmed_bytes: PAYLOAD_BYTES as u64,
+                duration_ms: 10.0,
+                mbps: Some(999.0),
+                outcome: DirectionOutcome::Ok,
+                written_bytes: Some(PAYLOAD_BYTES as u64),
+                mbps_source: Some(UploadMbpsSource::EchoUnverifiedEof),
+            },
+        ];
+        assert_eq!(
+            confirmed_connection_median_mbps(&conns, Some(PAYLOAD_BYTES as u64)),
+            Some(50.0)
+        );
+        assert_eq!(
+            confirmed_connection_median_mbps(&conns[1..], Some(PAYLOAD_BYTES as u64)),
+            None
+        );
+    }
+
+    /// M7 (Round 4):
+    /// 1. Simultaneous primary connection failure + panicking pump join + hung reset MUST all stay
+    ///    within ONE single 500ms monotonic `CLEANUP_BUDGET` and preserve ALL errors (primary +
+    ///    every distinct cleanup failure, never dropping secondary errors via `Option::or`).
+    /// 2. Early TLS fatal-alert failure AND early TLS handshake timeout with failing/hung teardown
+    ///    MUST surface all teardown errors in `cleanup_errors` while keeping the primary outcome.
+    /// 3. Errored echo RTT probes with failing/hung `reset()` MUST surface teardown errors in
+    ///    `cleanup_errors` while preserving the primary RTT failure outcome.
+    #[tokio::test]
+    async fn m7_simultaneous_primary_failure_pump_panic_and_hung_reset_preserve_all_errors_within_single_deadline()
+     {
+        struct FactoryTunnel {
+            calls: AtomicUsize,
+            factory: Box<dyn Fn(usize) -> Box<dyn ProxyStream> + Send + Sync>,
+        }
+        impl Tunnel for FactoryTunnel {
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _target: &'life1 str,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Box<dyn ProxyStream>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let s = (self.factory)(idx);
+                Box::pin(async move { Ok(s) })
+            }
+            fn closed<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, ()>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { std::future::pending().await })
+            }
+            fn transport_kind(&self) -> Option<TransportKind> {
+                Some(TransportKind::Tcp)
+            }
+        }
+
+        struct CannedHttpStream {
+            resp: Bytes,
+            sent: AtomicBool,
+        }
+        impl ProxyStream for CannedHttpStream {
+            fn send<'life0, 'async_trait>(
+                &'life0 self,
+                _data: Bytes,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn recv<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if !self.sent.swap(true, Ordering::SeqCst) {
+                        Ok(self.resp.clone())
+                    } else {
+                        Ok(Bytes::new())
+                    }
+                })
+            }
+            fn close<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn supports_half_close(&self) -> bool {
+                true
+            }
+        }
+
+        let rtt_200 = Bytes::from_static(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        );
+        let get_200 = {
+            let mut v =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n".to_vec();
+            v.extend_from_slice(&[0x44u8; 128]);
+            Bytes::from(v)
+        };
+
+        // 1. Simultaneous primary connection failure (`send()` -> Err) + panicking pump join
+        //    (`recv()` panics right after `send()` sets send_err) + hung `reset()` during POST:
+        //    ALL 3 errors MUST be preserved within ONE 500ms monotonic CLEANUP_BUDGET!
+        {
+            struct TripleFaultPostStream {
+                send_failed: Arc<tokio::sync::Notify>,
+                reset_called: Arc<AtomicBool>,
+            }
+            impl ProxyStream for TripleFaultPostStream {
+                fn send<'life0, 'async_trait>(
+                    &'life0 self,
+                    _data: Bytes,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move {
+                        self.send_failed.notify_one();
+                        Err(ClientError::ConnectFailed)
+                    })
+                }
+                fn recv<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move {
+                        self.send_failed.notified().await;
+                        // Give `write_fut` a brief moment to observe `send_err` and enter POST's
+                        // `drain_grace` before `down` panics the pump task and drops `rw`.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        panic!("simulated pump join panic during primary connection failure");
+                    })
+                }
+                fn close<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { std::future::pending().await })
+                }
+                fn reset<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move {
+                        self.reset_called.store(true, Ordering::SeqCst);
+                        std::future::pending().await
+                    })
+                }
+                fn supports_half_close(&self) -> bool {
+                    true
+                }
+            }
+
+            let (_tx, mut cancel) = watch::channel(false);
+            let reset_called = Arc::new(AtomicBool::new(false));
+            let reset_c = Arc::clone(&reset_called);
+            let rtt_r = rtt_200.clone();
+            let get_r = get_200.clone();
+            let tunnel = FactoryTunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(move |idx| match idx {
+                    0 => Box::new(CannedHttpStream {
+                        resp: rtt_r.clone(),
+                        sent: AtomicBool::new(false),
+                    }),
+                    1 => Box::new(CannedHttpStream {
+                        resp: get_r.clone(),
+                        sent: AtomicBool::new(false),
+                    }),
+                    _ => Box::new(TripleFaultPostStream {
+                        send_failed: Arc::new(tokio::sync::Notify::new()),
+                        reset_called: Arc::clone(&reset_c),
+                    }),
+                }),
+            };
+
+            let t0 = Instant::now();
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "127.0.0.1",
+                80,
+                false,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            let elapsed = t0.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "primary failure + panicking join + hung reset MUST stay within ONE 500ms budget, took {elapsed:?}"
+            );
+            assert!(reset_called.load(Ordering::SeqCst));
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(report.download_outcome, DirectionOutcome::Ok);
+            assert!(
+                matches!(report.upload_outcome, DirectionOutcome::IoError { .. }),
+                "primary connection IoError MUST be preserved intact, got {:?}",
+                report.upload_outcome
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("upload:") && e.contains("panicked")),
+                "panicking pump join MUST be preserved in cleanup_errors, got {:?}",
+                report.cleanup_errors
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("upload:") && e.contains("stream reset timed out")),
+                "hung stream reset timeout MUST ALSO be preserved in cleanup_errors, got {:?}",
+                report.cleanup_errors
+            );
+            assert!(!report.is_upload_server_confirmed());
+            assert_eq!(confirmed_upload_median_mbps(&[report]), None);
+        }
+
+        // 2a. Early TLS fatal-alert failure + panicking pump join + hung reset during
+        //     `SpeedtestStream::open`: MUST preserve primary `TlsError` AND surface BOTH
+        //     teardown errors in `cleanup_errors` within ONE single 500ms deadline!
+        {
+            struct EarlyTlsAlertPanicHungResetStream {
+                recv_calls: AtomicUsize,
+            }
+            impl ProxyStream for EarlyTlsAlertPanicHungResetStream {
+                fn send<'life0, 'async_trait>(
+                    &'life0 self,
+                    _data: Bytes,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn recv<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move {
+                        let call = self.recv_calls.fetch_add(1, Ordering::SeqCst);
+                        if call == 0 {
+                            // TLS record: Alert (0x15), TLS 1.2 (0x03 0x03), len 2, Fatal (0x02),
+                            // HandshakeFailure (0x28). Written synchronously to duplex, then 2nd
+                            // recv() in the same loop immediately panics the pump task!
+                            Ok(Bytes::from_static(&[
+                                0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28,
+                            ]))
+                        } else {
+                            panic!("simulated pump panic during early TLS handshake failure");
+                        }
+                    })
+                }
+                fn close<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { std::future::pending().await })
+                }
+                fn reset<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { std::future::pending().await })
+                }
+            }
+
+            let (_tx, mut cancel) = watch::channel(false);
+            let tunnel = FactoryTunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(|_| {
+                    Box::new(EarlyTlsAlertPanicHungResetStream {
+                        recv_calls: AtomicUsize::new(0),
+                    })
+                }),
+            };
+            let t0 = Instant::now();
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "localhost",
+                443,
+                true,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            let elapsed = t0.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "early TLS failure + pump panic + hung reset MUST fit within single 500ms budget, took {elapsed:?}"
+            );
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert!(
+                matches!(report.upload_outcome, DirectionOutcome::TlsError { .. }),
+                "primary TlsError must stay intact, got {:?}",
+                report.upload_outcome
+            );
+            assert!(
+                matches!(report.download_outcome, DirectionOutcome::TlsError { .. }),
+                "primary TlsError must stay intact, got {:?}",
+                report.download_outcome
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("rtt_probe:") && e.contains("panicked")),
+                "early TLS teardown pump panic must surface in cleanup_errors, got {:?}",
+                report.cleanup_errors
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("rtt_probe:") && e.contains("stream reset timed out")),
+                "early TLS teardown hung reset must ALSO surface in cleanup_errors, got {:?}",
+                report.cleanup_errors
+            );
+        }
+
+        // 2b. Early TLS handshake timeout + failing `reset()` during `SpeedtestStream::open`:
+        //     MUST preserve primary `Timeout { phase: "tls_handshake" }` AND surface teardown error!
+        {
+            struct EarlyTlsTimeoutFailResetStream;
+            impl ProxyStream for EarlyTlsTimeoutFailResetStream {
+                fn send<'life0, 'async_trait>(
+                    &'life0 self,
+                    _data: Bytes,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn recv<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { std::future::pending().await })
+                }
+                fn close<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn reset<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Err(ClientError::ConnectFailed) })
+                }
+            }
+
+            let (_tx, mut cancel) = watch::channel(false);
+            let tunnel = FactoryTunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(|_| Box::new(EarlyTlsTimeoutFailResetStream)),
+            };
+            let report = benchmark_over_http_endpoint(
+                &tunnel,
+                "localhost",
+                443,
+                true,
+                None,
+                128,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_millis(70),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.status, RunStatus::CompletedWithErrors);
+            assert_eq!(
+                report.upload_outcome,
+                DirectionOutcome::Timeout {
+                    phase: "tls_handshake".into(),
+                }
+            );
+            assert_eq!(
+                report.download_outcome,
+                DirectionOutcome::Timeout {
+                    phase: "tls_handshake".into(),
+                }
+            );
+            assert!(
+                report
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("rtt_probe:") && e.contains("stream reset failed")),
+                "early TLS handshake timeout teardown failure must surface in cleanup_errors, got {:?}",
+                report.cleanup_errors
+            );
+        }
+
+        // 3. Errored echo RTT probe with hung `reset()` AND with failing `reset()`:
+        //    MUST preserve primary RTT failure AND surface teardown error in `cleanup_errors`!
+        {
+            struct EchoRttFaultStream {
+                hang_recv: bool,
+                hang_reset: bool,
+            }
+            impl ProxyStream for EchoRttFaultStream {
+                fn send<'life0, 'async_trait>(
+                    &'life0 self,
+                    _data: Bytes,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn recv<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<Bytes>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    let hang = self.hang_recv;
+                    Box::pin(async move {
+                        if hang {
+                            std::future::pending().await
+                        } else {
+                            Err(ClientError::ConnectFailed)
+                        }
+                    })
+                }
+                fn close<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn reset<'life0, 'async_trait>(
+                    &'life0 self,
+                ) -> BoxFuture<'async_trait, leshiy_client::error::Result<()>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    let hang = self.hang_reset;
+                    Box::pin(async move {
+                        if hang {
+                            std::future::pending().await
+                        } else {
+                            Err(ClientError::ConnectFailed)
+                        }
+                    })
+                }
+            }
+
+            let (_tx, mut cancel) = watch::channel(false);
+            let io_err_tunnel = FactoryTunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(|_| {
+                    Box::new(EchoRttFaultStream {
+                        hang_recv: false,
+                        hang_reset: true,
+                    })
+                }),
+            };
+            let t0 = Instant::now();
+            let report_io = benchmark_over_echo_with_options(
+                &io_err_tunnel,
+                "127.0.0.1:9",
+                2048,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_secs(2),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_millis(850),
+                "errored echo RTT probe + hung reset must fit in ONE 500ms budget, took {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(report_io.status, RunStatus::CompletedWithErrors);
+            assert!(
+                matches!(
+                    report_io.upload_outcome,
+                    DirectionOutcome::IoError { ref reason } if reason.contains("RTT ping recv")
+                ),
+                "primary echo RTT IoError must stay intact, got {:?}",
+                report_io.upload_outcome
+            );
+            assert_eq!(report_io.download_outcome, report_io.upload_outcome);
+            assert!(
+                report_io
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("rtt_probe:") && e.contains("stream reset timed out")),
+                "errored echo RTT hung reset must surface in cleanup_errors, got {:?}",
+                report_io.cleanup_errors
+            );
+            assert!(ensure_cli_report_succeeded(&report_io).is_err());
+
+            let timeout_tunnel = FactoryTunnel {
+                calls: AtomicUsize::new(0),
+                factory: Box::new(|_| {
+                    Box::new(EchoRttFaultStream {
+                        hang_recv: true,
+                        hang_reset: false,
+                    })
+                }),
+            };
+            let report_to = benchmark_over_echo_with_options(
+                &timeout_tunnel,
+                "127.0.0.1:9",
+                2048,
+                1,
+                1.0,
+                SpeedtestTransport::Tcp,
+                "leshiy://test#<redacted>",
+                Duration::from_millis(60),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_to.status, RunStatus::CompletedWithErrors);
+            assert_eq!(
+                report_to.upload_outcome,
+                DirectionOutcome::Timeout {
+                    phase: "rtt_probe_recv".into(),
+                }
+            );
+            assert!(
+                report_to
+                    .cleanup_errors
+                    .iter()
+                    .any(|e| e.starts_with("rtt_probe:") && e.contains("stream reset failed")),
+                "errored echo RTT reset failure must surface in cleanup_errors, got {:?}",
+                report_to.cleanup_errors
+            );
+        }
+    }
+
+    /// M7 (Round 4): Confirmed upload medians and `is_upload_server_confirmed()` MUST explicitly
+    /// exclude cancelled/incomplete runs (`status != RunStatus::Complete`) AND runs with non-empty
+    /// `cleanup_errors`, even when `upload_outcome == Ok`, `confirmed_upload_bytes == Some(bytes)`,
+    /// and `upload_mbps_source == Some(ServerConfirmed | EchoConfirmed)`.
+    #[test]
+    fn m7_confirmed_median_excludes_cancelled_incomplete_and_uncleaned_runs() {
+        let base = SpeedtestReport {
+            schema_version: 2,
+            report_kind: REPORT_KIND_CLI_SPEEDTEST.into(),
+            status: RunStatus::Complete,
+            target_uri_redacted: "leshiy://test#<redacted>".into(),
+            requested_transport: "tcp".into(),
+            transport: "tcp".into(),
+            transport_source: "negotiated".into(),
+            payload_bytes: 4_194_304,
+            handshake_ms: 5.0,
+            rtt_min_ms: 1.0,
+            rtt_avg_ms: 1.5,
+            rtt_max_ms: 2.0,
+            jitter_ms: 0.2,
+            upload_mbps: Some(40.0),
+            upload_transport_mbps: Some(60.0),
+            download_mbps: Some(80.0),
+            upload_duration_ms: Some(100.0),
+            download_duration_ms: Some(50.0),
+            upload_written_bytes: 4_194_304,
+            upload_mbps_source: Some(UploadMbpsSource::ServerConfirmed),
+            upload_attestation_note: None,
+            upload_stage: Some("complete".into()),
+            confirmed_upload_bytes: Some(4_194_304),
+            confirmed_download_bytes: 4_194_304,
+            upload_outcome: DirectionOutcome::Ok,
+            download_outcome: DirectionOutcome::Ok,
+            estimated_wire_bytes: 4_250_000,
+            overhead_percent: 1.3,
+            cleanup_errors: Vec::new(),
+        };
+
+        let mut clean_60 = base.clone();
+        clean_60.upload_mbps = Some(60.0);
+        clean_60.upload_mbps_source = Some(UploadMbpsSource::EchoConfirmed);
+
+        // Excluded #1: status == Cancelled (e.g. cancelled during post-upload teardown)
+        let mut cancelled_run = base.clone();
+        cancelled_run.status = RunStatus::Cancelled;
+        cancelled_run.upload_mbps = Some(999.0);
+
+        // Excluded #2: status == CompletedWithErrors (e.g. download failed or teardown failed)
+        let mut incomplete_run = base.clone();
+        incomplete_run.status = RunStatus::CompletedWithErrors;
+        incomplete_run.upload_mbps = Some(999.0);
+
+        // Excluded #3: status == Stopped
+        let mut stopped_run = base.clone();
+        stopped_run.status = RunStatus::Stopped;
+        stopped_run.upload_mbps = Some(999.0);
+
+        // Excluded #4: status == Complete YET non-empty cleanup_errors (hand-crafted/corrupt report)
+        let mut uncleaned_run = base.clone();
+        uncleaned_run.upload_mbps = Some(999.0);
+        uncleaned_run
+            .cleanup_errors
+            .push("upload: stream close timed out within cleanup budget".into());
+
+        // Excluded #5: non-half-close unverified-EOF echo
+        let mut echo_unverified_eof = base.clone();
+        echo_unverified_eof.upload_mbps = Some(999.0);
+        echo_unverified_eof.upload_mbps_source = Some(UploadMbpsSource::EchoUnverifiedEof);
+        echo_unverified_eof.confirmed_upload_bytes = None;
+
+        assert!(base.is_upload_server_confirmed());
+        assert!(clean_60.is_upload_server_confirmed());
+        assert!(!cancelled_run.is_upload_server_confirmed());
+        assert!(!incomplete_run.is_upload_server_confirmed());
+        assert!(!stopped_run.is_upload_server_confirmed());
+        assert!(!uncleaned_run.is_upload_server_confirmed());
+        assert!(!echo_unverified_eof.is_upload_server_confirmed());
+
+        let excluded = vec![
+            cancelled_run,
+            incomplete_run,
+            stopped_run,
+            uncleaned_run,
+            echo_unverified_eof,
+        ];
+        assert_eq!(
+            confirmed_upload_median_mbps(&excluded),
+            None,
+            "cancelled, incomplete, stopped, uncleaned, and unverified-EOF runs MUST NEVER enter confirmed medians"
+        );
+
+        let mut mixed = vec![base, clean_60];
+        mixed.extend(excluded);
+        assert_eq!(
+            confirmed_upload_median_mbps(&mixed),
+            Some(50.0),
+            "median MUST be computed strictly over clean Complete runs with zero cleanup_errors"
+        );
     }
 }
