@@ -16,18 +16,32 @@ val leshiyVersion: String = run {
 }
 
 fun versionToCode(v: String): Int {
-    val clean = v.trim().substringBefore("+")
-    val core = clean.substringBefore("-")
-    val pre = clean.substringAfter("-", missingDelimiterValue = "").lowercase()
+    val trimmed = v.trim()
+    val clean = if (trimmed.contains("+")) {
+        val build = trimmed.substringAfter("+")
+        require(build.isNotEmpty() && !build.contains("+")) {
+            "Invalid SemVer build metadata in '$v'"
+        }
+        trimmed.substringBefore("+")
+    } else {
+        trimmed
+    }
+    val hasPre = clean.contains("-")
+    val core = if (hasPre) clean.substringBefore("-") else clean
+    val pre = if (hasPre) clean.substringAfter("-") else null
     val parts = core.split(".")
     require(parts.size == 3) {
         "Invalid semantic version '$v': expected MAJOR.MINOR.PATCH"
     }
-    val major = parts[0].trim().toIntOrNull()
+    val canonicalInt = Regex("""^(0|[1-9]\d*)$""")
+    require(parts.all { canonicalInt.matches(it) }) {
+        "Invalid semantic version '$v': core components must be canonical non-negative integers without leading zeros"
+    }
+    val major = parts[0].toIntOrNull()
         ?: throw IllegalArgumentException("Invalid major version in '$v'")
-    val minor = parts[1].trim().toIntOrNull()
+    val minor = parts[1].toIntOrNull()
         ?: throw IllegalArgumentException("Invalid minor version in '$v'")
-    val patch = parts[2].trim().toIntOrNull()
+    val patch = parts[2].toIntOrNull()
         ?: throw IllegalArgumentException("Invalid patch version in '$v'")
     require(major in 0..2099) {
         "Android versionCode overflow: major=$major in '$v' must be in 0..2099"
@@ -38,12 +52,15 @@ fun versionToCode(v: String): Int {
     require(patch in 0..99) {
         "Android versionCode collision risk: patch=$patch in '$v' must be in 0..99"
     }
-    val stage = if (pre.isEmpty()) {
+    val stage = if (pre == null) {
         99
     } else {
-        val match = Regex("""^(alpha|beta|rc)\.?(\d+)$""").matchEntire(pre)
+        // Low-4: Enforce strictly canonical lowercase dot-separated prerelease tags (alpha.N,
+        // beta.N, rc.N with N >= 1 and no leading zeros) so variants like beta1 or BETA.1 are
+        // rejected at build time and can never collide on the same versionCode.
+        val match = Regex("""^(alpha|beta|rc)\.([1-9]\d*)$""").matchEntire(pre)
         require(match != null) {
-            "Unsupported prerelease tag '$pre' in '$v': expected alpha.N, beta.N, or rc.N (explicit numeric suffix required to prevent versionCode collisions)"
+            "Unsupported prerelease tag '$pre' in '$v': expected strictly canonical lowercase dot-separated alpha.N, beta.N, or rc.N (N >= 1, no leading zeros)"
         }
         val channel = match.groupValues[1]
         val preNum = match.groupValues[2].toIntOrNull()

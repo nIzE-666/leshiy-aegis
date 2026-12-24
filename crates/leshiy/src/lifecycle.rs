@@ -477,13 +477,31 @@ pub fn uninstall(config: &str, purge: bool, host: &dyn HostOps) -> Result<()> {
 }
 
 /// Guard against silent downgrade to an older SemVer release without explicit rollback opt-in.
+///
+/// Fails closed if either version is unparseable (M14): an unparseable target is always rejected,
+/// and an unparseable running version is refused unless `allow_downgrade` is explicitly set.
 pub fn check_version_transition(
     target: &str,
     current: &str,
     allow_downgrade: bool,
     flag_hint: &str,
 ) -> Result<()> {
-    if !allow_downgrade && is_downgrade(target, current) {
+    let target_sv = SemVer::parse(target).ok_or_else(|| {
+        anyhow::anyhow!(
+            "refusing transition to invalid SemVer target version {target:?} \
+             (expected [v]MAJOR.MINOR.PATCH[-prerelease][+build])"
+        )
+    })?;
+    let Some(current_sv) = SemVer::parse(current) else {
+        if allow_downgrade {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "cannot verify SemVer order against running version {current:?}; refusing automatic \
+             transition to {target} — pass {flag_hint} to explicitly override"
+        );
+    };
+    if !allow_downgrade && target_sv < current_sv {
         anyhow::bail!(
             "{target} is older than the running {current}; every release carries the same \
              signature, so a valid signature alone cannot stop a rollback to a known-bad \
@@ -691,14 +709,37 @@ struct SemVer {
 
 impl SemVer {
     fn parse(raw: &str) -> Option<Self> {
-        let stripped = raw.trim_start_matches('v');
-        let without_build = stripped.split('+').next()?;
+        let stripped = raw.strip_prefix('v').unwrap_or(raw);
+        let (without_build, build_raw) = match stripped.split_once('+') {
+            Some((before, build)) => (before, Some(build)),
+            None => (stripped, None),
+        };
+        if let Some(build) = build_raw {
+            if build.is_empty() {
+                return None;
+            }
+            for part in build.split('.') {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+            }
+        }
         let (core, pre_raw) = match without_build.split_once('-') {
             Some((c, p)) => (c, Some(p)),
             None => (without_build, None),
         };
         let mut it = core.split('.');
-        let mut next = || it.next()?.parse::<u64>().ok();
+        let mut next = || {
+            let part = it.next()?;
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
         let (major, minor, patch) = (next()?, next()?, next()?);
         if it.next().is_some() {
             return None;
@@ -717,6 +758,9 @@ impl SemVer {
                         return None;
                     }
                     if part.bytes().all(|b| b.is_ascii_digit()) {
+                        if part.len() > 1 && part.starts_with('0') {
+                            return None;
+                        }
                         idents.push(PrereleaseIdent::Num(part.parse::<u64>().ok()?));
                     } else {
                         idents.push(PrereleaseIdent::Alpha(part.to_string()));
@@ -753,13 +797,15 @@ impl PartialOrd for SemVer {
     }
 }
 
-/// Only report a downgrade when both tags are comparable SemVer 2.0.0 versions; an unorderable
-/// tag (e.g. `"nightly"`) is allowed through rather than blocking a legitimate install.
-fn is_downgrade(target: &str, current: &str) -> bool {
-    match (SemVer::parse(target), SemVer::parse(current)) {
-        (Some(t), Some(c)) => t < c,
-        _ => false,
-    }
+/// Compare two SemVer 2.0.0 versions, failing closed (`Err`) when either version is unparseable
+/// (M14: never silently treat unparseable pairs as non-downgrades).
+#[cfg(test)]
+fn is_downgrade(target: &str, current: &str) -> Result<bool> {
+    let t = SemVer::parse(target)
+        .ok_or_else(|| anyhow::anyhow!("unparseable target SemVer version {target:?}"))?;
+    let c = SemVer::parse(current)
+        .ok_or_else(|| anyhow::anyhow!("unparseable current SemVer version {current:?}"))?;
+    Ok(t < c)
 }
 
 /// Validate `owner/name` so it can never inject into a URL/shell.
@@ -775,13 +821,13 @@ fn validate_repo(repo: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a release tag so it can never inject.
+/// Validate a release tag strictly against the SemVer 2.0.0 parser so URL/shell safety and
+/// downgrade ordering stay 100% aligned (accepts optional single `v`, `-prerelease`, `+build`).
 fn validate_version(v: &str) -> Result<()> {
-    let ok = !v.is_empty()
-        && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "v._-".contains(c));
-    if !ok {
-        anyhow::bail!("invalid version {v:?}");
+    if SemVer::parse(v).is_none() {
+        anyhow::bail!(
+            "invalid version {v:?} (expected SemVer 2.0.0: [v]MAJOR.MINOR.PATCH[-prerelease][+build])"
+        );
     }
     Ok(())
 }
@@ -922,23 +968,69 @@ mod tests {
     }
 
     #[test]
-    fn is_downgrade_only_when_both_tags_are_comparable() {
-        assert!(is_downgrade("v1.0.0", "v1.11.3"));
-        assert!(is_downgrade("v1.11.2", "v1.11.3"));
-        assert!(!is_downgrade("v1.11.3", "v1.11.3"));
-        assert!(!is_downgrade("v2.0.0", "v1.11.3"));
+    fn is_downgrade_fails_closed_on_unparseable_versions_and_aligns_validate_version() {
+        assert!(is_downgrade("v1.0.0", "v1.11.3").unwrap());
+        assert!(is_downgrade("v1.11.2", "v1.11.3").unwrap());
+        assert!(!is_downgrade("v1.11.3", "v1.11.3").unwrap());
+        assert!(!is_downgrade("v2.0.0", "v1.11.3").unwrap());
         // SemVer 2.0.0 prerelease ordering: prevents rollback from beta or stable to older tags
         // while allowing beta.1 -> beta.2 -> rc.1 -> stable upgrades.
-        assert!(is_downgrade("v1.11.3-rc1", "v1.11.3"));
-        assert!(is_downgrade("v0.0.1", "v2.0.0-beta.1"));
-        assert!(is_downgrade("v2.0.0-beta.1", "v2.0.0"));
-        assert!(!is_downgrade("v2.0.0", "v2.0.0-beta.1"));
-        assert!(!is_downgrade("v2.0.0-beta.2", "v2.0.0-beta.1"));
-        assert!(!is_downgrade("v2.0.0-beta.10", "v2.0.0-beta.2"));
-        assert!(!is_downgrade("v2.0.0-rc.1", "v2.0.0-beta.9"));
-        // Unorderable non-SemVer tags must not block a legitimate install.
-        assert!(!is_downgrade("v1.0.0", "nightly"));
-        assert!(!is_downgrade("nightly", "v2.0.0-beta.1"));
+        assert!(is_downgrade("v1.11.3-rc1", "v1.11.3").unwrap());
+        assert!(is_downgrade("v0.0.1", "v2.0.0-beta.1").unwrap());
+        assert!(is_downgrade("v2.0.0-beta.1", "v2.0.0").unwrap());
+        assert!(!is_downgrade("v2.0.0", "v2.0.0-beta.1").unwrap());
+        assert!(!is_downgrade("v2.0.0-beta.2", "v2.0.0-beta.1").unwrap());
+        assert!(!is_downgrade("v2.0.0-beta.10", "v2.0.0-beta.2").unwrap());
+        assert!(!is_downgrade("v2.0.0-rc.1", "v2.0.0-beta.9").unwrap());
+        // Build metadata is valid SemVer and ignored for precedence.
+        assert!(!is_downgrade("v2.0.0+build.123", "v2.0.0").unwrap());
+        assert!(is_downgrade("v2.0.0-beta.1+sha.abc", "v2.0.0").unwrap());
+
+        // M14 fail-closed: unorderable/non-SemVer pairs MUST return Err (never Ok(false)).
+        assert!(is_downgrade("v1.0.0", "nightly").is_err());
+        assert!(is_downgrade("nightly", "v2.0.0-beta.1").is_err());
+        assert!(is_downgrade("v2.0.0", "").is_err());
+        assert!(is_downgrade("", "v2.0.0").is_err());
+
+        // check_version_transition fails closed on unparseable pairs without explicit override.
+        assert!(check_version_transition("v2.0.0", "nightly", false, "--allow-downgrade").is_err());
+        assert!(check_version_transition("v2.0.0", "", false, "--allow-downgrade").is_err());
+        assert!(
+            check_version_transition("nightly", "2.0.0-beta.1", false, "--allow-downgrade")
+                .is_err()
+        );
+        // Explicit override allows migrating off an unknown/unparseable running build to a valid
+        // SemVer target, while an unparseable target is always rejected.
+        assert!(check_version_transition("v2.0.0", "unknown", true, "--allow-downgrade").is_ok());
+        assert!(
+            check_version_transition("nightly", "2.0.0-beta.1", true, "--allow-downgrade").is_err()
+        );
+
+        // validate_version is strictly aligned with SemVer::parse (accepts +build, rejects non-SemVer).
+        for good in [
+            "v2.0.0",
+            "2.0.0-beta.1",
+            "v2.0.0-rc.1+sha.0c2d7716",
+            "v0.0.1+build.42",
+        ] {
+            assert!(validate_version(good).is_ok(), "should accept {good:?}");
+        }
+        for bad in [
+            "",
+            "nightly",
+            "vv2.0.0",
+            "v2.0",
+            "v2.0.0.1",
+            "v02.0.0",
+            "v2.0.0-beta.01",
+            "v2.0.0-",
+            "v2.0.0+",
+            "v2.0.0+a+b",
+            "v2.0.0+bad/meta",
+            "v2.0.0;rm",
+        ] {
+            assert!(validate_version(bad).is_err(), "should reject {bad:?}");
+        }
     }
 
     #[test]
@@ -1142,6 +1234,42 @@ mod tests {
             let err = upgrade_with_options(DEFAULT_REPO, "v0.0.1", &opts, &host).unwrap_err();
             assert!(format!("{err}").contains("older than the running"));
             assert!(host.calls().is_empty());
+        }
+
+        // 6. M14 fail-closed: unparseable running or target versions MUST be refused without
+        //    calling HostOps unless allow_downgrade explicitly overrides an unknown running version.
+        {
+            let host = MockHostOps::new(true);
+            let err = upgrade_with_verification_from(
+                DEFAULT_REPO,
+                "v2.0.0",
+                "unknown-dev",
+                false,
+                &v,
+                &host,
+            )
+            .unwrap_err();
+            assert!(format!("{err}").contains("cannot verify SemVer order"));
+            assert!(host.calls().is_empty());
+
+            let bad_target = upgrade_with_verification_from(
+                DEFAULT_REPO,
+                "nightly",
+                "2.0.0-beta.1",
+                false,
+                &v,
+                &host,
+            )
+            .unwrap_err();
+            assert!(format!("{bad_target}").contains("invalid version"));
+            assert!(host.calls().is_empty());
+
+            upgrade_with_verification_from(DEFAULT_REPO, "v2.0.0", "unknown-dev", true, &v, &host)
+                .expect("explicit --allow-downgrade may override unparseable running version");
+            assert!(
+                host.calls()
+                    .contains(&"systemctl:restart leshiy".to_string())
+            );
         }
     }
 

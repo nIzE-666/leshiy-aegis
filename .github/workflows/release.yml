@@ -43,9 +43,12 @@ jobs:
           print(f"Verified release tag '{tag}' matches Cargo.toml version '{cargo_version}'.")
           PY
 
-  # M15: Gate GitHub Release publication and GHCR image promotion on a verified passing
-  # Phase 10 long-matrix artifact for the exact tagged commit SHA (status == 'pass',
-  # stage == 'complete', exact git_sha == github.sha).
+  # M15: Gate GitHub Release publication and GHCR image promotion on:
+  # 1. A green ci.yml workflow run (conclusion == 'success') for github.sha whose
+  #    phase10-release-long-matrix artifact passes the FULL strict Phase 10 JSON + log validator
+  #    (1:1 parity with ci.yml & Rust N7/M11 checks), AND
+  # 2. All fast CI jobs (build, macos, scripts, audit) having succeeded in a green ci.yml run
+  #    for the exact same github.sha.
   verify-phase10-matrix:
     needs: [verify-version]
     runs-on: ubuntu-latest
@@ -54,27 +57,276 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Require passing Phase 10 release long-matrix for exact commit SHA
+      - name: Require green CI + passing Phase 10 release long-matrix for exact commit SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY'
-          import io, json, os, sys, time, urllib.error, urllib.request, zipfile
+          import io, json, math, os, re, sys, time, urllib.error, urllib.request, zipfile
 
           repo = os.environ["GITHUB_REPOSITORY"]
           target_sha = os.environ["TARGET_SHA"].strip().lower()
           token = os.environ["GH_TOKEN"]
           api_base = f"https://api.github.com/repos/{repo}"
-          required_scenarios = {
-              "L2_GET_4MiB_200ms",
-              "L2_POST_4MiB_200ms",
-              "L2_POST_8MiB_200ms",
-              "L2_GET_12MiB_200ms",
-              "L2_POST_12MiB_200ms",
-              "L2_GET_16MiB_200ms",
+          test_name = "phase10_release_20x_l2_200ms_and_64mib_and_stability_soak"
+          expected_schema_version = 2
+          mib = 1024 * 1024
+          required_scenario_specs = {
+              "L2_GET_4MiB_200ms": ("GET", 4 * mib),
+              "L2_POST_4MiB_200ms": ("POST", 4 * mib),
+              "L2_POST_8MiB_200ms": ("POST", 8 * mib),
+              "L2_GET_12MiB_200ms": ("GET", 12 * mib),
+              "L2_POST_12MiB_200ms": ("POST", 12 * mib),
+              "L2_GET_16MiB_200ms": ("GET", 16 * mib),
           }
+          required_bidi_sizes = [16 * mib + 137, 32 * mib + 251, 64 * mib + 509]
+          expected_warmup_cycles = 3
+          expected_measured_cycles = 20
+          expected_exact_opens = (expected_warmup_cycles + expected_measured_cycles) * 4
+          probe_clock_tolerance_us = 1000.0
+          required_fast_ci_jobs = {"build", "macos", "scripts", "audit"}
+
+          def is_strict_int(v):
+              return isinstance(v, int) and not isinstance(v, bool)
+
+          def is_finite_pos(v):
+              return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+          def calc_median(vals):
+              s = sorted(vals)
+              n = len(s)
+              if n == 0:
+                  return 0.0
+              if n % 2 == 0:
+                  return (s[n // 2 - 1] + s[n // 2]) / 2.0
+              return float(s[n // 2])
+
+          def validate_log_text(text):
+              errs = []
+              pass_lines = re.findall(
+                  rf"(?m)^test\s+{re.escape(test_name)}\s+\.\.\.\s+ok\s*$",
+                  text,
+              )
+              if len(pass_lines) != 1:
+                  errs.append(f"log must contain exactly 1 passing test line for '{test_name}', found {len(pass_lines)}")
+              result_lines = re.findall(r"(?m)^test result:\s+.*$", text)
+              if len(result_lines) != 1:
+                  errs.append(f"log must contain exactly 1 'test result:' block, found {len(result_lines)}")
+              elif not re.match(r"^test result:\s+ok\.\s+1 passed;\s+0 failed;", result_lines[0]):
+                  errs.append(f"log test result line is not a clean single pass: {result_lines[0]!r}")
+              if re.search(r"\bFAILED\b", text):
+                  errs.append("log contains FAILED token")
+              if re.search(r"(?m)^failures:\s*$", text):
+                  errs.append("log contains cargo test 'failures:' section")
+              return errs
+
+          def validate_summary_dict(summary_obj, exp_sha):
+              errs = []
+              for key in (
+                  "schema_version",
+                  "status",
+                  "stage",
+                  "git_sha",
+                  "rtt_ms",
+                  "repeats_per_scenario",
+                  "scenarios",
+                  "long_transfers_bidi",
+                  "bounded_stability_loop",
+                  "errors",
+              ):
+                  if key not in summary_obj:
+                      errs.append(f"summary missing required key '{key}'")
+              schema_ver = summary_obj.get("schema_version")
+              if not is_strict_int(schema_ver) or schema_ver != expected_schema_version:
+                  errs.append(f"schema_version must be {expected_schema_version}, got {schema_ver!r}")
+              if summary_obj.get("status") != "pass":
+                  errs.append(f"status must be 'pass', got {summary_obj.get('status')!r}")
+              if summary_obj.get("stage") != "complete":
+                  errs.append(f"stage must be 'complete', got {summary_obj.get('stage')!r}")
+              git_sha = summary_obj.get("git_sha")
+              if not isinstance(git_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", git_sha):
+                  errs.append(f"git_sha must be 40-char hex, got {git_sha!r}")
+              elif git_sha.lower() != exp_sha.lower():
+                  errs.append(f"git_sha={git_sha!r} != target {exp_sha!r}")
+              if not is_strict_int(summary_obj.get("rtt_ms")) or summary_obj.get("rtt_ms") != 200:
+                  errs.append(f"rtt_ms must be 200, got {summary_obj.get('rtt_ms')!r}")
+              if not is_strict_int(summary_obj.get("repeats_per_scenario")) or summary_obj.get("repeats_per_scenario") != 20:
+                  errs.append(f"repeats_per_scenario must be 20, got {summary_obj.get('repeats_per_scenario')!r}")
+              top_errors = summary_obj.get("errors")
+              if not isinstance(top_errors, list) or len(top_errors) != 0:
+                  errs.append(f"errors must be empty list, got {top_errors!r}")
+              if "validation_errors" in summary_obj and summary_obj.get("validation_errors") is not None:
+                  ve = summary_obj.get("validation_errors")
+                  if not isinstance(ve, list) or len(ve) != 0:
+                      errs.append(f"passing summary must not carry validation_errors: {ve!r}")
+              if "exit_code" in summary_obj and summary_obj.get("exit_code") is not None:
+                  ec = summary_obj.get("exit_code")
+                  if not is_strict_int(ec) or ec != 0:
+                      errs.append(f"passing summary must not carry non-zero exit_code: {ec!r}")
+              if "failure_kind" in summary_obj and summary_obj.get("failure_kind") is not None:
+                  errs.append(f"passing summary must not carry failure_kind: {summary_obj.get('failure_kind')!r}")
+
+              scenarios = summary_obj.get("scenarios")
+              if not isinstance(scenarios, list) or len(scenarios) != len(required_scenario_specs):
+                  errs.append(f"scenarios must contain exactly {len(required_scenario_specs)} entries")
+              else:
+                  seen_labels = set()
+                  for sc_idx, sc in enumerate(scenarios):
+                      if not isinstance(sc, dict):
+                          errs.append(f"scenarios[{sc_idx}] must be an object")
+                          continue
+                      label = sc.get("label")
+                      if not isinstance(label, str) or label not in required_scenario_specs or label in seen_labels:
+                          errs.append(f"invalid/duplicate scenario label {label!r}")
+                          continue
+                      seen_labels.add(label)
+                      exp_method, exp_payload = required_scenario_specs[label]
+                      if sc.get("method") != exp_method:
+                          errs.append(f"{label}: method={sc.get('method')!r} != {exp_method!r}")
+                      if not is_strict_int(sc.get("payload_bytes")) or sc.get("payload_bytes") != exp_payload:
+                          errs.append(f"{label}: payload_bytes={sc.get('payload_bytes')!r} != {exp_payload}")
+                      if (
+                          not is_strict_int(sc.get("repeats")) or sc.get("repeats") != 20
+                          or not is_strict_int(sc.get("passed")) or sc.get("passed") != 20
+                          or not is_strict_int(sc.get("lost_bytes_total")) or sc.get("lost_bytes_total") != 0
+                          or not is_strict_int(sc.get("dup_bytes_total")) or sc.get("dup_bytes_total") != 0
+                      ):
+                          errs.append(f"{label}: scenario totals invalid")
+                      iters = sc.get("iterations")
+                      if not isinstance(iters, list) or len(iters) != 20:
+                          errs.append(f"{label}: expected 20 iterations")
+                      else:
+                          seen_iters = set()
+                          iter_mbps = []
+                          for it_idx, it in enumerate(iters):
+                              if not isinstance(it, dict):
+                                  errs.append(f"{label}: iterations[{it_idx}] not object")
+                                  continue
+                              for rk in ("iteration", "duration_ms", "mbps", "lost_bytes", "dup_bytes", "error"):
+                                  if rk not in it:
+                                      errs.append(f"{label}: iterations[{it_idx}] missing '{rk}'")
+                              it_num = it.get("iteration")
+                              if not is_strict_int(it_num) or not (1 <= it_num <= 20) or it_num in seen_iters:
+                                  errs.append(f"{label}: invalid/dup iteration {it_num!r}")
+                              else:
+                                  seen_iters.add(it_num)
+                              dur_ok = is_finite_pos(it.get("duration_ms"))
+                              mbps_ok = is_finite_pos(it.get("mbps"))
+                              if not dur_ok or not mbps_ok:
+                                  errs.append(f"{label}: iter {it_num!r} invalid duration/mbps")
+                              else:
+                                  dur_v = float(it["duration_ms"])
+                                  mbps_v = float(it["mbps"])
+                                  iter_mbps.append(mbps_v)
+                                  implied_ms = (exp_payload * 8.0) / (mbps_v * 1000.0)
+                                  if dur_v + max(1.0, implied_ms * 0.01) < implied_ms:
+                                      errs.append(f"{label}: iter {it_num!r} duration_ms={dur_v} < implied {implied_ms:.2f}")
+                                  mbps_dur = (exp_payload * 8.0) / (dur_v * 1000.0)
+                                  if mbps_v < max(0.0, mbps_dur * 0.98 - 0.05) or mbps_v > mbps_dur * 1.25 + 0.5:
+                                      errs.append(f"{label}: iter {it_num!r} mbps={mbps_v} inconsistent with duration_ms={dur_v}")
+                                  if "transfer_duration_ms" in it:
+                                      t_raw = it.get("transfer_duration_ms")
+                                      if not is_finite_pos(t_raw):
+                                          errs.append(f"{label}: iter {it_num!r} invalid transfer_duration_ms={t_raw!r}")
+                                      else:
+                                          t_ms = float(t_raw)
+                                          if dur_v + 0.2 < t_ms:
+                                              errs.append(f"{label}: iter {it_num!r} duration_ms < transfer_duration_ms")
+                                          exp_m = (exp_payload * 8.0) / (t_ms * 1000.0)
+                                          if abs(mbps_v - exp_m) > max(0.01, exp_m * (0.15 / t_ms + 0.005)):
+                                              errs.append(f"{label}: iter {it_num!r} mbps disagrees with transfer_duration_ms")
+                              if (
+                                  not is_strict_int(it.get("lost_bytes")) or it.get("lost_bytes") != 0
+                                  or not is_strict_int(it.get("dup_bytes")) or it.get("dup_bytes") != 0
+                                  or it.get("error") is not None
+                              ):
+                                  errs.append(f"{label}: iter {it_num!r} failed")
+                          if len(seen_iters) != 20:
+                              errs.append(f"{label}: missing iteration indices")
+                          if len(iter_mbps) == 20:
+                              med_v, min_v, max_v = sc.get("median_mbps"), sc.get("min_mbps"), sc.get("max_mbps")
+                              if not (is_finite_pos(min_v) and is_finite_pos(med_v) and is_finite_pos(max_v) and min_v <= med_v <= max_v):
+                                  errs.append(f"{label}: invalid summary speeds")
+                              elif (
+                                  abs(float(med_v) - calc_median(iter_mbps)) > 0.002
+                                  or abs(float(min_v) - min(iter_mbps)) > 0.002
+                                  or abs(float(max_v) - max(iter_mbps)) > 0.002
+                              ):
+                                  errs.append(f"{label}: summary speeds disagree with iterations")
+                      probe = sc.get("probe")
+                      if not isinstance(probe, dict):
+                          errs.append(f"{label}: missing probe")
+                      else:
+                          p_total, p_ok, p_failed = probe.get("total"), probe.get("ok"), probe.get("failed")
+                          p_rtt, p_first, p_last, p_errs = probe.get("max_rtt_ms"), probe.get("first_sent_us"), probe.get("last_done_us"), probe.get("errors")
+                          if (
+                              not is_strict_int(p_total) or not is_strict_int(p_ok) or not is_strict_int(p_failed)
+                              or p_total <= 0 or p_ok <= 0 or p_failed != 0 or (p_ok + p_failed) != p_total
+                              or not is_finite_pos(p_rtt)
+                              or not is_strict_int(p_first) or not is_strict_int(p_last)
+                              or p_first < 0 or p_last <= p_first
+                              or ((p_last - p_first) + probe_clock_tolerance_us < float(p_rtt) * 1000.0)
+                              or not isinstance(p_errs, list) or len(p_errs) != 0
+                          ):
+                              errs.append(f"{label}: unhealthy/inconsistent probe")
+                  if seen_labels != set(required_scenario_specs):
+                      errs.append(f"scenario labels mismatch: {sorted(seen_labels)}")
+
+              long_bidi = summary_obj.get("long_transfers_bidi")
+              if not isinstance(long_bidi, list) or len(long_bidi) != len(required_bidi_sizes):
+                  errs.append("long_transfers_bidi must contain exactly 3 entries")
+              else:
+                  seen_bidi = set()
+                  for entry in long_bidi:
+                      if not isinstance(entry, dict):
+                          errs.append("long_transfers_bidi entry not object")
+                          continue
+                      sz = entry.get("bytes_per_dir")
+                      dur_ms, agg, per_dir = entry.get("duration_ms"), entry.get("agg_mbps"), entry.get("per_dir_mbps")
+                      if not is_strict_int(sz) or sz not in required_bidi_sizes or sz in seen_bidi:
+                          errs.append(f"invalid/dup long_transfers_bidi size={sz!r}")
+                          continue
+                      seen_bidi.add(sz)
+                      if not (is_finite_pos(dur_ms) and is_finite_pos(agg) and is_finite_pos(per_dir)):
+                          errs.append(f"invalid long_transfers_bidi metrics for {sz}")
+                      else:
+                          if abs(float(agg) - 2.0 * float(per_dir)) > 0.05:
+                              errs.append(f"long_transfers_bidi {sz}: agg vs per_dir mismatch")
+                          exp_agg = (sz * 2.0 * 8.0) / (float(dur_ms) * 1000.0)
+                          if abs(float(agg) - exp_agg) > max(0.05, exp_agg * (0.1 / float(dur_ms) + 0.01)):
+                              errs.append(f"long_transfers_bidi {sz}: agg vs duration mismatch")
+                  if seen_bidi != set(required_bidi_sizes):
+                      errs.append("missing required long_transfers_bidi sizes")
+
+              stab = summary_obj.get("bounded_stability_loop")
+              if not isinstance(stab, dict):
+                  errs.append("missing bounded_stability_loop")
+              else:
+                  cycles, warmup = stab.get("cycles"), stab.get("warmup_cycles")
+                  active_end, opens, closes = stab.get("active_streams_end"), stab.get("total_opens"), stab.get("total_closes")
+                  rss_b, rss_e, rss_m = stab.get("rss_baseline_kib"), stab.get("rss_end_kib"), stab.get("rss_max_kib")
+                  fd_b, fd_e, fd_m = stab.get("fd_baseline"), stab.get("fd_end"), stab.get("fd_max")
+                  if not is_strict_int(cycles) or cycles != expected_measured_cycles:
+                      errs.append(f"stability cycles={cycles!r} != {expected_measured_cycles}")
+                  if not is_strict_int(warmup) or warmup != expected_warmup_cycles:
+                      errs.append(f"stability warmup_cycles={warmup!r} != {expected_warmup_cycles}")
+                  if not is_strict_int(active_end) or active_end != 0:
+                      errs.append(f"stability active_streams_end={active_end!r} != 0")
+                  if not is_strict_int(opens) or not is_strict_int(closes) or opens != expected_exact_opens or closes != expected_exact_opens:
+                      errs.append(f"stability opens/closes={opens!r}/{closes!r} != exact {expected_exact_opens}")
+                  if (
+                      not is_strict_int(rss_b) or not is_strict_int(rss_e) or not is_strict_int(rss_m)
+                      or rss_b <= 0 or rss_e <= 0 or rss_m < rss_b or rss_m < rss_e or rss_e > rss_b + 32 * 1024
+                  ):
+                      errs.append("stability RSS inconsistent")
+                  if (
+                      not is_strict_int(fd_b) or not is_strict_int(fd_e) or not is_strict_int(fd_m)
+                      or fd_b <= 0 or fd_e <= 0 or fd_m < fd_b or fd_m < fd_e or fd_e > fd_b + 8
+                  ):
+                      errs.append("stability FD inconsistent")
+              return errs
 
           def gh_get_json(url):
               req = urllib.request.Request(
@@ -110,35 +362,19 @@ jobs:
                       continue
                   zip_bytes = gh_download_bytes(art["archive_download_url"])
                   with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                      if "phase10-long-matrix-summary.json" not in zf.namelist():
+                      names = set(zf.namelist())
+                      if "phase10-long-matrix-summary.json" not in names:
                           return False, f"run {run_id}: artifact missing phase10-long-matrix-summary.json"
+                      if "phase10-long-matrix.log" not in names:
+                          return False, f"run {run_id}: artifact missing phase10-long-matrix.log"
                       summary = json.loads(zf.read("phase10-long-matrix-summary.json").decode("utf-8"))
+                      log_text = zf.read("phase10-long-matrix.log").decode("utf-8", errors="replace")
                   if not isinstance(summary, dict):
                       return False, f"run {run_id}: summary JSON root is not an object"
-                  if summary.get("status") != "pass":
-                      return False, f"run {run_id}: summary status is {summary.get('status')!r} (must be 'pass'; skipped/failed never passes release gate)"
-                  if summary.get("stage") != "complete":
-                      return False, f"run {run_id}: summary stage is {summary.get('stage')!r} (must be 'complete')"
-                  got_sha = str(summary.get("git_sha") or "").lower()
-                  if got_sha != target_sha:
-                      return False, f"run {run_id}: summary git_sha={got_sha!r} != target {target_sha!r}"
-                  if summary.get("errors") != []:
-                      return False, f"run {run_id}: summary errors non-empty: {summary.get('errors')!r}"
-                  scenarios = summary.get("scenarios")
-                  if not isinstance(scenarios, list) or len(scenarios) != len(required_scenarios):
-                      return False, f"run {run_id}: expected 6 scenarios in summary"
-                  labels = {sc.get("label") for sc in scenarios if isinstance(sc, dict)}
-                  if labels != required_scenarios:
-                      return False, f"run {run_id}: scenario labels mismatch: {sorted(labels)}"
-                  for sc in scenarios:
-                      if (
-                          sc.get("passed") != 20
-                          or sc.get("repeats") != 20
-                          or sc.get("lost_bytes_total") != 0
-                          or sc.get("dup_bytes_total") != 0
-                      ):
-                          return False, f"run {run_id}: scenario {sc.get('label')} not cleanly 20/20 with 0 loss"
-                  return True, f"Verified passing Phase 10 matrix artifact from ci.yml run {run_id} (sha={got_sha})"
+                  errs = validate_log_text(log_text) + validate_summary_dict(summary, target_sha)
+                  if errs:
+                      return False, f"run {run_id}: artifact failed strict validation: {'; '.join(errs[:8])}"
+                  return True, f"Verified passing Phase 10 matrix artifact (JSON + log) from green ci.yml run {run_id} (sha={summary['git_sha']})"
               return False, f"run {run_id}: missing non-expired artifact '{expected_name}'"
 
           deadline = time.monotonic() + 45 * 60
@@ -152,50 +388,60 @@ jobs:
               runs = runs_data.get("workflow_runs", [])
               active_pending = False
               last_failure_reasons = []
+              verified_matrix_msg = None
+              passed_fast_jobs = set()
 
               for run in runs:
                   run_id = run["id"]
-                  jobs_data = gh_get_json(f"{api_base}/actions/runs/{run_id}/jobs?per_page=50")
-                  matrix_jobs = [
-                      j for j in jobs_data.get("jobs", [])
-                      if j.get("name") == "phase10-release-long-matrix"
-                  ]
-                  if not matrix_jobs:
-                      if run.get("status") != "completed":
-                          active_pending = True
-                      continue
-                  job = matrix_jobs[0]
-                  if job.get("status") != "completed":
+                  run_status = run.get("status")
+                  run_conclusion = run.get("conclusion")
+                  if run_status != "completed":
                       active_pending = True
-                      print(
-                          f"Waiting for ci.yml run {run_id} job phase10-release-long-matrix "
-                          f"(status={job.get('status')})..."
+                      print(f"Waiting for ci.yml run {run_id} (status={run_status})...")
+                      continue
+                  if run_conclusion != "success":
+                      last_failure_reasons.append(
+                          f"ci.yml run {run_id} ({run.get('html_url')}) concluded {run_conclusion!r} (entire ci.yml run must succeed)"
                       )
                       continue
-                  if job.get("conclusion") == "success":
+                  jobs_data = gh_get_json(f"{api_base}/actions/runs/{run_id}/jobs?per_page=50")
+                  jobs = jobs_data.get("jobs", [])
+                  for j in jobs:
+                      jname = j.get("name")
+                      if jname in required_fast_ci_jobs and j.get("conclusion") == "success":
+                          passed_fast_jobs.add(jname)
+                  matrix_jobs = [j for j in jobs if j.get("name") == "phase10-release-long-matrix"]
+                  if matrix_jobs and matrix_jobs[0].get("conclusion") == "success" and verified_matrix_msg is None:
                       ok, msg = verify_run_artifact(run_id)
                       if ok:
-                          print(msg)
-                          raise SystemExit(0)
-                      last_failure_reasons.append(msg)
-                  else:
-                      last_failure_reasons.append(
-                          f"run {run_id} ({run.get('html_url')}): phase10-release-long-matrix concluded {job.get('conclusion')!r}"
-                      )
+                          verified_matrix_msg = msg
+                      else:
+                          last_failure_reasons.append(msg)
+
+              missing_fast = sorted(required_fast_ci_jobs - passed_fast_jobs)
+              if verified_matrix_msg is not None and not missing_fast:
+                  print(verified_matrix_msg)
+                  print(f"Verified all fast CI jobs succeeded on {target_sha}: {sorted(passed_fast_jobs)}")
+                  raise SystemExit(0)
+
+              if missing_fast:
+                  last_failure_reasons.append(
+                      f"missing green ci.yml fast job(s) on {target_sha}: {missing_fast}"
+                  )
 
               if not active_pending and time.monotonic() >= grace_until:
                   print(
-                      f"::error::Release gate BLOCKED: no passing Phase 10 long-matrix artifact found for commit {target_sha}.",
+                      f"::error::Release gate BLOCKED: commit {target_sha} lacks green CI + verified Phase 10 long-matrix artifact.",
                       file=sys.stderr,
                   )
-                  for reason in last_failure_reasons or ["no ci.yml phase10-release-long-matrix job executed for this commit"]:
+                  for reason in last_failure_reasons or ["no green ci.yml run executed for this commit"]:
                       print(f"::error::  - {reason}", file=sys.stderr)
                   raise SystemExit(1)
 
               time.sleep(20)
 
           print(
-              f"::error::Timed out waiting for ci.yml phase10-release-long-matrix on commit {target_sha}.",
+              f"::error::Timed out waiting for green ci.yml + phase10-release-long-matrix on commit {target_sha}.",
               file=sys.stderr,
           )
           raise SystemExit(1)
@@ -234,6 +480,42 @@ jobs:
             export AEGIS_MINISIGN_PUBKEY="$pub_b64"
           fi
           cargo zigbuild --release --locked --target ${{ matrix.target }} -p leshiy
+      - name: Verify built Linux CLI --version matches tag and commit SHA
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          tag = os.environ["TAG_NAME"].strip()
+          expected_ver = tag[1:] if tag.startswith("v") else tag
+          sha_prefix = os.environ["TARGET_SHA"].strip().lower()[:7]
+          target = os.environ["BUILD_TARGET"].strip()
+          bin_path = f"target/{target}/release/leshiy"
+          expected_marker = f"{expected_ver} (Leshiy-AEGIS (nIzE-666/leshiy-aegis), commit {sha_prefix}"
+
+          if target == "x86_64-unknown-linux-musl":
+              out = subprocess.check_output([bin_path, "--version"], text=True).strip()
+              print(f"Built CLI --version: {out}")
+              if not out.startswith(f"leshiy {expected_ver} ("):
+                  print(f"::error::CLI --version mismatch: expected prefix 'leshiy {expected_ver} (', got {out!r}", file=sys.stderr)
+                  raise SystemExit(1)
+              if "commit unknown" in out.lower() or f"commit {sha_prefix}" not in out.lower():
+                  print(f"::error::CLI --version commit SHA mismatch: expected commit prefix {sha_prefix!r}, got {out!r}", file=sys.stderr)
+                  raise SystemExit(1)
+          else:
+              with open(bin_path, "rb") as f:
+                  raw = f.read().lower()
+              if b"commit unknown" in raw:
+                  print(f"::error::Cross-built {target} binary contains 'commit unknown'", file=sys.stderr)
+                  raise SystemExit(1)
+              if expected_marker.lower().encode("utf-8") not in raw:
+                  print(f"::error::Cross-built {target} binary missing expected embedded version/SHA marker {expected_marker!r}", file=sys.stderr)
+                  raise SystemExit(1)
+              print(f"Verified cross-built {target} binary embeds {expected_marker!r}.")
+          PY
       - name: Package
         run: |
           V="${GITHUB_REF_NAME}"
@@ -277,6 +559,46 @@ jobs:
             export AEGIS_MINISIGN_PUBKEY="$pub_b64"
           fi
           cargo build --release --locked --target ${{ matrix.target }} -p leshiy
+      - name: Verify built macOS CLI --version matches tag and commit SHA
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'PY'
+          import os, platform, subprocess, sys
+
+          tag = os.environ["TAG_NAME"].strip()
+          expected_ver = tag[1:] if tag.startswith("v") else tag
+          sha_prefix = os.environ["TARGET_SHA"].strip().lower()[:7]
+          target = os.environ["BUILD_TARGET"].strip()
+          bin_path = f"target/{target}/release/leshiy"
+          expected_marker = f"{expected_ver} (Leshiy-AEGIS (nIzE-666/leshiy-aegis), commit {sha_prefix}"
+          host_arch = platform.machine().lower()
+          is_native = (target.startswith("aarch64-") and host_arch in ("arm64", "aarch64")) or (
+              target.startswith("x86_64-") and host_arch in ("x86_64", "amd64")
+          )
+
+          if is_native:
+              out = subprocess.check_output([bin_path, "--version"], text=True).strip()
+              print(f"Built macOS CLI --version: {out}")
+              if not out.startswith(f"leshiy {expected_ver} ("):
+                  print(f"::error::macOS CLI --version mismatch: expected prefix 'leshiy {expected_ver} (', got {out!r}", file=sys.stderr)
+                  raise SystemExit(1)
+              if "commit unknown" in out.lower() or f"commit {sha_prefix}" not in out.lower():
+                  print(f"::error::macOS CLI --version commit SHA mismatch: expected commit prefix {sha_prefix!r}, got {out!r}", file=sys.stderr)
+                  raise SystemExit(1)
+          else:
+              with open(bin_path, "rb") as f:
+                  raw = f.read().lower()
+              if b"commit unknown" in raw:
+                  print(f"::error::Cross-built {target} binary contains 'commit unknown'", file=sys.stderr)
+                  raise SystemExit(1)
+              if expected_marker.lower().encode("utf-8") not in raw:
+                  print(f"::error::Cross-built {target} binary missing expected embedded version/SHA marker {expected_marker!r}", file=sys.stderr)
+                  raise SystemExit(1)
+              print(f"Verified cross-built {target} binary embeds {expected_marker!r}.")
+          PY
       - name: Package
         run: |
           V="${GITHUB_REF_NAME}"

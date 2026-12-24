@@ -81,9 +81,19 @@ struct GitHeadInfo {
     watch_paths: Vec<PathBuf>,
 }
 
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.iter().any(|p| p == &candidate) {
+        paths.push(candidate);
+    }
+}
+
 /// Pure-Rust `.git/HEAD` (+ `refs/...`, `commondir`, `packed-refs`) reader used as fallback when
 /// `git` is unavailable (e.g., stripped containers or WSL2 toolchains without `git` on PATH) and
 /// to register exact `cargo:rerun-if-changed` dependencies.
+///
+/// Always registers the target loose ref path (even when it does not exist yet because the branch
+/// currently lives only in `packed-refs`) alongside `packed-refs` and `refs/heads`, so a
+/// packed-ref -> loose-ref commit transition always triggers Cargo rebuild (N9).
 fn read_git_head_info(start_dir: &Path) -> Option<GitHeadInfo> {
     let git_dir = find_git_dir(start_dir)?;
     let head_path = git_dir.join("HEAD");
@@ -109,8 +119,39 @@ fn read_git_head_info(start_dir: &Path) -> Option<GitHeadInfo> {
     };
 
     let direct_ref = git_dir.join(ref_name);
+    let commondir_path = git_dir.join("commondir");
+    let common_dir = std::fs::read_to_string(&commondir_path)
+        .ok()
+        .map(|c| resolve_gitdir_path(&git_dir, &c));
+
+    // N9: Always emit rerun-if-changed for the loose ref path (even before it exists on disk!),
+    // plus packed-refs and refs/heads so packed-ref -> loose-ref transitions never leave a stale SHA.
+    if let Some(ref common) = common_dir {
+        push_unique_path(&mut watch_paths, commondir_path);
+        let common_ref = common.join(ref_name);
+        push_unique_path(&mut watch_paths, common_ref.clone());
+        push_unique_path(&mut watch_paths, common.join("packed-refs"));
+        push_unique_path(&mut watch_paths, common.join("refs").join("heads"));
+        if let Some(parent) = common_ref.parent()
+            && parent.exists()
+        {
+            push_unique_path(&mut watch_paths, parent.to_path_buf());
+        }
+        if direct_ref.exists() {
+            push_unique_path(&mut watch_paths, direct_ref.clone());
+        }
+    } else {
+        push_unique_path(&mut watch_paths, direct_ref.clone());
+        push_unique_path(&mut watch_paths, git_dir.join("packed-refs"));
+        push_unique_path(&mut watch_paths, git_dir.join("refs").join("heads"));
+        if let Some(parent) = direct_ref.parent()
+            && parent.exists()
+        {
+            push_unique_path(&mut watch_paths, parent.to_path_buf());
+        }
+    }
+
     if let Ok(sha_raw) = std::fs::read_to_string(&direct_ref) {
-        watch_paths.push(direct_ref);
         let sha = sha_raw.trim();
         if is_valid_hex_sha(sha) {
             return Some(GitHeadInfo {
@@ -120,13 +161,9 @@ fn read_git_head_info(start_dir: &Path) -> Option<GitHeadInfo> {
         }
     }
 
-    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .map(|c| resolve_gitdir_path(&git_dir, &c));
     if let Some(ref common) = common_dir {
         let common_ref = common.join(ref_name);
         if let Ok(sha_raw) = std::fs::read_to_string(&common_ref) {
-            watch_paths.push(common_ref);
             let sha = sha_raw.trim();
             if is_valid_hex_sha(sha) {
                 return Some(GitHeadInfo {
@@ -136,7 +173,7 @@ fn read_git_head_info(start_dir: &Path) -> Option<GitHeadInfo> {
             }
         }
         if let Some((sha, packed_path)) = read_packed_ref(common, ref_name) {
-            watch_paths.push(packed_path);
+            push_unique_path(&mut watch_paths, packed_path);
             return Some(GitHeadInfo {
                 short_sha: Some(short_sha_prefix(&sha)),
                 watch_paths,
@@ -145,7 +182,7 @@ fn read_git_head_info(start_dir: &Path) -> Option<GitHeadInfo> {
     }
 
     if let Some((sha, packed_path)) = read_packed_ref(&git_dir, ref_name) {
-        watch_paths.push(packed_path);
+        push_unique_path(&mut watch_paths, packed_path);
         return Some(GitHeadInfo {
             short_sha: Some(short_sha_prefix(&sha)),
             watch_paths,
@@ -247,9 +284,9 @@ fn main() {
 
     if let Some(info) = git_head_info {
         for path in info.watch_paths {
-            if path.exists() {
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
+            // Emit unconditionally (even if the loose ref file or packed-refs does not exist yet)
+            // so creating a loose ref after a packed-ref build always retriggers Cargo (N9).
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     } else {
         let git_head = Path::new("../../.git/HEAD");

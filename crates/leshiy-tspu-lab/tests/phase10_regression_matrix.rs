@@ -14,16 +14,18 @@ use leshiy_client::pump::pump;
 use leshiy_client::stats::ByteCounters;
 use leshiy_client::transport::Tunnel;
 use leshiy_core::ResourceProfile;
-use leshiy_core::frame::MAX_FRAME_PAYLOAD;
+use leshiy_core::frame::{Frame, FrameType, MAX_FRAME_PAYLOAD, base_type};
 use leshiy_core::handshake::{PROTOCOL_MAJOR, generate_keypair};
 use leshiy_core::mux::{
     EXTENDED_INIT_WINDOW, LEGACY_INIT_WINDOW, LEGACY_MAX_CREDIT, Mux, MuxFlowControlConfig,
     MuxOptions, Role, Stream, WINDOW_THRESHOLD,
 };
 use leshiy_core::session::Session;
+use leshiy_core::transport::{FrameRead, FrameWrite};
 use leshiy_core::version::{
-    CAP_DATAGRAM, CAP_EXTENDED_WINDOW, CAP_FLOWCONTROL, CAP_HALF_CLOSE, CAP_KEEPALIVE, CAP_QOS_VIP,
-    Hello,
+    CAP_DATAGRAM, CAP_EARLY_PADDING, CAP_EXTENDED_WINDOW, CAP_FLOWCONTROL, CAP_HALF_CLOSE,
+    CAP_ICMP, CAP_IDLE_TOLERANCE, CAP_KEEPALIVE, CAP_MICRO_POOL, CAP_QOS_VIP, CAP_SESSION_RESUME,
+    Hello, negotiate,
 };
 use leshiy_quic::client::connect_quic_with_tuning;
 use leshiy_quic::endpoint::{
@@ -34,16 +36,26 @@ use leshiy_quic::masquerade::Masquerade;
 use leshiy_quic::server::serve_quic_on_endpoint_with_telemetry;
 use leshiy_quic::stats::{QuicServerTelemetry, QuicStatsSnapshot};
 use leshiy_reality::DirectEgress;
-use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
-use leshiy_reality::config::{ClientAuthConfig, RealityUri, ServerAuthConfig};
+use leshiy_reality::auth::derive_auth_key;
+use leshiy_reality::client::{
+    ClientDialOptions, build_authed_client_hello, connect_reality_with_options,
+};
+use leshiy_reality::config::{ClientAuthConfig, RealityUri, ServerAuthConfig, format_reality_uri};
 use leshiy_reality::egress::Egress;
 use leshiy_reality::handshake::ServerCert;
 use leshiy_reality::metrics::MetricsSink;
-use leshiy_reality::server::{RealityServerOptions, run_reality_server_with_options};
+use leshiy_reality::server::{
+    ClassificationFull, RealityServerOptions, classify_full, run_reality_server_with_options,
+};
 use leshiy_reality::session_registry::SessionRegistry;
+use leshiy_reality::tunnel::{
+    DEFAULT_POST_HANDSHAKE_TICKETS, establish_client, establish_server, into_transport,
+};
 use leshiy_reality::user::{InMemoryUserStore, User, UserStore};
-use leshiy_tls::desync::DesyncMode;
+use leshiy_tls::desync::{DesyncMode, write_client_hello_desync};
 use leshiy_tls::fingerprint::Profile;
+use leshiy_tls::ja::extract_client_hello_fields;
+use leshiy_tls::record::{read_client_hello_message, read_record};
 use leshiy_tspu_lab::diag_harness::{
     ControlledHttpServer, ControlledServerConfig, DeterministicPattern, DiagnosticGetOptions,
     LinkEmulationConfig, PipelinedTcpProxy, PipelinedUdpProxy, ReadMode, TransferFailureKind,
@@ -691,8 +703,22 @@ impl TunnelProbeReport {
                 "{label}: concurrent probe recorded ok=0 (never masked as 0.0 ms)"
             ));
         }
+        const PROBE_SPAN_CLOCK_TOLERANCE_US: f64 = 1_000.0;
         match (self.first_sent_us, self.last_done_us) {
-            (Some(first), Some(last)) if last >= first => {}
+            (Some(first), Some(last)) => {
+                if last <= first {
+                    return Err(format!(
+                        "{label}: concurrent probe timestamps must satisfy last_done_us > first_sent_us (first_sent_us={first}, last_done_us={last})"
+                    ));
+                }
+                let span_us = (last - first) as f64;
+                let required_us = max_ms * 1000.0;
+                if span_us + PROBE_SPAN_CLOCK_TOLERANCE_US < required_us {
+                    return Err(format!(
+                        "{label}: concurrent probe span ({span_us:.0} us) is shorter than max_rtt_ms ({max_ms:.3} ms)"
+                    ));
+                }
+            }
             other => {
                 return Err(format!(
                     "{label}: concurrent probe timestamps invalid (first_sent_us, last_done_us)={other:?}"
@@ -774,13 +800,13 @@ impl RealityTunnelProbeRunner {
                 .map_err(|_| format!("probe #{seq} timed out after {probe_timeout:?}"))
                 .and_then(|r| r);
 
+                let elapsed_ms = p0.elapsed().as_secs_f64() * 1000.0;
                 let done_us = run_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 last_done_us = Some(done_us);
                 match probe_res {
                     Ok(()) => {
-                        let ms = p0.elapsed().as_secs_f64() * 1000.0;
                         ok += 1;
-                        max_rtt_ms = Some(max_rtt_ms.map_or(ms, |cur| cur.max(ms)));
+                        max_rtt_ms = Some(max_rtt_ms.map_or(elapsed_ms, |cur| cur.max(elapsed_ms)));
                     }
                     Err(err) => {
                         failed += 1;
@@ -925,13 +951,13 @@ async fn read_http_response_exact(
     read_http_response_exact_io(app, carry, expected_body, seed, expect_eof_after).await
 }
 
-async fn run_reality_http_get_verified(
+async fn run_reality_http_get_verified_timed(
     tunnel: &RealityTunnel,
     http: &ControlledHttpServer,
     req_id: &str,
     body_len: usize,
     seed: u64,
-) -> (f64, u64, u64) {
+) -> (f64, f64, u64, u64) {
     let mut stream = tunnel.open(&http.local_addr().to_string()).await.unwrap();
     let (client_end, mut app) = tokio::io::duplex(256 * KIB);
     let counters = Arc::new(ByteCounters::new());
@@ -953,17 +979,30 @@ async fn run_reality_http_get_verified(
     assert_eq!(trace.status_code, 200);
     assert_eq!(trace.sent_body_bytes, body_len as u64);
 
+    let transfer_ms = dur.as_secs_f64() * 1000.0;
     let mbps = (body_len as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0);
-    (mbps, lost, dup)
+    (mbps, transfer_ms, lost, dup)
 }
 
-async fn run_reality_http_post_verified(
+async fn run_reality_http_get_verified(
     tunnel: &RealityTunnel,
     http: &ControlledHttpServer,
     req_id: &str,
     body_len: usize,
     seed: u64,
 ) -> (f64, u64, u64) {
+    let (mbps, _transfer_ms, lost, dup) =
+        run_reality_http_get_verified_timed(tunnel, http, req_id, body_len, seed).await;
+    (mbps, lost, dup)
+}
+
+async fn run_reality_http_post_verified_timed(
+    tunnel: &RealityTunnel,
+    http: &ControlledHttpServer,
+    req_id: &str,
+    body_len: usize,
+    seed: u64,
+) -> (f64, f64, u64, u64) {
     let mut stream = tunnel.open(&http.local_addr().to_string()).await.unwrap();
     let (client_end, mut app) = tokio::io::duplex(256 * KIB);
     let counters = Arc::new(ByteCounters::new());
@@ -1009,7 +1048,20 @@ async fn run_reality_http_post_verified(
     let dup = trace.confirmed_post_bytes.saturating_sub(body_len as u64);
     assert_eq!(trace.confirmed_post_bytes, body_len as u64);
 
+    let transfer_ms = dur.as_secs_f64() * 1000.0;
     let mbps = (body_len as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0);
+    (mbps, transfer_ms, lost, dup)
+}
+
+async fn run_reality_http_post_verified(
+    tunnel: &RealityTunnel,
+    http: &ControlledHttpServer,
+    req_id: &str,
+    body_len: usize,
+    seed: u64,
+) -> (f64, u64, u64) {
+    let (mbps, _transfer_ms, lost, dup) =
+        run_reality_http_post_verified_timed(tunnel, http, req_id, body_len, seed).await;
     (mbps, lost, dup)
 }
 
@@ -3083,6 +3135,8 @@ struct CrossBinaryIdentity {
     sha256_prefix: String,
     version: String,
     commit_sha: Option<String>,
+    expected_commit_sha: Option<String>,
+    commit_sha_verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3093,6 +3147,8 @@ struct CrossBinaryRoleManifest {
     sha256_hex: String,
     version: String,
     commit_sha: Option<String>,
+    expected_commit_sha: Option<String>,
+    commit_sha_verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3104,10 +3160,15 @@ struct CrossBinaryPairManifest {
     server_sha256_hex: String,
     client_version: String,
     server_version: String,
+    client_probe_half_close: bool,
+    client_probe_init_window_bytes: usize,
+    client_probe_flags_hex: String,
+    client_probe_flags: Vec<String>,
     server_probe_half_close: bool,
     server_probe_init_window_bytes: usize,
     server_probe_flags_hex: String,
     server_probe_flags: Vec<String>,
+    pair_negotiated_source: String,
     pair_effective_half_close: bool,
     pair_effective_init_window_bytes: usize,
     pair_effective_flags_hex: String,
@@ -3123,6 +3184,7 @@ struct CrossBinaryPairManifest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CrossBinaryProvenanceManifest {
     schema_version: u32,
+    transport_scope: String,
     old_binary: CrossBinaryRoleManifest,
     new_binary: CrossBinaryRoleManifest,
     pairs: Vec<CrossBinaryPairManifest>,
@@ -3134,7 +3196,12 @@ fn format_capability_names(mask: u64) -> Vec<String> {
         (CAP_DATAGRAM, "CAP_DATAGRAM"),
         (CAP_KEEPALIVE, "CAP_KEEPALIVE"),
         (CAP_FLOWCONTROL, "CAP_FLOWCONTROL"),
+        (CAP_ICMP, "CAP_ICMP"),
+        (CAP_IDLE_TOLERANCE, "CAP_IDLE_TOLERANCE"),
+        (CAP_EARLY_PADDING, "CAP_EARLY_PADDING"),
         (CAP_QOS_VIP, "CAP_QOS_VIP"),
+        (CAP_SESSION_RESUME, "CAP_SESSION_RESUME"),
+        (CAP_MICRO_POOL, "CAP_MICRO_POOL"),
         (CAP_HALF_CLOSE, "CAP_HALF_CLOSE"),
         (CAP_EXTENDED_WINDOW, "CAP_EXTENDED_WINDOW"),
     ] {
@@ -3145,15 +3212,193 @@ fn format_capability_names(mask: u64) -> Vec<String> {
     names
 }
 
-fn observed_capability_mask(half_close: bool, init_window_bytes: usize) -> u64 {
-    let mut mask = CAP_DATAGRAM | CAP_KEEPALIVE | CAP_FLOWCONTROL | CAP_QOS_VIP;
-    if half_close {
-        mask |= CAP_HALF_CLOSE;
+fn negotiate_observed_pair(
+    client_hello: &Hello,
+    server_hello: &Hello,
+) -> Result<(bool, usize, u64), String> {
+    let negotiated = negotiate(client_hello, server_hello)
+        .map_err(|e| format!("observed Hello negotiation failed: {e}"))?;
+    let caps = negotiated.capabilities;
+    let half_close = (caps & CAP_HALF_CLOSE) != 0;
+    let init_window = if (caps & CAP_EXTENDED_WINDOW) != 0 {
+        EXTENDED_INIT_WINDOW
+    } else {
+        LEGACY_INIT_WINDOW
+    };
+    Ok((half_close, init_window, caps))
+}
+
+async fn recv_hello_frame<R: FrameRead>(reader: &mut R) -> Result<Hello, String> {
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), reader.read_frame())
+            .await
+            .map_err(|_| "timed out waiting for peer Hello frame".to_string())?
+            .map_err(|e| format!("failed reading peer Hello frame: {e}"))?;
+        let bt = base_type(frame.ftype);
+        if bt == FrameType::Hello as u8 {
+            return Hello::decode(&frame.payload)
+                .map_err(|e| format!("failed decoding peer Hello frame: {e}"));
+        } else if bt == FrameType::Padding as u8 {
+            continue;
+        } else {
+            return Err(format!(
+                "expected Hello frame during wire probe, got base_type={bt} (raw=0x{:02x})",
+                frame.ftype
+            ));
+        }
     }
-    if init_window_bytes >= EXTENDED_INIT_WINDOW {
-        mask |= CAP_EXTENDED_WINDOW;
-    }
-    mask
+    Err("exceeded maximum non-Hello frames before peer Hello".into())
+}
+
+async fn probe_server_wire_hello(
+    srv_addr: &str,
+    client_auth: &ClientAuthConfig,
+) -> Result<Hello, String> {
+    let sock = TcpStream::connect(srv_addr)
+        .await
+        .map_err(|e| format!("wire probe connect to {srv_addr}: {e}"))?;
+    let _ = sock.set_nodelay(true);
+    let (cr, mut cw) = sock.into_split();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let (ch, ephem, mlkem_dk) =
+        build_authed_client_hello(&Profile::chrome_classic(), client_auth, now);
+    let shared = Zeroizing::new(
+        StaticSecret::from(*ephem)
+            .diffie_hellman(&PublicKey::from(client_auth.server_public))
+            .to_bytes(),
+    );
+    let random = extract_client_hello_fields(&ch)
+        .map_err(|e| format!("extract probe ClientHello fields: {e}"))?
+        .random;
+    let auth_key = derive_auth_key(&shared, &random);
+    write_client_hello_desync(&mut cw, &ch, &client_auth.sni, DesyncMode::Off)
+        .await
+        .map_err(|e| format!("write probe ClientHello: {e}"))?;
+    let (session, r, w) = establish_client(cr, cw, &ch, &ephem, &auth_key, &mlkem_dk)
+        .await
+        .map_err(|e| format!("probe REALITY client handshake failed: {e}"))?;
+    let (mut tr, mut tw) = into_transport(&session, Role::Client, r, w);
+    let hello_frame = Frame {
+        stream_id: 0,
+        ftype: FrameType::Hello as u8,
+        payload: Bytes::from(hello_extended().encode()),
+    };
+    tw.write_frame(&hello_frame)
+        .await
+        .map_err(|e| format!("send probe client Hello: {e}"))?;
+    recv_hello_frame(&mut tr).await
+}
+
+async fn probe_client_wire_hello(
+    cli_bin: &str,
+    dest_addr: &str,
+    probe_dir: &std::path::Path,
+) -> Result<Hello, String> {
+    let sni = "www.example.com";
+    let server_static = [0x5Au8; 32];
+    let server_public = PublicKey::from(&StaticSecret::from(server_static)).to_bytes();
+    let short_id = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let scfg = ServerAuthConfig {
+        static_secret: Zeroizing::new(server_static),
+        server_names: HashSet::from([sni.to_string()]),
+        short_ids: HashSet::from([short_id]),
+        max_time_diff: Duration::from_secs(120),
+        dest: dest_addr.to_string(),
+        dest_by_sni: Default::default(),
+        mtproxy: None,
+    };
+    let cert = ServerCert::generate();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind client-probe listener: {e}"))?;
+    let listen_addr = listener.local_addr().unwrap().to_string();
+    let probe_uri = format_reality_uri(&server_public, &listen_addr, sni, &short_id);
+    let (socks_l, socks_port) = reserve_free_tcp_port();
+    drop(socks_l);
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+
+    let dest_addr_owned = dest_addr.to_string();
+    let accept_task: JoinHandle<Result<Hello, String>> = tokio::spawn(async move {
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .map_err(|_| {
+                "timed out waiting for client binary to connect to wire probe".to_string()
+            })?
+            .map_err(|e| format!("client-probe accept: {e}"))?;
+        let _ = client.set_nodelay(true);
+        let (ch_payload, raw_wire) = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_client_hello_message(&mut client),
+        )
+        .await
+        .map_err(|_| "timed out reading ClientHello from client binary".to_string())?
+        .map_err(|e| format!("read ClientHello from client binary: {e}"))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let auth_key = match classify_full(&ch_payload, &scfg, now_secs) {
+            ClassificationFull::Authed { auth_key, .. } => auth_key,
+            ClassificationFull::Unauthed => {
+                return Err("client binary failed REALITY authentication on wire probe".into());
+            }
+        };
+        let mut dest = TcpStream::connect(&dest_addr_owned)
+            .await
+            .map_err(|e| format!("connect probe dest {dest_addr_owned}: {e}"))?;
+        dest.write_all(&raw_wire)
+            .await
+            .map_err(|e| format!("forward ClientHello to dest: {e}"))?;
+        dest.flush()
+            .await
+            .map_err(|e| format!("flush dest ClientHello: {e}"))?;
+        let dest_sh = tokio::time::timeout(Duration::from_secs(10), read_record(&mut dest))
+            .await
+            .map_err(|_| "timed out reading ServerHello from probe dest".to_string())?
+            .map_err(|e| format!("read ServerHello from probe dest: {e}"))?;
+        drop(dest);
+        let (cr, cw) = tokio::io::split(client);
+        let (session, r, w) =
+            establish_server(cr, cw, &ch_payload, &dest_sh.payload, &auth_key, &cert)
+                .await
+                .map_err(|e| format!("probe REALITY server handshake failed: {e}"))?;
+        let (mut tr, mut tw) = into_transport(&session, Role::Server, r, w);
+        let _ = tw
+            .send_new_session_ticket(DEFAULT_POST_HANDSHAKE_TICKETS)
+            .await;
+        let client_hello = recv_hello_frame(&mut tr).await?;
+        let srv_reply = Frame {
+            stream_id: 0,
+            ftype: FrameType::Hello as u8,
+            payload: Bytes::from(hello_extended().encode()),
+        };
+        let _ = tw.write_frame(&srv_reply).await;
+        Ok(client_hello)
+    });
+
+    std::fs::create_dir_all(probe_dir)
+        .map_err(|e| format!("create client probe dir {}: {e}", probe_dir.display()))?;
+    let cli_proc = ChildProcessGuard::spawn(
+        cli_bin,
+        &[
+            "client",
+            "--uri",
+            &probe_uri,
+            "--socks",
+            &socks_addr,
+            "--transport",
+            "tcp",
+        ],
+        probe_dir.join("client-wire-probe.stderr.log"),
+    )?;
+    let res = accept_task
+        .await
+        .map_err(|e| format!("client wire probe task join error: {e}"))?;
+    let _ = cli_proc.stop_and_read_stderr();
+    res
 }
 
 /// Extract a commit hex SHA (7..=40 hex chars) from a `--version` string such as
@@ -3230,21 +3475,55 @@ fn capture_binary_version(
     }
 }
 
-fn resolve_distinct_cross_binaries(
+fn verify_expected_commit_sha(
+    env_name: &str,
+    role_label: &str,
+    actual_commit: Option<&str>,
+    expected_opt: Option<&str>,
+) -> Result<(Option<String>, bool), String> {
+    let Some(raw_expected) = expected_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    if !(7..=40).contains(&raw_expected.len())
+        || !raw_expected.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "{env_name} must be a 7..=40 char hex Git SHA, got {raw_expected:?}"
+        ));
+    }
+    let exp_lc = raw_expected.to_ascii_lowercase();
+    let Some(actual) = actual_commit else {
+        return Err(format!(
+            "{role_label} binary lacks an embedded commit SHA in --version, cannot verify {env_name}={exp_lc}"
+        ));
+    };
+    let act_lc = actual.to_ascii_lowercase();
+    if act_lc.starts_with(&exp_lc) || exp_lc.starts_with(&act_lc) {
+        Ok((Some(exp_lc), true))
+    } else {
+        Err(format!(
+            "{role_label} binary embedded commit SHA '{act_lc}' does not match {env_name}='{exp_lc}'"
+        ))
+    }
+}
+
+fn resolve_distinct_cross_binaries_with_expected(
     old_bin: Option<&str>,
     new_bin: Option<&str>,
+    old_expected_sha: Option<&str>,
+    new_expected_sha: Option<&str>,
 ) -> Result<(CrossBinaryIdentity, CrossBinaryIdentity), String> {
     let parse_existing_file = |env_name: &str,
                                raw_opt: Option<&str>|
      -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
         let raw = raw_opt
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "{env_name} is missing or empty; set both LESHIY_OLD_BIN and LESHIY_NEW_BIN to distinct binaries"
-                    )
-                })?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "{env_name} is missing or empty; set both LESHIY_OLD_BIN and LESHIY_NEW_BIN to distinct binaries"
+                )
+            })?;
         let path = std::path::PathBuf::from(raw);
         if !path.is_file() {
             return Err(format!("{env_name} does not exist or is not a file: {raw}"));
@@ -3288,6 +3567,19 @@ fn resolve_distinct_cross_binaries(
         ));
     }
 
+    let (old_expected_norm, old_verified) = verify_expected_commit_sha(
+        "LESHIY_OLD_EXPECTED_SHA",
+        "OLD",
+        old_commit.as_deref(),
+        old_expected_sha,
+    )?;
+    let (new_expected_norm, new_verified) = verify_expected_commit_sha(
+        "LESHIY_NEW_EXPECTED_SHA",
+        "NEW",
+        new_commit.as_deref(),
+        new_expected_sha,
+    )?;
+
     Ok((
         CrossBinaryIdentity {
             path: old_path,
@@ -3296,6 +3588,8 @@ fn resolve_distinct_cross_binaries(
             sha256_hex: old_sha256,
             version: old_version,
             commit_sha: old_commit,
+            expected_commit_sha: old_expected_norm,
+            commit_sha_verified: old_verified,
         },
         CrossBinaryIdentity {
             path: new_path,
@@ -3304,8 +3598,17 @@ fn resolve_distinct_cross_binaries(
             sha256_hex: new_sha256,
             version: new_version,
             commit_sha: new_commit,
+            expected_commit_sha: new_expected_norm,
+            commit_sha_verified: new_verified,
         },
     ))
+}
+
+fn resolve_distinct_cross_binaries(
+    old_bin: Option<&str>,
+    new_bin: Option<&str>,
+) -> Result<(CrossBinaryIdentity, CrossBinaryIdentity), String> {
+    resolve_distinct_cross_binaries_with_expected(old_bin, new_bin, None, None)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3395,11 +3698,28 @@ fn classify_close_get_result(
             Ok(CloseGetVerdict::OldServerComplete)
         } else if obs.lost_bytes > 0
             && obs.received_bytes > 0
+            && obs.received_bytes.saturating_add(obs.lost_bytes) == obs.expected_bytes as u64
             && obs
                 .error
                 .as_deref()
                 .is_some_and(|e| e.starts_with("truncated Connection: close body:"))
         {
+            // M12: Cap allowed old-server known tail truncation so a 1-byte or severely
+            // broken response can NEVER pass as "known old-server tail truncation".
+            let min_required_received = (obs.expected_bytes as u64).div_ceil(2);
+            let min_abs_floor = if obs.expected_bytes >= 2 * MIB {
+                MIB as u64
+            } else {
+                0
+            };
+            let required_floor = min_required_received.max(min_abs_floor);
+            if obs.received_bytes < required_floor {
+                return Err(format!(
+                    "OLD server truncation exceeded known tail-truncation envelope \
+                     (received {}/{} bytes, minimum required {} bytes): {obs:?}",
+                    obs.received_bytes, obs.expected_bytes, required_floor
+                ));
+            }
             Ok(CloseGetVerdict::OldServerKnownTailTruncation {
                 received_bytes: obs.received_bytes,
                 lost_bytes: obs.lost_bytes,
@@ -3705,6 +4025,60 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
             same_commit_err.contains("identical commit SHA"),
             "unexpected error: {same_commit_err}"
         );
+
+        // M12: Optional LESHIY_OLD_EXPECTED_SHA / LESHIY_NEW_EXPECTED_SHA verification.
+        let (v_old, v_new) = resolve_distinct_cross_binaries_with_expected(
+            Some(bin_a.to_str().unwrap()),
+            Some(bin_b.to_str().unwrap()),
+            Some("1632a9c0deadbeefdeadbeefdeadbeefdeadbeef"),
+            Some("f5fb2db"),
+        )
+        .expect("matching full/short expected SHAs must verify cleanly");
+        assert!(v_old.commit_sha_verified);
+        assert!(v_new.commit_sha_verified);
+
+        assert!(
+            resolve_distinct_cross_binaries_with_expected(
+                Some(bin_a.to_str().unwrap()),
+                Some(bin_b.to_str().unwrap()),
+                Some("00000000"),
+                None,
+            )
+            .is_err(),
+            "mismatched LESHIY_OLD_EXPECTED_SHA must fail closed"
+        );
+        assert!(
+            resolve_distinct_cross_binaries_with_expected(
+                Some(bin_a.to_str().unwrap()),
+                Some(bin_b.to_str().unwrap()),
+                None,
+                Some("not-hex!"),
+            )
+            .is_err(),
+            "malformed LESHIY_NEW_EXPECTED_SHA must fail closed"
+        );
+
+        let bin_unknown_commit = dir.join("leshiy-unknown-commit");
+        std::fs::write(
+            &bin_unknown_commit,
+            "#!/bin/sh\necho 'leshiy 2.0.0 (commit unknown)'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin_unknown_commit)
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_unknown_commit, perms).unwrap();
+        assert!(
+            resolve_distinct_cross_binaries_with_expected(
+                Some(bin_unknown_commit.to_str().unwrap()),
+                Some(bin_b.to_str().unwrap()),
+                Some("1632a9c0"),
+                None,
+            )
+            .is_err(),
+            "commit unknown binary must fail closed when LESHIY_OLD_EXPECTED_SHA is explicitly supplied"
+        );
     }
 
     assert_eq!(
@@ -3820,6 +4194,80 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
     assert!(classify_close_get_result(&bad_obs, false).is_err());
     assert!(classify_close_get_result(&bad_obs, true).is_err());
 
+    // M12: 1-byte body and <50% / <1 MiB on 2 MiB MUST NEVER pass as known old-server truncation!
+    let mut one_byte_resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n".to_vec();
+    one_byte_resp.extend_from_slice(&body[..1]);
+    let one_byte_obs =
+        observe_http_get_close_io(&mut one_byte_resp.as_slice(), 8192, seed, Instant::now()).await;
+    assert_eq!(one_byte_obs.received_bytes, 1);
+    assert!(
+        classify_close_get_result(&one_byte_obs, false).is_err(),
+        "1-byte truncated body must NEVER pass as known old-server truncation"
+    );
+
+    let sub_half_2mib_obs = CloseGetObservation {
+        expected_bytes: 2 * MIB,
+        received_bytes: (MIB - 1) as u64,
+        lost_bytes: (MIB + 1) as u64,
+        dup_bytes: 0,
+        headers_ok: true,
+        prefix_pattern_ok: true,
+        exact_pattern_ok: false,
+        eof_clean: true,
+        mbps: 5.0,
+        error: Some("truncated Connection: close body: received 1048575/2097152 bytes".into()),
+    };
+    assert!(
+        classify_close_get_result(&sub_half_2mib_obs, false).is_err(),
+        "<50% (<1 MiB of 2 MiB) must be rejected even for old server"
+    );
+    let valid_old_tail_2mib_obs = CloseGetObservation {
+        expected_bytes: 2 * MIB,
+        received_bytes: 1_949_018,
+        lost_bytes: (2 * MIB) as u64 - 1_949_018,
+        dup_bytes: 0,
+        headers_ok: true,
+        prefix_pattern_ok: true,
+        exact_pattern_ok: false,
+        eof_clean: true,
+        mbps: 8.5,
+        error: Some("truncated Connection: close body: received 1949018/2097152 bytes".into()),
+    };
+    assert_eq!(
+        classify_close_get_result(&valid_old_tail_2mib_obs, false),
+        Ok(CloseGetVerdict::OldServerKnownTailTruncation {
+            received_bytes: 1_949_018,
+            lost_bytes: (2 * MIB) as u64 - 1_949_018,
+        })
+    );
+
+    // M12: Verify observed Hello negotiation helper and live wire server Hello probe.
+    let legacy_h = hello_legacy();
+    let ext_h = hello_extended();
+    let (hc_oo, win_oo, caps_oo) = negotiate_observed_pair(&legacy_h, &legacy_h).unwrap();
+    assert!(!hc_oo && win_oo == LEGACY_INIT_WINDOW && (caps_oo & CAP_HALF_CLOSE) == 0);
+    let (hc_on, win_on, _) = negotiate_observed_pair(&legacy_h, &ext_h).unwrap();
+    assert!(!hc_on && win_on == LEGACY_INIT_WINDOW);
+    let (hc_no, win_no, _) = negotiate_observed_pair(&ext_h, &legacy_h).unwrap();
+    assert!(!hc_no && win_no == LEGACY_INIT_WINDOW);
+    let (hc_nn, win_nn, caps_nn) = negotiate_observed_pair(&ext_h, &ext_h).unwrap();
+    assert!(
+        hc_nn
+            && win_nn == EXTENDED_INIT_WINDOW
+            && (caps_nn & CAP_HALF_CLOSE) != 0
+            && (caps_nn & CAP_EXTENDED_WINDOW) != 0
+    );
+
+    let live_env =
+        spawn_reality_env_with_metrics(Arc::new(ActiveStreamMetricsSink::default())).await;
+    let wire_srv_hello =
+        probe_server_wire_hello(&live_env.server_addr.to_string(), &live_env.client_auth)
+            .await
+            .expect("live wire server Hello probe should succeed");
+    assert_ne!(wire_srv_hello.capabilities & CAP_HALF_CLOSE, 0);
+    assert_ne!(wire_srv_hello.capabilities & CAP_EXTENDED_WINDOW, 0);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3838,9 +4286,15 @@ async fn phase10_m15_cross_binary_identity_and_close_observer_verification() {
 async fn phase10_cross_binary_old_new_4way_compatibility() {
     let old_bin_env = std::env::var("LESHIY_OLD_BIN").ok();
     let new_bin_env = std::env::var("LESHIY_NEW_BIN").ok();
-    let (old_id, new_id) =
-        resolve_distinct_cross_binaries(old_bin_env.as_deref(), new_bin_env.as_deref())
-            .unwrap_or_else(|e| panic!("cross-binary identity check failed: {e}"));
+    let old_expected_sha = std::env::var("LESHIY_OLD_EXPECTED_SHA").ok();
+    let new_expected_sha = std::env::var("LESHIY_NEW_EXPECTED_SHA").ok();
+    let (old_id, new_id) = resolve_distinct_cross_binaries_with_expected(
+        old_bin_env.as_deref(),
+        new_bin_env.as_deref(),
+        old_expected_sha.as_deref(),
+        new_expected_sha.as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("cross-binary identity check failed: {e}"));
     let old_bin = old_id.canonical_path.to_str().unwrap().to_string();
     let new_bin = new_id.canonical_path.to_str().unwrap().to_string();
 
@@ -3851,24 +4305,29 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     );
 
     println!(
-        "[Phase 10 cross-binary provenance] OLD: role=old version={:?} commit={:?} sha256={} canonical_path={} path={}",
+        "[Phase 10 cross-binary provenance] OLD: role=old version={:?} commit={:?} expected_commit={:?} commit_verified={} sha256={} canonical_path={} path={}",
         old_id.version,
         old_id.commit_sha,
+        old_id.expected_commit_sha,
+        old_id.commit_sha_verified,
         old_id.sha256_hex,
         old_id.canonical_path.display(),
         old_id.path.display()
     );
     println!(
-        "[Phase 10 cross-binary provenance] NEW: role=new version={:?} commit={:?} sha256={} canonical_path={} path={}",
+        "[Phase 10 cross-binary provenance] NEW: role=new version={:?} commit={:?} expected_commit={:?} commit_verified={} sha256={} canonical_path={} path={}",
         new_id.version,
         new_id.commit_sha,
+        new_id.expected_commit_sha,
+        new_id.commit_sha_verified,
         new_id.sha256_hex,
         new_id.canonical_path.display(),
         new_id.path.display()
     );
 
     let mut provenance_manifest = CrossBinaryProvenanceManifest {
-        schema_version: 1,
+        schema_version: 2,
+        transport_scope: "L2_REALITY".into(),
         old_binary: CrossBinaryRoleManifest {
             role: "old".into(),
             path: old_id.path.display().to_string(),
@@ -3876,6 +4335,8 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             sha256_hex: old_id.sha256_hex.clone(),
             version: old_id.version.clone(),
             commit_sha: old_id.commit_sha.clone(),
+            expected_commit_sha: old_id.expected_commit_sha.clone(),
+            commit_sha_verified: old_id.commit_sha_verified,
         },
         new_binary: CrossBinaryRoleManifest {
             role: "new".into(),
@@ -3884,6 +4345,8 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             sha256_hex: new_id.sha256_hex.clone(),
             version: new_id.version.clone(),
             commit_sha: new_id.commit_sha.clone(),
+            expected_commit_sha: new_id.expected_commit_sha.clone(),
+            commit_sha_verified: new_id.commit_sha_verified,
         },
         pairs: Vec::new(),
     };
@@ -3896,6 +4359,33 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
     let http = ControlledHttpServer::start(ControlledServerConfig::default())
         .await
         .unwrap();
+
+    // M12: Directly probe BOTH real client binaries over a local instrumented REALITY listener
+    // so each pair's negotiated flags are computed from real wire-observed client & server Hellos
+    // rather than derived solely from `cli_is_new && srv_is_new`.
+    let old_client_hello =
+        probe_client_wire_hello(&old_bin, &dest_addr, &tmp_root.join("probe_old_cli"))
+            .await
+            .unwrap_or_else(|e| panic!("OLD client wire Hello probe failed: {e}"));
+    let new_client_hello =
+        probe_client_wire_hello(&new_bin, &dest_addr, &tmp_root.join("probe_new_cli"))
+            .await
+            .unwrap_or_else(|e| panic!("NEW client wire Hello probe failed: {e}"));
+    assert!(
+        (old_client_hello.capabilities & CAP_HALF_CLOSE) == 0,
+        "OLD client binary unexpectedly advertised CAP_HALF_CLOSE (0x{:04x})",
+        old_client_hello.capabilities
+    );
+    assert!(
+        (new_client_hello.capabilities & CAP_HALF_CLOSE) != 0,
+        "NEW client binary did not advertise CAP_HALF_CLOSE (0x{:04x})",
+        new_client_hello.capabilities
+    );
+    assert!(
+        (new_client_hello.capabilities & CAP_EXTENDED_WINDOW) != 0,
+        "NEW client binary did not advertise CAP_EXTENDED_WINDOW (0x{:04x})",
+        new_client_hello.capabilities
+    );
 
     let pairs = [
         ("old/old", old_bin.as_str(), old_bin.as_str(), false, false),
@@ -3955,12 +4445,15 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             .await
             .unwrap_or_else(|e| panic!("{label}: server startup failed: {e}"));
 
-        // Direct protocol negotiation probe against the running server binary: verifies exact
-        // negotiated CAP_HALF_CLOSE and effective init_window (256 KiB vs 1 MiB) and confirms
-        // NEW never negotiates/emits unsupported FIN against OLD server (also catches swapped
-        // OLD/NEW binary roles!).
-        let (server_probe_hc, server_probe_win, server_probe_mask) = {
+        // Direct protocol negotiation probe against the running server binary: reads the exact
+        // wire server Hello bitmask AND opens a live stream to verify negotiated CAP_HALF_CLOSE
+        // and effective init_window (256 KiB vs 1 MiB), then computes pair negotiated parameters
+        // from the REAL wire-observed client & server Hellos (M12).
+        let (server_wire_hello, server_probe_hc, server_probe_win, server_probe_mask) = {
             let parsed = RealityUri::parse(&raw_uri).expect("valid leshiy:// URI");
+            let wire_srv_hello = probe_server_wire_hello(&srv_addr_str, &parsed.client)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: direct wire Hello probe failed: {e}"));
             let probe_conn =
                 connect_reality_with_options(&srv_addr_str, parsed.client, test_dial_opts())
                     .await
@@ -3989,21 +4482,54 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
                 "{label}: server binary effective init_window mismatch (expected {} KiB)",
                 expected_win / KIB
             );
+            assert_eq!(
+                (wire_srv_hello.capabilities & CAP_HALF_CLOSE) != 0,
+                observed_hc,
+                "{label}: wire Hello CAP_HALF_CLOSE disagrees with live stream probe"
+            );
+            assert_eq!(
+                (wire_srv_hello.capabilities & CAP_EXTENDED_WINDOW) != 0,
+                expected_win == EXTENDED_INIT_WINDOW,
+                "{label}: wire Hello CAP_EXTENDED_WINDOW disagrees with live stream credit"
+            );
             let _ = probe_stream.close().await;
             drop(probe_stream);
             drop(probe_conn);
-            let mask = observed_capability_mask(observed_hc, expected_win);
-            (observed_hc, expected_win, mask)
+            let mask = wire_srv_hello.capabilities;
+            (wire_srv_hello, observed_hc, expected_win, mask)
         };
-        let pair_effective_hc = cli_is_new && srv_is_new;
-        let pair_effective_win = if cli_is_new && srv_is_new {
+        let cli_wire_hello = if cli_is_new {
+            &new_client_hello
+        } else {
+            &old_client_hello
+        };
+        let client_probe_mask = cli_wire_hello.capabilities;
+        let client_probe_hc = (client_probe_mask & CAP_HALF_CLOSE) != 0;
+        let client_probe_win = if (client_probe_mask & CAP_EXTENDED_WINDOW) != 0 {
             EXTENDED_INIT_WINDOW
         } else {
             LEGACY_INIT_WINDOW
         };
-        let pair_effective_mask = observed_capability_mask(pair_effective_hc, pair_effective_win);
+        let (pair_effective_hc, pair_effective_win, pair_effective_mask) =
+            negotiate_observed_pair(cli_wire_hello, &server_wire_hello)
+                .unwrap_or_else(|e| panic!("{label}: observed pair negotiation failed: {e}"));
+        assert_eq!(
+            pair_effective_hc,
+            cli_is_new && srv_is_new,
+            "{label}: negotiated half-close did not match expected role matrix"
+        );
+        assert_eq!(
+            pair_effective_win,
+            if cli_is_new && srv_is_new {
+                EXTENDED_INIT_WINDOW
+            } else {
+                LEGACY_INIT_WINDOW
+            },
+            "{label}: negotiated window did not match expected role matrix"
+        );
         println!(
-            "[Phase 10 cross-binary {label}] negotiated: server_probe_flags=0x{server_probe_mask:04x} ({:?}) server_probe_win={}B | pair_effective_flags=0x{pair_effective_mask:04x} ({:?}) pair_effective_win={}B half_close={pair_effective_hc}",
+            "[Phase 10 cross-binary {label}] negotiated (wire Hello intersection): client_probe_flags=0x{client_probe_mask:04x} ({:?}) | server_probe_flags=0x{server_probe_mask:04x} ({:?}) server_probe_win={}B | pair_effective_flags=0x{pair_effective_mask:04x} ({:?}) pair_effective_win={}B half_close={pair_effective_hc}",
+            format_capability_names(client_probe_mask),
             format_capability_names(server_probe_mask),
             server_probe_win,
             format_capability_names(pair_effective_mask),
@@ -4106,10 +4632,15 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
             server_sha256_hex: srv_id.sha256_hex.clone(),
             client_version: cli_id.version.clone(),
             server_version: srv_id.version.clone(),
+            client_probe_half_close: client_probe_hc,
+            client_probe_init_window_bytes: client_probe_win,
+            client_probe_flags_hex: format!("0x{client_probe_mask:04x}"),
+            client_probe_flags: format_capability_names(client_probe_mask),
             server_probe_half_close: server_probe_hc,
             server_probe_init_window_bytes: server_probe_win,
             server_probe_flags_hex: format!("0x{server_probe_mask:04x}"),
             server_probe_flags: format_capability_names(server_probe_mask),
+            pair_negotiated_source: "observed_wire_hello_intersection".into(),
             pair_effective_half_close: pair_effective_hc,
             pair_effective_init_window_bytes: pair_effective_win,
             pair_effective_flags_hex: format!("0x{pair_effective_mask:04x}"),
@@ -4309,6 +4840,8 @@ async fn phase10_cross_binary_old_new_4way_compatibility() {
 struct Phase10IterationRecord {
     iteration: usize,
     duration_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_duration_ms: Option<f64>,
     mbps: f64,
     lost_bytes: u64,
     dup_bytes: u64,
@@ -4368,6 +4901,12 @@ struct Phase10ReleaseSummary {
     long_transfers_bidi: Vec<Phase10LongBidiSummary>,
     bounded_stability_loop: Option<Phase10StabilitySummary>,
     errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation_errors: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<String>,
 }
 
 const PHASE10_REQUIRED_SCENARIO_SPECS: [(&str, &str, usize); 6] = [
@@ -4578,6 +5117,25 @@ fn validate_release_summary(
             summary.errors
         ));
     }
+    if let Some(ref val_errs) = summary.validation_errors
+        && !val_errs.is_empty()
+    {
+        errs.push(format!(
+            "passing summary must not carry non-empty validation_errors: {val_errs:?}"
+        ));
+    }
+    if let Some(code) = summary.exit_code
+        && code != 0
+    {
+        errs.push(format!(
+            "passing summary must not carry non-zero exit_code: {code}"
+        ));
+    }
+    if let Some(ref kind) = summary.failure_kind {
+        errs.push(format!(
+            "passing summary must not carry failure_kind: {kind:?}"
+        ));
+    }
 
     // Scenarios: require EXACTLY the 6 expected unique scenario labels (no duplicates, no 7th!).
     if summary.scenarios.len() != PHASE10_REQUIRED_SCENARIO_SPECS.len() {
@@ -4642,19 +5200,76 @@ fn validate_release_summary(
                         sc.label, it.iteration
                     ));
                 }
-                if !it.duration_ms.is_finite() || it.duration_ms <= 0.0 {
+                let dur_ok = it.duration_ms.is_finite() && it.duration_ms > 0.0;
+                if !dur_ok {
                     errs.push(format!(
                         "scenario '{}': iteration {} invalid duration_ms={}",
                         sc.label, it.iteration, it.duration_ms
                     ));
                 }
-                if !it.mbps.is_finite() || it.mbps <= 0.0 {
+                let mbps_ok = it.mbps.is_finite() && it.mbps > 0.0;
+                if !mbps_ok {
                     errs.push(format!(
                         "scenario '{}': iteration {} invalid mbps={}",
                         sc.label, it.iteration, it.mbps
                     ));
                 } else {
                     iter_mbps.push(it.mbps);
+                }
+                if dur_ok && mbps_ok {
+                    // N7: Check internal consistency between outer duration_ms, payload_bytes,
+                    // mbps, and (when present) inner transfer_duration_ms.
+                    let implied_transfer_ms = (exp_payload as f64 * 8.0) / (it.mbps * 1000.0);
+                    let dur_tol_ms = (implied_transfer_ms * 0.01).max(1.0);
+                    if it.duration_ms + dur_tol_ms < implied_transfer_ms {
+                        errs.push(format!(
+                            "scenario '{}': iteration {} duration_ms={} is shorter than implied transfer time {:.2} ms for payload_bytes={} and mbps={}",
+                            sc.label,
+                            it.iteration,
+                            it.duration_ms,
+                            implied_transfer_ms,
+                            exp_payload,
+                            it.mbps
+                        ));
+                    }
+                    let mbps_from_duration = (exp_payload as f64 * 8.0) / (it.duration_ms * 1000.0);
+                    let min_allowed_mbps = (mbps_from_duration * 0.98 - 0.05).max(0.0);
+                    let max_allowed_mbps = mbps_from_duration * 1.25 + 0.5;
+                    if it.mbps < min_allowed_mbps || it.mbps > max_allowed_mbps {
+                        errs.push(format!(
+                            "scenario '{}': iteration {} mbps={} inconsistent with duration_ms={} (mbps_from_duration={:.3}, allowed [{:.3}, {:.3}])",
+                            sc.label,
+                            it.iteration,
+                            it.mbps,
+                            it.duration_ms,
+                            mbps_from_duration,
+                            min_allowed_mbps,
+                            max_allowed_mbps
+                        ));
+                    }
+                    if let Some(t_ms) = it.transfer_duration_ms {
+                        if !t_ms.is_finite() || t_ms <= 0.0 {
+                            errs.push(format!(
+                                "scenario '{}': iteration {} invalid transfer_duration_ms={t_ms}",
+                                sc.label, it.iteration
+                            ));
+                        } else {
+                            if it.duration_ms + 0.2 < t_ms {
+                                errs.push(format!(
+                                    "scenario '{}': iteration {} duration_ms={} shorter than transfer_duration_ms={t_ms}",
+                                    sc.label, it.iteration, it.duration_ms
+                                ));
+                            }
+                            let expected_mbps = (exp_payload as f64 * 8.0) / (t_ms * 1000.0);
+                            let tol = (expected_mbps * (0.15 / t_ms + 0.005)).max(0.01);
+                            if (it.mbps - expected_mbps).abs() > tol {
+                                errs.push(format!(
+                                    "scenario '{}': iteration {} mbps={} disagrees with transfer_duration_ms={t_ms} (expected {:.3} +/- {:.3})",
+                                    sc.label, it.iteration, it.mbps, expected_mbps, tol
+                                ));
+                            }
+                        }
+                    }
                 }
                 if it.lost_bytes != 0 || it.dup_bytes != 0 || it.error.is_some() {
                     errs.push(format!(
@@ -4802,13 +5417,14 @@ fn validate_release_summary(
                     stab.active_streams_end
                 ));
             }
-            let expected_min_opens = (PHASE10_STABILITY_WARMUP_CYCLES
+            let expected_exact_opens = (PHASE10_STABILITY_WARMUP_CYCLES
                 + PHASE10_STABILITY_MEASURED_CYCLES)
                 * PHASE10_STABILITY_STREAMS_PER_CYCLE;
-            if stab.total_opens != stab.total_closes || stab.total_opens < expected_min_opens {
+            if stab.total_opens != expected_exact_opens || stab.total_closes != expected_exact_opens
+            {
                 errs.push(format!(
-                    "bounded_stability_loop stream open/close invalid: opens={}, closes={}, expected >= {}",
-                    stab.total_opens, stab.total_closes, expected_min_opens
+                    "bounded_stability_loop stream open/close must equal exact {expected_exact_opens}: opens={}, closes={}",
+                    stab.total_opens, stab.total_closes
                 ));
             }
             match (stab.rss_baseline_kib, stab.rss_end_kib) {
@@ -4868,8 +5484,9 @@ fn validate_release_summary(
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-/// Validate a raw serialized Phase 10 JSON document (catching missing keys, null iteration items,
-/// and type errors identically to the CI Python validator).
+/// Validate a raw serialized Phase 10 JSON document (catching missing keys including explicit
+/// `"error"` on iterations, null iteration items, contradictory pass metadata, and type errors
+/// identically to the CI Python validator).
 fn validate_release_summary_json(
     raw_json: &str,
     expected_git_sha: Option<&str>,
@@ -4881,6 +5498,7 @@ fn validate_release_summary_json(
     let Some(obj) = val.as_object() else {
         return Err(vec!["summary JSON root must be an object".into()]);
     };
+    let mut raw_errs = Vec::new();
     for req_key in [
         "schema_version",
         "status",
@@ -4894,10 +5512,113 @@ fn validate_release_summary_json(
         "errors",
     ] {
         if !obj.contains_key(req_key) {
-            return Err(vec![format!(
-                "summary JSON missing required key '{req_key}'"
-            )]);
+            raw_errs.push(format!("summary JSON missing required key '{req_key}'"));
         }
+    }
+    if let Some(ve) = obj.get("validation_errors")
+        && !ve.is_null()
+        && !ve.as_array().is_some_and(|a| a.is_empty())
+    {
+        raw_errs.push(format!(
+            "passing summary must not carry non-empty/invalid validation_errors: {ve}"
+        ));
+    }
+    if let Some(ec) = obj.get("exit_code")
+        && !ec.is_null()
+        && ec.as_i64() != Some(0)
+    {
+        raw_errs.push(format!(
+            "passing summary must not carry non-zero/invalid exit_code: {ec}"
+        ));
+    }
+    if let Some(fk) = obj.get("failure_kind")
+        && !fk.is_null()
+    {
+        raw_errs.push(format!("passing summary must not carry failure_kind: {fk}"));
+    }
+    if let Some(scenarios) = obj.get("scenarios").and_then(|s| s.as_array()) {
+        for (sc_idx, sc) in scenarios.iter().enumerate() {
+            let Some(sc_obj) = sc.as_object() else {
+                raw_errs.push(format!("scenarios[{sc_idx}] must be an object"));
+                continue;
+            };
+            if let Some(iters) = sc_obj.get("iterations").and_then(|i| i.as_array()) {
+                for (it_idx, it) in iters.iter().enumerate() {
+                    let Some(it_obj) = it.as_object() else {
+                        raw_errs.push(format!(
+                            "scenarios[{sc_idx}].iterations[{it_idx}] must be an object"
+                        ));
+                        continue;
+                    };
+                    // N7 / M11 Rust-Python parity: require explicit key presence including "error"!
+                    for req_it_key in [
+                        "iteration",
+                        "duration_ms",
+                        "mbps",
+                        "lost_bytes",
+                        "dup_bytes",
+                        "error",
+                    ] {
+                        if !it_obj.contains_key(req_it_key) {
+                            raw_errs.push(format!(
+                                "scenarios[{sc_idx}].iterations[{it_idx}] missing required key '{req_it_key}'"
+                            ));
+                        }
+                    }
+                    if let Some(td) = it_obj.get("transfer_duration_ms")
+                        && !td.as_f64().is_some_and(|v| v.is_finite() && v > 0.0)
+                    {
+                        raw_errs.push(format!(
+                            "scenarios[{sc_idx}].iterations[{it_idx}] invalid transfer_duration_ms={td}"
+                        ));
+                    }
+                }
+            }
+            if let Some(probe_obj) = sc_obj.get("probe").and_then(|p| p.as_object()) {
+                for req_p_key in [
+                    "total",
+                    "ok",
+                    "failed",
+                    "max_rtt_ms",
+                    "first_sent_us",
+                    "last_done_us",
+                    "errors",
+                ] {
+                    if !probe_obj.contains_key(req_p_key) {
+                        raw_errs.push(format!(
+                            "scenarios[{sc_idx}].probe missing required key '{req_p_key}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(stab_obj) = obj
+        .get("bounded_stability_loop")
+        .and_then(|s| s.as_object())
+    {
+        for req_s_key in [
+            "cycles",
+            "warmup_cycles",
+            "rss_baseline_kib",
+            "rss_end_kib",
+            "rss_max_kib",
+            "fd_baseline",
+            "fd_end",
+            "fd_max",
+            "active_streams_end",
+            "total_opens",
+            "total_closes",
+        ] {
+            if !stab_obj.contains_key(req_s_key) {
+                raw_errs.push(format!(
+                    "bounded_stability_loop missing required key '{req_s_key}'"
+                ));
+            }
+        }
+    }
+    if !raw_errs.is_empty() {
+        return Err(raw_errs);
     }
     let parsed: Phase10ReleaseSummary = match serde_json::from_value(val) {
         Ok(s) => s,
@@ -4937,6 +5658,9 @@ impl Phase10SummaryTracker {
                 long_transfers_bidi: Vec::new(),
                 bounded_stability_loop: None,
                 errors: Vec::new(),
+                validation_errors: None,
+                exit_code: None,
+                failure_kind: None,
             },
             finalized: false,
         }
@@ -5026,27 +5750,52 @@ impl Phase10SummaryTracker {
     }
 
     fn flush_to_disk(&self) -> Result<(), String> {
+        static FLUSH_SEQ: AtomicUsize = AtomicUsize::new(0);
         let Some(path) = &self.out_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create parent directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
         let json = serde_json::to_string_pretty(&self.summary)
             .map_err(|e| format!("failed to serialize Phase10ReleaseSummary JSON: {e}"))?;
-        std::fs::write(path, json).map_err(|e| {
-            format!(
-                "failed to write PHASE10_SUMMARY_OUT {}: {e}",
+        let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("phase10-summary.json");
+        let tmp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+                format!(
+                    "failed to create temp PHASE10_SUMMARY_OUT {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to write temp PHASE10_SUMMARY_OUT {}: {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to atomically replace PHASE10_SUMMARY_OUT {}: {e}",
                 path.display()
-            )
-        })
+            ));
+        }
+        Ok(())
     }
 
     fn fail_and_panic(&mut self, err: String) -> ! {
@@ -5148,11 +5897,13 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         let iterations: Vec<Phase10IterationRecord> = (1..=20)
             .map(|i| {
                 let mbps = 30.0 + (i as f64) * 0.1;
-                let duration_ms =
+                let transfer_ms =
                     ((payload_bytes as f64 * 8.0) / (mbps * 1000.0) * 10.0).round() / 10.0;
+                let duration_ms = ((transfer_ms + 0.4) * 10.0).round() / 10.0;
                 Phase10IterationRecord {
                     iteration: i,
                     duration_ms,
+                    transfer_duration_ms: Some(transfer_ms),
                     mbps: (mbps * 1000.0).round() / 1000.0,
                     lost_bytes: 0,
                     dup_bytes: 0,
@@ -5225,6 +5976,9 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
             total_closes: 92,
         }),
         errors: Vec::new(),
+        validation_errors: None,
+        exit_code: None,
+        failure_kind: None,
     };
     assert!(
         validate_release_summary(&valid_summary, Some(&local_sha)).is_ok(),
@@ -5377,6 +6131,172 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
         assert!(validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_err());
     }
 
+    // M11 / N7 Parity: raw JSON missing explicit "error" key on an iteration MUST be rejected
+    // identically to Python (even though Rust struct uses Option<String>).
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        v["scenarios"][0]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("error");
+        let errs = validate_release_summary_json(&v.to_string(), Some(&local_sha))
+            .expect_err("missing explicit 'error' key on iteration must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("error")),
+            "expected missing error key message, got {errs:?}"
+        );
+    }
+
+    // Backward-compatible schema v2 JSON without optional transfer_duration_ms still validates
+    // when duration_ms and mbps are mutually consistent.
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&valid_json_str).unwrap();
+        for sc in v["scenarios"].as_array_mut().unwrap() {
+            for it in sc["iterations"].as_array_mut().unwrap() {
+                it.as_object_mut().unwrap().remove("transfer_duration_ms");
+            }
+        }
+        assert!(
+            validate_release_summary_json(&v.to_string(), Some(&local_sha)).is_ok(),
+            "consistent schema v2 JSON omitting optional transfer_duration_ms should remain valid"
+        );
+    }
+
+    // N7 Mutation 1: impossibly short duration_ms=0.001 with realistic mbps=32.7.
+    {
+        let mut short_dur = valid_summary.clone();
+        short_dur.scenarios[0].iterations[0].duration_ms = 0.001;
+        short_dur.scenarios[0].iterations[0].transfer_duration_ms = None;
+        assert!(
+            validate_release_summary(&short_dur, Some(&local_sha)).is_err(),
+            "N7-1: duration_ms=0.001 with mbps~30 must be rejected"
+        );
+    }
+
+    // N7 Mutation 2: hardcoded mbps=1.0 across all 20 rows (and min/median/max=1.0) while
+    // duration_ms remains ~1025ms, plus inflated mbps=100.0 and mismatched transfer_duration_ms.
+    {
+        let mut flat_mbps = valid_summary.clone();
+        for it in &mut flat_mbps.scenarios[0].iterations {
+            it.mbps = 1.0;
+            it.transfer_duration_ms = None;
+        }
+        flat_mbps.scenarios[0].min_mbps = 1.0;
+        flat_mbps.scenarios[0].median_mbps = 1.0;
+        flat_mbps.scenarios[0].max_mbps = 1.0;
+        assert!(
+            validate_release_summary(&flat_mbps, Some(&local_sha)).is_err(),
+            "N7-2a: hardcoded mbps=1.0 with ~1025ms duration must be rejected"
+        );
+
+        let mut inflated_mbps = valid_summary.clone();
+        for it in &mut inflated_mbps.scenarios[0].iterations {
+            it.mbps = 100.0;
+            it.transfer_duration_ms = None;
+        }
+        inflated_mbps.scenarios[0].min_mbps = 100.0;
+        inflated_mbps.scenarios[0].median_mbps = 100.0;
+        inflated_mbps.scenarios[0].max_mbps = 100.0;
+        assert!(
+            validate_release_summary(&inflated_mbps, Some(&local_sha)).is_err(),
+            "N7-2b: inflated mbps=100.0 with ~1025ms duration must be rejected"
+        );
+
+        let mut bad_inner_dur = valid_summary.clone();
+        bad_inner_dur.scenarios[0].iterations[0].transfer_duration_ms = Some(500.0);
+        assert!(
+            validate_release_summary(&bad_inner_dur, Some(&local_sha)).is_err(),
+            "N7-2c: transfer_duration_ms disagreeing with mbps formula must be rejected"
+        );
+
+        let mut inner_gt_outer = valid_summary.clone();
+        let dur = inner_gt_outer.scenarios[0].iterations[0].duration_ms;
+        inner_gt_outer.scenarios[0].iterations[0].transfer_duration_ms = Some(dur + 5.0);
+        assert!(
+            validate_release_summary(&inner_gt_outer, Some(&local_sha)).is_err(),
+            "N7-2d: transfer_duration_ms exceeding duration_ms must be rejected"
+        );
+
+        let mut null_inner = serde_json::from_str::<serde_json::Value>(&valid_json_str).unwrap();
+        null_inner["scenarios"][0]["iterations"][0]["transfer_duration_ms"] =
+            serde_json::Value::Null;
+        assert!(
+            validate_release_summary_json(&null_inner.to_string(), Some(&local_sha)).is_err(),
+            "N7-2e: explicit null transfer_duration_ms must be rejected"
+        );
+    }
+
+    // N7 Mutation 3: probe timestamps first_sent_us == last_done_us == 1 (or span < max_rtt_ms).
+    {
+        let mut eq_probe_ts = valid_summary.clone();
+        eq_probe_ts.scenarios[0].probe.first_sent_us = Some(1);
+        eq_probe_ts.scenarios[0].probe.last_done_us = Some(1);
+        assert!(
+            validate_release_summary(&eq_probe_ts, Some(&local_sha)).is_err(),
+            "N7-3a: first_sent_us == last_done_us == 1 must be rejected"
+        );
+
+        let mut short_probe_span = valid_summary.clone();
+        short_probe_span.scenarios[0].probe.first_sent_us = Some(10);
+        short_probe_span.scenarios[0].probe.last_done_us = Some(5_000); // 4.99ms < 212.5ms
+        assert!(
+            validate_release_summary(&short_probe_span, Some(&local_sha)).is_err(),
+            "N7-3b: probe time span shorter than max_rtt_ms must be rejected"
+        );
+    }
+
+    // N7 Mutation 4: stability loop total_opens == total_closes == 93 (expected exact 92).
+    {
+        let mut extra_open = valid_summary.clone();
+        extra_open
+            .bounded_stability_loop
+            .as_mut()
+            .unwrap()
+            .total_opens = 93;
+        extra_open
+            .bounded_stability_loop
+            .as_mut()
+            .unwrap()
+            .total_closes = 93;
+        assert!(
+            validate_release_summary(&extra_open, Some(&local_sha)).is_err(),
+            "N7-4: stability loop opens/closes=93 (must be exact 92) must be rejected"
+        );
+    }
+
+    // N7 Mutation 5: status == "pass" combined with non-empty validation_errors, exit_code=1, or failure_kind.
+    {
+        let mut pass_with_val_errs = valid_summary.clone();
+        pass_with_val_errs.validation_errors = Some(vec!["stale error".into()]);
+        assert!(
+            validate_release_summary(&pass_with_val_errs, Some(&local_sha)).is_err(),
+            "N7-5a: pass with non-empty validation_errors must be rejected"
+        );
+
+        let mut pass_with_rc = valid_summary.clone();
+        pass_with_rc.exit_code = Some(1);
+        assert!(
+            validate_release_summary(&pass_with_rc, Some(&local_sha)).is_err(),
+            "N7-5b: pass with exit_code=1 must be rejected"
+        );
+
+        let mut pass_with_fk = valid_summary.clone();
+        pass_with_fk.failure_kind = Some("validation_failed".into());
+        assert!(
+            validate_release_summary(&pass_with_fk, Some(&local_sha)).is_err(),
+            "N7-5c: pass with failure_kind must be rejected"
+        );
+
+        let mut raw_contradiction: serde_json::Value =
+            serde_json::from_str(&valid_json_str).unwrap();
+        raw_contradiction["validation_errors"] = serde_json::json!(["contradiction"]);
+        raw_contradiction["exit_code"] = serde_json::json!(1);
+        assert!(
+            validate_release_summary_json(&raw_contradiction.to_string(), Some(&local_sha))
+                .is_err()
+        );
+    }
+
     // 3. Low-1: Incremental partial scenario persistence on panic (start, iter 19, and probe/drain)
     //    plus expected_git_sha enforcement in finish_and_write().
     let out_file = std::env::temp_dir().join(format!(
@@ -5401,6 +6321,7 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
                 Phase10IterationRecord {
                     iteration: iter_i,
                     duration_ms: 1000.0,
+                    transfer_duration_ms: Some(999.5),
                     mbps: 32.5,
                     lost_bytes: 0,
                     dup_bytes: 0,
@@ -5458,6 +6379,7 @@ fn phase10_m14_git_sha_resolution_summary_validation_and_partial_flush() {
                 Phase10IterationRecord {
                     iteration: iter_i,
                     duration_ms: 1000.0,
+                    transfer_duration_ms: Some(999.5),
                     mbps: 32.5,
                     lost_bytes: 0,
                     dup_bytes: 0,
@@ -5590,10 +6512,10 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                 let req_id = format!("p10-{sc_idx}-{rep}");
                 let seed = 0x1060_0000 + (sc_idx as u64) * 1000 + rep as u64;
                 let iter_t0 = Instant::now();
-                let (mbps, lost, dup) = if is_post {
-                    run_reality_http_post_verified(&tunnel, &http, &req_id, size, seed).await
+                let (mbps, transfer_ms, lost, dup) = if is_post {
+                    run_reality_http_post_verified_timed(&tunnel, &http, &req_id, size, seed).await
                 } else {
-                    run_reality_http_get_verified(&tunnel, &http, &req_id, size, seed).await
+                    run_reality_http_get_verified_timed(&tunnel, &http, &req_id, size, seed).await
                 };
                 let iter_ms = iter_t0.elapsed().as_secs_f64() * 1000.0;
                 lost_total += lost;
@@ -5605,7 +6527,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                     Some(format!("lost={lost}, dup={dup}"))
                 };
                 println!(
-                    "  [{label} iter={:02}/20] dur={iter_ms:.1}ms | mbps={mbps:.3} | lost={lost} | dup={dup} | err={iter_err:?}",
+                    "  [{label} iter={:02}/20] dur={iter_ms:.1}ms | xfer={transfer_ms:.1}ms | mbps={mbps:.3} | lost={lost} | dup={dup} | err={iter_err:?}",
                     rep + 1
                 );
                 tracker.record_iteration(
@@ -5613,6 +6535,7 @@ async fn phase10_release_20x_l2_200ms_and_64mib_and_stability_soak() {
                     Phase10IterationRecord {
                         iteration: rep + 1,
                         duration_ms: (iter_ms * 10.0).round() / 10.0,
+                        transfer_duration_ms: Some((transfer_ms * 10.0).round() / 10.0),
                         mbps: (mbps * 1000.0).round() / 1000.0,
                         lost_bytes: lost,
                         dup_bytes: dup,

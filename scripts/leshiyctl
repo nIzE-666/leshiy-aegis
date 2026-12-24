@@ -187,15 +187,23 @@ write_image() {  # $1 = image ref → record it as the docker install image
 }
 
 # Compare two SemVer 2.0.0 tags/versions (matching crates/leshiy/src/lifecycle.rs SemVer::cmp).
-# Returns exit status 0 iff $1 (target) < $2 (current), and 1 otherwise (including equal,
-# upgrade, or non-SemVer tags such as "nightly" / "latest").
-is_semver_downgrade() {
+# Prints -1 if $1 < $2, 0 if $1 == $2, 1 if $1 > $2, and exits 0; exits 1 if either argument is
+# not a valid SemVer 2.0.0 string.
+compare_semver() {
   LC_ALL=C awk -v target="$1" -v current="$2" '
-    function parse_ver(raw, out,    s, plus, dash, core, pre, ncore, npre, i, p) {
+    function parse_ver(raw, out,    s, plus, build, nbuild, dash, core, pre, ncore, npre, i, p) {
       s = raw
-      sub(/^v/, "", s)
+      if (substr(s, 1, 1) == "v") s = substr(s, 2)
       plus = index(s, "+")
-      if (plus > 0) s = substr(s, 1, plus - 1)
+      if (plus > 0) {
+        build = substr(s, plus + 1)
+        s = substr(s, 1, plus - 1)
+        if (length(build) == 0 || index(build, "+") > 0) return 0
+        nbuild = split(build, p, ".")
+        for (i = 1; i <= nbuild; i++) {
+          if (p[i] == "" || p[i] !~ /^[A-Za-z0-9-]+$/) return 0
+        }
+      }
       dash = index(s, "-")
       if (dash > 0) {
         core = substr(s, 1, dash - 1)
@@ -209,6 +217,7 @@ is_semver_downgrade() {
       if (ncore != 3) return 0
       for (i = 1; i <= 3; i++) {
         if (p[i] !~ /^[0-9]+$/) return 0
+        if (length(p[i]) > 1 && substr(p[i], 1, 1) == "0") return 0
         out["c", i] = p[i] + 0
       }
       if (pre == "") {
@@ -218,8 +227,13 @@ is_semver_downgrade() {
         npre = split(pre, p, ".")
         for (i = 1; i <= npre; i++) {
           if (p[i] == "" || p[i] !~ /^[A-Za-z0-9-]+$/) return 0
+          if (p[i] ~ /^[0-9]+$/) {
+            if (length(p[i]) > 1 && substr(p[i], 1, 1) == "0") return 0
+            out["pnum", i] = 1
+          } else {
+            out["pnum", i] = 0
+          }
           out["p", i] = p[i]
-          out["pnum", i] = (p[i] ~ /^[0-9]+$/) ? 1 : 0
         }
         out["has_pre"] = 1
         out["npre"] = npre
@@ -258,19 +272,69 @@ is_semver_downgrade() {
       if (!parse_ver(target, tv) || !parse_ver(current, cv)) {
         exit 1
       }
-      exit (cmp_ver(tv, cv) < 0 ? 0 : 1)
+      print cmp_ver(tv, cv)
+      exit 0
     }
   '
 }
 
-# Extract a SemVer string from `leshiy --version` output (e.g. "leshiy 2.0.0-beta.1 (...)" -> "2.0.0-beta.1").
+# Returns exit status 0 iff $1 is a valid SemVer 2.0.0 tag/version.
+is_valid_semver() {
+  compare_semver "$1" "$1" >/dev/null 2>&1
+}
+
+# Returns exit status 0 iff both arguments are valid SemVer 2.0.0 and $1 (target) < $2 (current).
+is_semver_downgrade() {
+  _cmp="$(compare_semver "$1" "$2" 2>/dev/null)" || return 1
+  [ "$_cmp" = "-1" ]
+}
+
+# Extract a valid SemVer 2.0.0 string from `leshiy --version` output
+# (e.g. "leshiy 2.0.0-beta.1 (...)" -> "2.0.0-beta.1").
 extract_semver_from_version_output() {
-  awk '
+  LC_ALL=C awk '
+    function is_semver(raw,    s, plus, build, nbuild, dash, core, pre, ncore, npre, i, p) {
+      s = raw
+      if (substr(s, 1, 1) == "v") s = substr(s, 2)
+      plus = index(s, "+")
+      if (plus > 0) {
+        build = substr(s, plus + 1)
+        s = substr(s, 1, plus - 1)
+        if (length(build) == 0 || index(build, "+") > 0) return 0
+        nbuild = split(build, p, ".")
+        for (i = 1; i <= nbuild; i++) {
+          if (p[i] == "" || p[i] !~ /^[A-Za-z0-9-]+$/) return 0
+        }
+      }
+      dash = index(s, "-")
+      if (dash > 0) {
+        core = substr(s, 1, dash - 1)
+        pre = substr(s, dash + 1)
+        if (length(pre) == 0) return 0
+      } else {
+        core = s
+        pre = ""
+      }
+      ncore = split(core, p, ".")
+      if (ncore != 3) return 0
+      for (i = 1; i <= 3; i++) {
+        if (p[i] !~ /^[0-9]+$/) return 0
+        if (length(p[i]) > 1 && substr(p[i], 1, 1) == "0") return 0
+      }
+      if (pre != "") {
+        npre = split(pre, p, ".")
+        for (i = 1; i <= npre; i++) {
+          if (p[i] == "" || p[i] !~ /^[A-Za-z0-9-]+$/) return 0
+          if (p[i] ~ /^[0-9]+$/ && length(p[i]) > 1 && substr(p[i], 1, 1) == "0") return 0
+        }
+      }
+      return 1
+    }
     {
       for (i = 1; i <= NF; i++) {
         tok = $i
         gsub(/^[^A-Za-z0-9]+|[^A-Za-z0-9.+-]+$/, "", tok)
-        if (tok ~ /^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$/) {
+        if (is_semver(tok)) {
           print tok
           exit 0
         }
@@ -279,23 +343,80 @@ extract_semver_from_version_output() {
   '
 }
 
-# Resolve currently installed/running version for docker mode from the recorded image tag or
-# running container `--version`. Prints empty string if no SemVer can be determined.
+# Resolve currently installed/running version for docker mode (M14):
+# 1. Query the actual running container binary `--version` FIRST (source of truth).
+# 2. Cross-check against the image tag recorded in install.json when both exist; warn on drift
+#    and guard against the higher version so neither can be silently downgraded.
+# 3. Fall back to a valid SemVer tag in install.json only if the container is unreachable, and
+#    return empty string when no valid SemVer can be determined (callers MUST fail closed).
 current_docker_version() {
   img="$1"
+  ver_out="$(docker exec "$DOCKER_NAME" /usr/local/bin/leshiy --version 2>/dev/null || true)"
+  running_ver=""
+  if [ -n "$ver_out" ]; then
+    running_ver="$(printf '%s\n' "$ver_out" | extract_semver_from_version_output || true)"
+  fi
+
+  state_ver=""
   case "$img" in
     *:*)
       tag_part="${img##*:}"
-      if printf '%s\n' "$tag_part" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$'; then
-        printf '%s\n' "$tag_part"
-        return 0
+      if is_valid_semver "$tag_part"; then
+        state_ver="$tag_part"
       fi
       ;;
   esac
-  ver_out="$(docker exec "$DOCKER_NAME" /usr/local/bin/leshiy --version 2>/dev/null || true)"
-  if [ -n "$ver_out" ]; then
-    printf '%s\n' "$ver_out" | extract_semver_from_version_output
+
+  if [ -n "$running_ver" ] && [ -n "$state_ver" ]; then
+    _drift="$(compare_semver "$running_ver" "$state_ver" 2>/dev/null || echo err)"
+    if [ "$_drift" != "0" ]; then
+      echo "warning: running container reports version ${running_ver}, which differs from ${STATE} tag ${state_ver}" >&2
+      if [ "$_drift" = "-1" ]; then
+        printf '%s\n' "$state_ver"
+        return 0
+      fi
+    fi
+    printf '%s\n' "$running_ver"
+    return 0
   fi
+
+  if [ -n "$running_ver" ]; then
+    printf '%s\n' "$running_ver"
+    return 0
+  fi
+
+  if [ -n "$state_ver" ]; then
+    echo "warning: could not query running container version; falling back to ${STATE} tag ${state_ver}" >&2
+    printf '%s\n' "$state_ver"
+    return 0
+  fi
+
+  return 0
+}
+
+# Fail-closed SemVer downgrade guard for docker upgrades (M14).
+# Refuses automatic upgrades when the current version cannot be determined, when target is
+# unparseable, or when target < current, unless allow_downgrade=1 (--allow-downgrade).
+check_docker_upgrade_guard() {
+  _target="$1"
+  _current="$2"
+  _allow="$3"
+  if [ "$_allow" -eq 1 ]; then
+    return 0
+  fi
+  if ! is_valid_semver "$_target"; then
+    echo "refusing automatic upgrade to non-SemVer target '${_target}'; pass --allow-downgrade to explicitly override" >&2
+    return 1
+  fi
+  if [ -z "$_current" ] || ! is_valid_semver "$_current"; then
+    echo "refusing automatic upgrade to ${_target}: could not determine currently installed SemVer version from running container or ${STATE}; pass --allow-downgrade to explicitly override" >&2
+    return 1
+  fi
+  if is_semver_downgrade "$_target" "$_current"; then
+    echo "refusing to downgrade running server ${_current} to ${_target}; pass --allow-downgrade to explicitly roll back" >&2
+    return 1
+  fi
+  return 0
 }
 
 usage() {
@@ -374,8 +495,7 @@ main() {
           }
         fi
         cur_ver="$(current_docker_version "$img")"
-        if [ "$allow_downgrade" -eq 0 ] && [ -n "$cur_ver" ] && is_semver_downgrade "$tag" "$cur_ver"; then
-          echo "refusing to downgrade running server ${cur_ver} to ${tag}; pass --allow-downgrade to explicitly roll back" >&2
+        if ! check_docker_upgrade_guard "$tag" "$cur_ver" "$allow_downgrade"; then
           exit 1
         fi
         newimg="$base:$tag"
