@@ -71,7 +71,7 @@ jobs:
         run: |
           # bundle.externalBin requires binaries/leshiy-helper-<triple>[.exe] to exist for ANY
           # tauri build/check (clippy + `tauri build` below both run the build script).
-          cargo build -p leshiy-helper --release
+          cargo build -p leshiy-helper --release --locked
           triple=$(rustc -vV | sed -n 's/^host: //p')
           ext=""; [[ "$triple" == *windows* ]] && ext=".exe"
           mkdir -p apps/gui/src-tauri/binaries
@@ -114,6 +114,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: apps/gui/src-tauri/target/release/bundle/**
-          retention-days: 30
+          path: |
+            apps/gui/src-tauri/target/release/bundle/appimage/*.AppImage
+            apps/gui/src-tauri/target/release/bundle/deb/*.deb
+            apps/gui/src-tauri/target/release/bundle/rpm/*.rpm
+            apps/gui/src-tauri/target/release/bundle/msi/*.msi
+            apps/gui/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 14
           if-no-files-found: error

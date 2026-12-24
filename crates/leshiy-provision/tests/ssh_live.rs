@@ -6,8 +6,8 @@
 //! nothing.
 //!
 //! Run against a real host:
-//!   LESHIY_TEST_SSH_USER=mbigun \
-//!   LESHIY_TEST_SSH_HOST=158.160.176.53 \
+//!   LESHIY_TEST_SSH_USER=ubuntu \
+//!   LESHIY_TEST_SSH_HOST=203.0.113.10 \
 //!   LESHIY_TEST_SSH_KEY=$HOME/.ssh/id_rsa \
 //!   cargo test -p leshiy-provision --test ssh_live -- --ignored --nocapture
 

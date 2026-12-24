@@ -462,7 +462,7 @@ mod tests {
 dest = "www.microsoft.com:443"
 server_names = ["www.microsoft.com"]
 short_ids = []
-host = "194.154.24.132:12000"
+host = "203.0.113.10:12000"
 quic_listen = "[::]:12001"
 quic_domain = "www.microsoft.com"
 allow_private_egress = false

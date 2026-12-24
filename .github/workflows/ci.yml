@@ -99,8 +99,8 @@ jobs:
           ./scripts/server-hardening/aegis-server-harden.sh --role exit --entry-ip 203.0.113.5 --dry-run >/dev/null
           ./scripts/server-hardening/aegis-server-harden.sh --uninstall --dry-run >/dev/null
 
-  # Supply-chain / advisory gate (L7): RustSec advisories, no yanked crates, no
-  # git/unknown sources. Config in deny.toml. Also runs weekly via `schedule`.
+  # Supply-chain / advisory gate (L7): RustSec advisories, AGPL-3.0 license compliance,
+  # no yanked crates, no git/unknown sources. Config in deny.toml. Also runs weekly via `schedule`.
   # Note: apps/gui/src-tauri is excluded from the root Cargo workspace, so it
   # MUST be audited explicitly alongside the root workspace manifest.
   audit:
@@ -114,13 +114,13 @@ jobs:
         with:
           manifest-path: ./Cargo.toml
           arguments: --all-features --config ./deny.toml
-          command: check advisories bans sources
+          command: check advisories bans licenses sources
       - name: Audit desktop GUI (Tauri) dependencies
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: ./apps/gui/src-tauri/Cargo.toml
           arguments: --all-features --config ./deny.toml
-          command: check advisories bans sources
+          command: check advisories bans licenses sources
 
   # Manual (workflow_dispatch) and release-tag (v*) Phase 10 release long-matrix job (P2):
   # runs the ignored release 20x L2 @200ms (4/8/12/16 MiB GET/POST) + 16/32/64 MiB bidi +

@@ -14,11 +14,6 @@ jobs:
           - platform: windows-latest
           - platform: macos-latest
     runs-on: ${{ matrix.platform }}
-    # Windows Authenticode signing is opt-in: set the WINDOWS_CERTIFICATE (base64 .pfx) and
-    # WINDOWS_CERTIFICATE_PASSWORD secrets to enable it. Absent → unsigned build (forks/PRs).
-    env:
-      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +40,7 @@ jobs:
         run: |
           # The GUI launches this elevated on demand (macOS/Windows). Tauri bundles it via
           # bundle.externalBin, expecting binaries/leshiy-helper-<target-triple>[.exe].
-          cargo build -p leshiy-helper --release
+          cargo build -p leshiy-helper --release --locked
           triple=$(rustc -vV | sed -n 's/^host: //p')
           ext=""; [[ "$triple" == *windows* ]] && ext=".exe"
           mkdir -p apps/gui/src-tauri/binaries
@@ -76,19 +71,32 @@ jobs:
           $overlay = @{ bundle = @{ resources = @('wintun.dll') } } | ConvertTo-Json -Depth 6
           Set-Content -Path apps/gui/src-tauri/tauri.windows.conf.json -Value $overlay -Encoding utf8
           Write-Host "Staged wintun.dll ($ver) and wrote base Windows overlay."
+      # Windows Authenticode signing is opt-in: set WINDOWS_CERTIFICATE (base64 .pfx) and
+      # WINDOWS_CERTIFICATE_PASSWORD secrets to enable it. Scoped strictly to this step so
+      # pnpm install, cargo build, tauri-action, and non-Windows runners never see the raw .pfx.
       - name: Import Windows code-signing certificate
-        if: matrix.platform == 'windows-latest' && env.WINDOWS_CERTIFICATE != ''
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          # Decode the base64 .pfx secret, import it into the runner's cert store, then write
-          # a Windows-only config overlay carrying the thumbprint. Tauri auto-merges
-          # src-tauri/tauri.windows.conf.json (RFC 7396) on Windows, so `tauri build` signs.
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE)) {
+            Write-Host "No WINDOWS_CERTIFICATE secret — leaving Windows bundle unsigned."
+            return
+          }
+          # Decode the base64 .pfx secret into RUNNER_TEMP, import it into the runner's cert store,
+          # and always delete the temp file in finally so failed imports never leave cert.pfx on disk.
           # Secrets are read via $env:* (never interpolated into the command line) per
           # GitHub Actions injection guidance.
-          [IO.File]::WriteAllBytes("$PWD/cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          $pw = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
-          $c = Import-PfxCertificate -FilePath cert.pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
-          Remove-Item cert.pfx
+          $certPath = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $pw = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $c = Import-PfxCertificate -FilePath $certPath -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+          } finally {
+            if (Test-Path $certPath) { Remove-Item -Force $certPath }
+          }
           # Rewrite the overlay WITH the wintun.dll resource (staged above) so signing doesn't
           # clobber it — both must be present in the single Windows overlay Tauri merges.
           $overlay = @{ bundle = @{
@@ -97,6 +105,16 @@ jobs:
           } } | ConvertTo-Json -Depth 6
           Set-Content -Path apps/gui/src-tauri/tauri.windows.conf.json -Value $overlay -Encoding utf8
           Write-Host "Wrote signing overlay (thumbprint $($c.Thumbprint)) + wintun resource."
+      - name: Derive release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF_NAME#desktop-}" in
+            *-*) is_prerelease="true" ;;
+            *)   is_prerelease="false" ;;
+          esac
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
       - id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
@@ -116,7 +134,7 @@ jobs:
           releaseName: Leshiy-AEGIS Desktop ${{ github.ref_name }}
           releaseBody: Desktop client bundles for ${{ github.ref_name }} (${{ github.repository }}).
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
 
       - name: Keep this release off GitHub's shared "latest" pointer
         # One matrix job is enough (all upload to the same release by tag); pin to the Linux

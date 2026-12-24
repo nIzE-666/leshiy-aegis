@@ -45,3 +45,11 @@ keystore.properties
 
 # Local engineering records
 /.gold/
+
+# Secrets, private keys, and local environment files — NEVER commit
+.env
+.env.*
+*.pem
+*.key
+*.minisign
+minisign.key

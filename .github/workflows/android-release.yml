@@ -2,19 +2,13 @@ name: android-release
 on:
   push:
     tags: ["android-v*"]
+# Least privilege by default; only the publish job gets contents: write.
 permissions:
-  contents: write
+  contents: read
 jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Release signing is opt-in: set ANDROID_KEYSTORE_B64 (base64 of the .jks) + the password/alias
-    # secrets to produce a signed APK. Absent (e.g. forks) → an unsigned APK (still installable for
-    # testing, but not updatable). Secrets are read via env (never interpolated into run scripts).
-    env:
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,8 +20,8 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           ver="${tag#android-}"
           case "$ver" in
-            *-alpha*|*-beta*|*-rc*|*-nightly*) is_prerelease="true" ;;
-            *) is_prerelease="false" ;;
+            *-*) is_prerelease="true" ;;
+            *)   is_prerelease="false" ;;
           esac
 
           if [ -z "${MINISIGN_PUBKEY:-}" ]; then
@@ -69,20 +63,10 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
-      - name: Decode release keystore
-        env:
-          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-        run: |
-          if [ -n "$KS" ]; then
-            echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
-            # app/build.gradle.kts reads this to enable the release signingConfig.
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-          else
-            echo "No ANDROID_KEYSTORE_B64 secret — building an UNSIGNED release APK."
-          fi
-
       # Cross-compile the leshiy-mobile bridge for all 3 ABIs + generate the Kotlin bindings,
       # staged into apps/android/app/src/main/jniLibs (same as android-ci.yml).
+      # Runs BEFORE decoding the Android release keystore so Rust build scripts/proc-macros
+      # never see signing secrets or the .jks file.
       # Passes AEGIS_MINISIGN_PUBKEY so crates/leshiy-mobile embeds this fork's signing public key.
       - name: Build native bridge (.so + Kotlin bindings)
         env:
@@ -97,10 +81,37 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./scripts/build-android-jni.sh
 
+      # Release signing is opt-in: set ANDROID_KEYSTORE_B64 (base64 of the .jks) + the password/alias
+      # secrets to produce a signed APK. Absent (e.g. forks) → an unsigned APK (still installable for
+      # testing, but not updatable). Secrets are read via env (never interpolated into run scripts).
+      - name: Decode release keystore
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KS" ]; then
+            (
+              umask 077
+              printf '%s\n' "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+            )
+            # app/build.gradle.kts reads this to enable the release signingConfig.
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "No ANDROID_KEYSTORE_B64 secret — building an UNSIGNED release APK."
+          fi
+
       # Assemble the release APK. versionName/versionCode derive from the workspace Cargo.toml.
       - name: Assemble release APK
         working-directory: apps/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Collect APK(s) + checksums
         run: |
@@ -130,10 +141,10 @@ jobs:
   # build scripts, and none of that may share a runner with MINISIGN_SECRET_KEY (the same split as
   # release.yml — see scripts/RELEASE.md).
   # Fail-closed signing policy:
-  # - Stable tags (android-v* without -alpha/-beta/-rc/-nightly) REQUIRE MINISIGN_SECRET_KEY +
+  # - Stable tags (android-v* without '-', e.g. android-v2.0.0) REQUIRE MINISIGN_SECRET_KEY +
   #   MINISIGN_PUBKEY (and reject upstream bigunmd/leshiy's key).
-  # - Prerelease tags sign when secrets are set, or publish an unsigned draft prerelease with a
-  #   warning for dev/testing.
+  # - Prerelease tags (containing '-' after 'android-') sign when secrets are set, or publish an
+  #   unsigned draft prerelease with a warning for dev/testing.
   publish:
     needs: apk
     runs-on: ubuntu-latest
@@ -156,8 +167,8 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           ver="${tag#android-}"
           case "$ver" in
-            *-alpha*|*-beta*|*-rc*|*-nightly*) is_prerelease="true" ;;
-            *) is_prerelease="false" ;;
+            *-*) is_prerelease="true" ;;
+            *)   is_prerelease="false" ;;
           esac
           echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
 
@@ -194,9 +205,12 @@ jobs:
           fi
 
           sudo apt-get update && sudo apt-get install -y minisign
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
-          trap 'rm -f minisign.key' EXIT   # never leave the secret key around
-          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s minisign.key -m dist/SHA256SUMS
+          trap 'rm -f "$RUNNER_TEMP/minisign.key"' EXIT   # never leave the secret key around
+          (
+            umask 077
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          )
+          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS
 
           if [ -n "$pub_b64" ]; then
             # Self-verify that MINISIGN_SECRET_KEY and MINISIGN_PUBKEY form a matching pair.

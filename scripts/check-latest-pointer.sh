@@ -25,17 +25,38 @@ latest_tag() {
   curl -fsSL "$API" | grep '"tag_name"' | head -n1 | cut -d'"' -f4
 }
 
-# The invariant: "latest" must be a server/CLI tag (vX.Y.Z), not desktop-v*/android-v*.
-# `v[0-9]*` matches v1.3.0 but not desktop-v1.3.0 / android-v1.3.0 / empty / garbage.
+# Strict POSIX check: accepts ONLY stable vX.Y.Z tags (3 dot-separated non-empty digit
+# segments, no prerelease suffix or build metadata). Rejects v2.0.0-beta.1, v2.0.0-rc.1,
+# desktop-v*, android-v*, untagged-*, partial versions, and garbage.
+is_stable_server_tag() {
+  _t="$1"
+  case "$_t" in
+    v*[!0-9.]*|*..*|*.*.*.*) return 1 ;;
+    v[0-9]*.[0-9]*.[0-9]*)
+      _rest="${_t#v}"
+      _maj="${_rest%%.*}"
+      _rem="${_rest#*.}"
+      _min="${_rem%%.*}"
+      _pat="${_rem#*.}"
+      case "$_maj" in ''|*[!0-9]*) return 1 ;; esac
+      case "$_min" in ''|*[!0-9]*) return 1 ;; esac
+      case "$_pat" in ''|*[!0-9]*) return 1 ;; esac
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# The invariant: "latest" must be a stable server/CLI tag (vX.Y.Z), not a prerelease or
+# desktop-v*/android-v* tag.
 assert_server_train() {
   tag="$1"
   [ -n "$tag" ] || die "could not read tag_name from $API"
-  case "$tag" in
-    v[0-9]*) : ;;
-    *) die "GitHub 'latest' points at '$tag', not the v* server/CLI train.
-       The README quick start (releases/latest/download/install.sh) will 404.
-       A desktop-v*/android-v* release stole 'latest' — set make_latest:false on it." ;;
-  esac
+  if ! is_stable_server_tag "$tag"; then
+    die "GitHub 'latest' points at '$tag', not a stable vX.Y.Z server/CLI release.
+       The README quick start (releases/latest/download/install.sh) expects a stable vX.Y.Z release.
+       A prerelease or desktop-v*/android-v* release stole 'latest' — set make_latest:false on it."
+  fi
 }
 
 # Belt-and-suspenders: prove the install assets actually resolve from releases/latest/download.

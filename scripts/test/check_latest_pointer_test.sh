@@ -15,14 +15,31 @@ fails=0
 ok()   { echo "ok   - $1"; }
 bad()  { echo "FAIL - $1"; fails=$((fails + 1)); }
 
-# Tags on the server/CLI train must pass.
-for tag in v1.3.0 v0.1.0 v10.20.30; do
+# Stable tags on the server/CLI train (vX.Y.Z) must pass.
+for tag in v1.3.0 v0.1.0 v2.0.0 v10.20.30; do
   if ( assert_server_train "$tag" ) >/dev/null 2>&1; then ok "accepts $tag"
   else bad "rejected server-train tag $tag"; fi
 done
 
-# Desktop/android tags (and empty/garbage) must be rejected — they have no install assets.
-for tag in desktop-v1.3.0 android-v1.3.0 untagged-b5ece23ec16d767dd471 "" notav1; do
+# Prerelease tags, desktop/android tags, malformed versions, and empty/garbage must be rejected.
+for tag in \
+  v2.0.0-beta.1 \
+  v2.0.0-rc.1 \
+  v2.0.0-alpha.1 \
+  v2.0.0+build.1 \
+  v2 \
+  v2.0 \
+  v2.0.0.1 \
+  v2..0 \
+  v2.0.0. \
+  desktop-v1.3.0 \
+  desktop-v2.0.0 \
+  android-v1.3.0 \
+  android-v2.0.0 \
+  untagged-b5ece23ec16d767dd471 \
+  "" \
+  notav1
+do
   if ( assert_server_train "$tag" ) >/dev/null 2>&1; then bad "wrongly accepted '$tag'"
   else ok "rejects '$tag'"; fi
 done

@@ -121,13 +121,142 @@ detect_target() {
   esac
 }
 
+# Parse the newest server-train release tag from a GitHub /releases JSON array.
+# Always skips draft releases and non-server trains (desktop-v*, android-v*); prefers the
+# newest non-draft, non-prerelease stable vX.Y.Z release, falling back to the newest
+# non-draft server prerelease only if no stable vX.Y.Z release exists yet.
+parse_latest_server_tag() {
+  awk '
+    BEGIN {
+      started = 0
+      root_arr = 0
+      obj_depth = 0
+      arr_depth = 0
+      expect = ""
+      cur_key = ""
+      tag = ""
+      draft = ""
+      pre = ""
+      fallback = ""
+      found = 0
+    }
+    {
+      s = $0
+      while (length(s) > 0) {
+        if (match(s, /^[[:space:]]+/)) {
+          s = substr(s, RLENGTH + 1)
+          if (length(s) == 0) break
+        }
+        c = substr(s, 1, 1)
+        if (!started) {
+          started = 1
+          if (c == "[") root_arr = 1
+        }
+        if (c == "\"") {
+          s = substr(s, 2)
+          capture = (obj_depth == 1 && arr_depth == root_arr && (expect == "key" || (expect == "val" && cur_key == "tag_name")))
+          str = ""
+          closed = 0
+          while (match(s, /[\\"]/)) {
+            if (capture) str = str substr(s, 1, RSTART - 1)
+            ch = substr(s, RSTART, 1)
+            if (ch == "\"") {
+              s = substr(s, RSTART + 1)
+              closed = 1
+              break
+            }
+            if (capture) str = str substr(s, RSTART, 2)
+            s = substr(s, RSTART + 2)
+          }
+          if (!closed) s = ""
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            if (expect == "key") {
+              cur_key = str
+              expect = "colon"
+            } else if (expect == "val") {
+              if (cur_key == "tag_name") tag = str
+              expect = "comma"
+            }
+          }
+        } else if (c == "{") {
+          s = substr(s, 2)
+          obj_depth++
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            tag = ""
+            draft = ""
+            pre = ""
+            cur_key = ""
+            expect = "key"
+          } else if (obj_depth == 2 && arr_depth == root_arr && expect == "val") {
+            expect = "comma"
+          }
+        } else if (c == "}") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            if (draft != "true" && tag ~ /^v[0-9]/) {
+              if (pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+                print tag
+                found = 1
+                exit 0
+              }
+              if (fallback == "") fallback = tag
+            }
+            tag = ""
+            draft = ""
+            pre = ""
+            cur_key = ""
+            expect = ""
+          }
+          if (obj_depth > 0) obj_depth--
+        } else if (c == "[") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "val") {
+            expect = "comma"
+          }
+          arr_depth++
+        } else if (c == "]") {
+          s = substr(s, 2)
+          if (arr_depth > 0) arr_depth--
+        } else if (c == ":") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "colon") {
+            expect = "val"
+          }
+        } else if (c == ",") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            cur_key = ""
+            expect = "key"
+          }
+        } else {
+          if (match(s, /^[A-Za-z0-9_.+-]+/)) {
+            lit = substr(s, 1, RLENGTH)
+            s = substr(s, RLENGTH + 1)
+          } else {
+            lit = c
+            s = substr(s, 2)
+          }
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "val") {
+            if (cur_key == "draft") draft = lit
+            else if (cur_key == "prerelease") pre = lit
+            expect = "comma"
+          }
+        }
+      }
+    }
+    END {
+      if (!found && fallback != "") print fallback
+    }
+  '
+}
+
 resolve_version() {
   if [ "$VERSION" = "latest" ]; then
     # The repo ships three release trains that all share GitHub's single "latest" pointer:
     # the server/CLI train (vX.Y.Z, the only one carrying the Linux binary + these scripts),
     # plus desktop-v* and android-v*. /releases/latest can therefore resolve to a desktop or
-    # android tag that has none of our assets. List releases (newest first) and pick the newest
-    # server-train tag instead — `^v[0-9]` matches vX.Y.Z but not desktop-v*/android-v*.
+    # android tag that has none of our assets. List releases (newest first), skip drafts and
+    # non-server trains, and prefer the newest non-prerelease vX.Y.Z server tag.
     _rv_url="https://api.github.com/repos/$REPO/releases?per_page=100"
     _rv_tok="$(gh_token)"
     _rv_tmp="$(mktemp)"
@@ -144,7 +273,7 @@ resolve_version() {
       401|403|404) rm -f "$_rv_tmp"; die_private_repo_hint "$_rv_code" "$_rv_url" ;;
       *) rm -f "$_rv_tmp"; die "GitHub API returned HTTP $_rv_code for $_rv_url" ;;
     esac
-    _rv_v="$(grep '"tag_name"' "$_rv_tmp" | cut -d'"' -f4 | grep -m1 '^v[0-9]' || true)"
+    _rv_v="$(parse_latest_server_tag < "$_rv_tmp" || true)"
     rm -f "$_rv_tmp"
     [ -n "$_rv_v" ] || die "could not resolve a server release (vX.Y.Z) for $REPO (try --version vX.Y.Z)"
     echo "$_rv_v"

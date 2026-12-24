@@ -51,12 +51,142 @@ enable_ping_sockets() {
     > /etc/sysctl.d/99-leshiy-ping.conf 2>/dev/null || true
 }
 
+# Parse the newest server-train release tag from a GitHub /releases JSON array.
+# Always skips draft releases and non-server trains (desktop-v*, android-v*); prefers the
+# newest non-draft, non-prerelease stable vX.Y.Z release, falling back to the newest
+# non-draft server prerelease only if no stable vX.Y.Z release exists yet.
+parse_latest_server_tag() {
+  awk '
+    BEGIN {
+      started = 0
+      root_arr = 0
+      obj_depth = 0
+      arr_depth = 0
+      expect = ""
+      cur_key = ""
+      tag = ""
+      draft = ""
+      pre = ""
+      fallback = ""
+      found = 0
+    }
+    {
+      s = $0
+      while (length(s) > 0) {
+        if (match(s, /^[[:space:]]+/)) {
+          s = substr(s, RLENGTH + 1)
+          if (length(s) == 0) break
+        }
+        c = substr(s, 1, 1)
+        if (!started) {
+          started = 1
+          if (c == "[") root_arr = 1
+        }
+        if (c == "\"") {
+          s = substr(s, 2)
+          capture = (obj_depth == 1 && arr_depth == root_arr && (expect == "key" || (expect == "val" && cur_key == "tag_name")))
+          str = ""
+          closed = 0
+          while (match(s, /[\\"]/)) {
+            if (capture) str = str substr(s, 1, RSTART - 1)
+            ch = substr(s, RSTART, 1)
+            if (ch == "\"") {
+              s = substr(s, RSTART + 1)
+              closed = 1
+              break
+            }
+            if (capture) str = str substr(s, RSTART, 2)
+            s = substr(s, RSTART + 2)
+          }
+          if (!closed) s = ""
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            if (expect == "key") {
+              cur_key = str
+              expect = "colon"
+            } else if (expect == "val") {
+              if (cur_key == "tag_name") tag = str
+              expect = "comma"
+            }
+          }
+        } else if (c == "{") {
+          s = substr(s, 2)
+          obj_depth++
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            tag = ""
+            draft = ""
+            pre = ""
+            cur_key = ""
+            expect = "key"
+          } else if (obj_depth == 2 && arr_depth == root_arr && expect == "val") {
+            expect = "comma"
+          }
+        } else if (c == "}") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            if (draft != "true" && tag ~ /^v[0-9]/) {
+              if (pre != "true" && tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+                print tag
+                found = 1
+                exit 0
+              }
+              if (fallback == "") fallback = tag
+            }
+            tag = ""
+            draft = ""
+            pre = ""
+            cur_key = ""
+            expect = ""
+          }
+          if (obj_depth > 0) obj_depth--
+        } else if (c == "[") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "val") {
+            expect = "comma"
+          }
+          arr_depth++
+        } else if (c == "]") {
+          s = substr(s, 2)
+          if (arr_depth > 0) arr_depth--
+        } else if (c == ":") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "colon") {
+            expect = "val"
+          }
+        } else if (c == ",") {
+          s = substr(s, 2)
+          if (obj_depth == 1 && arr_depth == root_arr) {
+            cur_key = ""
+            expect = "key"
+          }
+        } else {
+          if (match(s, /^[A-Za-z0-9_.+-]+/)) {
+            lit = substr(s, 1, RLENGTH)
+            s = substr(s, RLENGTH + 1)
+          } else {
+            lit = c
+            s = substr(s, 2)
+          }
+          if (obj_depth == 1 && arr_depth == root_arr && expect == "val") {
+            if (cur_key == "draft") draft = lit
+            else if (cur_key == "prerelease") pre = lit
+            expect = "comma"
+          }
+        }
+      }
+    }
+    END {
+      if (!found && fallback != "") print fallback
+    }
+  '
+}
+
 resolve_latest_tag() {  # $1 = owner/repo on GitHub → its newest server-train tag (e.g. v1.2.3)
   # The repo also publishes desktop-v*/android-v* releases that share GitHub's single "latest"
-  # pointer but carry no server binary/image. Filter to the v-prefixed server train (`^v[0-9]`)
-  # rather than trusting /releases/latest, which could resolve to a desktop/android tag.
-  curl -fsSL "https://api.github.com/repos/$1/releases?per_page=100" 2>/dev/null \
-    | grep '"tag_name"' | cut -d'"' -f4 | grep -m1 '^v[0-9]'
+  # pointer but carry no server binary/image. Parse /releases to skip drafts and prefer the
+  # newest non-draft, non-prerelease stable vX.Y.Z server tag.
+  curl -fsSL -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$1/releases?per_page=100" 2>/dev/null \
+    | parse_latest_server_tag
 }
 
 write_image() {  # $1 = image ref → record it as the docker install image

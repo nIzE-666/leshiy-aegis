@@ -3,3 +3,7 @@ target
 docs
 .github
 **/*.rs.bk
+*.key
+*.pfx
+*.jks
+.env*

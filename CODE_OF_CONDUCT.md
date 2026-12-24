@@ -59,8 +59,10 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-**bigun.md@gmail.com**.
+reported to the community leaders responsible for enforcement via a private
+report to repository maintainers on GitHub at
+**[https://github.com/nIzE-666/leshiy-aegis/security/advisories/new](https://github.com/nIzE-666/leshiy-aegis/security/advisories/new)**
+(or by opening a confidential maintainer report through GitHub).
 
 All complaints will be reviewed and investigated promptly and fairly.
 
