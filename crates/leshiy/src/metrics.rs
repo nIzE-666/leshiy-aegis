@@ -339,6 +339,7 @@ impl ServerMetrics {
 /// Parse Linux `/proc/net/snmp` `Udp:` header/value lines for `RcvbufErrors` and `SndbufErrors`.
 ///
 /// Missing or unparseable fields strictly remain `None` (never silently coerced to `0`).
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_linux_udp_snmp_errors(content: &str) -> (Option<u64>, Option<u64>) {
     let mut header: Option<Vec<&str>> = None;
     for line in content.lines() {
