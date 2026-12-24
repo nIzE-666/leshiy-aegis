@@ -16,6 +16,10 @@ const H3_ABORT_CODE: h3::error::Code = h3::error::Code::H3_REQUEST_CANCELLED;
 /// an in-flight `send`/`recv`/`shutdown_write` unwinds after observing the abort watch signal.
 const RESET_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Bounded grace window for flushing a deferred `h3-quinn 0.0.12` `pending_stop` into a wire
+/// `STOP_SENDING(H3_REQUEST_CANCELLED)` frame when `reset()` cancels an in-flight `recv_data()`.
+const PENDING_STOP_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Cap on consecutive zero-length H3 DATA frames skipped by `recv()` so an abusive peer cannot
 /// spin the reader loop without delivering data or EOF.
 const MAX_CONSECUTIVE_EMPTY_DATA_CHUNKS: usize = 64;
@@ -42,16 +46,53 @@ struct RecvHalf {
     stream: Option<h3::client::RequestStream<h3_quinn::RecvStream, Bytes>>,
     eof: bool,
     reset: bool,
+    /// True whenever a `recv_data()` future may have been cancelled mid-flight while
+    /// `h3_quinn::RecvStream` held the inner `quinn::RecvStream` inside `read_chunk_fut`.
+    read_in_flight: bool,
 }
 
 impl RecvHalf {
     fn abort(&mut self) {
         if let Some(mut r) = self.stream.take() {
-            // Explicit abortive QUIC STOP_SENDING(H3_REQUEST_CANCELLED); also drop immediately so
-            // even a previously-cancelled `h3_quinn::RecvStream` whose inner stream was held in
-            // `read_chunk_fut` signals STOP_SENDING right away instead of deferring until Drop.
-            r.stop_sending(H3_ABORT_CODE);
-            drop(r);
+            let was_read_in_flight = self.read_in_flight;
+            self.read_in_flight = false;
+            if was_read_in_flight {
+                // `h3-quinn 0.0.12` moves `quinn::RecvStream` into `read_chunk_fut` across
+                // `Poll::Pending`, deferring `stop_sending` into `pending_stop` until `poll_data`
+                // next resolves. Dropping `r` immediately while `read_chunk_fut` is still parked
+                // invokes `quinn::RecvStream::drop` -> `STOP_SENDING(0)` instead of
+                // `H3_REQUEST_CANCELLED` (`0x10c`) (P1.1).
+                //
+                // Crucially, we must NOT set `pending_stop` before polling `r.recv_data()` (or
+                // poll `r` again after `stop_sending`): stopping `quinn::RecvStream` mid-DATA
+                // frame causes `h3::frame::FrameStream` to observe `Ok(None)` before
+                // `remaining_data == 0` and close the whole HTTP/3 connection with
+                // `H3_FRAME_ERROR` (`UnexpectedEnd`). Instead, wait for at most ONE
+                // `poll_recv_data` / `recv_data` completion so `h3_quinn::RecvStream` restores
+                // `self.stream = Some(quinn::RecvStream)`, then call
+                // `r.stop_sending(H3_ABORT_CODE)` directly and drop `r` without polling again.
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                if r.poll_recv_data(&mut cx).is_ready() {
+                    r.stop_sending(H3_ABORT_CODE);
+                    drop(r);
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ =
+                            tokio::time::timeout(PENDING_STOP_FLUSH_TIMEOUT, r.recv_data()).await;
+                        r.stop_sending(H3_ABORT_CODE);
+                        drop(r);
+                    });
+                } else {
+                    r.stop_sending(H3_ABORT_CODE);
+                    drop(r);
+                }
+            } else {
+                // `h3_quinn::RecvStream` holds `Some(quinn::RecvStream)` directly, so
+                // `stop_sending` emits wire `STOP_SENDING(H3_REQUEST_CANCELLED)` synchronously and
+                // sets `all_data_read = true`, making `drop(r)` a no-op.
+                r.stop_sending(H3_ABORT_CODE);
+                drop(r);
+            }
         }
         self.reset = true;
     }
@@ -84,6 +125,7 @@ impl QuicProxyStream {
                 stream: Some(recv),
                 eof: false,
                 reset: false,
+                read_in_flight: false,
             }),
             aborted: AtomicBool::new(false),
             abort_tx,
@@ -159,17 +201,37 @@ impl ProxyStream for QuicProxyStream {
                 return Err(ClientError::ConnectFailed);
             }
             let recv_res = {
-                let Some(stream) = guard.stream.as_mut() else {
-                    return if guard.eof && !guard.reset {
+                let RecvHalf {
+                    stream,
+                    eof,
+                    reset,
+                    read_in_flight,
+                } = &mut *guard;
+                let Some(stream) = stream.as_mut() else {
+                    *read_in_flight = false;
+                    return if *eof && !*reset {
                         Ok(Bytes::new())
                     } else {
                         Err(ClientError::ConnectFailed)
                     };
                 };
+                // Track precisely whether `h3_quinn::RecvStream::poll_data` returned
+                // `Poll::Pending` (leaving `quinn::RecvStream` parked in `read_chunk_fut`), even
+                // if this future is cancelled externally via `timeout` / `select!`.
+                let recv_fut = std::future::poll_fn(|cx| match stream.poll_recv_data(cx) {
+                    std::task::Poll::Pending => {
+                        *read_in_flight = true;
+                        std::task::Poll::Pending
+                    }
+                    std::task::Poll::Ready(res) => {
+                        *read_in_flight = false;
+                        std::task::Poll::Ready(res)
+                    }
+                });
                 tokio::select! {
                     biased;
                     _ = abort_rx.wait_for(|&aborted| aborted) => None,
-                    res = stream.recv_data() => Some(res),
+                    res = recv_fut => Some(res),
                 }
             };
             match recv_res {
@@ -322,6 +384,23 @@ impl ProxyStream for QuicProxyStream {
     }
 }
 
+impl Drop for QuicProxyStream {
+    fn drop(&mut self) {
+        if self.aborted.load(Ordering::Acquire) {
+            if let Ok(mut guard) = self.send.try_lock()
+                && !guard.reset
+            {
+                guard.abort();
+            }
+            if let Ok(mut guard) = self.recv.try_lock()
+                && !guard.reset
+            {
+                guard.abort();
+            }
+        }
+    }
+}
+
 /// A live QUIC tunnel.
 pub struct QuicTunnel {
     pub(crate) conn: QuicConn,
@@ -417,6 +496,7 @@ mod tests {
         },
         AbortMidResponseSend {
             stopped: bool,
+            remote_terminate_code: Option<h3::error::Code>,
         },
         BusyWriteRecv {
             clean_eof: bool,
@@ -526,17 +606,97 @@ mod tests {
                             let ev_s = ev_tx.clone();
                             let s_task = tokio::spawn(async move {
                                 let mut stopped = false;
+                                let mut remote_terminate_code = None;
                                 for _ in 0..200 {
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                     match send.send_data(Bytes::from(vec![0x42u8; 4096])).await {
                                         Ok(()) => continue,
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            stopped = true;
+                                            remote_terminate_code = Some(code);
+                                            break;
+                                        }
                                         Err(_) => {
                                             stopped = true;
                                             break;
                                         }
                                     }
                                 }
-                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend { stopped });
+                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend {
+                                    stopped,
+                                    remote_terminate_code,
+                                });
+                            });
+                            let _ = tokio::join!(r_task, s_task);
+                        }
+                        "abort-in-flight-recv:443" => {
+                            // Send one initial chunk, wait until client has parked an active
+                            // `recv()` inside `h3_quinn::RecvStream::read_chunk_fut` and called
+                            // `reset()`, then push chunks and verify BOTH peer directions observe
+                            // `H3_REQUEST_CANCELLED` (`RESET_STREAM` + `STOP_SENDING`).
+                            if send
+                                .send_data(Bytes::from_static(b"first-chunk"))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let ev_r = ev_tx.clone();
+                            let r_task = tokio::spawn(async move {
+                                loop {
+                                    match recv.recv_data().await {
+                                        Ok(Some(_)) => continue,
+                                        Ok(None) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: true,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: Some(code),
+                                            });
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_r.send(ServerEvent::AbortMidResponseRecv {
+                                                clean_eof: false,
+                                                remote_terminate_code: None,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let ev_s = ev_tx.clone();
+                            let s_task = tokio::spawn(async move {
+                                // Pause longer than client's in-flight recv setup + reset() so
+                                // client's `read_chunk_fut` is definitely parked when reset fires.
+                                tokio::time::sleep(Duration::from_millis(90)).await;
+                                let mut stopped = false;
+                                let mut remote_terminate_code = None;
+                                for _ in 0..200 {
+                                    match send.send_data(Bytes::from(vec![0x43u8; 4096])).await {
+                                        Ok(()) => {
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                        }
+                                        Err(h3::error::StreamError::RemoteTerminate { code }) => {
+                                            stopped = true;
+                                            remote_terminate_code = Some(code);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let _ = ev_s.send(ServerEvent::AbortMidResponseSend {
+                                    stopped,
+                                    remote_terminate_code,
+                                });
                             });
                             let _ = tokio::join!(r_task, s_task);
                         }
@@ -720,7 +880,10 @@ mod tests {
                     clean_eof,
                     remote_terminate_code,
                 } => saw_recv = Some((clean_eof, remote_terminate_code)),
-                ServerEvent::AbortMidResponseSend { stopped } => saw_send = Some(stopped),
+                ServerEvent::AbortMidResponseSend {
+                    stopped,
+                    remote_terminate_code,
+                } => saw_send = Some((stopped, remote_terminate_code)),
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -736,8 +899,8 @@ mod tests {
         );
         assert_eq!(
             saw_send,
-            Some(true),
-            "abortive reset() must stop server's sending side via STOP_SENDING"
+            Some((true, Some(h3::error::Code::H3_REQUEST_CANCELLED))),
+            "abortive reset() must stop server's sending side with STOP_SENDING(H3_REQUEST_CANCELLED)"
         );
 
         // Keep `stream` alive until AFTER checking sibling health to prove reset acted immediately.
@@ -1007,6 +1170,153 @@ mod tests {
             .expect("close() after shutdown_write() must remain idempotent Ok(())");
 
         drop((stream, healthy));
+        drop(tunnel);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p11_l1_reset_during_in_flight_recv_delivers_stop_sending_and_reset_stream_with_sibling_healthy()
+     {
+        let (tunnel, mut ev_rx, _rel, srv_task) = spawn_test_h3_server().await;
+
+        // Open sibling stream on the exact same QUIC connection before the in-flight abort.
+        let sibling = tunnel.open("sibling-echo:443").await.unwrap();
+        sibling
+            .send(Bytes::from_static(b"sibling-pre-inflight"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sibling.recv().await.unwrap().as_ref(),
+            b"sibling-pre-inflight"
+        );
+
+        let target: Arc<Box<dyn ProxyStream>> =
+            Arc::new(tunnel.open("abort-in-flight-recv:443").await.unwrap());
+        let first = tokio::time::timeout(Duration::from_secs(5), target.recv())
+            .await
+            .expect("first chunk")
+            .unwrap();
+        assert_eq!(first.as_ref(), b"first-chunk");
+
+        // Park a real concurrent `recv()` task inside `h3_quinn::RecvStream::poll_data`
+        // (`read_chunk_fut` active, `self.stream == None`) while server pauses 90ms.
+        let reader_task = {
+            let s = target.clone();
+            tokio::spawn(async move { s.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        // Invoke reset() while `reader_task` is actively parked in `recv_data()`.
+        tokio::time::timeout(Duration::from_secs(2), target.reset())
+            .await
+            .expect("reset during in-flight recv must complete promptly")
+            .unwrap();
+
+        let reader_res = tokio::time::timeout(Duration::from_secs(2), reader_task)
+            .await
+            .expect("in-flight recv must unwind promptly on reset")
+            .unwrap();
+        assert!(
+            reader_res.is_err(),
+            "in-flight recv aborted by reset() must return Err, got {reader_res:?}"
+        );
+
+        // Verify peer observes BOTH `RESET_STREAM(H3_REQUEST_CANCELLED)` on server recv AND
+        // `STOP_SENDING(H3_REQUEST_CANCELLED)` (`0x10c`, NOT Drop's code 0!) on server send.
+        let mut saw_recv = None;
+        let mut saw_send = None;
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("server must observe both RESET_STREAM and STOP_SENDING")
+                .unwrap();
+            match ev {
+                ServerEvent::AbortMidResponseRecv {
+                    clean_eof,
+                    remote_terminate_code,
+                } => saw_recv = Some((clean_eof, remote_terminate_code)),
+                ServerEvent::AbortMidResponseSend {
+                    stopped,
+                    remote_terminate_code,
+                } => saw_send = Some((stopped, remote_terminate_code)),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(
+            saw_recv,
+            Some((false, Some(h3::error::Code::H3_REQUEST_CANCELLED))),
+            "server recv must observe RESET_STREAM(H3_REQUEST_CANCELLED), not clean EOF"
+        );
+        assert_eq!(
+            saw_send,
+            Some((true, Some(h3::error::Code::H3_REQUEST_CANCELLED))),
+            "server send must observe STOP_SENDING(H3_REQUEST_CANCELLED) (0x10c), not Drop code 0"
+        );
+
+        // Also verify externally-cancelled (dropped via timeout) in-flight `recv()` followed by
+        // `reset()` delivers the exact same `RESET_STREAM` + `STOP_SENDING(H3_REQUEST_CANCELLED)`
+        // without poisoning the HTTP/3 connection.
+        let target2 = tunnel.open("abort-in-flight-recv:443").await.unwrap();
+        let first2 = tokio::time::timeout(Duration::from_secs(5), target2.recv())
+            .await
+            .expect("first chunk on stream 2")
+            .unwrap();
+        assert_eq!(first2.as_ref(), b"first-chunk");
+        let timed_out_recv = tokio::time::timeout(Duration::from_millis(35), target2.recv()).await;
+        assert!(
+            timed_out_recv.is_err(),
+            "in-flight recv on stream 2 should park in read_chunk_fut until timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), target2.reset())
+            .await
+            .expect("reset after dropped in-flight recv must complete promptly")
+            .unwrap();
+
+        let mut saw_recv2 = None;
+        let mut saw_send2 = None;
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("server must observe both RESET_STREAM and STOP_SENDING on stream 2")
+                .unwrap();
+            match ev {
+                ServerEvent::AbortMidResponseRecv {
+                    clean_eof,
+                    remote_terminate_code,
+                } => saw_recv2 = Some((clean_eof, remote_terminate_code)),
+                ServerEvent::AbortMidResponseSend {
+                    stopped,
+                    remote_terminate_code,
+                } => saw_send2 = Some((stopped, remote_terminate_code)),
+                other => panic!("unexpected event on stream 2: {other:?}"),
+            }
+        }
+        assert_eq!(
+            saw_recv2,
+            Some((false, Some(h3::error::Code::H3_REQUEST_CANCELLED))),
+            "stream 2 server recv must observe RESET_STREAM(H3_REQUEST_CANCELLED)"
+        );
+        assert_eq!(
+            saw_send2,
+            Some((true, Some(h3::error::Code::H3_REQUEST_CANCELLED))),
+            "stream 2 server send must observe STOP_SENDING(H3_REQUEST_CANCELLED) (0x10c)"
+        );
+
+        // Sibling stream on the same QUIC connection stays completely healthy.
+        sibling
+            .send(Bytes::from_static(b"sibling-post-inflight"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sibling.recv().await.unwrap().as_ref(),
+            b"sibling-post-inflight"
+        );
+        sibling.shutdown_write().await.unwrap();
+        assert!(sibling.recv().await.unwrap().is_empty());
+
+        drop(target);
+        drop(target2);
+        drop(sibling);
         drop(tunnel);
         srv_task.abort();
     }

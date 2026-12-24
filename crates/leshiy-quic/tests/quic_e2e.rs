@@ -3153,12 +3153,300 @@ async fn connect_udp_dns_like_burst_after_tcp_connect_drains_tasks_without_endpo
     let _ = srv_task.await;
 }
 
+/// Parsed RFC 1035 DNS wire message used to strictly validate both queries and responses (M13).
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedDnsMessage {
+    txid: u16,
+    qr: bool,
+    rd: bool,
+    ra: bool,
+    rcode: u8,
+    qdcount: u16,
+    ancount: u16,
+    qname: String,
+    qtype: u16,
+    qclass: u16,
+    answers_a: Vec<[u8; 4]>,
+}
+
+/// Encode a valid RFC 1035 DNS wire query for `labels` with QTYPE=A (1) and QCLASS=IN (1),
+/// placing the discriminator in the 16-bit transaction ID (bytes 0..2) and preserving the `0x00`
+/// root label terminator (M13).
+fn encode_dns_a_query(txid: u16, labels: &[&str]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(32);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[
+        0x01, 0x00, // flags: QR=0 (query), OPCODE=0, RD=1
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x00, // ANCOUNT=0
+        0x00, 0x00, // NSCOUNT=0
+        0x00, 0x00, // ARCOUNT=0
+    ]);
+    for label in labels {
+        let b = label.as_bytes();
+        assert!(!b.is_empty() && b.len() <= 63, "invalid DNS label length");
+        pkt.push(b.len() as u8);
+        pkt.extend_from_slice(b);
+    }
+    pkt.push(0x00); // root label terminator
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    pkt
+}
+
+/// Decode a DNS domain name starting at `offset` with RFC 1035 bounds checks and optional
+/// compression-pointer resolution (`allow_pointers`), returning `(fqdn, next_offset)`.
+fn parse_dns_name(
+    pkt: &[u8],
+    start: usize,
+    allow_pointers: bool,
+) -> std::result::Result<(String, usize), String> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut jumped = false;
+    let mut next_after_name = start;
+    let mut total_wire_len = 0usize;
+    let mut hops = 0usize;
+
+    loop {
+        if pos >= pkt.len() {
+            return Err(format!("truncated DNS name at offset {pos}"));
+        }
+        let len_byte = pkt[pos];
+        if len_byte == 0 {
+            if !jumped {
+                next_after_name = pos + 1;
+            }
+            break;
+        }
+        if (len_byte & 0xC0) == 0xC0 {
+            if !allow_pointers {
+                return Err(format!("unexpected compression pointer at offset {pos}"));
+            }
+            if pos + 1 >= pkt.len() {
+                return Err(format!("truncated compression pointer at offset {pos}"));
+            }
+            let ptr = (((len_byte & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            if ptr >= pkt.len() {
+                return Err(format!("compression pointer {ptr} out of bounds"));
+            }
+            if !jumped {
+                next_after_name = pos + 2;
+                jumped = true;
+            }
+            hops += 1;
+            if hops > 16 {
+                return Err("DNS compression pointer loop".into());
+            }
+            pos = ptr;
+            continue;
+        }
+        if (len_byte & 0xC0) != 0 {
+            return Err(format!("invalid DNS label tag 0x{len_byte:02x} at {pos}"));
+        }
+        let label_len = len_byte as usize;
+        pos += 1;
+        if pos + label_len > pkt.len() {
+            return Err(format!(
+                "DNS label length {label_len} at offset {} exceeds packet length {}",
+                pos - 1,
+                pkt.len()
+            ));
+        }
+        total_wire_len += 1 + label_len;
+        if total_wire_len > 255 {
+            return Err("DNS name exceeds 255 bytes".into());
+        }
+        let label = std::str::from_utf8(&pkt[pos..pos + label_len])
+            .map_err(|_| format!("non-UTF8 DNS label at offset {pos}"))?;
+        labels.push(label.to_string());
+        pos += label_len;
+    }
+
+    Ok((labels.join("."), next_after_name))
+}
+
+/// Parse and strictly validate an RFC 1035 DNS wire query or A-record response (M13).
+fn parse_dns_wire_message(pkt: &[u8]) -> std::result::Result<ParsedDnsMessage, String> {
+    if pkt.len() < 12 {
+        return Err(format!("DNS packet too short: {} bytes", pkt.len()));
+    }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let nscount = u16::from_be_bytes([pkt[8], pkt[9]]);
+    let arcount = u16::from_be_bytes([pkt[10], pkt[11]]);
+    if qdcount != 1 || nscount != 0 || arcount != 0 {
+        return Err(format!(
+            "unexpected section counts qd={qdcount} ns={nscount} ar={arcount}"
+        ));
+    }
+
+    let (qname, mut offset) = parse_dns_name(pkt, 12, false)?;
+    if offset + 4 > pkt.len() {
+        return Err(format!(
+            "truncated DNS question tail at offset {offset} (len={})",
+            pkt.len()
+        ));
+    }
+    let qtype = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+    let qclass = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+    offset += 4;
+
+    let mut answers_a = Vec::with_capacity(ancount as usize);
+    for _ in 0..ancount {
+        let (aname, next_off) = parse_dns_name(pkt, offset, true)?;
+        if aname != qname {
+            return Err(format!("answer name {aname:?} != question {qname:?}"));
+        }
+        offset = next_off;
+        if offset + 10 > pkt.len() {
+            return Err(format!("truncated DNS answer header at offset {offset}"));
+        }
+        let rtype = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+        let rclass = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+        let _ttl = u32::from_be_bytes([
+            pkt[offset + 4],
+            pkt[offset + 5],
+            pkt[offset + 6],
+            pkt[offset + 7],
+        ]);
+        let rdlength = u16::from_be_bytes([pkt[offset + 8], pkt[offset + 9]]) as usize;
+        offset += 10;
+        if offset + rdlength > pkt.len() {
+            return Err(format!(
+                "truncated DNS answer RDATA ({rdlength} bytes at offset {offset})"
+            ));
+        }
+        if rtype == 1 && rclass == 1 {
+            if rdlength != 4 {
+                return Err(format!("invalid A-record RDLENGTH {rdlength}"));
+            }
+            answers_a.push([
+                pkt[offset],
+                pkt[offset + 1],
+                pkt[offset + 2],
+                pkt[offset + 3],
+            ]);
+        }
+        offset += rdlength;
+    }
+
+    if offset != pkt.len() {
+        return Err(format!(
+            "trailing garbage in DNS packet: consumed {offset} of {} bytes",
+            pkt.len()
+        ));
+    }
+
+    Ok(ParsedDnsMessage {
+        txid,
+        qr: (flags & 0x8000) != 0,
+        rd: (flags & 0x0100) != 0,
+        ra: (flags & 0x0080) != 0,
+        rcode: (flags & 0x000F) as u8,
+        qdcount,
+        ancount,
+        qname,
+        qtype,
+        qclass,
+        answers_a,
+    })
+}
+
+/// Spawn a real RFC 1035 DNS wire responder that validates every incoming query with
+/// [`parse_dns_wire_message`] and replies with a valid DNS A-record response carrying `answer_ip`
+/// (RFC 5737 TEST-NET-2). Records `(valid_queries, invalid_queries)` for assertions (M13).
+async fn spawn_dns_wire_responder(
+    answer_ip: [u8; 4],
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<u16>>>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = s.local_addr().unwrap().to_string();
+    let valid_txids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let invalid_errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let valid_c = valid_txids.clone();
+    let invalid_c = invalid_errors.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                break;
+            };
+            let query = &buf[..n];
+            match parse_dns_wire_message(query) {
+                Ok(parsed)
+                    if !parsed.qr
+                        && parsed.qdcount == 1
+                        && parsed.ancount == 0
+                        && parsed.qtype == 1
+                        && parsed.qclass == 1
+                        && parsed.qname == "example.test" =>
+                {
+                    valid_c.lock().unwrap().push(parsed.txid);
+                    // Build a valid RFC 1035 DNS A response echoing the question section and
+                    // appending an A-record answer with compression pointer 0xC00C -> offset 12.
+                    let mut reply = Vec::with_capacity(query.len() + 16);
+                    reply.extend_from_slice(&parsed.txid.to_be_bytes());
+                    reply.extend_from_slice(&[
+                        0x81, 0x80, // QR=1 (response), RD=1, RA=1, RCODE=0 (NOERROR)
+                        0x00, 0x01, // QDCOUNT=1
+                        0x00, 0x01, // ANCOUNT=1
+                        0x00, 0x00, // NSCOUNT=0
+                        0x00, 0x00, // ARCOUNT=0
+                    ]);
+                    reply.extend_from_slice(&query[12..]); // exact question section
+                    reply.extend_from_slice(&[
+                        0xC0, 0x0C, // NAME pointer to QNAME at offset 12
+                        0x00, 0x01, // TYPE = A
+                        0x00, 0x01, // CLASS = IN
+                        0x00, 0x00, 0x00, 0x3C, // TTL = 60s
+                        0x00, 0x04, // RDLENGTH = 4
+                    ]);
+                    reply.extend_from_slice(&answer_ip);
+                    let _ = s.send_to(&reply, from).await;
+                }
+                Ok(parsed) => {
+                    invalid_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("unexpected DNS query content: {parsed:?}"));
+                }
+                Err(err) => {
+                    invalid_c.lock().unwrap().push(err);
+                }
+            }
+        }
+    });
+    (addr, valid_txids, invalid_errors)
+}
+
 #[tokio::test]
 async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
+    // Regression sanity check for M13: prove our DNS wire validator rejects the old malformed
+    // packet where `assoc_tag` (0x0A) overwrote the `0x00` root label terminator at offset 25.
+    let old_malformed = vec![
+        0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
+        b'a', b'm', b'p', b'l', b'e', 0x04, b't', b'e', b's', b't', 0x0A, 0x00, 0x01, 0x00, 0x01,
+    ];
+    assert!(
+        parse_dns_wire_message(&old_malformed).is_err(),
+        "DNS wire validator must reject packets missing the 0x00 root label terminator"
+    );
+
+    // RFC 5737 TEST-NET-2 A-record answers distinguishing Association A vs Association B with zero
+    // cross-talk.
+    const IP_A: [u8; 4] = [198, 51, 100, 10];
+    const IP_B: [u8; 4] = [198, 51, 100, 20];
+
     let sid = [108; 8];
     let tcp_echo = spawn_echo().await;
-    let (udp_dns_a, receipts_a) = spawn_prefixed_udp_responder(b"DNSA:").await;
-    let (udp_dns_b, receipts_b) = spawn_prefixed_udp_responder(b"DNSB:").await;
+    let (udp_dns_a, valid_a, invalid_a) = spawn_dns_wire_responder(IP_A).await;
+    let (udp_dns_b, valid_b, invalid_b) = spawn_dns_wire_responder(IP_B).await;
     let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
     let (server, pin, ep, srv_task) = start_server_with_options(
         Arc::new(InMemoryUserStore::from_short_ids([sid])),
@@ -3183,37 +3471,104 @@ async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
         .await
         .expect("open DNS association B");
 
-    // Drive 1000 DNS-wire queries (500 per association) in paced batches of 20 so bounded
-    // per-association queues stay below saturation while exercising high-rate DNS traffic.
+    // Disjoint transaction-ID spaces carry the association discriminator inside bytes 0..2:
+    //   assoc A: 0x0000..0x01F4 (seq=0 starts with leading 0x00 0x00!)
+    //   assoc B: 0x8000..0x81F4
     const TOTAL_QUERIES: usize = 1000;
     const PER_ASSOC: usize = TOTAL_QUERIES / 2;
     const BATCH_SIZE: usize = 20;
+    let txid_a = |seq: usize| -> u16 { seq as u16 };
+    let txid_b = |seq: usize| -> u16 { 0x8000u16 | (seq as u16) };
 
-    let make_dns_query = |assoc_tag: u8, seq: u16| -> Vec<u8> {
-        let [hi, lo] = seq.to_be_bytes();
-        vec![
-            hi, lo, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
-            b'a', b'm', b'p', b'l', b'e', 0x04, b't', b'e', b's', b't', assoc_tag, 0x00, 0x01,
-            0x00, 0x01,
-        ]
+    let validate_reply = |raw: &[u8], expected_ip: [u8; 4]| -> u16 {
+        let msg = parse_dns_wire_message(raw)
+            .unwrap_or_else(|e| panic!("malformed DNS wire reply: {e} ({raw:02x?})"));
+        assert!(msg.qr, "DNS reply must set QR=1");
+        assert!(msg.rd && msg.ra, "DNS reply must set RD=1 and RA=1");
+        assert_eq!(msg.rcode, 0, "DNS reply must have RCODE=NOERROR");
+        assert_eq!(msg.qdcount, 1);
+        assert_eq!(msg.ancount, 1);
+        assert_eq!(msg.qname, "example.test");
+        assert_eq!(msg.qtype, 1, "QTYPE must be A (1)");
+        assert_eq!(msg.qclass, 1, "QCLASS must be IN (1)");
+        assert_eq!(
+            msg.answers_a,
+            vec![expected_ip],
+            "DNS reply must come from the matching association with zero cross-talk"
+        );
+        msg.txid
     };
 
-    let mut ok_count = 0usize;
-    for batch_start in (0..PER_ASSOC).step_by(BATCH_SIZE) {
+    // 1. First-datagram check immediately after open_datagram() WITHOUT any retransmission
+    //    (seq=0 on both associations; assoc A starts with txid=0x0000 exercising leading zero byte).
+    let first_qa = encode_dns_a_query(txid_a(0), &["example", "test"]);
+    let first_qb = encode_dns_a_query(txid_b(0), &["example", "test"]);
+    assert_eq!(first_qa.len(), 30);
+    assert_eq!(first_qa[25], 0x00, "offset 25 must be DNS root terminator");
+    assert_eq!(
+        &first_qa[26..30],
+        &[0x00, 0x01, 0x00, 0x01],
+        "QTYPE=A, QCLASS=IN"
+    );
+    assert!(parse_dns_wire_message(&first_qa).is_ok());
+    assert!(parse_dns_wire_message(&first_qb).is_ok());
+
+    assoc_a.send(Bytes::from(first_qa)).await.unwrap();
+    assoc_b.send(Bytes::from(first_qb)).await.unwrap();
+    let (first_ra, first_rb) = tokio::join!(
+        async {
+            tokio::time::timeout(Duration::from_secs(3), assoc_a.recv())
+                .await
+                .expect("first datagram reply A must arrive without retransmission")
+                .expect("assoc A open")
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(3), assoc_b.recv())
+                .await
+                .expect("first datagram reply B must arrive without retransmission")
+                .expect("assoc B open")
+        }
+    );
+    assert_eq!(validate_reply(&first_ra, IP_A), txid_a(0));
+    assert_eq!(validate_reply(&first_rb, IP_B), txid_b(0));
+
+    // 2. Drive the remaining 499 + 499 = 998 valid wire DNS queries (1000 total) concurrently
+    //    alongside an active parallel TCP CONNECT echo loop on the exact same QuicConn.
+    let tcp_parallel = tokio::spawn(async move {
+        for round in 0..25usize {
+            let payload = format!("parallel-tcp-round-{round:02}");
+            tcp_send
+                .send_data(Bytes::from(payload.clone()))
+                .await
+                .expect("parallel TCP send_data");
+            let mut got = Vec::new();
+            while got.len() < payload.len() {
+                let mut chunk = tokio::time::timeout(Duration::from_secs(3), tcp_recv.recv_data())
+                    .await
+                    .expect("parallel TCP recv_data timeout")
+                    .expect("parallel TCP recv_data err")
+                    .expect("parallel TCP stream unexpectedly closed");
+                got.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            }
+            assert_eq!(got, payload.as_bytes());
+        }
+        (tcp_send, tcp_recv)
+    });
+
+    let mut ok_count = 2usize;
+    for batch_start in (1..PER_ASSOC).step_by(BATCH_SIZE) {
         let batch_end = (batch_start + BATCH_SIZE).min(PER_ASSOC);
         let count = batch_end - batch_start;
 
-        let mut expected_a = Vec::with_capacity(count);
-        let mut expected_b = Vec::with_capacity(count);
+        let mut expected_txids_a = Vec::with_capacity(count);
+        let mut expected_txids_b = Vec::with_capacity(count);
         for seq in batch_start..batch_end {
-            let qa = make_dns_query(0x0A, seq as u16);
-            let qb = make_dns_query(0x0B, seq as u16);
-            let mut ra = b"DNSA:".to_vec();
-            ra.extend_from_slice(&qa);
-            expected_a.push(ra);
-            let mut rb = b"DNSB:".to_vec();
-            rb.extend_from_slice(&qb);
-            expected_b.push(rb);
+            let ta = txid_a(seq);
+            let tb = txid_b(seq);
+            let qa = encode_dns_a_query(ta, &["example", "test"]);
+            let qb = encode_dns_a_query(tb, &["example", "test"]);
+            expected_txids_a.push(ta);
+            expected_txids_b.push(tb);
 
             assoc_a.send(Bytes::from(qa)).await.unwrap();
             assoc_b.send(Bytes::from(qb)).await.unwrap();
@@ -3226,7 +3581,7 @@ async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
                     .await
                     .expect("DNS query reply A timed out")
                     .expect("association A unexpectedly closed");
-                out.push(pkt.to_vec());
+                out.push(validate_reply(&pkt, IP_A));
             }
             out
         };
@@ -3237,23 +3592,41 @@ async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
                     .await
                     .expect("DNS query reply B timed out")
                     .expect("association B unexpectedly closed");
-                out.push(pkt.to_vec());
+                out.push(validate_reply(&pkt, IP_B));
             }
             out
         };
         let (mut got_a, mut got_b) = tokio::join!(recv_a, recv_b);
         got_a.sort();
-        expected_a.sort();
+        expected_txids_a.sort();
         got_b.sort();
-        expected_b.sort();
-        assert_eq!(got_a, expected_a, "DNS batch A mismatch at {batch_start}");
-        assert_eq!(got_b, expected_b, "DNS batch B mismatch at {batch_start}");
+        expected_txids_b.sort();
+        assert_eq!(
+            got_a, expected_txids_a,
+            "DNS batch A txid mismatch at {batch_start}"
+        );
+        assert_eq!(
+            got_b, expected_txids_b,
+            "DNS batch B txid mismatch at {batch_start}"
+        );
         ok_count += got_a.len() + got_b.len();
     }
 
+    let (mut tcp_send, mut tcp_recv) = tcp_parallel.await.expect("parallel TCP task succeeded");
+
     assert_eq!(ok_count, TOTAL_QUERIES);
-    assert_eq!(receipts_a.lock().unwrap().len(), PER_ASSOC);
-    assert_eq!(receipts_b.lock().unwrap().len(), PER_ASSOC);
+    assert_eq!(valid_a.lock().unwrap().len(), PER_ASSOC);
+    assert_eq!(valid_b.lock().unwrap().len(), PER_ASSOC);
+    assert!(
+        invalid_a.lock().unwrap().is_empty(),
+        "responder A observed malformed DNS wire queries: {:?}",
+        invalid_a.lock().unwrap()
+    );
+    assert!(
+        invalid_b.lock().unwrap().is_empty(),
+        "responder B observed malformed DNS wire queries: {:?}",
+        invalid_b.lock().unwrap()
+    );
 
     // Verify TCP stream over the same QUIC connection stays responsive after 1000 DNS queries.
     tcp_send
@@ -3285,6 +3658,8 @@ async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
     .expect("1000-DNS associations and tasks must drain to 0");
 
     let snap = telemetry.datagram_snapshot();
+    assert_eq!(snap.active_associations, 0);
+    assert_eq!(snap.active_udp_tasks, 0);
     assert_eq!(snap.decode_error, 0);
     assert_eq!(snap.unknown_stream, 0);
     assert_eq!(snap.queue_full, 0);
@@ -3300,4 +3675,405 @@ async fn connect_udp_1000_dns_queries_records_zero_errors_and_drains_cleanly() {
     ep.close(0u32.into(), b"done");
     srv_task.abort();
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn datagram_diagnostics_conn_id_is_monotonic_across_dropped_sequential_connections() {
+    let sid = [109; 8];
+    // Responder sending an oversized UDP reply so outbound `TooLarge` fires cleanly.
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let responder_addr = s.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((_n, from)) = s.recv_from(&mut buf).await else {
+                break;
+            };
+            let _ = s.send_to(&vec![0x55u8; 4096], from).await;
+        }
+    });
+
+    let telemetry = Arc::new(leshiy_quic::stats::QuicServerTelemetry::new());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_sink = events.clone();
+    let options = leshiy_quic::server::QuicServerOptions::new()
+        .with_telemetry(telemetry.clone())
+        .with_datagram_hook(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        }));
+    let (server, pin, ep, srv_task) =
+        start_server_with_options(Arc::new(InMemoryUserStore::from_short_ids([sid])), options)
+            .await;
+
+    // Open 4 SEQUENTIAL connections — dropping each connection completely before creating the next
+    // (the exact case where pointer-derived `conn.stable_id()` could reuse an address and collide).
+    let mut observed_conn_ids = Vec::new();
+    for idx in 1..=4u64 {
+        let conn = connect_quic(server, "example.test", sid, CertVerification::Pinned(pin))
+            .await
+            .expect("connect sequential quic");
+        let flow = conn.open_datagram(&responder_addr).await.unwrap();
+        flow.send(Bytes::from_static(b"BIG")).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while telemetry.datagram_snapshot().too_large < idx {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("TooLarge diagnostic event must fire");
+
+        let last = *events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|ev| ev.kind == leshiy_quic::stats::DatagramDropKind::TooLarge)
+            .expect("recorded TooLarge event");
+        observed_conn_ids.push(last.conn_id);
+
+        drop(flow);
+        drop(conn);
+        // Wait for server demux task to drain so the server-side `quinn::Connection` drops fully.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while telemetry.datagram_snapshot().active_demux_tasks > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server demux task must exit when client drops connection");
+    }
+
+    assert!(
+        observed_conn_ids.iter().all(|&id| id >= 1),
+        "all live monotonic conn_ids must be >= 1, got {observed_conn_ids:?}"
+    );
+    for pair in observed_conn_ids.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "sequential connections after drop must have strictly increasing opaque conn_ids: {observed_conn_ids:?}"
+        );
+    }
+
+    ep.close(0u32.into(), b"done");
+    srv_task.abort();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn quic_hung_tcp_and_udp_egress_open_releases_permits_on_cancel_disconnect_revocation_timeout_and_reload()
+ {
+    use leshiy_reality::egress::{Egress, EgressRead, EgressWrite, UdpEgress};
+    use leshiy_reality::user::UserAdmin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct HungOrDirectEgress {
+        direct: DirectEgress,
+        entered: Arc<tokio::sync::Notify>,
+        entered_count: Arc<AtomicUsize>,
+        dropped_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Egress for HungOrDirectEgress {
+        async fn open(
+            &self,
+            target: &str,
+        ) -> leshiy_reality::Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
+            if target.starts_with("hung-tcp") {
+                let _drop_guard = DropCounter(self.dropped_count.clone());
+                self.entered_count.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            self.direct.open(target).await
+        }
+
+        async fn open_udp(&self, target: &str) -> leshiy_reality::Result<Box<dyn UdpEgress>> {
+            if target.starts_with("hung-udp") {
+                let _drop_guard = DropCounter(self.dropped_count.clone());
+                self.entered_count.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            self.direct.open_udp(target).await
+        }
+    }
+
+    let sid = [110; 8];
+    let echo = spawn_echo().await;
+    let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+    let shared_session_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let shared_egress_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_count = Arc::new(AtomicUsize::new(0));
+    let dropped_count = Arc::new(AtomicUsize::new(0));
+    let egress: Arc<dyn Egress> = Arc::new(HungOrDirectEgress {
+        direct: DirectEgress::allowing_private(),
+        entered: entered.clone(),
+        entered_count: entered_count.clone(),
+        dropped_count: dropped_count.clone(),
+    });
+
+    let wait_entered = |target_n: usize| {
+        let entered = entered.clone();
+        let entered_count = entered_count.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while entered_count.load(Ordering::SeqCst) < target_n {
+                    let notified = entered.notified();
+                    if entered_count.load(Ordering::SeqCst) >= target_n {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("hung egress open must be entered");
+        }
+    };
+
+    let wait_permits = |sem: &Arc<tokio::sync::Semaphore>, expected: usize, ctx: &str| {
+        let sem = sem.clone();
+        let msg = ctx.to_string();
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while sem.available_permits() != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{msg}: expected {expected} permits, stuck at {}",
+                    sem.available_permits()
+                )
+            });
+        }
+    };
+
+    let (certs, key) = self_signed();
+    let pin = cert_sha256(certs[0].as_ref());
+    let ep1 = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+    let addr1 = ep1.local_addr().unwrap();
+    let srv1 = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep1.clone(),
+        store.clone(),
+        Masquerade::default(),
+        egress.clone(),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_shared_session_semaphore(shared_session_sem.clone())
+            .with_shared_egress_semaphore(shared_egress_sem.clone())
+            .with_egress_open_timeout(Duration::from_secs(30)),
+    ));
+
+    // --- Case 1: Client cancels hung TCP + UDP opens (drops futures while QUIC conn stays live) ---
+    let conn = connect_quic(addr1, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect quic");
+    assert_eq!(shared_session_sem.available_permits(), 1);
+    assert_eq!(shared_egress_sem.available_permits(), 2);
+
+    // Drive BOTH hung TCP and hung UDP opens concurrently, then drop BOTH futures!
+    {
+        let tcp_fut = leshiy_quic::client::open_connect(&conn, "hung-tcp-1:443");
+        let udp_fut = conn.open_datagram("hung-udp-1:53");
+        tokio::pin!(tcp_fut);
+        tokio::pin!(udp_fut);
+        tokio::select! {
+            _ = &mut tcp_fut => panic!("hung TCP open unexpectedly completed"),
+            _ = &mut udp_fut => panic!("hung UDP open unexpectedly completed"),
+            _ = wait_entered(2) => {}
+        }
+        assert_eq!(shared_egress_sem.available_permits(), 0);
+        // Dropping `tcp_fut` and `udp_fut` cancels both client H3 request streams!
+    }
+    wait_permits(
+        &shared_egress_sem,
+        2,
+        "cancelling hung TCP + UDP opens must release both shared egress permits",
+    )
+    .await;
+    assert_eq!(dropped_count.load(Ordering::SeqCst), 2);
+    assert_eq!(shared_session_sem.available_permits(), 1);
+
+    // --- Case 2: User revocation mid-open cancels BOTH hung TCP and hung UDP opens ---
+    {
+        let tcp_fut = leshiy_quic::client::open_connect(&conn, "hung-tcp-2:443");
+        let udp_fut = conn.open_datagram("hung-udp-2:53");
+        tokio::pin!(tcp_fut);
+        tokio::pin!(udp_fut);
+        let mut revoked = false;
+        let mut tcp_done = false;
+        let mut udp_done = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(tcp_done && udp_done) {
+                tokio::select! {
+                    _ = wait_entered(4), if !revoked => {
+                        assert_eq!(shared_egress_sem.available_permits(), 0);
+                        assert!(store.set_enabled(&sid, false));
+                        revoked = true;
+                    }
+                    r = &mut tcp_fut, if !tcp_done => {
+                        assert!(r.is_err(), "revoked hung TCP open must fail");
+                        tcp_done = true;
+                    }
+                    r = &mut udp_fut, if !udp_done => {
+                        assert!(r.is_err(), "revoked hung UDP open must fail");
+                        udp_done = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("revocation must terminate both hung TCP and UDP opens promptly");
+    }
+    wait_permits(
+        &shared_egress_sem,
+        2,
+        "revoking user during hung TCP + UDP opens must release both shared egress permits",
+    )
+    .await;
+    assert_eq!(dropped_count.load(Ordering::SeqCst), 4);
+    assert!(store.set_enabled(&sid, true));
+
+    // --- Case 3: Client disconnect mid-open releases BOTH session AND egress permits ---
+    let conn_drop = connect_quic(addr1, "example.test", sid, CertVerification::Pinned(pin))
+        .await
+        .expect("connect second quic");
+    assert_eq!(shared_session_sem.available_permits(), 0);
+    {
+        let tcp_fut = leshiy_quic::client::open_connect(&conn_drop, "hung-tcp-3:443");
+        let udp_fut = conn_drop.open_datagram("hung-udp-3:53");
+        tokio::pin!(tcp_fut);
+        tokio::pin!(udp_fut);
+        tokio::select! {
+            _ = &mut tcp_fut => panic!("hung TCP unexpectedly completed"),
+            _ = &mut udp_fut => panic!("hung UDP unexpectedly completed"),
+            _ = wait_entered(6) => {}
+        }
+        assert_eq!(shared_egress_sem.available_permits(), 0);
+    }
+    drop(conn_drop);
+    wait_permits(
+        &shared_egress_sem,
+        2,
+        "client disconnect must release egress permits",
+    )
+    .await;
+    wait_permits(
+        &shared_session_sem,
+        1,
+        "client disconnect must release session permit",
+    )
+    .await;
+
+    // --- Case 4: QUIC server reload while hung TCP + UDP opens are in flight ---
+    {
+        let tcp_fut = leshiy_quic::client::open_connect(&conn, "hung-tcp-reload:443");
+        let udp_fut = conn.open_datagram("hung-udp-reload:53");
+        tokio::pin!(tcp_fut);
+        tokio::pin!(udp_fut);
+        tokio::select! {
+            _ = &mut tcp_fut => panic!("hung TCP unexpectedly completed"),
+            _ = &mut udp_fut => panic!("hung UDP unexpectedly completed"),
+            _ = wait_entered(8) => {}
+        }
+        assert_eq!(shared_egress_sem.available_permits(), 0);
+        assert_eq!(shared_session_sem.available_permits(), 1);
+
+        // Reload/abort server 1 WITHOUT calling `ep1.close()` first — `ServerShutdownGuard` must
+        // tear down all hung opens and connections so BOTH shared pools return to full baseline!
+        srv1.abort();
+        let _ = srv1.await;
+
+        wait_permits(
+            &shared_egress_sem,
+            2,
+            "QUIC server reload must immediately release all hung egress permits",
+        )
+        .await;
+        wait_permits(
+            &shared_session_sem,
+            2,
+            "QUIC server reload must immediately release all session permits",
+        )
+        .await;
+    }
+    drop(conn);
+    drop(ep1);
+
+    // --- Case 5: Reloaded QUIC server instance 2 with short dial timeout enforces overall deadline ---
+    let (certs2, key2) = self_signed();
+    let pin2 = cert_sha256(certs2[0].as_ref());
+    let ep2 = server_endpoint("127.0.0.1:0".parse().unwrap(), certs2, key2).unwrap();
+    let addr2 = ep2.local_addr().unwrap();
+    let srv2 = tokio::spawn(leshiy_quic::server::serve_quic_on_endpoint_with_options(
+        ep2.clone(),
+        store.clone(),
+        Masquerade::default(),
+        egress.clone(),
+        leshiy_quic::server::QuicServerOptions::new()
+            .with_shared_session_semaphore(shared_session_sem.clone())
+            .with_shared_egress_semaphore(shared_egress_sem.clone())
+            .with_egress_open_timeout(Duration::from_millis(120)),
+    ));
+
+    let conn2 = connect_quic(addr2, "example.test", sid, CertVerification::Pinned(pin2))
+        .await
+        .expect("connect reloaded QUIC server 2");
+    assert_eq!(shared_session_sem.available_permits(), 1);
+
+    let (tcp_to, udp_to) = tokio::join!(
+        leshiy_quic::client::open_connect(&conn2, "hung-tcp-deadline:443"),
+        conn2.open_datagram("hung-udp-deadline:53")
+    );
+    assert!(
+        matches!(tcp_to, Err(leshiy_quic::QuicError::ConnectStatus(504))),
+        "hung TCP open exceeding egress_open_timeout must return HTTP 504"
+    );
+    assert!(
+        matches!(udp_to, Err(leshiy_quic::QuicError::ConnectStatus(504))),
+        "hung UDP open exceeding egress_open_timeout must return HTTP 504"
+    );
+    wait_permits(
+        &shared_egress_sem,
+        2,
+        "dial deadline expiry must return all egress permits",
+    )
+    .await;
+
+    // Reloaded server 2 immediately serves normal traffic using the recovered budget.
+    let (mut s, mut r) = leshiy_quic::client::open_connect(&conn2, &echo)
+        .await
+        .expect("normal echo on reloaded QUIC server");
+    s.send_data(Bytes::from_static(b"after-reload-ok"))
+        .await
+        .unwrap();
+    let mut chunk = tokio::time::timeout(Duration::from_secs(2), r.recv_data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chunk.copy_to_bytes(chunk.remaining()).as_ref(),
+        b"after-reload-ok"
+    );
+    s.finish().await.unwrap();
+    let _ = r.recv_data().await;
+    drop((s, r, conn2));
+    srv2.abort();
+    let _ = srv2.await;
+
+    wait_permits(&shared_egress_sem, 2, "final egress baseline").await;
+    wait_permits(&shared_session_sem, 2, "final session baseline").await;
 }

@@ -287,6 +287,8 @@ pub struct RealityConn {
     pub(crate) mux: Arc<Mutex<Mux>>,
     /// Lock-free view of the mux's last keepalive round-trip latency.
     rtt: leshiy_core::mux::RttHandle,
+    /// Lock-free handle for active `Ping` → `Pong` liveness probes on the outer REALITY mux.
+    liveness: leshiy_core::mux::MuxLivenessHandle,
     closed: tokio::sync::watch::Receiver<bool>,
     /// Signals the underlying direct L2 transport tasks to exit immediately on drop.
     _close_guard: Option<ConnCloseGuard>,
@@ -295,11 +297,13 @@ pub struct RealityConn {
 impl RealityConn {
     pub(crate) fn from_mux(started: Mux) -> Self {
         let rtt = started.rtt_handle();
+        let liveness = started.liveness_handle();
         let closed = started.closed_receiver();
         let mux = Arc::new(Mutex::new(started));
         Self {
             mux,
             rtt,
+            liveness,
             closed,
             _close_guard: None,
         }
@@ -307,11 +311,13 @@ impl RealityConn {
 
     fn from_mux_with_close(started: Mux, close_tx: tokio::sync::watch::Sender<bool>) -> Self {
         let rtt = started.rtt_handle();
+        let liveness = started.liveness_handle();
         let closed = started.closed_receiver();
         let mux = Arc::new(Mutex::new(started));
         Self {
             mux,
             rtt,
+            liveness,
             closed,
             _close_guard: Some(ConnCloseGuard(close_tx)),
         }
@@ -324,6 +330,11 @@ impl RealityConn {
     /// Last keepalive round-trip latency to the server in microseconds, if measured.
     pub fn rtt_micros(&self) -> Option<u64> {
         self.rtt.micros()
+    }
+
+    /// Actively verify outer REALITY mux liveness via a VIP `Ping` → `Pong` round-trip.
+    pub async fn probe_liveness(&self, timeout: std::time::Duration) -> bool {
+        self.liveness.probe_liveness(timeout).await
     }
 
     /// Open a tunneled stream to `target` ("host:port") over the mux.

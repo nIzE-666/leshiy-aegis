@@ -630,8 +630,9 @@ fn build_quic_server_options(
     let limits = quic_connection_limits_for_profile(profile);
     let hook: leshiy_quic::stats::DatagramDiagHook = Arc::new(|ev| {
         // Rate-limit to first 4 events, powers of two, and every 1000th event so floods never
-        // spam logs. Privacy invariant: log ONLY kind, direction, ephemeral conn_id, stream_id,
-        // elapsed_ms, count — never payload bytes, target addresses, or credentials.
+        // spam logs. Privacy & cardinality invariant (Low-2): log ONLY kind, direction, monotonic
+        // opaque session conn_id, stream_id, elapsed_ms, count — never payload bytes, target
+        // addresses, credentials, or high-cardinality Prometheus metric labels.
         if ev.count <= 4 || ev.count.is_power_of_two() || ev.count.is_multiple_of(1000) {
             tracing::debug!(
                 kind = ?ev.kind,
@@ -690,6 +691,16 @@ fn log_quic_socket_buffer_audit(
             requested_recv = req,
             effective_recv_after_wrap = eff,
             "QUIC server SO_RCVBUF clamped below requested size by OS limits"
+        );
+    }
+    if let (Some(req), Some(eff)) = (audit.requested_send, audit.effective_send_after_wrap)
+        && eff < req
+    {
+        tracing::warn!(
+            quic_listen = %listen,
+            requested_send = req,
+            effective_send_after_wrap = eff,
+            "QUIC server SO_SNDBUF clamped below requested size by OS limits"
         );
     }
 }
@@ -3844,5 +3855,338 @@ mod tests {
             "L1 QUIC and L2 REALITY must share the exact same egress semaphore instance"
         );
         assert_eq!(q_eg.available_permits(), 256);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_real_l1_and_l2_share_admission_budgets_with_continuity_migrations() {
+        use leshiy_client::adapter::quic::QuicTunnel;
+        use leshiy_client::stream::Bytes;
+        use leshiy_client::transport::Tunnel;
+        use leshiy_quic::client::{connect_quic, open_connect};
+        use leshiy_quic::endpoint::{CertVerification, cert_sha256, server_endpoint};
+        use leshiy_quic::masquerade::Masquerade;
+        use leshiy_quic::server::serve_quic_on_endpoint_with_options;
+        use leshiy_reality::client::{ClientDialOptions, connect_reality_with_options};
+        use leshiy_reality::config::{ClientAuthConfig, ServerAuthConfig};
+        use leshiy_reality::egress::DirectEgress;
+        use leshiy_reality::handshake::ServerCert;
+        use leshiy_reality::micro_pool::{connect_reality_resumable, dial_reality_carrier};
+        use leshiy_reality::server::run_reality_server_with_options;
+        use leshiy_reality::session_registry::SessionState;
+        use leshiy_reality::user::InMemoryUserStore;
+        use std::collections::HashSet;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        // 1. Spawn a real loopback TCP echo target for both L1 and L2 streams.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap().to_string();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Spawn a real loopback rustls dest for REALITY handshake borrowing.
+        let sni = "www.example.com";
+        let rcgen::CertifiedKey {
+            cert: dest_cert,
+            key_pair: dest_key,
+        } = rcgen::generate_simple_self_signed(vec![sni.into()]).unwrap();
+        let dest_tls = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(dest_cert.der().to_vec())],
+            PrivateKeyDer::try_from(dest_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let dest_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(dest_tls));
+        let dest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_listener.local_addr().unwrap().to_string();
+        let dest_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = dest_listener.accept().await else {
+                    break;
+                };
+                let acc = dest_acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(sock).await {
+                        let mut b = [0u8; 256];
+                        let _ = tls.read(&mut b).await;
+                    }
+                });
+            }
+        });
+
+        // 3. Build ONE SharedAdmissionBudgets (2 sessions, 2 egress slots) shared by BOTH real
+        //    L1 QUIC and real L2 REALITY servers via the production option builders.
+        let budgets = SharedAdmissionBudgets {
+            session_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            egress_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            max_sessions: 2,
+            max_concurrent_egress: 2,
+        };
+        let profile = leshiy_core::ResourceProfile::SmallVps;
+        let sessions = Arc::new(SessionRegistry::with_limits(RegistryLimits {
+            max_sessions: 16,
+            max_total_buffer_bytes: 16
+                * leshiy_reality::session_registry::DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 16,
+            max_orphaned_sessions: 16,
+            orphan_ttl: Duration::from_millis(200),
+        }));
+        let metrics = Arc::new(ServerMetrics::new());
+        let user_id = [0x77u8; 8];
+        let store: Arc<dyn UserStore> = Arc::new(InMemoryUserStore::from_short_ids([user_id]));
+        let egress: Arc<dyn leshiy_reality::egress::Egress> =
+            Arc::new(DirectEgress::allowing_private());
+
+        // Start real L1 QUIC server bound to `budgets`.
+        let rcgen::CertifiedKey {
+            cert: qcert,
+            key_pair: qkey,
+        } = rcgen::generate_simple_self_signed(vec!["shared-pool.test".into()]).unwrap();
+        let qcert_der = CertificateDer::from(qcert.der().to_vec());
+        let qpin = cert_sha256(qcert_der.as_ref());
+        let qkey_der = PrivateKeyDer::try_from(qkey.serialize_der()).unwrap();
+        let quic_ep =
+            server_endpoint("127.0.0.1:0".parse().unwrap(), vec![qcert_der], qkey_der).unwrap();
+        let quic_addr = quic_ep.local_addr().unwrap();
+        let quic_opts = build_quic_server_options(profile, &budgets);
+        let quic_srv = tokio::spawn(serve_quic_on_endpoint_with_options(
+            quic_ep.clone(),
+            store.clone(),
+            Masquerade::default(),
+            egress.clone(),
+            quic_opts,
+        ));
+
+        // Start real L2 REALITY server bound to the EXACT SAME `budgets`.
+        let reality_secret = [0x91u8; 32];
+        let reality_public = PublicKey::from(&StaticSecret::from(reality_secret)).to_bytes();
+        let reality_cfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(reality_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_id]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let reality_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reality_addr = reality_listener.local_addr().unwrap().to_string();
+        let reality_opts = build_reality_server_options(sessions.clone(), metrics, &budgets);
+        let reality_srv = tokio::spawn(run_reality_server_with_options(
+            reality_listener,
+            reality_cfg,
+            store,
+            egress,
+            Arc::new(ServerCert::generate()),
+            reality_opts,
+        ));
+
+        let l2_client_cfg = || ClientAuthConfig {
+            server_public: reality_public,
+            short_id: user_id,
+            sni: sni.into(),
+        };
+
+        // 4. Simultaneous real L1 + L2 consume both shared session permits (2 -> 1 -> 0).
+        let l1_conn = connect_quic(
+            quic_addr,
+            "shared-pool.test",
+            user_id,
+            CertVerification::Pinned(qpin),
+        )
+        .await
+        .expect("real L1 QUIC connection takes slot 1/2");
+        assert_eq!(budgets.session_semaphore.available_permits(), 1);
+
+        let (l2_conn, l2_ctrl) =
+            connect_reality_resumable(&reality_addr, l2_client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("real L2 Continuity connection takes slot 2/2");
+        let l2_sid = l2_ctrl.session_id();
+        assert_eq!(budgets.session_semaphore.available_permits(), 0);
+        assert_eq!(
+            sessions.lifecycle_state(&l2_sid),
+            Some(SessionState::Active)
+        );
+
+        // 5. While pool is FULL (1 real L1 + 1 real L2), excess L1 AND excess L2 are BOTH rejected!
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                connect_quic(
+                    quic_addr,
+                    "shared-pool.test",
+                    user_id,
+                    CertVerification::Pinned(qpin),
+                ),
+            )
+            .await
+            .is_err(),
+            "excess L1 QUIC must be rejected when shared L1+L2 session pool is full"
+        );
+        assert!(
+            connect_reality_with_options(
+                &reality_addr,
+                l2_client_cfg(),
+                ClientDialOptions::default(),
+            )
+            .await
+            .is_err(),
+            "excess L2 REALITY must be rejected when shared L1+L2 session pool is full"
+        );
+
+        // 6. Simultaneous real L1 + L2 egress sharing ONE 2-slot egress semaphore.
+        let l1_tunnel = QuicTunnel::from_conn(l1_conn);
+        let l1_stream = l1_tunnel
+            .open(&echo_addr)
+            .await
+            .expect("real L1 TCP CONNECT takes egress slot 1/2");
+        assert_eq!(budgets.egress_semaphore.available_permits(), 1);
+
+        let l2_s = l2_conn
+            .open(&echo_addr)
+            .await
+            .expect("real L2 TCP stream takes egress slot 2/2");
+        l2_s.send(Bytes::from_static(b"l2-pre-migrate"))
+            .await
+            .unwrap();
+        let l2_echo1 = tokio::time::timeout(Duration::from_secs(2), l2_s.recv_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2_echo1.as_ref(), b"l2-pre-migrate");
+        assert_eq!(budgets.egress_semaphore.available_permits(), 0);
+
+        // Excess L1 gets HTTP 503; excess L2 resets cleanly without killing either session.
+        assert!(matches!(
+            open_connect(l1_tunnel.conn(), &echo_addr).await,
+            Err(leshiy_quic::QuicError::ConnectStatus(503))
+        ));
+        let l2_over = l2_conn.open(&echo_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), l2_over.recv_chunk())
+                .await
+                .expect("excess L2 stream must reset promptly")
+                .is_err()
+        );
+        drop(l2_over);
+
+        // 7. Successful real L2 Continuity migration (epoch 1) WHILE pool is 100% full (0 session
+        //    permits, 0 egress permits), with live L1 & L2 streams surviving across migration!
+        let (mr1, mw1) = dial_reality_carrier(
+            &reality_addr,
+            &l2_client_cfg(),
+            &ClientDialOptions::default(),
+        )
+        .await
+        .expect("dial epoch-1 carrier");
+        l2_ctrl
+            .swap_carrier(mr1, mw1)
+            .await
+            .expect("epoch-1 migration must succeed at full shared L1+L2 pool");
+        assert_eq!(l2_ctrl.epoch(), 1);
+        assert_eq!(budgets.session_semaphore.available_permits(), 0);
+
+        // Live L2 stream continues seamlessly across epoch-1 carrier handover!
+        l2_s.send(Bytes::from_static(b"l2-post-ep1")).await.unwrap();
+        let l2_echo2 = tokio::time::timeout(Duration::from_secs(2), l2_s.recv_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2_echo2.as_ref(), b"l2-post-ep1");
+
+        // 8. Cancelled migration at full pool (RAII MigrationGuard drop) followed by REPEATED
+        //    migrations (epoch 2 and epoch 3)!
+        {
+            let _cancelled = sessions
+                .begin_migration(&l2_sid, &user_id, 2)
+                .expect("begin_migration at full pool");
+            assert_eq!(
+                sessions.lifecycle_state(&l2_sid),
+                Some(SessionState::Resuming)
+            );
+        }
+        assert_eq!(
+            sessions.lifecycle_state(&l2_sid),
+            Some(SessionState::Detached)
+        );
+
+        for expected_epoch in [2u32, 3u32] {
+            let (mr, mw) = dial_reality_carrier(
+                &reality_addr,
+                &l2_client_cfg(),
+                &ClientDialOptions::default(),
+            )
+            .await
+            .expect("dial repeated migration carrier");
+            l2_ctrl
+                .swap_carrier(mr, mw)
+                .await
+                .expect("repeated migration at full pool must succeed");
+            assert_eq!(l2_ctrl.epoch(), expected_epoch);
+            assert_eq!(budgets.session_semaphore.available_permits(), 0);
+        }
+
+        // Verify live L1 stream and migrated L2 stream BOTH still transfer cleanly.
+        l1_stream.send(Bytes::from_static(b"l1-ok")).await.unwrap();
+        let l1_chunk = tokio::time::timeout(Duration::from_secs(2), l1_stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l1_chunk.as_ref(), b"l1-ok");
+        l2_s.send(Bytes::from_static(b"l2-post-ep3")).await.unwrap();
+        let l2_echo3 = tokio::time::timeout(Duration::from_secs(2), l2_s.recv_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2_echo3.as_ref(), b"l2-post-ep3");
+
+        // 9. Close streams and both real L1 + L2 sessions -> FULL slot release to baseline (2, 2).
+        l1_stream.shutdown_write().await.unwrap();
+        let _ = l1_stream.recv().await;
+        drop(l1_stream);
+        let _ = l2_s.reset().await;
+        drop(l2_s);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while budgets.egress_semaphore.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closing real L1 and L2 streams must restore all egress permits");
+
+        drop(l1_tunnel);
+        l2_ctrl.close().await;
+        drop(l2_conn);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while budgets.session_semaphore.available_permits() != 2 || !sessions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closing real L1 and L2 sessions must restore all shared session permits");
+
+        quic_srv.abort();
+        reality_srv.abort();
+        dest_task.abort();
+        echo_task.abort();
     }
 }

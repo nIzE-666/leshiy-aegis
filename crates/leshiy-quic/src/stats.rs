@@ -7,6 +7,22 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Process-wide monotonic opaque QUIC session instance counter (Low-2).
+///
+/// Used instead of `quinn::Connection::stable_id()` (which is pointer-derived and can collide
+/// across sequential connections after drop) for exported diagnostics, events, and hooks.
+/// Starts at `1` so live connections never collide with standalone test sentinel `0`.
+static NEXT_QUIC_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate the next process-wide monotonic opaque QUIC connection/session identifier for
+/// exported diagnostics, events, and hooks (Low-2).
+///
+/// Privacy & cardinality note: this ID is purely an in-process monotonic counter (never an
+/// address, IP, or credential) and MUST NEVER be attached as a high-cardinality Prometheus label.
+pub fn next_quic_session_id() -> u64 {
+    NEXT_QUIC_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Point-in-time snapshot of [`quinn::Connection::stats()`] plus `stable_id` so deltas across
 /// reconnections are rejected rather than producing bogus wrap-around numbers (§7.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,11 +223,12 @@ pub enum DatagramDropKind {
     SendConnectionLost,
 }
 
-/// Privacy-safe diagnostic event emitted on datagram decode/demux/send drops (P0.0).
+/// Privacy-safe diagnostic event emitted on datagram decode/demux/send drops (P0.0 / Low-2).
 ///
-/// Intentionally carries ONLY event kind, direction, ephemeral connection ID, optional stream ID,
-/// monotonic relative elapsed milliseconds, and updated counter value — NEVER payload bytes,
-/// target addresses, user IDs, credentials, or peer IPs.
+/// Intentionally carries ONLY event kind, direction, monotonic opaque session ID (`conn_id` from
+/// [`next_quic_session_id`], never pointer-derived and never placed in Prometheus labels),
+/// optional stream ID, monotonic relative elapsed milliseconds, and updated counter value — NEVER
+/// payload bytes, target addresses, user IDs, credentials, or peer IPs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatagramDiagEvent {
     pub kind: DatagramDropKind,
@@ -847,5 +864,15 @@ mod tests {
         let snap = tel.wait_snapshot();
         assert_eq!(snap.completed_streams, 2_000);
         assert_eq!(snap.errored_streams, 4_000);
+    }
+
+    #[test]
+    fn next_quic_session_id_is_nonzero_and_strictly_monotonic() {
+        let a = next_quic_session_id();
+        let b = next_quic_session_id();
+        let c = next_quic_session_id();
+        assert!(a >= 1);
+        assert!(b > a);
+        assert!(c > b);
     }
 }

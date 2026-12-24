@@ -112,9 +112,13 @@ impl Drop for DemuxTaskGuard {
     }
 }
 
-/// A fresh, empty demux table for one QUIC connection with standalone diagnostics.
+/// A fresh, empty demux table for one QUIC connection with standalone diagnostics and a unique
+/// process-wide monotonic opaque `conn_id` (Low-2).
 pub(crate) fn new_registry() -> DatagramRegistry {
-    new_registry_with_diagnostics_and_conn(Arc::new(DatagramDiagnostics::new()), 0)
+    new_registry_with_diagnostics_and_conn(
+        Arc::new(DatagramDiagnostics::new()),
+        crate::stats::next_quic_session_id(),
+    )
 }
 
 /// A fresh, empty demux table sharing a caller-owned [`DatagramDiagnostics`] collector
@@ -127,7 +131,8 @@ pub(crate) fn new_registry_with_diagnostics(
 }
 
 /// A fresh, empty demux table sharing a caller-owned [`DatagramDiagnostics`] collector and
-/// tagged with an ephemeral Quinn connection identifier (`conn.stable_id() as u64`, Low #16).
+/// tagged with a monotonic opaque session identifier ([`crate::stats::next_quic_session_id`],
+/// Low-2).
 pub(crate) fn new_registry_with_diagnostics_and_conn(
     diagnostics: Arc<DatagramDiagnostics>,
     conn_id: u64,
@@ -192,7 +197,7 @@ pub(crate) fn dispatch_raw_datagram_for_conn(
 /// [`DatagramDiagnostics`]. Exits when the connection closes.
 pub(crate) async fn demux_loop(conn: quinn::Connection, registry: DatagramRegistry) {
     let _task_guard = DemuxTaskGuard::enter(registry.diagnostics.clone());
-    let conn_id = conn.stable_id() as u64;
+    let conn_id = registry.conn_id();
     loop {
         let raw = match conn.read_datagram().await {
             Ok(b) => b,
@@ -486,5 +491,84 @@ mod datagram_id_regression {
         assert_eq!(reg_a.len(), 0);
         assert_eq!(reg_b.len(), 0);
         assert_eq!(diag.snapshot().active_associations, 0);
+    }
+
+    #[tokio::test]
+    async fn demux_loop_emits_registry_monotonic_conn_id_not_quinn_stable_id() {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["dgram-conn-id.test".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let pin = crate::endpoint::cert_sha256(cert_der.as_ref());
+        let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+
+        let srv_ep = crate::endpoint::server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![cert_der],
+            key_der,
+        )
+        .unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let diag = Arc::new(DatagramDiagnostics::new());
+        let events: Arc<Mutex<Vec<DatagramDiagEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = events.clone();
+        diag.set_hook(Some(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        })));
+
+        let expected_conn_id = crate::stats::next_quic_session_id();
+        let srv_diag = diag.clone();
+        let srv_task = tokio::spawn(async move {
+            let incoming = srv_ep.accept().await.expect("incoming");
+            let conn = incoming.await.expect("handshake");
+            assert_ne!(
+                conn.stable_id() as u64,
+                expected_conn_id,
+                "test assumes opaque monotonic conn_id differs from pointer-derived stable_id"
+            );
+            let reg = new_registry_with_diagnostics_and_conn(srv_diag, expected_conn_id);
+            demux_loop(conn, reg).await;
+        });
+
+        let cli_ep = crate::endpoint::client_endpoint(
+            crate::endpoint::CertVerification::Pinned(pin),
+            srv_addr,
+        )
+        .unwrap();
+        let cli_conn = cli_ep
+            .connect(srv_addr, "dgram-conn-id.test")
+            .unwrap()
+            .await
+            .expect("client connect");
+
+        // Send a malformed QUIC datagram (truncated 2-byte varint) + an unregistered stream datagram.
+        cli_conn.send_datagram(Bytes::from_static(&[0x40])).unwrap();
+        let orphan = encode(StreamId::try_from(40).unwrap(), Bytes::from_static(b"x"));
+        cli_conn.send_datagram(orphan).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while events.lock().unwrap().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("demux_loop must record inbound decode_error and unknown_stream events");
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded[0].conn_id, expected_conn_id);
+        assert_eq!(recorded[1].conn_id, expected_conn_id);
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == DatagramDropKind::DecodeError)
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.kind == DatagramDropKind::UnknownStream && e.stream_id == Some(40))
+        );
+
+        cli_conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv_task).await;
     }
 }

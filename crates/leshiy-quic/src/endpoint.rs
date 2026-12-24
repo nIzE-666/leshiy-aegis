@@ -63,14 +63,21 @@ pub const DEFAULT_QUIC_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 /// Eliminated 100% of loopback burst `RcvbufErrors` (13 -> 0 across 5 runs) and improved 210 ms
 /// 4-stream throughput (+4.0%) without RSS or latency regression; OS clamping/errors are tolerated.
 pub const DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+/// Adopted live-telemetry best-effort UDP socket send buffer (`SO_SNDBUF`, 2 MiB).
+///
+/// Live Nuxblur SpeedLab runs at 226 Mbps sustained QUIC recorded `udp_rcvbuf_errors = 0` with
+/// 2 MiB `SO_RCVBUF` while `udp_sndbuf_errors = 1126` under the OS default `SO_SNDBUF`. Requesting
+/// 2 MiB `SO_SNDBUF` mirrors `SO_RCVBUF`; OS clamping/errors are tolerated and [`QuicTuningConfig::baseline_q0`]
+/// keeps `None` for controlled A/B rollback.
+pub const DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
 /// Optional QUIC flow-control and UDP socket buffer tuning (`AEGIS-FIX-PLAN-RU.md` §7.3 & §8).
 ///
 /// - [`Self::default`] / [`Self::baseline_q0`] leaves every field `None` (exact upstream Quinn
 ///   0.11.9 + OS defaults) for A/B experiments and instant rollback.
-/// - [`Self::aegis_default`] applies the Phase 08 experimentally justified defaults (2 MiB stream
-///   window, 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, OS default
-///   `SO_SNDBUF`).
+/// - [`Self::aegis_default`] applies the experimentally justified defaults (2 MiB stream
+///   window, 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, 2 MiB
+///   best-effort `SO_SNDBUF`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QuicTuningConfig {
     /// Optional per-stream QUIC receive window in bytes (`TransportConfig::stream_receive_window`).
@@ -99,16 +106,16 @@ impl QuicTuningConfig {
         }
     }
 
-    /// Experimentally justified Phase 08 production defaults: 2 MiB per-stream receive window,
-    /// 16 MiB bounded connection receive window, and 2 MiB best-effort `SO_RCVBUF` (OS default
-    /// `SO_SNDBUF`, Quinn default 10 MB `send_window`).
+    /// Experimentally justified production defaults: 2 MiB per-stream receive window,
+    /// 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, and 2 MiB
+    /// best-effort `SO_SNDBUF` (Quinn default 10 MB `send_window`).
     pub const fn aegis_default() -> Self {
         Self {
             stream_receive_window: Some(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW),
             receive_window: Some(DEFAULT_QUIC_RECEIVE_WINDOW),
             send_window: None,
             udp_recv_buffer_size: Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE),
-            udp_send_buffer_size: None,
+            udp_send_buffer_size: Some(DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE),
         }
     }
 
@@ -849,15 +856,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_endpoint_audit_defaults_sndbuf_to_none_and_supports_explicit_sndbuf() {
+    async fn server_endpoint_audit_defaults_sndbuf_to_2mib_and_supports_overrides() {
         let default_tuning = QuicTuningConfig::aegis_default();
         assert_eq!(
             default_tuning.udp_recv_buffer_size,
             Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE)
         );
         assert_eq!(
-            default_tuning.udp_send_buffer_size, None,
-            "default SO_SNDBUF must remain None (OS default) unless explicitly configured"
+            default_tuning.udp_send_buffer_size,
+            Some(DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE),
+            "aegis_default SO_SNDBUF must request 2 MiB to eliminate sustained-QUIC sndbuf errors"
+        );
+        let q0 = QuicTuningConfig::baseline_q0();
+        assert_eq!(q0.udp_recv_buffer_size, None);
+        assert_eq!(
+            q0.udp_send_buffer_size, None,
+            "baseline_q0 SO_SNDBUF must remain None for A/B rollback"
         );
 
         let (certs, key, _) = test_self_signed();
@@ -867,7 +881,10 @@ mod tests {
             audit_default.requested_recv,
             Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE)
         );
-        assert_eq!(audit_default.requested_send, None);
+        assert_eq!(
+            audit_default.requested_send,
+            Some(DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE)
+        );
         assert!(audit_default.effective_recv_before_wrap.is_some());
         assert!(audit_default.effective_recv_after_wrap.is_some());
         assert!(audit_default.effective_send_before_wrap.is_some());
@@ -890,5 +907,20 @@ mod tests {
         assert!(audit_snd.effective_send_before_wrap.is_some());
         assert!(audit_snd.effective_send_after_wrap.is_some());
         ep2.close(0u32.into(), b"done");
+
+        let (certs3, key3, _) = test_self_signed();
+        let rollback_snd = default_tuning.with_udp_send_buffer_size(None);
+        assert_eq!(rollback_snd.udp_send_buffer_size, None);
+        let (ep3, audit_none) = server_endpoint_with_limits(
+            "127.0.0.1:0".parse().unwrap(),
+            certs3,
+            key3,
+            QuicTransportProfile::Balanced,
+            rollback_snd,
+            Some(32),
+        )
+        .unwrap();
+        assert_eq!(audit_none.requested_send, None);
+        ep3.close(0u32.into(), b"done");
     }
 }

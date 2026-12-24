@@ -98,7 +98,7 @@ use crate::handshake::ServerCert;
 use crate::metrics::{MetricsSink, NoopMetricsSink};
 use crate::micro_pool::{MICRO_POOL_MAX_DATA_CHUNK, derive_resume_key};
 use crate::session_registry::LifecycleError;
-pub use crate::session_registry::{RegistryLimits, SessionRegistry};
+pub use crate::session_registry::{MigrationGuard, RegistryLimits, SessionRegistry};
 use crate::tunnel::{DEFAULT_POST_HANDSHAKE_TICKETS, establish_server, into_transport};
 use crate::user::{UserLimits, UserStore};
 use leshiy_core::continuity::{
@@ -135,6 +135,9 @@ pub struct RealityServerOptions {
     /// When configured, every active egress relay acquires an RAII
     /// [`tokio::sync::OwnedSemaphorePermit`] prior to opening egress and releases it on drop.
     pub shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    /// Overall wall-clock bound on `egress.open` / `open_udp` / `open_icmp` while holding a
+    /// shared egress permit (M2).
+    pub egress_open_timeout: std::time::Duration,
 }
 
 impl Default for RealityServerOptions {
@@ -144,6 +147,7 @@ impl Default for RealityServerOptions {
             metrics: None,
             shared_session_semaphore: None,
             shared_egress_semaphore: None,
+            egress_open_timeout: SERVER_EGRESS_OPEN_TIMEOUT,
         }
     }
 }
@@ -175,6 +179,12 @@ impl RealityServerOptions {
     /// Attach an optional cross-transport global active egress relay semaphore shared with L1/QUIC.
     pub fn with_shared_egress_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
         self.shared_egress_semaphore = Some(semaphore);
+        self
+    }
+
+    /// Override the overall wall-clock bound on `egress.open` / `open_udp` / `open_icmp` (M2).
+    pub fn with_egress_open_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.egress_open_timeout = timeout;
         self
     }
 }
@@ -367,6 +377,66 @@ impl Drop for AbortTaskGuard {
     }
 }
 
+/// Flips a boolean watch channel to `true` on drop so task cancellation/exit immediately notifies
+/// all spawned per-stream relays to unwind and release shared egress permits (M2/M3).
+struct SendTrueOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for SendTrueOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// RAII registration of an epoch-0 Continuity session inside [`SessionRegistry`] (M3).
+///
+/// Mirrors [`DirectSessionGuard`]: guarantees that if the epoch-0 connection future is cancelled
+/// or dropped between `sessions.register`, `ResumeAck`, `Mux::start_with_options`, and
+/// `serve_mux_streams`, the registry entry is removed synchronously (releasing `max_sessions`,
+/// `max_sessions_per_user`, `max_total_buffer_bytes`, and any held `OrphanLease`) and
+/// `controller.close()` is triggered so coordinator tasks terminate cleanly.
+struct ContinuitySessionGuard {
+    sessions: Arc<SessionRegistry>,
+    session_id: leshiy_core::continuity::SessionId,
+    controller: leshiy_core::continuity::ContinuityController,
+    disarmed: bool,
+}
+
+impl ContinuitySessionGuard {
+    fn new(
+        sessions: Arc<SessionRegistry>,
+        session_id: leshiy_core::continuity::SessionId,
+        controller: leshiy_core::continuity::ContinuityController,
+    ) -> Self {
+        Self {
+            sessions,
+            session_id,
+            controller,
+            disarmed: false,
+        }
+    }
+
+    async fn finish(mut self) {
+        self.disarmed = true;
+        self.sessions.remove(&self.session_id);
+        self.controller.close().await;
+    }
+}
+
+impl Drop for ContinuitySessionGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.sessions.remove(&self.session_id);
+        let ctrl = self.controller.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                ctrl.close().await;
+            });
+        }
+    }
+}
+
 /// RAII registration of a direct L2 (`FrameType::Hello`) session inside [`SessionRegistry`].
 ///
 /// Gives direct L2 sessions two invariants shared with Continuity L2 sessions:
@@ -463,9 +533,12 @@ async fn serve_mux_streams(
     download_chunk: usize,
     metrics: Option<Arc<dyn MetricsSink>>,
     shared_egress_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    egress_open_timeout: std::time::Duration,
     revoked_tx: tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
+    let _revoke_on_drop = SendTrueOnDrop(revoked_tx.clone());
+    let mux_closed_rx = mux.closed_receiver();
     let mut revoke_tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
     revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revoke_tick.tick().await; // consume immediate first tick
@@ -527,6 +600,7 @@ async fn serve_mux_streams(
         let stream_metrics = metrics.clone();
         let stream_revoked_tx = revoked_tx.clone();
         let stream_revoked_rx = revoked_rx.clone();
+        let stream_closed_rx = mux_closed_rx.clone();
         tokio::spawn(async move {
             let _stream_guard = stream_guard;
             let egress_permit = egress_permit;
@@ -539,8 +613,10 @@ async fn serve_mux_streams(
                     st,
                     eg,
                     sink,
+                    egress_open_timeout,
                     &stream_revoked_tx,
                     stream_revoked_rx,
+                    stream_closed_rx,
                 )
                 .await
                 {
@@ -563,8 +639,10 @@ async fn serve_mux_streams(
                     sink,
                     SERVER_HALF_CLOSE_IDLE_TIMEOUT,
                     SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                    egress_open_timeout,
                     &stream_revoked_tx,
                     stream_revoked_rx,
+                    stream_closed_rx,
                 )
                 .await
                 {
@@ -584,8 +662,10 @@ async fn serve_mux_streams(
                     st,
                     eg,
                     sink,
+                    egress_open_timeout,
                     &stream_revoked_tx,
                     stream_revoked_rx,
+                    stream_closed_rx,
                 )
                 .await
                 {
@@ -801,6 +881,7 @@ where
         metrics,
         shared_session_semaphore,
         shared_egress_semaphore,
+        egress_open_timeout,
     } = options;
     let sink: &dyn MetricsSink = metrics.as_deref().unwrap_or(&NOOP_METRICS);
     let mut outcome = ConnectionOutcomeGuard::new(sink);
@@ -1013,6 +1094,14 @@ where
                             "continuity session registry full or duplicate session_id".into(),
                         ));
                     }
+                    // RAII guard mirrors `DirectSessionGuard`: guarantees synchronous registry
+                    // removal and controller teardown if this epoch-0 future is cancelled or
+                    // dropped at any subsequent `.await` (M3).
+                    let continuity_guard = ContinuitySessionGuard::new(
+                        sessions.clone(),
+                        token.session_id,
+                        controller.clone(),
+                    );
 
                     let ack = ResumeAckPayload {
                         session_id: token.session_id,
@@ -1028,8 +1117,7 @@ where
                         })
                         .await
                     {
-                        sessions.remove(&token.session_id);
-                        controller.close().await;
+                        continuity_guard.finish().await;
                         return Err(crate::RealityError::Malformed(e.to_string()));
                     }
 
@@ -1055,7 +1143,9 @@ where
                             let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
                             // Watch carrier drops in real time to drive Qeli Active -> Detached
                             // transitions through OrphanLimiter and arm generation-guarded reap.
-                            let orphan_watcher = {
+                            // Wrapped in `AbortTaskGuard` so cancellation never leaks watcher or
+                            // reap-timer tasks (M3).
+                            let _orphan_watcher = AbortTaskGuard({
                                 let sessions = sessions.clone();
                                 let controller = controller.clone();
                                 let sid = token.session_id;
@@ -1063,7 +1153,7 @@ where
                                 let orphan_revoked_tx = revoked_tx.clone();
                                 tokio::spawn(async move {
                                     let mut rx = controller.state_receiver();
-                                    let mut reap_handle: Option<tokio::task::JoinHandle<()>> = None;
+                                    let mut _reap_handle: Option<AbortTaskGuard> = None;
                                     if *rx.borrow_and_update() == ContinuityState::Closed {
                                         let _ = orphan_revoked_tx.send(true);
                                         return;
@@ -1075,21 +1165,25 @@ where
                                         let current_state = *rx.borrow();
                                         match current_state {
                                             ContinuityState::WaitingForCarrier { .. } => {
-                                                if let Some(h) = reap_handle.take() {
-                                                    h.abort();
-                                                }
+                                                _reap_handle = None;
                                                 let buffered = controller.buffered_bytes();
                                                 match sessions.detach_session(&sid, buffered) {
                                                     Ok(ticket) => {
                                                         let reap_sessions = sessions.clone();
-                                                        reap_handle = Some(tokio::spawn(async move {
-                                                            tokio::time::sleep(orphan_ttl).await;
-                                                            let _ = reap_sessions
-                                                                .try_reap_session(ticket);
-                                                        }));
+                                                        _reap_handle =
+                                                            Some(AbortTaskGuard(tokio::spawn(
+                                                                async move {
+                                                                    tokio::time::sleep(orphan_ttl)
+                                                                        .await;
+                                                                    let _ = reap_sessions
+                                                                        .try_reap_session(ticket);
+                                                                },
+                                                            )));
                                                     }
                                                     Err(
-                                                        LifecycleError::OrphanTotalLimitExceeded { .. }
+                                                        LifecycleError::OrphanTotalLimitExceeded {
+                                                            ..
+                                                        }
                                                         | LifecycleError::OrphanPerUserLimitExceeded {
                                                             ..
                                                         }
@@ -1106,9 +1200,7 @@ where
                                                 }
                                             }
                                             ContinuityState::Connected { .. } => {
-                                                if let Some(h) = reap_handle.take() {
-                                                    h.abort();
-                                                }
+                                                _reap_handle = None;
                                             }
                                             ContinuityState::Closed => {
                                                 let _ = orphan_revoked_tx.send(true);
@@ -1116,11 +1208,8 @@ where
                                             }
                                         }
                                     }
-                                    if let Some(h) = reap_handle.take() {
-                                        h.abort();
-                                    }
                                 })
-                            };
+                            });
                             let serve_res = serve_mux_streams(
                                 mux,
                                 short_id,
@@ -1130,18 +1219,18 @@ where
                                 download_chunk,
                                 metrics.clone(),
                                 shared_egress_semaphore.clone(),
+                                egress_open_timeout,
                                 revoked_tx.clone(),
                                 revoked_rx,
                             )
                             .await;
                             let _ = revoked_tx.send(true);
-                            orphan_watcher.abort();
+                            drop(_orphan_watcher);
                             serve_res
                         }
                         Err(e) => Err(crate::RealityError::Malformed(e.to_string())),
                     };
-                    sessions.remove(&token.session_id);
-                    controller.close().await;
+                    continuity_guard.finish().await;
                     res
                 } else {
                     // Verify ResumeToken HMAC BEFORE acquiring a lifecycle reservation so a
@@ -1164,14 +1253,17 @@ where
                         return Ok(());
                     }
 
-                    match sessions.begin_resume_session(
+                    // RAII `MigrationGuard` guarantees `abort_resume_session` runs automatically on
+                    // drop/cancellation unless explicitly committed via `migration.commit()` (M3).
+                    match sessions.begin_migration(
                         &token.session_id,
                         &short_id,
                         u64::from(token.epoch),
                     ) {
-                        Ok((reservation, controller)) => {
+                        Ok(migration) => {
+                            let controller = migration.controller().clone();
                             match controller.accept_resumed_carrier(tr, tw, token).await {
-                                Ok(()) => match sessions.commit_resume_session(reservation) {
+                                Ok(()) => match migration.commit() {
                                     Ok(()) => {
                                         outcome.mark_success();
                                         sink.on_reconnect();
@@ -1185,7 +1277,7 @@ where
                                     }
                                 },
                                 Err(_) => {
-                                    let _ = sessions.abort_resume_session(reservation);
+                                    let _ = migration.abort();
                                     sink.on_resume_attempt(false);
                                 }
                             }
@@ -1259,6 +1351,7 @@ where
                     leshiy_core::frame::MAX_FRAME_PAYLOAD,
                     metrics.clone(),
                     shared_egress_semaphore.clone(),
+                    egress_open_timeout,
                     revoked_tx.clone(),
                     revoked_rx,
                 )
@@ -1343,6 +1436,13 @@ pub(crate) enum RelayTermination {
 const SERVER_HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVER_HALF_CLOSE_TOTAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 const SERVER_STREAM_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Overall wall-clock bound on `egress.open` / `open_udp` / `open_icmp` while holding a shared
+/// egress permit (M2).
+pub const SERVER_EGRESS_OPEN_TIMEOUT: std::time::Duration =
+    crate::egress::TARGET_DIAL_TOTAL_TIMEOUT;
+/// Bounded pre-open client buffer so early client DATA/datagrams sent immediately after `OPEN`
+/// are preserved while watching the client stream for reset/close during `egress.open()`.
+const MAX_PRE_OPEN_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Await `fut`, applying `idle_limit` (per call) and `total_limit` (since `peer_done` flipped)
 /// once the opposite direction has cleanly half-closed.
@@ -1380,47 +1480,112 @@ where
     }
 }
 
-/// Check authorization BEFORE dialing egress, race the egress open future against instant
-/// revocation and periodic `UserStore::still_allowed` ticks, and re-check authorization
-/// immediately AFTER egress open returns (dropping the opened handle if revoked mid-connect).
-async fn open_egress_with_revocation<F, T>(
+#[derive(Default)]
+struct PreOpenClientData {
+    chunks: std::collections::VecDeque<bytes::Bytes>,
+    eof: bool,
+}
+
+enum OpenEgressOutcome<T> {
+    Opened(T, PreOpenClientData),
+    EgressErr(crate::RealityError),
+    PolicyDenied,
+    ClientClosed,
+    TimedOut,
+}
+
+/// Check authorization BEFORE dialing egress, race the egress open future against an overall
+/// dial deadline, instant revocation + periodic `UserStore::still_allowed` ticks, MUX session
+/// closure, and client stream reset/close (buffering any valid early client data or half-close
+/// FIN), then re-check authorization and client liveness immediately AFTER egress open returns
+/// so shared egress slots release promptly on client departure or revocation (M2).
+#[allow(clippy::too_many_arguments)]
+async fn open_egress_with_guards<F, T>(
     make_open: impl FnOnce() -> F,
+    stream: &leshiy_core::mux::Stream,
     short_id: &[u8; 8],
     store: &dyn UserStore,
+    open_timeout: std::time::Duration,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     revoked_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> std::result::Result<crate::Result<T>, ()>
+    mux_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> OpenEgressOutcome<T>
 where
     F: std::future::Future<Output = crate::Result<T>>,
 {
     if *revoked_rx.borrow_and_update() || !store.still_allowed(short_id, now_secs()) {
         let _ = revoked_tx.send(true);
-        return Err(());
+        return OpenEgressOutcome::PolicyDenied;
     }
+    if *mux_closed_rx.borrow_and_update() {
+        return OpenEgressOutcome::ClientClosed;
+    }
+
     let open_fut = make_open();
     tokio::pin!(open_fut);
+
+    let dial_deadline = tokio::time::sleep(open_timeout);
+    tokio::pin!(dial_deadline);
+
     let mut revoke_tick = tokio::time::interval(REVOCATION_POLL_INTERVAL);
     revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     revoke_tick.tick().await;
+
+    let half_close = stream.supports_half_close();
+    let mut pre_open = PreOpenClientData::default();
+    let mut pre_open_bytes = 0usize;
+
     let opened = loop {
+        let watch_client = !pre_open.eof && pre_open_bytes < MAX_PRE_OPEN_BUFFER_BYTES;
         tokio::select! {
             biased;
-            () = wait_for_revoked(revoked_rx) => return Err(()),
+            () = wait_for_revoked(revoked_rx) => return OpenEgressOutcome::PolicyDenied,
+            () = wait_for_revoked(mux_closed_rx) => return OpenEgressOutcome::ClientClosed,
             _ = revoke_tick.tick() => {
                 if !store.still_allowed(short_id, now_secs()) {
                     let _ = revoked_tx.send(true);
-                    return Err(());
+                    return OpenEgressOutcome::PolicyDenied;
                 }
             }
+            _ = &mut dial_deadline => return OpenEgressOutcome::TimedOut,
+            recv = async {
+                if watch_client {
+                    stream.recv_chunk().await
+                } else {
+                    std::future::pending().await
+                }
+            } => match recv {
+                Ok(Some(chunk)) => {
+                    pre_open_bytes = pre_open_bytes.saturating_add(chunk.len());
+                    pre_open.chunks.push_back(chunk);
+                }
+                Ok(None) => {
+                    if half_close {
+                        pre_open.eof = true;
+                    } else {
+                        return OpenEgressOutcome::ClientClosed;
+                    }
+                }
+                Err(_) => return OpenEgressOutcome::ClientClosed,
+            },
             r = &mut open_fut => break r,
         }
     };
+
     if *revoked_rx.borrow_and_update() || !store.still_allowed(short_id, now_secs()) {
         let _ = revoked_tx.send(true);
         drop(opened);
-        return Err(());
+        return OpenEgressOutcome::PolicyDenied;
     }
-    Ok(opened)
+    if *mux_closed_rx.borrow_and_update() {
+        drop(opened);
+        return OpenEgressOutcome::ClientClosed;
+    }
+
+    match opened {
+        Ok(val) => OpenEgressOutcome::Opened(val, pre_open),
+        Err(err) => OpenEgressOutcome::EgressErr(err),
+    }
 }
 
 /// Open an egress connection to the stream's target and relay bytes both ways.
@@ -1435,6 +1600,7 @@ async fn relay_stream(
     egress: Arc<dyn Egress>,
 ) -> crate::Result<()> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
     relay_stream_chunked_with_revocation(
         stream,
         short_id,
@@ -1445,8 +1611,10 @@ async fn relay_stream(
         &NOOP_METRICS,
         SERVER_HALF_CLOSE_IDLE_TIMEOUT,
         SERVER_HALF_CLOSE_TOTAL_LIMIT,
+        SERVER_EGRESS_OPEN_TIMEOUT,
         &revoked_tx,
         revoked_rx,
+        closed_rx,
     )
     .await
     .map(|_| ())
@@ -1466,6 +1634,7 @@ async fn relay_stream_chunked_with_limits(
     total_limit: std::time::Duration,
 ) -> crate::Result<RelayTermination> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
     relay_stream_chunked_with_revocation(
         stream,
         short_id,
@@ -1476,8 +1645,10 @@ async fn relay_stream_chunked_with_limits(
         metrics,
         idle_limit,
         total_limit,
+        SERVER_EGRESS_OPEN_TIMEOUT,
         &revoked_tx,
         revoked_rx,
+        closed_rx,
     )
     .await
 }
@@ -1493,22 +1664,31 @@ async fn relay_stream_chunked_with_revocation(
     metrics: &dyn MetricsSink,
     idle_limit: std::time::Duration,
     total_limit: std::time::Duration,
+    egress_open_timeout: std::time::Duration,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+    mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<RelayTermination> {
     let download_chunk = max_download_chunk.clamp(1, leshiy_core::frame::MAX_FRAME_PAYLOAD);
-    let (mut ur, mut uw) = match open_egress_with_revocation(
+    let ((mut ur, mut uw), mut pre_open) = match open_egress_with_guards(
         || egress.open(&stream.target),
+        stream,
         &short_id,
         &*store,
+        egress_open_timeout,
         revoked_tx,
         &mut revoked_rx,
+        &mut mux_closed_rx,
     )
     .await
     {
-        Ok(Ok(halves)) => halves,
-        Ok(Err(e)) => return Err(crate::RealityError::Malformed(e.to_string())),
-        Err(()) => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::Opened(halves, pre_open) => (halves, pre_open),
+        OpenEgressOutcome::EgressErr(e) => {
+            return Err(crate::RealityError::Malformed(e.to_string()));
+        }
+        OpenEgressOutcome::PolicyDenied => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::ClientClosed => return Ok(RelayTermination::TransportError),
+        OpenEgressOutcome::TimedOut => return Ok(RelayTermination::EgressError),
     };
     let mut acc_up: u64 = 0;
     let mut acc_down: u64 = 0;
@@ -1560,39 +1740,66 @@ async fn relay_stream_chunked_with_revocation(
         let upload = async {
             // client → target = UP
             loop {
-                let chunk = match await_half_close_step(
-                    stream.recv_chunk(),
-                    &peer_done_rx,
-                    idle_limit,
-                    total_limit,
-                )
-                .await
-                {
-                    Ok(Ok(Some(b))) => b,
-                    Ok(Ok(None)) => {
-                        // P0.2: record first EOF BEFORE calling `uw.shutdown()` so both
-                        // egress shutdown and the reverse download drain are strictly bounded,
-                        // and propagate egress shutdown errors instead of swallowing them.
-                        mark_done();
-                        match await_half_close_step(
-                            uw.shutdown(),
-                            &peer_done_rx,
-                            idle_limit,
-                            total_limit,
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => return Ok(()),
-                            Ok(Err(_)) => return Err(RelayTermination::EgressError),
-                            Err(()) => return Err(RelayTermination::DrainTimeout),
-                        }
+                let chunk = if let Some(b) = pre_open.chunks.pop_front() {
+                    b
+                } else if pre_open.eof {
+                    mark_done();
+                    match await_half_close_step(
+                        uw.shutdown(),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => return Ok(()),
+                        Ok(Err(_)) => return Err(RelayTermination::EgressError),
+                        Err(()) => return Err(RelayTermination::DrainTimeout),
                     }
-                    Ok(Err(_)) => return Err(RelayTermination::TransportError),
-                    Err(()) => return Err(RelayTermination::DrainTimeout),
+                } else {
+                    match await_half_close_step(
+                        stream.recv_chunk(),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(b))) => b,
+                        Ok(Ok(None)) => {
+                            // P0.2: record first EOF BEFORE calling `uw.shutdown()` so both
+                            // egress shutdown and the reverse download drain are strictly bounded,
+                            // and propagate egress shutdown errors instead of swallowing them.
+                            mark_done();
+                            match await_half_close_step(
+                                uw.shutdown(),
+                                &peer_done_rx,
+                                idle_limit,
+                                total_limit,
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => return Ok(()),
+                                Ok(Err(_)) => return Err(RelayTermination::EgressError),
+                                Err(()) => return Err(RelayTermination::DrainTimeout),
+                            }
+                        }
+                        Ok(Err(_)) => return Err(RelayTermination::TransportError),
+                        Err(()) => return Err(RelayTermination::DrainTimeout),
+                    }
                 };
                 let blen = chunk.len() as u64;
-                if let Some(tb) = &limits.up {
-                    tb.consume(blen).await;
+                if let Some(tb) = &limits.up
+                    && await_half_close_step(
+                        tb.consume(blen),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(RelayTermination::DrainTimeout);
                 }
                 match await_half_close_step(
                     uw.write_all(&chunk),
@@ -1653,8 +1860,17 @@ async fn relay_stream_chunked_with_revocation(
                     }
                 }
                 let blen = b.len() as u64;
-                if let Some(tb) = &limits.down {
-                    tb.consume(blen).await;
+                if let Some(tb) = &limits.down
+                    && await_half_close_step(
+                        tb.consume(blen),
+                        &peer_done_rx,
+                        idle_limit,
+                        total_limit,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(RelayTermination::DrainTimeout);
                 }
                 match await_half_close_step(
                     stream.send(b.into()),
@@ -1693,7 +1909,12 @@ async fn relay_stream_chunked_with_revocation(
         // loss.
         let upload = async {
             loop {
-                match stream.recv_chunk().await {
+                let next = if let Some(b) = pre_open.chunks.pop_front() {
+                    Ok(Some(b))
+                } else {
+                    stream.recv_chunk().await
+                };
+                match next {
                     Ok(Some(b)) => {
                         let blen = b.len() as u64;
                         if let Some(tb) = &limits.up {
@@ -1781,6 +2002,7 @@ async fn relay_datagram(
     metrics: &dyn MetricsSink,
 ) -> crate::Result<()> {
     let (revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
     match relay_datagram_with_revocation(
         stream,
         short_id,
@@ -1788,8 +2010,10 @@ async fn relay_datagram(
         store,
         egress,
         metrics,
+        SERVER_EGRESS_OPEN_TIMEOUT,
         &revoked_tx,
         revoked_rx,
+        closed_rx,
     )
     .await?
     {
@@ -1811,26 +2035,41 @@ async fn relay_datagram_with_revocation(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
+    egress_open_timeout: std::time::Duration,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+    mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<RelayTermination> {
-    let udp = match open_egress_with_revocation(
+    let (udp, mut pre_open) = match open_egress_with_guards(
         || egress.open_udp(&stream.target),
+        stream,
         &short_id,
         &*store,
+        egress_open_timeout,
         revoked_tx,
         &mut revoked_rx,
+        &mut mux_closed_rx,
     )
     .await
     {
-        Ok(Ok(u)) => u,
-        Ok(Err(e)) => return Err(e),
-        Err(()) => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::Opened(u, pre_open) => (u, pre_open),
+        OpenEgressOutcome::EgressErr(e) => return Err(e),
+        OpenEgressOutcome::PolicyDenied => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::ClientClosed => return Ok(RelayTermination::TransportError),
+        OpenEgressOutcome::TimedOut => return Ok(RelayTermination::EgressError),
     };
     let stream = &*stream;
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let upload = async {
-        while let Ok(b) = stream.recv().await {
+        loop {
+            let b = if let Some(b) = pre_open.chunks.pop_front() {
+                b
+            } else {
+                match stream.recv().await {
+                    Ok(b) => b,
+                    Err(_) => break,
+                }
+            };
             *activity.lock().unwrap() = tokio::time::Instant::now();
             if let Some(tb) = &limits.up {
                 tb.consume(b.len() as u64).await;
@@ -1908,32 +2147,47 @@ async fn relay_icmp_with_revocation(
     store: Arc<dyn UserStore>,
     egress: Arc<dyn Egress>,
     metrics: &dyn MetricsSink,
+    egress_open_timeout: std::time::Duration,
     revoked_tx: &tokio::sync::watch::Sender<bool>,
     mut revoked_rx: tokio::sync::watch::Receiver<bool>,
+    mut mux_closed_rx: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<RelayTermination> {
     let v6 = stream
         .target
         .parse::<std::net::IpAddr>()
         .map(|ip| ip.is_ipv6())
         .unwrap_or(false);
-    let icmp = match open_egress_with_revocation(
+    let (icmp, mut pre_open) = match open_egress_with_guards(
         || egress.open_icmp(&stream.target),
+        stream,
         &short_id,
         &*store,
+        egress_open_timeout,
         revoked_tx,
         &mut revoked_rx,
+        &mut mux_closed_rx,
     )
     .await
     {
-        Ok(Ok(sock)) => sock,
-        Ok(Err(e)) => return Err(e),
-        Err(()) => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::Opened(sock, pre_open) => (sock, pre_open),
+        OpenEgressOutcome::EgressErr(e) => return Err(e),
+        OpenEgressOutcome::PolicyDenied => return Ok(RelayTermination::PolicyDenied),
+        OpenEgressOutcome::ClientClosed => return Ok(RelayTermination::TransportError),
+        OpenEgressOutcome::TimedOut => return Ok(RelayTermination::EgressError),
     };
     let stream = &*stream;
     let activity = std::sync::Mutex::new(tokio::time::Instant::now());
     let last_id = std::sync::Mutex::new(None);
     let upload = async {
-        while let Ok(b) = stream.recv().await {
+        loop {
+            let b = if let Some(b) = pre_open.chunks.pop_front() {
+                b
+            } else {
+                match stream.recv().await {
+                    Ok(b) => b,
+                    Err(_) => break,
+                }
+            };
             let Some(echo) = leshiy_core::icmp::parse_echo_request(&b, v6) else {
                 continue;
             };
@@ -4214,6 +4468,808 @@ mod tests {
         })
         .await
         .expect("reaped continuity L2 session must release its shared session permit");
+
+        srv_task.abort();
+        dest_task.abort();
+    }
+
+    #[tokio::test]
+    async fn l2_hung_tcp_and_udp_open_releases_permits_on_client_cancel_disconnect_revocation_and_timeout()
+     {
+        use crate::client::{ClientDialOptions, connect_reality_with_options};
+        use crate::user::UserAdmin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct HungOrOkEgress {
+            entered: Arc<tokio::sync::Notify>,
+            entered_count: Arc<AtomicUsize>,
+            dropped_count: Arc<AtomicUsize>,
+        }
+        struct EchoRead(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for EchoRead {
+            async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv().await {
+                    Some(v) => {
+                        let n = v.len().min(buf.len());
+                        buf[..n].copy_from_slice(&v[..n]);
+                        Ok(n)
+                    }
+                    None => Ok(0),
+                }
+            }
+        }
+        struct EchoWrite(Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>);
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for EchoWrite {
+            async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+                if let Some(ref tx) = self.0 {
+                    let _ = tx.send(buf.to_vec());
+                }
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                self.0 = None;
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl Egress for HungOrOkEgress {
+            async fn open(
+                &self,
+                target: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                if target.starts_with("hung-tcp") {
+                    let _g = DropCounter(self.dropped_count.clone());
+                    self.entered_count.fetch_add(1, Ordering::SeqCst);
+                    self.entered.notify_waiters();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Ok((Box::new(EchoRead(rx)), Box::new(EchoWrite(Some(tx)))))
+            }
+
+            async fn open_udp(
+                &self,
+                target: &str,
+            ) -> crate::Result<Box<dyn crate::egress::UdpEgress>> {
+                if target.starts_with("hung-udp") {
+                    let _g = DropCounter(self.dropped_count.clone());
+                    self.entered_count.fetch_add(1, Ordering::SeqCst);
+                    self.entered.notify_waiters();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                Err(crate::RealityError::Malformed("unused".into()))
+            }
+        }
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let server_secret = [0x83u8; 32];
+        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let user_id = [0x43u8; 8];
+
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(server_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_id]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([user_id]));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_count = Arc::new(AtomicUsize::new(0));
+        let dropped_count = Arc::new(AtomicUsize::new(0));
+        let egress: Arc<dyn Egress> = Arc::new(HungOrOkEgress {
+            entered: entered.clone(),
+            entered_count: entered_count.clone(),
+            dropped_count: dropped_count.clone(),
+        });
+
+        let sessions = Arc::new(SessionRegistry::with_limits(RegistryLimits {
+            max_sessions: 10,
+            max_total_buffer_bytes: 10 * crate::session_registry::DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 10,
+            max_orphaned_sessions: 10,
+            orphan_ttl: Duration::from_millis(150),
+        }));
+        let shared_sessions = Arc::new(tokio::sync::Semaphore::new(2));
+        let shared_egress = Arc::new(tokio::sync::Semaphore::new(2));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr = listener.local_addr().unwrap().to_string();
+        let srv_task = tokio::spawn({
+            let scfg = scfg.clone();
+            let store = store.clone();
+            let egress = egress.clone();
+            let cert = cert.clone();
+            let sessions = sessions.clone();
+            let shared_sessions = shared_sessions.clone();
+            let shared_egress = shared_egress.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new()
+                        .with_sessions(sessions)
+                        .with_shared_session_semaphore(shared_sessions)
+                        .with_shared_egress_semaphore(shared_egress)
+                        .with_egress_open_timeout(Duration::from_secs(30)),
+                )
+                .await;
+            }
+        });
+
+        let wait_entered = |target_n: usize| {
+            let entered = entered.clone();
+            let entered_count = entered_count.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while entered_count.load(Ordering::SeqCst) < target_n {
+                        let notified = entered.notified();
+                        if entered_count.load(Ordering::SeqCst) >= target_n {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .expect("egress open must be entered");
+            }
+        };
+        let wait_permits = |sem: &Arc<tokio::sync::Semaphore>, expected: usize, msg: &str| {
+            let sem = sem.clone();
+            let msg = msg.to_string();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while sem.available_permits() != expected {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{msg}: expected {expected}, got {}",
+                        sem.available_permits()
+                    )
+                });
+            }
+        };
+
+        let client_cfg = || ClientAuthConfig {
+            server_public,
+            short_id: user_id,
+            sni: sni.into(),
+        };
+
+        // Case 1: Client resets/drops hung TCP and UDP streams while MUX stays alive.
+        let conn = connect_reality_with_options(&saddr, client_cfg(), ClientDialOptions::default())
+            .await
+            .expect("connect direct L2");
+        assert_eq!(shared_sessions.available_permits(), 1);
+        let tcp_s = conn.open("hung-tcp-1:443").await.unwrap();
+        let udp_s = conn.open_datagram("hung-udp-1:53").await.unwrap();
+        wait_entered(2).await;
+        assert_eq!(shared_egress.available_permits(), 0);
+
+        tcp_s.reset().await.unwrap();
+        udp_s.reset().await.unwrap();
+        drop((tcp_s, udp_s));
+        wait_permits(
+            &shared_egress,
+            2,
+            "client stream reset must cancel hung TCP + UDP opens and release egress permits",
+        )
+        .await;
+        assert_eq!(dropped_count.load(Ordering::SeqCst), 2);
+
+        // Sibling stream on the exact same live L2 connection still echoes cleanly (even with
+        // early client data + half-close FIN sent immediately before open returns).
+        let ok_s = conn.open("ok-echo:443").await.unwrap();
+        ok_s.send(bytes::Bytes::from_static(b"l2-still-alive"))
+            .await
+            .unwrap();
+        ok_s.shutdown_write().await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), ok_s.recv_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed.as_ref(), b"l2-still-alive");
+        assert!(ok_s.recv_chunk().await.unwrap().is_none());
+        drop(ok_s);
+        wait_permits(&shared_egress, 2, "echo stream finished").await;
+
+        // Case 2: Client disconnects whole L2 connection mid-hung TCP + UDP opens.
+        let _tcp_s2 = conn.open("hung-tcp-2:443").await.unwrap();
+        let _udp_s2 = conn.open_datagram("hung-udp-2:53").await.unwrap();
+        wait_entered(4).await;
+        assert_eq!(shared_egress.available_permits(), 0);
+        drop((_tcp_s2, _udp_s2, conn));
+        wait_permits(
+            &shared_egress,
+            2,
+            "client disconnect must cancel hung TCP + UDP opens and release egress permits",
+        )
+        .await;
+        wait_permits(
+            &shared_sessions,
+            2,
+            "client disconnect must release shared session permit",
+        )
+        .await;
+
+        // Case 3: User revocation mid-hung TCP + UDP opens releases both session and egress permits.
+        let conn2 =
+            connect_reality_with_options(&saddr, client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("connect second L2");
+        let _tcp_s3 = conn2.open("hung-tcp-3:443").await.unwrap();
+        let _udp_s3 = conn2.open_datagram("hung-udp-3:53").await.unwrap();
+        wait_entered(6).await;
+        assert_eq!(shared_egress.available_permits(), 0);
+        assert!(store.set_enabled(&user_id, false));
+        wait_permits(
+            &shared_egress,
+            2,
+            "user revocation must cancel hung TCP + UDP opens and release egress permits",
+        )
+        .await;
+        wait_permits(
+            &shared_sessions,
+            2,
+            "user revocation must terminate session and release shared session permit",
+        )
+        .await;
+        drop((_tcp_s3, _udp_s3, conn2));
+        assert!(store.set_enabled(&user_id, true));
+        srv_task.abort();
+
+        // Case 4: Overall `egress_open_timeout` bounds hung TCP + UDP opens and releases permits.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr2 = listener2.local_addr().unwrap().to_string();
+        let srv_task2 = tokio::spawn({
+            let sessions = sessions.clone();
+            let shared_sessions = shared_sessions.clone();
+            let shared_egress = shared_egress.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener2,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new()
+                        .with_sessions(sessions)
+                        .with_shared_session_semaphore(shared_sessions)
+                        .with_shared_egress_semaphore(shared_egress)
+                        .with_egress_open_timeout(Duration::from_millis(120)),
+                )
+                .await;
+            }
+        });
+        let conn3 =
+            connect_reality_with_options(&saddr2, client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("connect third L2");
+        let tcp_to = conn3.open("hung-tcp-deadline:443").await.unwrap();
+        let udp_to = conn3.open_datagram("hung-udp-deadline:53").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), tcp_to.recv_chunk())
+                .await
+                .expect("timed-out TCP open must reset stream")
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), udp_to.recv_chunk())
+                .await
+                .expect("timed-out UDP open must reset stream")
+                .is_err()
+        );
+        wait_permits(
+            &shared_egress,
+            2,
+            "egress_open_timeout must release both TCP and UDP egress permits",
+        )
+        .await;
+        drop((tcp_to, udp_to, conn3));
+        wait_permits(&shared_sessions, 2, "final session permits released").await;
+        srv_task2.abort();
+        dest_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l2_token_bucket_consume_respects_half_close_idle_and_total_deadlines_both_directions()
+    {
+        use crate::ratelimit::TokenBucket;
+        use leshiy_core::{
+            frame::Frame,
+            mux::{Mux, Role},
+            transport::{FrameRead, FrameWrite},
+            version::{CAP_FLOWCONTROL, CAP_HALF_CLOSE, Hello},
+        };
+
+        struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Frame>);
+        impl FrameRead for ChanReader {
+            async fn read_frame(&mut self) -> leshiy_core::Result<Frame> {
+                self.0.recv().await.ok_or(leshiy_core::Error::Closed)
+            }
+        }
+        struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for ChanWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> leshiy_core::Result<()> {
+                self.0
+                    .send(frame.clone())
+                    .map_err(|_| leshiy_core::Error::Closed)
+            }
+        }
+
+        struct ScriptedRead {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+            eof_at_end: bool,
+        }
+        #[async_trait::async_trait]
+        impl crate::egress::EgressRead for ScriptedRead {
+            async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(chunk) = self.chunks.pop_front() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    Ok(n)
+                } else if self.eof_at_end {
+                    Ok(0)
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+
+        struct SinkWrite;
+        #[async_trait::async_trait]
+        impl crate::egress::EgressWrite for SinkWrite {
+            async fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            async fn shutdown(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ScriptedEgress {
+            chunks: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+            eof_at_end: bool,
+        }
+        #[async_trait::async_trait]
+        impl Egress for ScriptedEgress {
+            async fn open(
+                &self,
+                _: &str,
+            ) -> crate::Result<(
+                Box<dyn crate::egress::EgressRead>,
+                Box<dyn crate::egress::EgressWrite>,
+            )> {
+                let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
+                Ok((
+                    Box::new(ScriptedRead {
+                        chunks,
+                        eof_at_end: self.eof_at_end,
+                    }),
+                    Box::new(SinkWrite),
+                ))
+            }
+        }
+
+        let sid = [0xD1u8; 8];
+        let store = Arc::new(InMemoryUserStore::from_short_ids([sid]));
+        let hello = Hello::new(1, 1, CAP_FLOWCONTROL | CAP_HALF_CLOSE);
+
+        // --- 1A. Download direction (1 B/s): hits 30s idle deadline inside TokenBucket::consume ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("down-idle:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            // Client half-closes immediately (FIN -> server marks peer_done).
+            cli.shutdown_write().await.unwrap();
+
+            // Egress yields 1024 bytes; at 1 B/s `TokenBucket::consume(1024)` would wait 1023s,
+            // but MUST abort at the 30s half-close idle deadline!
+            let egress: Arc<dyn Egress> = Arc::new(ScriptedEgress {
+                chunks: std::sync::Mutex::new(std::collections::VecDeque::from([vec![0xAB; 1024]])),
+                eof_at_end: false,
+            });
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_limits(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: None,
+                    down: Some(Arc::new(TokenBucket::new(1))),
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                "download 1 B/s TokenBucket::consume must hit 30s idle deadline, not 1023s"
+            );
+            drop((cli, srv, a, b));
+        }
+
+        // --- 1B. Download direction (1 B/s): trickle chunks within 30s idle hit 600s total cap ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("down-total:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            cli.shutdown_write().await.unwrap();
+
+            // Drain client recv in background so flow control never blocks.
+            let cli_drain =
+                tokio::spawn(async move { while let Ok(Some(_)) = cli.recv_chunk().await {} });
+
+            // 40 chunks of 20 bytes each at 1 B/s = 20s/chunk (< 30s idle), 800s total (> 600s total).
+            let chunks = std::collections::VecDeque::from(vec![vec![0xCD; 20]; 40]);
+            let egress: Arc<dyn Egress> = Arc::new(ScriptedEgress {
+                chunks: std::sync::Mutex::new(chunks),
+                eof_at_end: false,
+            });
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_limits(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: None,
+                    down: Some(Arc::new(TokenBucket::new(1))),
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                "trickling 1 B/s download must hit 600s total post-FIN cap inside TokenBucket::consume"
+            );
+            cli_drain.abort();
+            drop((srv, a, b));
+        }
+
+        // --- 2A. Upload direction (1 B/s): hits 30s idle deadline inside TokenBucket::consume ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("up-idle:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            // Client sends 1024 bytes; egress immediately sends EOF -> server marks peer_done.
+            cli.send(bytes::Bytes::from(vec![0xEF; 1024]))
+                .await
+                .unwrap();
+
+            let egress: Arc<dyn Egress> = Arc::new(ScriptedEgress {
+                chunks: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                eof_at_end: true,
+            });
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_limits(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: Some(Arc::new(TokenBucket::new(1))),
+                    down: None,
+                },
+                store.clone(),
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                "upload 1 B/s TokenBucket::consume must hit 30s idle deadline, not 1023s"
+            );
+            drop((cli, srv, a, b));
+        }
+
+        // --- 2B. Upload direction (1 B/s): trickle chunks within 30s idle hit 600s total cap ---
+        {
+            let (a_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (a, b) = tokio::join!(
+                Mux::start(ChanReader(a_rx), ChanWriter(b_tx), hello, Role::Client),
+                Mux::start(ChanReader(b_rx), ChanWriter(a_tx), hello, Role::Server),
+            );
+            let mut a = a.unwrap();
+            let mut b = b.unwrap();
+            let cli = a.open("up-total:443").await.unwrap();
+            let mut srv = b.accept().await.unwrap();
+            // Send 40 chunks of 20 bytes each (20s/chunk < 30s idle, 800s total > 600s total).
+            let cli_feed = tokio::spawn(async move {
+                for _ in 0..40 {
+                    if cli.send(bytes::Bytes::from(vec![0x11; 20])).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = cli.recv_chunk().await;
+            });
+
+            let egress: Arc<dyn Egress> = Arc::new(ScriptedEgress {
+                chunks: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                eof_at_end: true,
+            });
+            let t0 = tokio::time::Instant::now();
+            let term = relay_stream_chunked_with_limits(
+                &mut srv,
+                sid,
+                UserLimits {
+                    up: Some(Arc::new(TokenBucket::new(1))),
+                    down: None,
+                },
+                store,
+                egress,
+                leshiy_core::frame::MAX_FRAME_PAYLOAD,
+                &NOOP_METRICS,
+                SERVER_HALF_CLOSE_IDLE_TIMEOUT,
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+            )
+            .await
+            .unwrap();
+            assert_eq!(term, RelayTermination::DrainTimeout);
+            assert_eq!(
+                t0.elapsed(),
+                SERVER_HALF_CLOSE_TOTAL_LIMIT,
+                "trickling 1 B/s upload must hit 600s total post-FIN cap inside TokenBucket::consume"
+            );
+            cli_feed.abort();
+            drop((srv, a, b));
+        }
+    }
+
+    #[tokio::test]
+    async fn continuity_epoch0_cancellation_and_migration_guard_drop_clean_up_registry_and_permits()
+    {
+        use crate::client::ClientDialOptions;
+        use crate::micro_pool::{connect_reality_resumable, dial_reality_carrier};
+        use crate::session_registry::SessionState;
+
+        let sni = "www.example.com";
+        let (dest_addr, dest_task) = spawn_test_rustls_dest(sni).await;
+        let server_secret = [0x84u8; 32];
+        let server_public = PublicKey::from(&StaticSecret::from(server_secret)).to_bytes();
+        let user_id = [0x44u8; 8];
+        let scfg = Arc::new(ServerAuthConfig {
+            static_secret: Zeroizing::new(server_secret),
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([user_id]),
+            max_time_diff: Duration::from_secs(120),
+            dest: dest_addr,
+            dest_by_sni: Default::default(),
+            mtproxy: None,
+        });
+        let cert = Arc::new(ServerCert::generate());
+        let store = Arc::new(InMemoryUserStore::from_short_ids([user_id]));
+        let egress: Arc<dyn Egress> = Arc::new(crate::DirectEgress::allowing_private());
+        let replay = Arc::new(crate::replay::ReplayGuard::new(Duration::from_secs(240)));
+        let sessions = Arc::new(SessionRegistry::with_limits(RegistryLimits {
+            max_sessions: 10,
+            max_total_buffer_bytes: 10 * crate::session_registry::DEFAULT_SESSION_BUFFER_BYTES,
+            max_sessions_per_user: 10,
+            max_orphaned_sessions: 10,
+            orphan_ttl: Duration::from_millis(150),
+        }));
+        let shared_sessions = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let client_cfg = || ClientAuthConfig {
+            server_public,
+            short_id: user_id,
+            sni: sni.into(),
+        };
+
+        // --- Part 1: Aborting an epoch-0 `serve_connection_with_options` future cleans up
+        //     SessionRegistry synchronously (matching DirectSessionGuard) and frees the permit ---
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr1 = listener1.local_addr().unwrap().to_string();
+        let now = now_secs() as u32;
+        let epoch0_srv = tokio::spawn({
+            let scfg = scfg.clone();
+            let store = store.clone();
+            let egress = egress.clone();
+            let cert = cert.clone();
+            let replay = replay.clone();
+            let sessions = sessions.clone();
+            let shared_sessions = shared_sessions.clone();
+            async move {
+                let (sock, _) = listener1.accept().await.unwrap();
+                let _ = serve_connection_with_options(
+                    sock,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    replay,
+                    now,
+                    RealityServerOptions::new()
+                        .with_sessions(sessions)
+                        .with_shared_session_semaphore(shared_sessions),
+                )
+                .await;
+            }
+        });
+
+        let (conn0, ctrl0) =
+            connect_reality_resumable(&saddr1, client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("epoch-0 continuity connect");
+        let sid0 = ctrl0.session_id();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(shared_sessions.available_permits(), 0);
+        let server_ctrl0 = sessions
+            .get_for_user(&sid0, &user_id)
+            .expect("registered in SessionRegistry");
+        let mut srv_st0 = server_ctrl0.state_receiver();
+
+        // Force-cancel the server epoch-0 handler task while session is live!
+        epoch0_srv.abort();
+        let _ = epoch0_srv.await;
+
+        assert_eq!(
+            sessions.len(),
+            0,
+            "ContinuitySessionGuard Drop must synchronously remove cancelled epoch-0 session"
+        );
+        assert_eq!(sessions.total_buffer_bytes(), 0);
+        assert_eq!(
+            shared_sessions.available_permits(),
+            1,
+            "shared session permit must return immediately on epoch-0 cancellation"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            srv_st0.wait_for(|s| *s == ContinuityState::Closed),
+        )
+        .await
+        .expect("cancelled epoch-0 ContinuityController must close promptly")
+        .unwrap();
+        ctrl0.close().await;
+        drop(conn0);
+
+        // --- Part 2: Full-pool migration (successful, cancelled via MigrationGuard drop, and
+        //     repeated migrations) with zero stuck Resuming state and full slot release ---
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saddr2 = listener2.local_addr().unwrap().to_string();
+        let srv_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let shared_sessions = shared_sessions.clone();
+            async move {
+                let _ = run_reality_server_with_options(
+                    listener2,
+                    scfg,
+                    store,
+                    egress,
+                    cert,
+                    RealityServerOptions::new()
+                        .with_sessions(sessions)
+                        .with_shared_session_semaphore(shared_sessions),
+                )
+                .await;
+            }
+        });
+
+        let (conn1, ctrl1) =
+            connect_reality_resumable(&saddr2, client_cfg(), ClientDialOptions::default())
+                .await
+                .expect("epoch-0 continuity connect fills 1-slot pool");
+        let sid1 = ctrl1.session_id();
+        assert_eq!(shared_sessions.available_permits(), 0);
+        assert_eq!(sessions.lifecycle_state(&sid1), Some(SessionState::Active));
+
+        // 2a. Successful real migration (epoch 1) while pool is completely full (0 permits left).
+        let (r1, w1) = dial_reality_carrier(&saddr2, &client_cfg(), &ClientDialOptions::default())
+            .await
+            .expect("dial epoch-1 carrier");
+        ctrl1
+            .swap_carrier(r1, w1)
+            .await
+            .expect("epoch-1 migration must succeed at full pool without extra session permit");
+        assert_eq!(shared_sessions.available_permits(), 0);
+        assert_eq!(sessions.lifecycle_state(&sid1), Some(SessionState::Active));
+
+        // 2b. Simulate cancelled migration between `begin_migration` and `commit` at full pool.
+        {
+            let _dropped_guard = sessions
+                .begin_migration(&sid1, &user_id, 2)
+                .expect("begin_migration at full pool");
+            assert_eq!(
+                sessions.lifecycle_state(&sid1),
+                Some(SessionState::Resuming)
+            );
+            // Guard dropped without commit -> auto-aborts back to Detached!
+        }
+        assert_eq!(
+            sessions.lifecycle_state(&sid1),
+            Some(SessionState::Detached),
+            "dropped MigrationGuard must auto-abort and never leave session stuck in Resuming"
+        );
+
+        // 2c. Repeated real migrations (epoch 2 then epoch 3) succeed at full pool after cancel.
+        for expected_epoch in [2u32, 3u32] {
+            let (r, w) =
+                dial_reality_carrier(&saddr2, &client_cfg(), &ClientDialOptions::default())
+                    .await
+                    .expect("dial retry carrier");
+            ctrl1
+                .swap_carrier(r, w)
+                .await
+                .expect("repeated migration must succeed after cancelled MigrationGuard");
+            assert_eq!(ctrl1.epoch(), expected_epoch);
+            assert_eq!(shared_sessions.available_permits(), 0);
+            assert_eq!(sessions.lifecycle_state(&sid1), Some(SessionState::Active));
+        }
+
+        // 2d. Final close releases session registry entry and shared session permit back to 1.
+        ctrl1.close().await;
+        drop(conn1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while shared_sessions.available_permits() != 1 || !sessions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("final close must release both shared session permit and SessionRegistry entry");
 
         srv_task.abort();
         dest_task.abort();

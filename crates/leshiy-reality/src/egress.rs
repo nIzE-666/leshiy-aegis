@@ -100,6 +100,7 @@ impl Egress for BlackholeEgress {
 #[derive(Debug, Clone, Copy)]
 pub struct DirectEgress {
     allow_private: bool,
+    dial_timeout: std::time::Duration,
 }
 
 impl DirectEgress {
@@ -107,6 +108,7 @@ impl DirectEgress {
     pub fn new() -> Self {
         Self {
             allow_private: false,
+            dial_timeout: TARGET_DIAL_TOTAL_TIMEOUT,
         }
     }
 
@@ -114,7 +116,15 @@ impl DirectEgress {
     pub fn allowing_private() -> Self {
         Self {
             allow_private: true,
+            dial_timeout: TARGET_DIAL_TOTAL_TIMEOUT,
         }
+    }
+
+    /// Override the overall wall-clock deadline spanning DNS resolution and all address attempts
+    /// in [`Egress::open`] and [`Egress::open_udp`] (M2).
+    pub const fn with_dial_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.dial_timeout = timeout;
+        self
     }
 }
 
@@ -130,11 +140,24 @@ impl Default for DirectEgress {
 /// bounding a dead one; a timed-out address falls through to the next resolved address.
 const TARGET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Overall wall-clock deadline covering DNS resolution plus all resolved address connect attempts
+/// in [`DirectEgress::open`] and [`DirectEgress::open_udp`] (M2). Prevents a hung resolver or
+/// multi-record dead destination from holding a shared egress slot across `N * 10s`.
+pub const TARGET_DIAL_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// `io::Error` for a dial attempt that exceeded [`TARGET_CONNECT_TIMEOUT`].
 fn timed_out(addr: std::net::SocketAddr) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("connect to {addr} timed out"),
+    )
+}
+
+/// `io::Error` for an overall DNS + dial attempt that exceeded [`TARGET_DIAL_TOTAL_TIMEOUT`].
+fn dial_timed_out(target: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("dial to {target} exceeded total deadline"),
     )
 }
 
@@ -149,51 +172,95 @@ fn udp_bind_wildcard(target: &std::net::SocketAddr) -> std::net::SocketAddr {
     }
 }
 
+/// Drive a sequential multi-address dial list under one shared `deadline` and `per_attempt` cap.
+async fn dial_addrs_with_deadline<T, F, Fut>(
+    addrs: Vec<std::net::SocketAddr>,
+    target: &str,
+    per_attempt: std::time::Duration,
+    deadline: tokio::time::Instant,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(dial_timed_out(target));
+            break;
+        }
+        let budget = per_attempt.min(remaining);
+        match tokio::time::timeout(budget, attempt(addr)).await {
+            Ok(Ok(val)) => return Ok(val),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                if deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .is_zero()
+                {
+                    last_err = Some(dial_timed_out(target));
+                    break;
+                }
+                last_err = Some(timed_out(addr));
+            }
+        }
+    }
+    Err(crate::RealityError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no reachable address")
+    })))
+}
+
 #[async_trait::async_trait]
 impl Egress for DirectEgress {
     async fn open(&self, target: &str) -> Result<(Box<dyn EgressRead>, Box<dyn EgressWrite>)> {
-        let addrs = crate::netguard::resolve_all_checked(target, self.allow_private).await?;
-        // Try each resolved address so a leading unreachable one (e.g. an AAAA on
-        // an IPv4-only host) falls through to the next instead of failing the dial.
-        let mut last_err = None;
-        for addr in addrs {
-            match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
-                .await
-            {
-                Ok(Ok(s)) => {
-                    s.set_nodelay(true).ok();
-                    let (r, w) = s.into_split();
-                    return Ok((Box::new(TcpEgressRead(r)), Box::new(TcpEgressWrite(w))));
-                }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => last_err = Some(timed_out(addr)),
-            }
-        }
-        Err(crate::RealityError::Io(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no reachable address")
-        })))
+        let deadline = tokio::time::Instant::now() + self.dial_timeout;
+        let addrs = tokio::time::timeout_at(
+            deadline,
+            crate::netguard::resolve_all_checked(target, self.allow_private),
+        )
+        .await
+        .map_err(|_| crate::RealityError::Io(dial_timed_out(target)))??;
+        // Try each resolved address under the single shared overall deadline so a leading
+        // unreachable address falls through without allowing DNS + N addresses to accumulate
+        // beyond `self.dial_timeout` (M2).
+        let s = dial_addrs_with_deadline(
+            addrs,
+            target,
+            TARGET_CONNECT_TIMEOUT,
+            deadline,
+            tokio::net::TcpStream::connect,
+        )
+        .await?;
+        s.set_nodelay(true).ok();
+        let (r, w) = s.into_split();
+        Ok((Box::new(TcpEgressRead(r)), Box::new(TcpEgressWrite(w))))
     }
 
     async fn open_udp(&self, target: &str) -> Result<Box<dyn UdpEgress>> {
-        let addrs = crate::netguard::resolve_all_checked(target, self.allow_private).await?;
-        let mut last_err = None;
-        for addr in addrs {
-            // Bind the wildcard of the target's family: an IPv4 `0.0.0.0` socket
-            // cannot `connect` an IPv6 dest (and vice versa).
-            match tokio::net::UdpSocket::bind(udp_bind_wildcard(&addr)).await {
-                Ok(sock) => {
-                    match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, sock.connect(addr)).await {
-                        Ok(Ok(())) => return Ok(Box::new(UdpEgressSock(sock))),
-                        Ok(Err(e)) => last_err = Some(e),
-                        Err(_) => last_err = Some(timed_out(addr)),
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(crate::RealityError::Io(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no reachable address")
-        })))
+        let deadline = tokio::time::Instant::now() + self.dial_timeout;
+        let addrs = tokio::time::timeout_at(
+            deadline,
+            crate::netguard::resolve_all_checked(target, self.allow_private),
+        )
+        .await
+        .map_err(|_| crate::RealityError::Io(dial_timed_out(target)))??;
+        let sock = dial_addrs_with_deadline(
+            addrs,
+            target,
+            TARGET_CONNECT_TIMEOUT,
+            deadline,
+            |addr| async move {
+                // Bind the wildcard of the target's family: an IPv4 `0.0.0.0` socket
+                // cannot `connect` an IPv6 dest (and vice versa).
+                let sock = tokio::net::UdpSocket::bind(udp_bind_wildcard(&addr)).await?;
+                sock.connect(addr).await?;
+                Ok(sock)
+            },
+        )
+        .await?;
+        Ok(Box::new(UdpEgressSock(sock)))
     }
 
     async fn open_icmp(&self, target: &str) -> Result<Box<dyn IcmpEgress>> {
@@ -560,6 +627,47 @@ mod tests {
         assert!(
             icmp_err.contains(expected),
             "unexpected ICMP error: {icmp_err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_addrs_with_deadline_caps_total_time_across_all_candidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let addrs: Vec<std::net::SocketAddr> = (1..=6)
+            .map(|i| format!("198.51.100.{i}:443").parse().unwrap())
+            .collect();
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(15);
+        let attempts_c = attempts.clone();
+
+        let err = dial_addrs_with_deadline(
+            addrs,
+            "multi.example.test:443",
+            Duration::from_secs(10),
+            deadline,
+            move |_| {
+                let c = attempts_c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<std::io::Result<()>>().await
+                }
+            },
+        )
+        .await
+        .expect_err("hung multi-address dial must fail at overall deadline");
+
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "10s first attempt + 5s capped second attempt must stop at 15s total instead of 60s"
+        );
+        assert!(
+            matches!(err, crate::RealityError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut, got {err:?}"
         );
     }
 }

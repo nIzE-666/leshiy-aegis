@@ -21,6 +21,15 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const QUIC_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard total cap for draining a half-closed stream even under slow trickle traffic (P0.2).
 pub const QUIC_HALF_CLOSE_TOTAL_LIMIT: Duration = Duration::from_secs(600);
+/// Overall wall-clock bound on dialing egress (`open` / `open_udp`) while holding a shared egress
+/// permit (M2).
+pub const DEFAULT_EGRESS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Polling interval for `UserStore::still_allowed` re-checks during egress open and active relays.
+const QUIC_REVOCATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum pre-200 pipelined client bytes buffered while waiting for TCP `egress.open()`.
+const MAX_PRE_OPEN_BUFFER_BYTES: usize = 64 * 1024;
+/// Bounded timeout when writing an HTTP error response (`502`/`503`/`504`) after dropping permits.
+const ERROR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pre-auth and concurrent connection admission limits for the QUIC server (H4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +63,9 @@ pub struct QuicServerOptions {
     pub half_close_idle_timeout: Duration,
     /// Hard total bound on draining a half-closed stream even under slow trickle traffic (P0.2).
     pub half_close_total_limit: Duration,
+    /// Overall wall-clock bound on `egress.open` / `egress.open_udp` while holding a shared
+    /// egress permit (M2).
+    pub egress_open_timeout: Duration,
     /// Optional server-side telemetry + datagram diagnostics collector.
     pub telemetry: Option<Arc<crate::stats::QuicServerTelemetry>>,
     /// Optional privacy-safe callback for datagram decode/demux/send drop events.
@@ -79,6 +91,7 @@ impl Default for QuicServerOptions {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             half_close_idle_timeout: QUIC_HALF_CLOSE_IDLE_TIMEOUT,
             half_close_total_limit: QUIC_HALF_CLOSE_TOTAL_LIMIT,
+            egress_open_timeout: DEFAULT_EGRESS_OPEN_TIMEOUT,
             telemetry: None,
             datagram_hook: None,
             shared_session_semaphore: None,
@@ -106,6 +119,11 @@ impl QuicServerOptions {
     pub fn with_half_close_timeouts(mut self, idle: Duration, total: Duration) -> Self {
         self.half_close_idle_timeout = idle;
         self.half_close_total_limit = total;
+        self
+    }
+
+    pub fn with_egress_open_timeout(mut self, timeout: Duration) -> Self {
+        self.egress_open_timeout = timeout;
         self
     }
 
@@ -150,6 +168,30 @@ impl UdpTaskGuard {
 impl Drop for UdpTaskGuard {
     fn drop(&mut self) {
         self.diagnostics.dec_udp_tasks();
+    }
+}
+
+/// RAII shutdown guard owned by [`serve_quic_on_endpoint_with_options`].
+///
+/// When the QUIC server accept loop exits or is aborted/dropped (e.g. during QUIC server reload or
+/// restart), signals all in-flight connection and request tasks (including hung `egress.open` /
+/// `open_udp` calls) and closes the endpoint so shared session and egress permits return promptly
+/// to baseline (M2).
+struct ServerShutdownGuard {
+    endpoint: quinn::Endpoint,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for ServerShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.endpoint.close(0u32.into(), b"server shutdown");
+    }
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if shutdown_rx.wait_for(|&s| s).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -269,6 +311,11 @@ pub async fn serve_quic_on_endpoint_with_options(
     }
     let handshake_timeout = options.handshake_timeout;
     let options = Arc::new(options);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _shutdown_guard = ServerShutdownGuard {
+        endpoint: endpoint.clone(),
+        shutdown_tx,
+    };
     while let Some(incoming) = endpoint.accept().await {
         let ip = leshiy_reality::netguard::canonical_ip(incoming.remote_address().ip());
         let Some(guard) = limiter.try_acquire(ip) else {
@@ -292,27 +339,44 @@ pub async fn serve_quic_on_endpoint_with_options(
             incoming.ignore();
             continue;
         };
-        let (store, masq, egress, options, datagram_diag) = (
+        let (store, masq, egress, options, datagram_diag, mut conn_shutdown_rx) = (
             store.clone(),
             masquerade.clone(),
             egress.clone(),
             options.clone(),
             datagram_diag.clone(),
+            shutdown_rx.clone(),
         );
         tokio::spawn(async move {
             let _guard = guard; // released synchronously when the connection handler returns/drops
             let _shared_session_permit = shared_session_permit;
-            let conn = match tokio::time::timeout(handshake_timeout, incoming).await {
-                Ok(Ok(conn)) => {
-                    drop(handshake_permit);
-                    conn
-                }
-                _ => {
+            let conn = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut conn_shutdown_rx) => {
                     drop(handshake_permit);
                     return;
                 }
+                res = tokio::time::timeout(handshake_timeout, incoming) => match res {
+                    Ok(Ok(conn)) => {
+                        drop(handshake_permit);
+                        conn
+                    }
+                    _ => {
+                        drop(handshake_permit);
+                        return;
+                    }
+                },
             };
-            let _ = serve_h3_conn(conn, store, masq, egress, options, datagram_diag).await;
+            let _ = serve_h3_conn(
+                conn,
+                store,
+                masq,
+                egress,
+                options,
+                datagram_diag,
+                conn_shutdown_rx,
+            )
+            .await;
         });
     }
     Ok(())
@@ -328,7 +392,11 @@ async fn serve_h3_conn(
     egress: Arc<dyn Egress>,
     options: Arc<QuicServerOptions>,
     datagram_diag: Arc<crate::stats::DatagramDiagnostics>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    if *shutdown_rx.borrow_and_update() {
+        return Ok(());
+    }
     // Keep a clone of the raw QUIC connection for connection-level datagram I/O (CONNECT-UDP);
     // the h3 driver owns the wrapped one. Enable extended CONNECT (so `:protocol=connect-udp` is
     // accepted) and H3 datagrams in the SETTINGS.
@@ -340,30 +408,57 @@ async fn serve_h3_conn(
     // memory via oversized header blocks. 16 KiB is far above any real leshiy-auth/:authority
     // header and far below anything useful for abuse (M7).
     builder.max_field_section_size(MAX_FIELD_SECTION_SIZE);
-    let mut h3 = builder
-        .build(h3_quinn::Connection::new(conn))
-        .await
-        .map_err(|e| QuicError::Conn(e.to_string()))?;
+    let mut h3 = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        res = builder.build(h3_quinn::Connection::new(conn)) => {
+            res.map_err(|e| QuicError::Conn(e.to_string()))?
+        }
+    };
     // One demux task per connection fans inbound datagrams out to their CONNECT-UDP handlers.
-    let registry = crate::dgram::new_registry_with_diagnostics_and_conn(
-        datagram_diag,
-        dgram_conn.stable_id() as u64,
-    );
+    // Use a process-wide monotonic opaque session ID (Low-2) instead of pointer-derived
+    // `conn.stable_id()` so exported diagnostics/events/hooks never collide across drops.
+    let conn_id = crate::stats::next_quic_session_id();
+    let registry = crate::dgram::new_registry_with_diagnostics_and_conn(datagram_diag, conn_id);
     tokio::spawn(crate::dgram::demux_loop(
         dgram_conn.clone(),
         registry.clone(),
     ));
-    while let Ok(Some(resolver)) = h3.accept().await {
-        let (req, stream) = match resolver.resolve_request().await {
-            Ok(x) => x,
-            Err(_) => continue,
+    loop {
+        if *shutdown_rx.borrow_and_update() {
+            break;
+        }
+        let resolver = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            accepted = h3.accept() => match accepted {
+                Ok(Some(resolver)) => resolver,
+                Ok(None) | Err(_) => break,
+            },
+        };
+        let (req, stream) = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            resolved = resolver.resolve_request() => match resolved {
+                Ok(x) => x,
+                Err(_) => continue,
+            },
         };
         let (store, masq, egress, options) =
             (store.clone(), masq.clone(), egress.clone(), options.clone());
-        let (dgram_conn, registry) = (dgram_conn.clone(), registry.clone());
+        let (dgram_conn, registry, req_shutdown_rx) =
+            (dgram_conn.clone(), registry.clone(), shutdown_rx.clone());
         tokio::spawn(async move {
             let _ = handle_request(
-                req, stream, store, masq, egress, dgram_conn, registry, options,
+                req,
+                stream,
+                store,
+                masq,
+                egress,
+                dgram_conn,
+                registry,
+                options,
+                req_shutdown_rx,
             )
             .await;
         });
@@ -381,6 +476,7 @@ async fn handle_request(
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
     options: Arc<QuicServerOptions>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     if *req.method() == Method::CONNECT
         && let Some(sid) = auth_short_id(&req)
@@ -393,12 +489,29 @@ async fn handle_request(
             req.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::CONNECT_UDP);
         if is_udp {
             return tunnel_udp(
-                stream, &target, sid, limits, store, egress, dgram_conn, registry, options,
+                stream,
+                &target,
+                sid,
+                limits,
+                store,
+                egress,
+                dgram_conn,
+                registry,
+                options,
+                shutdown_rx,
             )
             .await;
         }
         return tunnel(
-            stream, &target, sid, limits, store, egress, dgram_conn, options,
+            stream,
+            &target,
+            sid,
+            limits,
+            store,
+            egress,
+            dgram_conn,
+            options,
+            shutdown_rx,
         )
         .await;
     }
@@ -602,6 +715,111 @@ where
     }
 }
 
+enum QuicOpenAbort {
+    EgressErr,
+    TimedOut,
+    ClientGone,
+    PolicyDenied,
+    ServerShutdown,
+}
+
+/// Race `egress.open` / `egress.open_udp` against an overall dial deadline, client stream
+/// closure/reset, connection close, user revocation, and QUIC server reload/shutdown so a hung
+/// DNS/TCP/UDP dial can never hold a shared egress slot after caller departure or reload (M2).
+#[allow(clippy::too_many_arguments)]
+async fn open_egress_guarded<F, T>(
+    make_open: impl FnOnce() -> F,
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    dgram_conn: &quinn::Connection,
+    sid: &[u8; 8],
+    store: &dyn UserStore,
+    open_timeout: Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mut early_up: Option<&mut Vec<Bytes>>,
+) -> std::result::Result<T, QuicOpenAbort>
+where
+    F: std::future::Future<Output = leshiy_reality::Result<T>>,
+{
+    if *shutdown_rx.borrow_and_update() {
+        return Err(QuicOpenAbort::ServerShutdown);
+    }
+    if dgram_conn.close_reason().is_some() {
+        return Err(QuicOpenAbort::ClientGone);
+    }
+    if !store.still_allowed(sid, now_secs()) {
+        return Err(QuicOpenAbort::PolicyDenied);
+    }
+
+    let open_fut = make_open();
+    tokio::pin!(open_fut);
+
+    let deadline = tokio::time::sleep(open_timeout);
+    tokio::pin!(deadline);
+
+    let mut revoke_tick = tokio::time::interval(QUIC_REVOCATION_POLL_INTERVAL);
+    revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    revoke_tick.tick().await;
+
+    let mut early_bytes = 0usize;
+    let opened = loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return Err(QuicOpenAbort::ServerShutdown),
+            _ = dgram_conn.closed() => return Err(QuicOpenAbort::ClientGone),
+            _ = revoke_tick.tick() => {
+                if !store.still_allowed(sid, now_secs()) {
+                    return Err(QuicOpenAbort::PolicyDenied);
+                }
+            }
+            _ = &mut deadline => return Err(QuicOpenAbort::TimedOut),
+            recv = stream.recv_data() => match recv {
+                Ok(Some(mut chunk)) => {
+                    let n = chunk.remaining();
+                    if let Some(bufs) = early_up.as_deref_mut() {
+                        if early_bytes.saturating_add(n) > MAX_PRE_OPEN_BUFFER_BYTES {
+                            return Err(QuicOpenAbort::ClientGone);
+                        }
+                        if n > 0 {
+                            bufs.push(chunk.copy_to_bytes(n));
+                            early_bytes += n;
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => return Err(QuicOpenAbort::ClientGone),
+            },
+            res = &mut open_fut => break res,
+        }
+    };
+
+    if *shutdown_rx.borrow_and_update() {
+        drop(opened);
+        return Err(QuicOpenAbort::ServerShutdown);
+    }
+    if dgram_conn.close_reason().is_some() {
+        drop(opened);
+        return Err(QuicOpenAbort::ClientGone);
+    }
+    if !store.still_allowed(sid, now_secs()) {
+        drop(opened);
+        return Err(QuicOpenAbort::PolicyDenied);
+    }
+
+    opened.map_err(|_| QuicOpenAbort::EgressErr)
+}
+
+async fn send_error_status_bounded(
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+) {
+    let _ = tokio::time::timeout(ERROR_RESPONSE_TIMEOUT, async {
+        let _ = stream
+            .send_response(http::Response::builder().status(status).body(()).unwrap())
+            .await;
+        let _ = stream.finish().await;
+    })
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tunnel(
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -612,11 +830,13 @@ async fn tunnel(
     egress: Arc<dyn Egress>,
     dgram_conn: quinn::Connection,
     options: Arc<QuicServerOptions>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut stream = stream;
     let telemetry = options.telemetry.clone();
     let half_close_idle = options.half_close_idle_timeout;
     let half_close_total = options.half_close_total_limit;
+    let open_timeout = options.egress_open_timeout;
     let before_stats = telemetry
         .as_ref()
         .map(|_| crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn));
@@ -627,15 +847,7 @@ async fn tunnel(
         Some(sem) => match sem.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                let _ = stream
-                    .send_response(
-                        http::Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .body(())
-                            .unwrap(),
-                    )
-                    .await;
-                let _ = stream.finish().await;
+                send_error_status_bounded(&mut stream, StatusCode::SERVICE_UNAVAILABLE).await;
                 if let (Some(tel), Some(before)) = (telemetry, before_stats) {
                     let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
                     tel.record_stream_errored(0, 0, before, after);
@@ -646,16 +858,38 @@ async fn tunnel(
         None => None,
     };
 
-    // Open egress connection. Netguard is enforced inside DirectEgress / the egress impl.
-    // On failure drop the egress permit immediately and send 502 so the client gets a clean proxy error.
-    let (mut er, mut ew) = match egress.open(target).await {
+    // Open egress connection guarded against dial timeout, client stream close/cancel,
+    // revocation, and QUIC server reload/shutdown so `_egress_permit` never lingers (M2).
+    let mut early_up = Vec::new();
+    let (mut er, mut ew) = match open_egress_guarded(
+        || egress.open(target),
+        &mut stream,
+        &dgram_conn,
+        &sid,
+        &*store,
+        open_timeout,
+        &mut shutdown_rx,
+        Some(&mut early_up),
+    )
+    .await
+    {
         Ok(halves) => halves,
-        Err(_) => {
+        Err(reason) => {
             drop(_egress_permit);
-            let _ = stream
-                .send_response(http::Response::builder().status(502).body(()).unwrap())
-                .await;
-            let _ = stream.finish().await;
+            match reason {
+                QuicOpenAbort::EgressErr => {
+                    send_error_status_bounded(&mut stream, StatusCode::BAD_GATEWAY).await;
+                }
+                QuicOpenAbort::TimedOut => {
+                    send_error_status_bounded(&mut stream, StatusCode::GATEWAY_TIMEOUT).await;
+                }
+                QuicOpenAbort::ClientGone
+                | QuicOpenAbort::PolicyDenied
+                | QuicOpenAbort::ServerShutdown => {
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                }
+            }
             if let (Some(tel), Some(before)) = (telemetry, before_stats) {
                 let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
                 tel.record_stream_errored(0, 0, before, after);
@@ -665,15 +899,21 @@ async fn tunnel(
     };
 
     // Send 200, then bidirectional relay over the split h3 stream.
-    if let Err(e) = stream
-        .send_response(http::Response::builder().status(200).body(()).unwrap())
-        .await
-    {
+    let send_200 = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => Err(QuicError::Conn("server shutdown".into())),
+        _ = dgram_conn.closed() => Err(QuicError::Conn("connection closed".into())),
+        res = stream.send_response(http::Response::builder().status(200).body(()).unwrap()) => {
+            res.map_err(|e| QuicError::Conn(e.to_string()))
+        }
+    };
+    if let Err(e) = send_200 {
+        drop(_egress_permit);
         if let (Some(tel), Some(before)) = (telemetry, before_stats) {
             let after = crate::stats::QuicStatsSnapshot::from_connection(&dgram_conn);
             tel.record_stream_errored(0, 0, before, after);
         }
-        return Err(QuicError::Conn(e.to_string()));
+        return Err(e);
     }
 
     // split() -> (RequestStream<SendStream<Bytes>, Bytes>, RequestStream<RecvStream, Bytes>)
@@ -768,6 +1008,40 @@ async fn tunnel(
             Ok::<(), QuicError>(())
         };
         let up = async {
+            for early in early_up {
+                let n = early.len();
+                if let Some(tb) = &limits.up {
+                    await_half_close_step(
+                        tb.consume(n as u64),
+                        &peer_done_rx,
+                        half_close_idle,
+                        half_close_total,
+                    )
+                    .await?;
+                }
+                let ew_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
+                await_half_close_step(
+                    ew.write_all(&early),
+                    &peer_done_rx,
+                    half_close_idle,
+                    half_close_total,
+                )
+                .await??;
+                if let (Some(tel), Some(t0)) = (&tel_up, ew_t0) {
+                    tel.record_egress_write_wait(
+                        t0.elapsed().as_micros().min(u64::MAX as u128) as u64
+                    );
+                }
+                acc_up += n as u64;
+                total_up += n as u64;
+                if acc_up >= FLUSH {
+                    store.add_usage(&sid, acc_up, 0);
+                    acc_up = 0;
+                    if !store.still_allowed(&sid, now_secs()) {
+                        return Err(QuicError::Conn("session ended".into()));
+                    }
+                }
+            }
             loop {
                 let rd_t0 = tel_up.as_ref().map(|_| std::time::Instant::now());
                 let maybe_chunk = await_half_close_step(
@@ -835,7 +1109,8 @@ async fn tunnel(
             Ok::<(), QuicError>(())
         };
         let revoked = async {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut tick = tokio::time::interval(QUIC_REVOCATION_POLL_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
                 if !store.still_allowed(&sid, now_secs()) {
@@ -843,10 +1118,11 @@ async fn tunnel(
                 }
             }
         };
-        // Normal EOF preserves bounded half-close (P0.2); errors, timeouts, and policy expiry
-        // cancel the opposite direction immediately and reset unfinished H3 stream halves.
+        // Normal EOF preserves bounded half-close (P0.2); errors, timeouts, server reload, and
+        // policy expiry cancel the opposite direction immediately and reset unfinished H3 halves.
         tokio::select! {
             biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => Err(QuicError::Conn("server shutdown".into())),
             () = revoked => Err(QuicError::Conn("session revoked".into())),
             r = async { tokio::try_join!(down, up).map(|_| ()) } => r,
         }
@@ -882,6 +1158,7 @@ async fn tunnel_udp(
     dgram_conn: quinn::Connection,
     registry: crate::dgram::DatagramRegistry,
     options: Arc<QuicServerOptions>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let diag = registry.diagnostics().clone();
     let _task_guard = UdpTaskGuard::enter(diag.clone());
@@ -889,36 +1166,51 @@ async fn tunnel_udp(
     let stream_id = stream.id();
     let raw_stream_id = stream_id.into_inner();
     let post_response_delay = options.udp_post_response_delay;
+    let open_timeout = options.egress_open_timeout;
 
     // Bound concurrent outbound egress tunnels across L1+L2 before binding a UDP socket (High #5).
     let _egress_permit = match &options.shared_egress_semaphore {
         Some(sem) => match sem.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                let _ = stream
-                    .send_response(
-                        http::Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .body(())
-                            .unwrap(),
-                    )
-                    .await;
-                let _ = stream.finish().await;
+                send_error_status_bounded(&mut stream, StatusCode::SERVICE_UNAVAILABLE).await;
                 return Ok(());
             }
         },
         None => None,
     };
 
-    // Open the UDP egress; on failure drop the egress permit immediately and reply 502.
-    let udp = match egress.open_udp(target).await {
+    // Open the UDP egress guarded against dial timeout, client stream close/cancel, revocation,
+    // and QUIC server reload/shutdown so `_egress_permit` never lingers (M2).
+    let udp = match open_egress_guarded(
+        || egress.open_udp(target),
+        &mut stream,
+        &dgram_conn,
+        &sid,
+        &*store,
+        open_timeout,
+        &mut shutdown_rx,
+        None,
+    )
+    .await
+    {
         Ok(u) => u,
-        Err(_) => {
+        Err(reason) => {
             drop(_egress_permit);
-            let _ = stream
-                .send_response(http::Response::builder().status(502).body(()).unwrap())
-                .await;
-            let _ = stream.finish().await;
+            match reason {
+                QuicOpenAbort::EgressErr => {
+                    send_error_status_bounded(&mut stream, StatusCode::BAD_GATEWAY).await;
+                }
+                QuicOpenAbort::TimedOut => {
+                    send_error_status_bounded(&mut stream, StatusCode::GATEWAY_TIMEOUT).await;
+                }
+                QuicOpenAbort::ClientGone
+                | QuicOpenAbort::PolicyDenied
+                | QuicOpenAbort::ServerShutdown => {
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                }
+            }
             return Ok(());
         }
     };
@@ -927,12 +1219,21 @@ async fn tunnel_udp(
     // The synchronous `std::sync::Mutex` is released before `.await`, and `_reg_guard` guarantees
     // immediate deregistration on `send_response` error, cancellation, EOF, or revocation.
     let (mut inbound, _reg_guard) = crate::dgram::register_guarded(&registry, stream_id);
-    stream
-        .send_response(http::Response::builder().status(200).body(()).unwrap())
-        .await
-        .map_err(|e| QuicError::Conn(e.to_string()))?;
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        _ = dgram_conn.closed() => return Ok(()),
+        res = stream.send_response(http::Response::builder().status(200).body(()).unwrap()) => {
+            res.map_err(|e| QuicError::Conn(e.to_string()))?;
+        }
+    }
     if let Some(delay) = post_response_delay {
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+            _ = dgram_conn.closed() => return Ok(()),
+            () = tokio::time::sleep(delay) => {}
+        }
     }
     let upload = async {
         while let Some(payload) = inbound.recv().await {
@@ -972,7 +1273,8 @@ async fn tunnel_udp(
         }
     };
     let revoked = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut tick = tokio::time::interval(QUIC_REVOCATION_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             if !store.still_allowed(&sid, now_secs()) {
@@ -982,6 +1284,8 @@ async fn tunnel_udp(
     };
     let closed = async { while matches!(stream.recv_data().await, Ok(Some(_))) {} };
     tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {},
         () = upload => {},
         () = download => {},
         () = revoked => {},

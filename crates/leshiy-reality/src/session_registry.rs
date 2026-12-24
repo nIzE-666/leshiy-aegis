@@ -252,12 +252,64 @@ impl RegistryState {
 /// Thread-safe server registry mapping live [`SessionId`]s to their [`ContinuityController`]s
 /// and formal [`SessionLifecycle`] state machines, enforcing global caps, per-user caps,
 /// aggregate buffer memory budgets, [`OrphanLimiter`] admission + TTL reaping, exclusive
-/// [`ResumeReservation`] handovers, and instant sticky per-user revocation.
+/// [`ResumeReservation`] handovers (wrapped by RAII [`MigrationGuard`]), and instant sticky
+/// per-user revocation.
 #[derive(Clone)]
 pub struct SessionRegistry {
     inner: Arc<Mutex<RegistryState>>,
     orphan_limiter: OrphanLimiter,
     limits: RegistryLimits,
+}
+
+/// RAII guard owning an exclusive in-flight [`ResumeReservation`] for carrier migration (M3).
+///
+/// Automatically calls [`SessionRegistry::abort_resume_session`] on [`Drop`] unless explicitly
+/// disarmed via [`Self::commit`] (or [`Self::abort`]), guaranteeing that dropping or cancelling a
+/// migration future between `begin_migration`, controller carrier swap, and `commit` can never
+/// leave a session permanently stuck in [`SessionState::Resuming`].
+pub struct MigrationGuard {
+    registry: SessionRegistry,
+    reservation: Option<ResumeReservation>,
+    controller: ContinuityController,
+}
+
+impl MigrationGuard {
+    /// Borrow the target session's [`ContinuityController`].
+    pub fn controller(&self) -> &ContinuityController {
+        &self.controller
+    }
+
+    /// Inspect the active [`ResumeReservation`] while still armed.
+    pub fn reservation(&self) -> Option<ResumeReservation> {
+        self.reservation
+    }
+
+    /// Commit the migration (`Resuming -> Active`), releasing any held [`OrphanLease`] and
+    /// disarming automatic abort on drop.
+    pub fn commit(mut self) -> Result<(), LifecycleError> {
+        let reservation = self
+            .reservation
+            .take()
+            .ok_or(LifecycleError::StaleReservation)?;
+        self.registry.commit_resume_session(reservation)
+    }
+
+    /// Explicitly abort the migration (`Resuming -> Detached`), disarming automatic abort on drop.
+    pub fn abort(mut self) -> Result<(), LifecycleError> {
+        let reservation = self
+            .reservation
+            .take()
+            .ok_or(LifecycleError::StaleReservation)?;
+        self.registry.abort_resume_session(reservation)
+    }
+}
+
+impl Drop for MigrationGuard {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            let _ = self.registry.abort_resume_session(reservation);
+        }
+    }
 }
 
 impl Default for SessionRegistry {
@@ -766,6 +818,25 @@ impl SessionRegistry {
 
         let reservation = entry.lifecycle.begin_resume(next_epoch)?;
         Ok((reservation, entry.controller.clone()))
+    }
+
+    /// Atomically begin a carrier migration for `session_id` owned by `short_id` at `next_epoch`,
+    /// returning an RAII [`MigrationGuard`] that automatically calls
+    /// [`Self::abort_resume_session`] on drop unless explicitly disarmed via
+    /// [`MigrationGuard::commit`] (M3).
+    pub fn begin_migration(
+        &self,
+        session_id: &SessionId,
+        short_id: &[u8; 8],
+        next_epoch: u64,
+    ) -> Result<MigrationGuard, LifecycleError> {
+        let (reservation, controller) =
+            self.begin_resume_session(session_id, short_id, next_epoch)?;
+        Ok(MigrationGuard {
+            registry: self.clone(),
+            reservation: Some(reservation),
+            controller,
+        })
     }
 
     /// Commit an in-flight [`ResumeReservation`] (`Resuming -> Active`), bumping generation so
@@ -1726,5 +1797,61 @@ mod tests {
         for c in [c1, c2, c3, c4, c5] {
             c.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn migration_guard_auto_aborts_on_drop_and_commit_disarms_drop() {
+        let reg = SessionRegistry::from_resource_profile(ResourceProfile::SmallVps);
+        let user = [0xA1u8; 8];
+        let (sid, _t, ctrl, _tx) = make_session();
+
+        reg.try_register(sid, user, ctrl.clone()).unwrap();
+        let ticket = reg.detach_session(&sid, 16 * 1024).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
+
+        // 1. Acquire MigrationGuard and drop it WITHOUT calling commit() (simulating cancelled
+        //    future between begin_migration, controller handover, and commit).
+        {
+            let guard = reg.begin_migration(&sid, &user, 1).unwrap();
+            assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+            assert!(guard.reservation().is_some());
+            // Concurrent attempt is blocked while guard is live.
+            assert_eq!(
+                reg.begin_migration(&sid, &user, 1).err(),
+                Some(LifecycleError::ResumeInProgress)
+            );
+        }
+        // Drop automatically called abort_resume_session -> back to Detached, never stuck!
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+        assert_eq!(reg.active_orphans(), 1);
+        assert_eq!(reg.orphan_buffer_bytes(), 16 * 1024);
+
+        // 2. Subsequent retry acquires a fresh guard and commits cleanly -> Active, orphan freed.
+        let guard2 = reg.begin_migration(&sid, &user, 1).unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+        guard2.commit().unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+        assert_eq!(reg.active_orphans(), 0);
+        assert_eq!(reg.orphan_buffer_bytes(), 0);
+        assert!(!reg.try_reap_session(ticket));
+
+        // 3. Proactive migration from Active dropped before commit also returns to Detached and
+        //    allows a clean repeated migration to epoch 2, then epoch 3.
+        {
+            let _cancelled_proactive = reg.begin_migration(&sid, &user, 2).unwrap();
+            assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Resuming));
+        }
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Detached));
+
+        let retry_ep2 = reg.begin_migration(&sid, &user, 2).unwrap();
+        retry_ep2.commit().unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+
+        let ep3 = reg.begin_migration(&sid, &user, 3).unwrap();
+        ep3.commit().unwrap();
+        assert_eq!(reg.lifecycle_state(&sid), Some(SessionState::Active));
+
+        ctrl.close().await;
     }
 }
