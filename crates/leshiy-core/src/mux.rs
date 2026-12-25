@@ -6935,7 +6935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_vps_profile_127_128_129_preserves_all_128_streams() {
+    async fn small_vps_profile_511_512_513_preserves_all_512_streams() {
         let h = Hello::new(
             1,
             1,
@@ -6944,10 +6944,10 @@ mod tests {
         let server_kp = generate_keypair().unwrap();
         let server_pub = server_kp.public.clone();
         let server_priv = server_kp.private.clone();
-        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+        let (c_io, s_io) = tokio::io::duplex(512 * 1024);
 
         let srv_opts = MuxOptions::aegis_for_resource_profile(ResourceProfile::SmallVps);
-        assert_eq!(srv_opts.max_concurrent_peer_streams, 128);
+        assert_eq!(srv_opts.max_concurrent_peer_streams, 512);
 
         let srv = tokio::spawn(async move {
             let sess = Session::accept(s_io, &server_priv, PROTOCOL_MAJOR)
@@ -6959,9 +6959,9 @@ mod tests {
                 .unwrap();
             let s_closed = mux.closed_receiver();
 
-            let mut handles = Vec::with_capacity(128);
-            for i in 0..128usize {
-                let s = tokio::time::timeout(Duration::from_secs(5), mux.accept())
+            let mut handles = Vec::with_capacity(512);
+            for i in 0..512usize {
+                let s = tokio::time::timeout(Duration::from_secs(10), mux.accept())
                     .await
                     .unwrap_or_else(|_| panic!("accept stream {i} timed out"))
                     .unwrap_or_else(|e| panic!("accept stream {i} failed: {e}"));
@@ -6990,29 +6990,29 @@ mod tests {
         let mut mux = Mux::start(r, w, h, Role::Client).await.unwrap();
         let c_closed = mux.closed_receiver();
 
-        // Open 127 streams, then the 128th stream (exact SmallVps ceiling).
-        let mut streams = Vec::with_capacity(128);
-        for i in 0..127usize {
+        // Open 511 streams, then the 512th stream (exact SmallVps ceiling).
+        let mut streams = Vec::with_capacity(512);
+        for i in 0..511usize {
             streams.push(mux.open(&format!("s-{i}.test:443")).await.unwrap());
         }
-        streams.push(mux.open("s-127.test:443").await.unwrap());
+        streams.push(mux.open("s-511.test:443").await.unwrap());
 
-        // Open the 129th stream: must be rejected cleanly with CLOSE while keeping all 128 intact.
-        let s129 = mux.open("s-128-overflow.test:443").await.unwrap();
-        let s129_res = tokio::time::timeout(Duration::from_secs(3), s129.recv_chunk())
+        // Open the 513th stream: must be rejected cleanly with CLOSE while keeping all 512 intact.
+        let s513 = mux.open("s-512-overflow.test:443").await.unwrap();
+        let s513_res = tokio::time::timeout(Duration::from_secs(5), s513.recv_chunk())
             .await
-            .expect("129th stream must be rejected promptly");
+            .expect("513th stream must be rejected promptly");
         assert!(
-            s129_res.is_err(),
-            "129th stream must fail with Closed, got {s129_res:?}"
+            s513_res.is_err(),
+            "513th stream must fail with Closed, got {s513_res:?}"
         );
         assert!(
             !*c_closed.borrow(),
-            "client mux must stay alive after 129th stream rejection"
+            "client mux must stay alive after 513th stream rejection"
         );
 
-        // Exchange data on all 128 active streams and verify 100% integrity.
-        let mut client_tasks = Vec::with_capacity(128);
+        // Exchange data on all 512 active streams and verify 100% integrity.
+        let mut client_tasks = Vec::with_capacity(512);
         for (i, s) in streams.into_iter().enumerate() {
             client_tasks.push(tokio::spawn(async move {
                 s.send(Bytes::from(format!("req-{i}"))).await.unwrap();
@@ -7027,11 +7027,11 @@ mod tests {
             t.await.unwrap();
         }
 
-        let (snap, _s_mux) = tokio::time::timeout(Duration::from_secs(10), srv)
+        let (snap, _s_mux) = tokio::time::timeout(Duration::from_secs(15), srv)
             .await
-            .expect("server must finish all 128 streams")
+            .expect("server must finish all 512 streams")
             .unwrap();
-        assert_eq!(snap.active_streams_peak, 128);
+        assert_eq!(snap.active_streams_peak, 512);
         assert_eq!(snap.open_rejected_capacity, 1);
         assert!(!*c_closed.borrow());
     }

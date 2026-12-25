@@ -73,7 +73,7 @@ impl ResourceProfile {
                 max_sessions_per_user: 8,
                 max_orphaned_sessions: 32,
                 max_orphaned_per_user: 4,
-                max_streams_per_session: 128,
+                max_streams_per_session: 512,
                 orphan_ttl: Duration::from_secs(45),
                 lightweight_metrics: true,
             },
@@ -84,7 +84,7 @@ impl ResourceProfile {
                 max_sessions_per_user: 16,
                 max_orphaned_sessions: 128,
                 max_orphaned_per_user: 8,
-                max_streams_per_session: 256,
+                max_streams_per_session: 1024,
                 orphan_ttl: Duration::from_secs(60),
                 lightweight_metrics: false,
             },
@@ -95,7 +95,7 @@ impl ResourceProfile {
                 max_sessions_per_user: 32,
                 max_orphaned_sessions: 256,
                 max_orphaned_per_user: 16,
-                max_streams_per_session: 512,
+                max_streams_per_session: 2048,
                 orphan_ttl: Duration::from_secs(90),
                 lightweight_metrics: false,
             },
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(limits.max_sessions_per_user, 8);
         assert_eq!(limits.max_orphaned_sessions, 32);
         assert_eq!(limits.max_orphaned_per_user, 4);
-        assert_eq!(limits.max_streams_per_session, 128);
+        assert_eq!(limits.max_streams_per_session, 512);
         assert_eq!(limits.orphan_ttl, Duration::from_secs(45));
         assert!(limits.lightweight_metrics);
 
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(standard.max_sessions_per_user, 16);
         assert_eq!(standard.max_orphaned_sessions, 128);
         assert_eq!(standard.max_orphaned_per_user, 8);
-        assert_eq!(standard.max_streams_per_session, 256);
+        assert_eq!(standard.max_streams_per_session, 1024);
         assert_eq!(standard.orphan_ttl, Duration::from_secs(60));
         assert!(!standard.lightweight_metrics);
         assert!(standard.worst_case_ring_budget_bytes() <= standard.max_total_buffer_bytes);
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(perf.max_sessions_per_user, 32);
         assert_eq!(perf.max_orphaned_sessions, 256);
         assert_eq!(perf.max_orphaned_per_user, 16);
-        assert_eq!(perf.max_streams_per_session, 512);
+        assert_eq!(perf.max_streams_per_session, 2048);
         assert_eq!(perf.orphan_ttl, Duration::from_secs(90));
         assert!(!perf.lightweight_metrics);
         assert!(perf.worst_case_ring_budget_bytes() <= perf.max_total_buffer_bytes);

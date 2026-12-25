@@ -469,7 +469,7 @@ impl RegistryLimits {
     }
 
     /// Build [`leshiy_core::mux::MuxOptions`] enforcing this profile's `max_streams_per_session`
-    /// (`128` on `SmallVps`) and aggregate session inbound buffer cap (`4 MiB` on `SmallVps`).
+    /// (`512` on `SmallVps`) and aggregate session inbound buffer cap (`4 MiB` on `SmallVps`).
     pub fn mux_options(&self) -> leshiy_core::mux::MuxOptions {
         leshiy_core::mux::MuxOptions::aegis_for_resource_profile(self.inferred_resource_profile())
     }

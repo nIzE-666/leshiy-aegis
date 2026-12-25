@@ -586,7 +586,7 @@ pub struct SharedAdmissionBudgets {
 /// Concurrent outbound egress tunnel budget for a [`leshiy_core::ResourceProfile`] (High #5).
 pub fn max_concurrent_egress_for_profile(profile: leshiy_core::ResourceProfile) -> usize {
     match profile {
-        leshiy_core::ResourceProfile::SmallVps => 256,
+        leshiy_core::ResourceProfile::SmallVps => 512,
         leshiy_core::ResourceProfile::StandardVps => 1024,
         leshiy_core::ResourceProfile::PerformanceVps => 2048,
     }
@@ -2926,9 +2926,9 @@ mod tests {
     fn shared_admission_budgets_match_resource_profiles_and_share_permits() {
         let small = shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::SmallVps);
         assert_eq!(small.max_sessions, 128);
-        assert_eq!(small.max_concurrent_egress, 256);
+        assert_eq!(small.max_concurrent_egress, 512);
         assert_eq!(small.session_semaphore.available_permits(), 128);
-        assert_eq!(small.egress_semaphore.available_permits(), 256);
+        assert_eq!(small.egress_semaphore.available_permits(), 512);
 
         let std_b = shared_admission_budgets_for_profile(leshiy_core::ResourceProfile::StandardVps);
         assert_eq!(std_b.max_sessions, 512);
@@ -2961,12 +2961,12 @@ mod tests {
         let l2_eg = small
             .egress_semaphore
             .clone()
-            .try_acquire_many_owned(256)
+            .try_acquire_many_owned(512)
             .unwrap();
         assert_eq!(q_eg.available_permits(), 0);
         assert!(q_eg.clone().try_acquire_owned().is_err());
         drop(l2_eg);
-        assert_eq!(q_eg.available_permits(), 256);
+        assert_eq!(q_eg.available_permits(), 512);
     }
 
     #[tokio::test]
@@ -3854,7 +3854,7 @@ mod tests {
             Arc::ptr_eq(q_eg, r_eg),
             "L1 QUIC and L2 REALITY must share the exact same egress semaphore instance"
         );
-        assert_eq!(q_eg.available_permits(), 256);
+        assert_eq!(q_eg.available_permits(), 512);
     }
 
     #[tokio::test]

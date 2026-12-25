@@ -56,8 +56,16 @@ pub const DEFAULT_QUIC_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 /// Adopted Phase 08 bounded connection-level QUIC receive window (16 MiB).
 ///
 /// Explicitly bounds total buffered receive bytes per connection (Quinn's upstream default is
-/// `VarInt::MAX` = unbounded) so 100 concurrent streams cannot exhaust RAM on a 2 GiB `small` VPS.
+/// `VarInt::MAX` = unbounded) so high concurrent stream counts cannot exhaust RAM on a 2 GiB
+/// `small` VPS.
 pub const DEFAULT_QUIC_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+/// Adopted default concurrent bidirectional QUIC stream ceiling per connection (`512`).
+///
+/// Replaces Quinn's upstream default of `100`, which is quickly saturated on desktop TUN sessions
+/// where browser tabs, OS services, and background apps routinely hold 110–140 simultaneous TCP
+/// `CONNECT` and `CONNECT-UDP` streams open. Memory stays strictly bounded by
+/// [`DEFAULT_QUIC_RECEIVE_WINDOW`] (16 MiB per connection) and server egress semaphores.
+pub const DEFAULT_QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 512;
 /// Adopted Phase 08 best-effort UDP socket receive buffer (`SO_RCVBUF`, 2 MiB).
 ///
 /// Eliminated 100% of loopback burst `RcvbufErrors` (13 -> 0 across 5 runs) and improved 210 ms
@@ -76,18 +84,21 @@ pub const DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 /// - [`Self::default`] / [`Self::baseline_q0`] leaves every field `None` (exact upstream Quinn
 ///   0.11.9 + OS defaults) for A/B experiments and instant rollback.
 /// - [`Self::aegis_default`] applies the experimentally justified defaults (2 MiB stream
-///   window, 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, 2 MiB
-///   best-effort `SO_SNDBUF`).
+///   window, 16 MiB bounded connection receive window, 512 max concurrent bidirectional streams,
+///   2 MiB best-effort `SO_RCVBUF`, 2 MiB best-effort `SO_SNDBUF`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QuicTuningConfig {
     /// Optional per-stream QUIC receive window in bytes (`TransportConfig::stream_receive_window`).
     pub stream_receive_window: Option<u32>,
     /// Optional connection-level QUIC receive window in bytes (`TransportConfig::receive_window`).
-    /// Strongly recommended whenever raising `stream_receive_window` so 100 concurrent streams
-    /// cannot multiply memory unboundedly on a 2 GiB VPS.
+    /// Strongly recommended whenever raising `stream_receive_window` or `max_concurrent_bidi_streams`
+    /// so concurrent streams cannot multiply memory unboundedly on a 2 GiB VPS.
     pub receive_window: Option<u32>,
     /// Optional per-connection QUIC send window in bytes (`TransportConfig::send_window`).
     pub send_window: Option<u64>,
+    /// Optional maximum concurrent bidirectional streams per connection
+    /// (`TransportConfig::max_concurrent_bidi_streams`).
+    pub max_concurrent_bidi_streams: Option<u32>,
     /// Optional `SO_RCVBUF` request (bytes) on the underlying UDP socket.
     pub udp_recv_buffer_size: Option<usize>,
     /// Optional `SO_SNDBUF` request (bytes) on the underlying UDP socket.
@@ -101,22 +112,32 @@ impl QuicTuningConfig {
             stream_receive_window: None,
             receive_window: None,
             send_window: None,
+            max_concurrent_bidi_streams: None,
             udp_recv_buffer_size: None,
             udp_send_buffer_size: None,
         }
     }
 
     /// Experimentally justified production defaults: 2 MiB per-stream receive window,
-    /// 16 MiB bounded connection receive window, 2 MiB best-effort `SO_RCVBUF`, and 2 MiB
-    /// best-effort `SO_SNDBUF` (Quinn default 10 MB `send_window`).
+    /// 16 MiB bounded connection receive window, 512 concurrent bidirectional streams,
+    /// 2 MiB best-effort `SO_RCVBUF`, and 2 MiB best-effort `SO_SNDBUF` (Quinn default
+    /// 10 MB `send_window`).
     pub const fn aegis_default() -> Self {
         Self {
             stream_receive_window: Some(DEFAULT_QUIC_STREAM_RECEIVE_WINDOW),
             receive_window: Some(DEFAULT_QUIC_RECEIVE_WINDOW),
             send_window: None,
+            max_concurrent_bidi_streams: Some(DEFAULT_QUIC_MAX_CONCURRENT_BIDI_STREAMS),
             udp_recv_buffer_size: Some(DEFAULT_QUIC_UDP_RECV_BUFFER_SIZE),
             udp_send_buffer_size: Some(DEFAULT_QUIC_UDP_SEND_BUFFER_SIZE),
         }
+    }
+
+    /// Override maximum concurrent bidirectional streams per connection (`None` keeps Quinn's
+    /// upstream default of 100 for A/B experiments).
+    pub const fn with_max_concurrent_bidi_streams(mut self, max_streams: Option<u32>) -> Self {
+        self.max_concurrent_bidi_streams = max_streams;
+        self
     }
 
     /// Override `SO_RCVBUF` request (bytes) on the underlying UDP socket.
@@ -154,6 +175,9 @@ fn bbr_transport_for(
     }
     if let Some(send_win) = tuning.send_window {
         transport.send_window(send_win);
+    }
+    if let Some(max_bidi) = tuning.max_concurrent_bidi_streams {
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_bidi));
     }
     Arc::new(transport)
 }
@@ -922,5 +946,75 @@ mod tests {
         .unwrap();
         assert_eq!(audit_none.requested_send, None);
         ep3.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn aegis_default_allows_over_100_concurrent_bidi_streams() {
+        assert_eq!(
+            QuicTuningConfig::aegis_default().max_concurrent_bidi_streams,
+            Some(DEFAULT_QUIC_MAX_CONCURRENT_BIDI_STREAMS)
+        );
+        assert_eq!(
+            QuicTuningConfig::baseline_q0().max_concurrent_bidi_streams,
+            None
+        );
+
+        const CONCURRENT_STREAMS: usize = 150;
+
+        let (certs, key, pin) = test_self_signed();
+        let srv = server_endpoint("127.0.0.1:0".parse().unwrap(), certs, key).unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv.accept().await.expect("server incoming");
+            let conn = incoming.await.expect("server handshake");
+            let mut streams = Vec::with_capacity(CONCURRENT_STREAMS);
+            for _ in 0..CONCURRENT_STREAMS {
+                let (send, mut recv) =
+                    tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
+                        .await
+                        .expect("accept_bi must not stall past Quinn default 100")
+                        .expect("accept_bi ok");
+                let mut buf = [0u8; 4];
+                recv.read_exact(&mut buf).await.unwrap();
+                streams.push((send, recv, buf));
+            }
+            for (mut send, _recv, buf) in streams {
+                send.write_all(&buf).await.unwrap();
+                send.finish().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let cli = client_endpoint(CertVerification::Pinned(pin), srv_addr).unwrap();
+        let conn = cli
+            .connect(srv_addr, "example.test")
+            .unwrap()
+            .await
+            .expect("client handshake");
+
+        // Hold all 150 streams open simultaneously BEFORE any stream closes — would stall at
+        // stream 101 if Quinn's upstream default (100) were still active.
+        let mut client_streams = Vec::with_capacity(CONCURRENT_STREAMS);
+        for i in 0..CONCURRENT_STREAMS {
+            let (mut send, recv) = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+                .await
+                .unwrap_or_else(|_| panic!("open_bi stalled at stream {i} (limit too low)"))
+                .expect("open_bi ok");
+            let tag = (i as u32).to_be_bytes();
+            send.write_all(&tag).await.unwrap();
+            send.finish().unwrap();
+            client_streams.push((recv, tag));
+        }
+
+        for (mut recv, expected) in client_streams {
+            let got = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(16))
+                .await
+                .expect("read_to_end must complete promptly")
+                .unwrap();
+            assert_eq!(got.as_slice(), &expected);
+        }
+
+        accept_task.await.unwrap();
     }
 }
