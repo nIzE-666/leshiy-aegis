@@ -24,8 +24,11 @@ bytes = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 
-# Safe close for descriptors transferred by Android; host tests exercise pending ownership.
-[target.'cfg(unix)'.dependencies]
+# Safe close for descriptors transferred by Android; Unix host tests exercise pending ownership.
+[target.'cfg(target_os = "android")'.dependencies]
+nix = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true }
 
 # Route-table manipulation + gateway discovery — desktop-only. On Android the routing is owned

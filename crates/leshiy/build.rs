@@ -203,7 +203,7 @@ fn git_short_sha(manifest_dir: &Path, git_head_info: Option<&GitHeadInfo>) -> St
         }
     }
     if let Some(sha) = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+        .args(["rev-parse", "--short=8", "HEAD"])
         .current_dir(manifest_dir)
         .output()
         .ok()
